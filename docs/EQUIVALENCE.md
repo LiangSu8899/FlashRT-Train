@@ -20,16 +20,69 @@ different attention kernel over the same scores. These cannot be bitwise. They
 are accepted when the gradient difference is below a noise yardstick measured
 on the same batch:
 
-- **Yardstick (1 sigma).** Perturb every nonzero element of the prefix
-  embeddings by ±1 bf16 code (the smallest representable change), run the
-  reference step, and record the relative L2 change of the parameter
+- **Yardstick (1 sigma).** Perturb every nonzero element of the model's bf16
+  inputs to the joint layers (prefix and suffix embeddings) by ±1 bf16 code
+  (the smallest representable change, a random sign per element), and every
+  joint layer's output by one code per channel with the same sign for every
+  token; run the step and record the relative L2 change of the parameter
   gradients. This is the gradient change caused by a perturbation that is
-  numerically meaningless.
+  numerically meaningless. The layer outputs matter, and their perturbation
+  is coherent across tokens for a reason: the residual stream of these models
+  carries massive-activation channels (values in the hundreds, where one bf16
+  code is 0.4%) whose per-layer increment is nearly the same for every token,
+  so anything that rounds that increment differently (a kernel with another
+  rounding point, an accumulation order that lands on the other side of a tie)
+  shifts the whole channel at once, and the RMS normalizations that follow are
+  dominated by those channels. A perturbation of the inputs alone is
+  attenuated below their ulp before it reaches them, and a per-element random
+  perturbation averages out of every sum over the sequence; both understate
+  that sensitivity by an order of magnitude.
+- **Host noise.** The reference run a second time with another accumulation
+  order and nothing else changed: the same batch with every sample doubled
+  (every parameter gradient and the mean loss are identical in exact
+  arithmetic; the GEMM shapes, and so the kernels and reduction orders, are
+  not). The gradient difference between the two reference runs is the host's
+  own implementation noise, and sigma is the larger of it and the one-code
+  sensitivity. Massive-activation channels make this measurement necessary:
+  where their bf16 rounding differs between two implementations, sums that
+  cancel (the gradient of the adaptive-norm condition is a sum of 37 terms ten
+  times its own size) amplify a per-term difference of a tenth of a percent
+  into a percent, and only another implementation of the same arithmetic shows
+  that the host does the same.
 - **Acceptance.** Gradient rel-L2 between the engine and the reference
   ≤ 1 sigma on every batch tested. More than one batch is required; a single
   batch is never a verdict.
 - The yardstick is measured again for every model, checkpoint and batch. It is
   not a constant.
+
+## Precision profiles
+
+A host's step is not "bf16" or "fp32": it is a declared set of precision
+points, and the engine reproduces that set, not an approximation of it. The
+profile of a host names, for every parameter, the dtype it is held and updated
+in; for every operation, the dtype of its inputs, its accumulation and its
+output; and every cast between them. Two hosts of the same model can differ
+only in their profiles (one keeps its norm weights and its adaptive-norm dense
+layers in fp32 and runs the patch embedding on fp32 pixels before one cast to
+bf16; another trains every parameter in bf16 under autocast), and each is a
+separate profile the engine implements and gates separately. The optimizer
+belongs to the profile too: `torch.optim.AdamW` rounds differently in its
+fused and in its default (foreach) implementation, and a clip over
+mixed-dtype gradients computes its total norm in fp32 while an all-bf16 clip
+computes it in bf16.
+
+Two things a profile does not include:
+
+- **Hardware approximations the host opts into.** TF32 (fp32 matmuls with
+  10-bit mantissas on Ampere and later) is a per-product error of 2^-11 that
+  depends on the kernel chosen; it cannot be reproduced bitwise by anyone,
+  including the host on a different GPU. Reference dumps are taken with TF32
+  off (`torch.set_float32_matmul_precision("highest")`, cuDNN TF32 off, after
+  the model is built, because some hosts switch it on in their constructor),
+  and the engine runs fp32 operations in true fp32. A host that trains with
+  TF32 on sees the engine as more precise than itself, by about that much.
+- **Accumulation order** inside a GEMM or a reduction, which the sigma
+  yardstick above accounts for.
 
 ## Voting
 

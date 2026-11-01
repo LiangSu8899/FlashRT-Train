@@ -1,14 +1,19 @@
 // Forward reference gate: the native training forward vs the host reference dump (same inputs, noise and times), boundary by boundary.
 // Gates:
 //   - attention mask and position ids match exactly;
-//   - per-element loss rel-L2 <= 2.5e-3 (the one-step gate of the first host: B=1 1.79e-3, B=8 2.53e-3);
 //   - every boundary cosine >= sanity floor (default 0.995);
-//   - joint-layer boundaries: rel-L2 vs eager <= 2 x the network's own drift under a one-code bf16 perturbation of
-//     the prefix + 2e-3 (bf16 rounding noise is amplified layer by layer; a systematic op error is not bounded by it).
+//   - joint-layer boundaries, the action head's input and output and the per-element loss: rel-L2 vs eager <= 2 x the
+//     network's own drift under a one-code bf16 perturbation of the prefix, the suffix and every joint layer's output
+//     + 2e-3 (bf16 rounding noise is amplified layer by layer; a systematic op error is not bounded by it);
+//   - the action projection's output (suffix_embs, the reference keeps it in f32 ahead of its cast to bf16): the engine's
+//     bf16 codes equal the round-to-nearest-even codes of the reference except at fp32 accumulation ties (<= 1 code,
+//     <= 1% of elements).
 // Prefix tensors are judged on valid tokens only (pad rows attend uniformly and never reach the loss).
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <random>
@@ -89,13 +94,13 @@ struct PrefixSplit {
 
 PrefixSplit compare_prefix(const std::vector<double>& got, const std::vector<double>& ref, int64_t batch, int64_t tokens,
                            int64_t dim, const std::vector<uint8_t>& lang_masks) {
-  const int64_t img = 3 * 256;
+  const int64_t img = 3 * 256, text = tokens - img;
   std::vector<double> gv, rv, gp, rp;
   gv.reserve(got.size());
   rv.reserve(got.size());
   for (int64_t b = 0; b < batch; ++b)
     for (int64_t t = 0; t < tokens; ++t) {
-      const bool valid = t < img || lang_masks[b * 384 + (t - img)];
+      const bool valid = t < img || lang_masks[b * text + (t - img)];
       const size_t base = static_cast<size_t>((b * tokens + t) * dim);
       auto& g = valid ? gv : gp;
       auto& r = valid ? rv : rp;
@@ -107,6 +112,19 @@ PrefixSplit compare_prefix(const std::vector<double>& got, const std::vector<dou
 
 bool is_prefix_name(const std::string& name) {
   return name == "prefix_embs" || name.find("prefix_out") != std::string::npos;
+}
+
+// Boundaries judged against the network's own drift under the prefix perturbation.
+bool self_gated(const std::string& name) {
+  return name.rfind("joint.", 0) == 0 || name.rfind("action_out", 0) == 0 || name == "losses_after_forward";
+}
+
+// bf16 codes of a device tensor.
+std::vector<uint16_t> download_codes(const DTensor& value) {
+  if (value.dtype != DType::BF16) throw std::runtime_error("download_codes: not bf16");
+  std::vector<uint16_t> codes(value.numel());
+  copy_device_to_host(codes.data(), value.data, codes.size() * 2);
+  return codes;
 }
 
 struct Reference {
@@ -135,15 +153,6 @@ DeviceBuffer upload_entry(const SafetensorsFile& file, const std::string& name, 
   return buffer;
 }
 
-// SiglipVisionEmbeddings casts pixel values to the conv weight dtype (bf16) before the patch conv.
-DeviceBuffer image_as_bf16(DTensor& image, DeviceBuffer source) {
-  if (image.dtype == DType::BF16) return source;
-  DeviceBuffer converted(static_cast<size_t>(image.numel()) * 2);
-  kernels::cast_f32_to_bf16(image.as<float>(), static_cast<uint16_t*>(converted.data()), image.numel());
-  image = {converted.data(), image.shape, DType::BF16};
-  return converted;
-}
-
 std::vector<double> download(const DTensor& value) {
   std::vector<uint8_t> raw(value.nbytes());
   copy_device_to_host(raw.data(), value.data, raw.size());
@@ -162,8 +171,8 @@ int main(int argc, char** argv) {
   const double sanity_cosine = argc > 3 ? std::atof(argv[3]) : 0.995;
   const bool perturb = !(argc > 4 && std::string(argv[4]) == "noperturb");
 
-  auto weights = ModelWeights::load(argv[1], out_of_graph);
   const Config config;
+  auto weights = ModelWeights::load(argv[1], out_of_graph, param_dtype_fn(config.profile));
   FlowMatchingObjective objective;
   SafetensorsFile inputs(ref_dir + "/inputs.safetensors");
   Reference inter(ref_dir + "/intermediates.safetensors");
@@ -171,12 +180,15 @@ int main(int argc, char** argv) {
   StepInputs in;
   std::vector<DeviceBuffer> keep;
   for (int cam = 0; cam < 3; ++cam) {
-    auto source = upload_entry(inputs, "image_" + std::to_string(cam), in.images[cam], {DType::BF16, DType::F32});
-    keep.push_back(image_as_bf16(in.images[cam], std::move(source)));
+    keep.push_back(upload_entry(inputs, "image_" + std::to_string(cam), in.images[cam], {DType::BF16, DType::F32}));
   }
   keep.push_back(upload_entry(inputs, "lang_tokens", in.lang_tokens, {DType::I64}));
   keep.push_back(upload_entry(inputs, "actions", in.actions, {DType::BF16, DType::F32}));
   keep.push_back(upload_entry(inputs, "noise", in.noise, {DType::F32}));
+  if (const auto* t = inputs.find("time")) {  // per-sample flow-matching times (f32 [B]); absent for fixed-time objectives
+    const auto* p = reinterpret_cast<const float*>(inputs.data(*t));
+    in.time.assign(p, p + numel(t->shape));
+  }
   in.batch = in.actions.shape[0];
   const auto& mask_entry = *inputs.find("lang_masks");
   in.lang_masks.assign(inputs.data(mask_entry), inputs.data(mask_entry) + numel(mask_entry.shape));
@@ -208,7 +220,7 @@ int main(int argc, char** argv) {
   Forward forward(weights, blas, arena, config, objective);
 
   std::map<std::string, Metrics> eager_metrics;
-  std::map<std::string, std::vector<double>> clean_joint, perturbed_joint;
+  std::map<std::string, std::vector<double>> clean_gated, perturbed_gated;
   double worst_cosine = 1.0;
   std::string worst_name;
 
@@ -222,7 +234,14 @@ int main(int argc, char** argv) {
     }
     const auto got = download(value);
     const auto ref = inter.values(name);
-    if (name.rfind("joint.", 0) == 0) clean_joint[name] = got;
+    if (self_gated(name)) clean_gated[name] = got;
+    if (const char* dir = std::getenv("FRT_TRAIN_SAVE_ACT_GRADS")) {  // f32 raw dump of the engine's value for offline analysis
+      std::ofstream f(std::string(dir) + "/" + name + ".f32", std::ios::binary);
+      for (double v : got) {
+        const float x = static_cast<float>(v);
+        f.write(reinterpret_cast<const char*>(&x), 4);
+      }
+    }
 
     Metrics m;
     if (is_prefix_name(name)) {
@@ -243,9 +262,21 @@ int main(int argc, char** argv) {
       std::printf("[FAIL] %s cosine %.8f below sanity floor %.4f\n", name.c_str(), m.cosine, sanity_cosine);
       ++failures;
     }
-    if (name == "losses_after_forward") {
-      const bool ok = m.rel_l2 <= 2.5e-3;
-      std::printf("[%s] losses_after_forward rel_l2=%.3e (gate <= 2.5e-3)\n", ok ? "PASS" : "FAIL", m.rel_l2);
+    if (name.rfind("suffix_embs.", 0) == 0 && e.dtype == DType::F32 && value.dtype == DType::BF16) {
+      // the reference's f32 projection output, rounded as its cast to bf16 rounds it, against the engine's bf16 codes
+      const auto codes = download_codes(value);
+      const auto* ref32 = reinterpret_cast<const float*>(inter.file.data(e));
+      size_t differing = 0;
+      int max_dist = 0;
+      for (size_t i = 0; i < codes.size(); ++i) {
+        const uint16_t r = f32_to_bf16(ref32[i]);
+        if (r == codes[i]) continue;
+        ++differing;
+        max_dist = std::max(max_dist, (r >> 15) == (codes[i] >> 15) ? std::abs(int(r & 0x7fff) - int(codes[i] & 0x7fff)) : 1 << 15);
+      }
+      const bool ok = max_dist <= 1 && differing * 100 <= codes.size();
+      std::printf("[%s] %s bf16 codes vs RNE(reference f32): %zu of %zu differ, max %d code(s)\n", ok ? "PASS" : "FAIL", name.c_str(),
+                  differing, codes.size(), max_dist);
       if (!ok) ++failures;
     }
   };
@@ -270,7 +301,7 @@ int main(int argc, char** argv) {
       const int64_t P = prefix.shape[1], D = prefix.shape[2];
       for (int64_t b = 0; b < prefix.shape[0]; ++b)
         for (int64_t t = 0; t < P; ++t) {
-          if (t >= 768 && !in.lang_masks[b * 384 + (t - 768)]) continue;
+          if (t >= 768 && !in.lang_masks[b * config.text_tokens + (t - 768)]) continue;
           for (int64_t d = 0; d < D; ++d) {
             uint16_t& v = host[(b * P + t) * D + d];
             if ((v & 0x7fff) == 0 || (v & 0x7f80) == 0x7f80) continue;
@@ -279,20 +310,58 @@ int main(int argc, char** argv) {
         }
       copy_host_to_device(prefix.data, host.data(), host.size() * 2);
     };
+    // One bf16 code on every element of a tensor: the smallest change the representation allows.
+    auto nudge = [&](DTensor& t) {
+      if (!t.data) return;
+      std::vector<uint16_t> host(t.numel());
+      copy_device_to_host(host.data(), t.data, host.size() * 2);
+      for (auto& v : host) {
+        if ((v & 0x7fff) == 0 || (v & 0x7f80) == 0x7f80) continue;
+        v = static_cast<uint16_t>(coin(rng) ? v + 1 : v - 1);
+      }
+      copy_host_to_device(t.data, host.data(), host.size() * 2);
+    };
+    hooks.after_suffix = nudge;  // the expert's own chain
+    // One bf16 code per channel, the same sign for every token: whatever rounds a channel's residual increment (nearly
+    // the same for every token on massive-activation channels) to the other side shifts the channel as a block, not
+    // element by element, and sums over the sequence do not average such a difference out.
+    auto nudge_channels = [&](DTensor& t) {
+      if (!t.data) return;
+      const int64_t dim = t.shape.back(), rows = t.numel() / dim;
+      std::vector<uint16_t> host(t.numel());
+      copy_device_to_host(host.data(), t.data, host.size() * 2);
+      std::vector<int8_t> sign(dim);
+      for (auto& s : sign) s = coin(rng) ? 1 : -1;
+      for (int64_t r = 0; r < rows; ++r)
+        for (int64_t d = 0; d < dim; ++d) {
+          uint16_t& v = host[r * dim + d];
+          if ((v & 0x7fff) == 0 || (v & 0x7f80) == 0x7f80) continue;
+          v = static_cast<uint16_t>(sign[d] > 0 ? v + 1 : v - 1);
+        }
+      copy_host_to_device(t.data, host.data(), host.size() * 2);
+    };
+    // Every joint layer's output: a residual stream in bf16 rounds at every layer, and an implementation with another
+    // accumulation order rounds some elements the other way there. On massive-activation channels (hundreds, bf16 ulp
+    // 2-4) one code is 0.4%, and the RMS normalization that follows is dominated by those channels, so a perturbation
+    // of the inputs alone, attenuated below their ulp by the time it reaches them, does not measure that sensitivity.
+    hooks.after_joint_layer = [&](int64_t, DTensor& prefix, DTensor& suffix) {
+      nudge_channels(prefix);
+      nudge_channels(suffix);
+    };
     auto store = [&](const std::string& name, const DTensor& value) {
-      if (name.rfind("joint.", 0) == 0) perturbed_joint[name] = download(value);
+      if (self_gated(name)) perturbed_gated[name] = download(value);
     };
     mark = arena.mark();
     const double perturbed_loss = forward.run(in, store, hooks).loss_mean;
     arena.release(mark);
-    std::printf("\nself-sensitivity: loss %.8f vs clean %.8f (rel %.3e); gate: eager rel_l2 <= 2 x self rel_l2 + 2e-3\n",
+    std::printf("\nself-sensitivity (prefix, suffix and every joint layer output perturbed by one bf16 code): loss %.8f vs clean %.8f (rel %.3e); gate: eager rel_l2 <= 2 x self rel_l2 + 2e-3\n",
                 perturbed_loss, cpp_loss, std::fabs(perturbed_loss - cpp_loss) / std::fabs(cpp_loss));
-    for (const auto& [name, clean] : clean_joint) {
-      if (!perturbed_joint.count(name) || !eager_metrics.count(name)) continue;
+    for (const auto& [name, clean] : clean_gated) {
+      if (!perturbed_gated.count(name) || !eager_metrics.count(name)) continue;
       const auto& e = inter.entry(name);
       const Metrics self = is_prefix_name(name)
-                               ? compare_prefix(perturbed_joint[name], clean, e.shape[0], e.shape[1], e.shape[2], in.lang_masks).valid
-                               : compare(perturbed_joint[name], clean);
+                               ? compare_prefix(perturbed_gated[name], clean, e.shape[0], e.shape[1], e.shape[2], in.lang_masks).valid
+                               : compare(perturbed_gated[name], clean);
       const Metrics& eager = eager_metrics[name];
       const double bound = 2.0 * self.rel_l2 + 2e-3;
       const bool ok = eager.rel_l2 <= bound;

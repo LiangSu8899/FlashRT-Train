@@ -20,9 +20,12 @@ same-window, interleaved A/B runs.
 
 ## Status
 
-Pre-alpha. The repository is being assembled from a validated native π0.5
-training step and a set of fused forward+backward kernels. Nothing here is
-released yet; see [docs/ROADMAP.md](docs/ROADMAP.md) for the order of work and
+Pre-alpha. The native π0.5 training step (`native/`) runs on sm80 and is gated
+against the openpi PyTorch host (`tools/dump_reference_openpi.py` produces the
+reference; `tests/native/` holds the kernel, forward, backward and step gates).
+Two precision profiles are implemented: the openpi profile (bf16 backbone with
+the host's fp32 parameters) and an all-bf16 profile. Nothing here is released
+yet; see [docs/ROADMAP.md](docs/ROADMAP.md) for the order of work and
 [CONTRIBUTING.md](CONTRIBUTING.md) for the rules every change follows.
 
 ## What it is, and is not

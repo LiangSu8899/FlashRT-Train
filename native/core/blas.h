@@ -7,6 +7,7 @@
 #include <tuple>
 
 #include "core/cuda_buffer.h"
+#include "core/tensor.h"
 
 struct cublasLtContext;
 
@@ -21,14 +22,23 @@ class Blas {
   Blas(const Blas&) = delete;
   Blas& operator=(const Blas&) = delete;
 
-  // y[n, out] = x[n, in] * weight[out, in]^T (+ bias[out]); bf16 operands, fp32 compute (torch semantics).
+  // y[n, out] = x[n, in] * weight[out, in]^T (+ bias[out]). Operands, bias and output share `dtype` (BF16 or F32); the
+  // accumulation is fp32 in both cases (torch semantics; F32 runs as true fp32, never TF32).
+  void linear(DType dtype, const void* x, const void* weight, const void* bias, void* y, int64_t n, int64_t in_features,
+              int64_t out_features);
   void linear_bf16(const void* x, const void* weight, const void* bias, void* y, int64_t n, int64_t in_features,
-                   int64_t out_features);
+                   int64_t out_features) {
+    linear(DType::BF16, x, weight, bias, y, n, in_features, out_features);
+  }
 
-  // Strided-batched row-major C[i] = alpha * op(A[i]) * op(B[i]) + beta * C[i], bf16 operands, fp32 compute.
+  // Strided-batched row-major C[i] = alpha * op(A[i]) * op(B[i]) + beta * C[i]; operands and C in `dtype`, fp32 compute.
   // a_rows/a_cols and b_rows/b_cols are the stored (untransposed) shapes of one batch element.
+  void matmul(DType dtype, bool transpose_a, const void* a, int64_t a_rows, int64_t a_cols, bool transpose_b, const void* b,
+              int64_t b_rows, int64_t b_cols, void* c, int64_t batch, float alpha = 1.0f, float beta = 0.0f);
   void matmul_bf16(bool transpose_a, const void* a, int64_t a_rows, int64_t a_cols, bool transpose_b, const void* b,
-                   int64_t b_rows, int64_t b_cols, void* c, int64_t batch, float alpha = 1.0f, float beta = 0.0f);
+                   int64_t b_rows, int64_t b_cols, void* c, int64_t batch, float alpha = 1.0f, float beta = 0.0f) {
+    matmul(DType::BF16, transpose_a, a, a_rows, a_cols, transpose_b, b, b_rows, b_cols, c, batch, alpha, beta);
+  }
 
   size_t cached_plans() const { return plans_.size(); }
 
@@ -39,9 +49,9 @@ class Blas {
 
  private:
   struct Plan;
-  // (kind, transpose first, transpose second, first rows, first cols, second rows, second cols, out rows, out cols,
+  // (kind, dtype, transpose first, transpose second, first rows, first cols, second rows, second cols, out rows, out cols,
   //  batch, has bias) in cuBLAS column-major terms.
-  using PlanKey = std::tuple<int, bool, bool, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, bool>;
+  using PlanKey = std::tuple<int, int, bool, bool, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, bool>;
 
   Plan& plan(const PlanKey& key);
 

@@ -1,11 +1,14 @@
 // M2b: one C++ training forward + backward vs the eager reference gradients for every parameter in the graph.
 // Gradients are compared per tensor (cosine, rel-L2). With perturbation (default) a second run with a one-code bf16
-// prefix perturbation measures the network's own gradient sensitivity; each parameter is gated on
-// rel-L2 vs eager <= 2 x self rel-L2 + 1e-2, plus a cosine sanity floor.
+// perturbation of the SigLIP inputs, the prefix, the suffix and every joint layer's output measures the network's own
+// gradient sensitivity, a cuBLASLt algorithm swap the engine's own accumulation-order noise, and (optional third argument)
+// a second reference dump of the same batch doubled (tools/dump_reference_openpi.py --duplicate-batch) the host's own
+// accumulation-order noise; each parameter is gated on rel-L2 vs eager <= 2 x max of the three + 1e-2, plus a cosine floor.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -34,10 +37,11 @@ struct Metrics {
   double cosine = 1.0, rel_l2 = 0.0, ref_norm = 0.0, got_norm = 0.0;
 };
 
-Metrics compare_bf16(const uint16_t* got, const uint16_t* ref, size_t n) {
+Metrics compare(const std::vector<double>& got, const std::vector<double>& ref) {
+  if (got.size() != ref.size()) throw std::runtime_error("compare: size mismatch");
   double dot = 0, gn = 0, rn = 0, dn = 0;
-  for (size_t i = 0; i < n; ++i) {
-    const double g = bf16_to_f32(got[i]), r = bf16_to_f32(ref[i]);
+  for (size_t i = 0; i < got.size(); ++i) {
+    const double g = got[i], r = ref[i];
     dot += g * r;
     gn += g * g;
     rn += r * r;
@@ -49,6 +53,32 @@ Metrics compare_bf16(const uint16_t* got, const uint16_t* ref, size_t n) {
   m.ref_norm = std::sqrt(rn);
   m.got_norm = std::sqrt(gn);
   return m;
+}
+
+// bf16 or f32 bytes as doubles.
+std::vector<double> to_double(const uint8_t* data, DType dtype, size_t n) {
+  std::vector<double> out(n);
+  if (dtype == DType::BF16) {
+    for (size_t i = 0; i < n; ++i) {
+      uint16_t v;
+      std::memcpy(&v, data + i * 2, 2);
+      out[i] = bf16_to_f32(v);
+    }
+  } else if (dtype == DType::F32) {
+    for (size_t i = 0; i < n; ++i) {
+      float v;
+      std::memcpy(&v, data + i * 4, 4);
+      out[i] = v;
+    }
+  } else {
+    throw std::runtime_error(std::string("to_double: unsupported dtype ") + dtype_name(dtype));
+  }
+  return out;
+}
+
+// A parameter's gradient from a host copy of the flat gradient buffer, in the parameter's dtype.
+std::vector<double> grad_values(const std::vector<uint8_t>& flat, const ParamView& p) {
+  return to_double(flat.data() + p.grad_offset, p.dtype, numel(p.shape));
 }
 
 // {"name": "file", ...}
@@ -94,36 +124,32 @@ std::string group_of(const std::string& name) {
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   if (argc < 3) {
-    std::fprintf(stderr, "usage: %s model.safetensors reference_dir [noperturb]\n", argv[0]);
+    std::fprintf(stderr, "usage: %s model.safetensors reference_dir [host_noise_dir|noperturb]\n", argv[0]);
     return 2;
   }
   const std::string ref_dir = argv[2];
   const bool perturb = !(argc > 3 && std::string(argv[3]) == "noperturb");
+  const std::string host_noise_dir = argc > 3 && std::string(argv[3]) != "noperturb" ? argv[3] : "";
 
-  auto weights = ModelWeights::load(argv[1], out_of_graph);
+  const Config config;
+  auto weights = ModelWeights::load(argv[1], out_of_graph, param_dtype_fn(config.profile));
   SafetensorsFile inputs(ref_dir + "/inputs.safetensors");
   StepInputs in;
   std::vector<DeviceBuffer> keep;
-  for (int cam = 0; cam < 3; ++cam) {
-    auto source = upload_entry(inputs, "image_" + std::to_string(cam), in.images[cam]);
-    if (in.images[cam].dtype == DType::F32) {
-      DeviceBuffer converted(static_cast<size_t>(in.images[cam].numel()) * 2);
-      kernels::cast_f32_to_bf16(in.images[cam].as<float>(), static_cast<uint16_t*>(converted.data()), in.images[cam].numel());
-      in.images[cam] = {converted.data(), in.images[cam].shape, DType::BF16};
-      keep.push_back(std::move(converted));
-    }
-    keep.push_back(std::move(source));
-  }
+  for (int cam = 0; cam < 3; ++cam) keep.push_back(upload_entry(inputs, "image_" + std::to_string(cam), in.images[cam]));
   keep.push_back(upload_entry(inputs, "lang_tokens", in.lang_tokens));
   keep.push_back(upload_entry(inputs, "actions", in.actions));
   keep.push_back(upload_entry(inputs, "noise", in.noise));
+  if (const auto* t = inputs.find("time")) {  // per-sample flow-matching times (f32 [B]); absent for fixed-time objectives
+    const auto* p = reinterpret_cast<const float*>(inputs.data(*t));
+    in.time.assign(p, p + numel(t->shape));
+  }
   in.batch = in.actions.shape[0];
   const auto& mask_entry = *inputs.find("lang_masks");
   in.lang_masks.assign(inputs.data(mask_entry), inputs.data(mask_entry) + numel(mask_entry.shape));
 
   Blas blas;
   Arena arena(static_cast<size_t>(12) << 30);
-  const Config config;
   FlowMatchingObjective objective;
   Step trainer(weights, blas, arena, config, objective);
   DeviceBuffer grads(weights.grad_total_bytes());
@@ -136,11 +162,9 @@ int main(int argc, char** argv) {
   std::map<std::string, std::vector<double>>* act_store = &act_clean;
   auto act_capture = [&](const std::string& name, const DTensor& value) {
     if (!act_ref || !act_ref->find(name)) return;
-    std::vector<uint16_t> host(value.numel());
-    copy_device_to_host(host.data(), value.data, host.size() * 2);
-    std::vector<double> values(host.size());
-    for (size_t i = 0; i < host.size(); ++i) values[i] = bf16_to_f32(host[i]);
-    (*act_store)[name] = std::move(values);
+    std::vector<uint8_t> host(value.nbytes());
+    copy_device_to_host(host.data(), value.data, host.size());
+    (*act_store)[name] = to_double(host.data(), value.dtype, value.numel());
   };
 
   auto run_step = [&](const ForwardHooks& hooks) {
@@ -152,7 +176,7 @@ int main(int argc, char** argv) {
     std::printf("step: loss %.8f, arena peak %.2f GiB, device free %.2f GiB\n", loss, arena.peak() / 1073741824.0,
                 cuda_free_bytes() / 1073741824.0);
     arena.release(mark);
-    std::vector<uint16_t> host(grads.nbytes() / 2);
+    std::vector<uint8_t> host(grads.nbytes());
     copy_device_to_host(host.data(), grads.data(), grads.nbytes());
     return host;
   };
@@ -160,13 +184,14 @@ int main(int argc, char** argv) {
   const auto clean = run_step({});
   std::printf("forward+backward %.1f s (unoptimized M2 path)\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 
-  std::vector<uint16_t> perturbed;
+  std::vector<uint8_t> perturbed;
   if (perturb) {
     std::mt19937 rng(99);
     std::bernoulli_distribution coin(0.5);
     ForwardHooks hooks;
-    // Perturb both chains that differ from eager by rounding: the SigLIP input (covers the vision tower's own
-    // forward/backward noise) and the prefix (covers the joint layers).
+    // Perturb every chain that differs from eager by rounding: the SigLIP input (covers the vision tower's own
+    // forward/backward noise), the prefix, the suffix and every joint layer's output (the joint layers, the expert and
+    // the condition path, including the rounding of the residual stream's massive-activation channels).
     hooks.after_patch_embedding = [&](int, DTensor& h) {
       std::vector<uint16_t> host(h.numel());
       copy_device_to_host(host.data(), h.data, host.size() * 2);
@@ -182,7 +207,7 @@ int main(int argc, char** argv) {
       const int64_t P = prefix.shape[1], D = prefix.shape[2];
       for (int64_t b = 0; b < prefix.shape[0]; ++b)
         for (int64_t t = 0; t < P; ++t) {
-          if (t >= 768 && !in.lang_masks[b * 384 + (t - 768)]) continue;
+          if (t >= 768 && !in.lang_masks[b * config.text_tokens + (t - 768)]) continue;
           for (int64_t d = 0; d < D; ++d) {
             uint16_t& v = host[(b * P + t) * D + d];
             if ((v & 0x7fff) == 0 || (v & 0x7f80) == 0x7f80) continue;
@@ -191,6 +216,42 @@ int main(int argc, char** argv) {
         }
       copy_host_to_device(prefix.data, host.data(), host.size() * 2);
     };
+    auto nudge = [&](DTensor& t) {  // one bf16 code on every element
+      if (!t.data) return;
+      std::vector<uint16_t> host(t.numel());
+      copy_device_to_host(host.data(), t.data, host.size() * 2);
+      for (auto& v : host) {
+        if ((v & 0x7fff) == 0 || (v & 0x7f80) == 0x7f80) continue;
+        v = static_cast<uint16_t>(coin(rng) ? v + 1 : v - 1);
+      }
+      copy_host_to_device(t.data, host.data(), host.size() * 2);
+    };
+    hooks.after_suffix = nudge;
+    // One bf16 code per channel, the same sign for every token: whatever rounds a channel's residual increment (nearly
+    // the same for every token on massive-activation channels) to the other side shifts the channel as a block, not
+    // element by element, and sums over the sequence do not average such a difference out.
+    auto nudge_channels = [&](DTensor& t) {
+      if (!t.data) return;
+      const int64_t dim = t.shape.back(), rows = t.numel() / dim;
+      std::vector<uint16_t> host(t.numel());
+      copy_device_to_host(host.data(), t.data, host.size() * 2);
+      std::vector<int8_t> sign(dim);
+      for (auto& s : sign) s = coin(rng) ? 1 : -1;
+      for (int64_t r = 0; r < rows; ++r)
+        for (int64_t d = 0; d < dim; ++d) {
+          uint16_t& v = host[r * dim + d];
+          if ((v & 0x7fff) == 0 || (v & 0x7f80) == 0x7f80) continue;
+          v = static_cast<uint16_t>(sign[d] > 0 ? v + 1 : v - 1);
+        }
+      copy_host_to_device(t.data, host.data(), host.size() * 2);
+    };
+    // Every joint layer's output as well: the residual stream rounds to bf16 at every layer, and on its massive-activation
+    // channels (hundreds, ulp 2-4) one code is 0.4% that the following RMS normalizations are dominated by; an input
+    // perturbation is attenuated below their ulp by the time it reaches them and misses that sensitivity.
+    hooks.after_joint_layer = [&](int64_t, DTensor& prefix, DTensor& suffix) {
+      nudge_channels(prefix);
+      nudge_channels(suffix);
+    };
     act_store = &act_perturbed;
     perturbed = run_step(hooks);
   }
@@ -198,7 +259,7 @@ int main(int argc, char** argv) {
   // Algorithm self-sensitivity: identical inputs, second-ranked cuBLASLt algorithms (same math, different fp32
   // accumulation order). Eager runs PyTorch's own GEMM kernels, so this noise source is part of the eager-vs-cpp gap.
   // One algorithm swap is a single draw from that noise distribution; use ranks 1..3 and take the largest deviation.
-  std::vector<std::vector<uint16_t>> algo_runs;
+  std::vector<std::vector<uint8_t>> algo_runs;
   if (perturb) {
     std::map<std::string, std::vector<double>> discard;
     act_store = &discard;
@@ -230,27 +291,55 @@ int main(int argc, char** argv) {
         continue;
       }
       const auto& e = *act_ref->find(name);
-      std::vector<double> ref(numel(e.shape));
-      for (size_t i = 0; i < ref.size(); ++i) {
-        uint16_t v;
-        std::memcpy(&v, act_ref->data(e) + i * 2, 2);
-        ref[i] = e.dtype == DType::BF16 ? bf16_to_f32(v) : 0.0;
-      }
-      if (e.dtype != DType::BF16) {
+      if (e.dtype != DType::BF16 && e.dtype != DType::F32) {
         std::printf("  [SKIP] %s dtype %s\n", name.c_str(), dtype_name(e.dtype));
+        continue;
+      }
+      const std::vector<double> ref = to_double(act_ref->data(e), e.dtype, numel(e.shape));
+      if (ref.size() != act_clean[name].size()) {
+        std::printf("  [FAIL] %s numel %zu vs reference %zu\n", name.c_str(), act_clean[name].size(), ref.size());
         continue;
       }
       const auto [cos, rel] = metrics(act_clean[name], ref);
       double self_rel = 0.0;
       if (act_perturbed.count(name)) self_rel = metrics(act_perturbed[name], act_clean[name]).second;
-      std::printf("  %-32s cos=%.8f rel_l2=%.3e | self rel_l2=%.3e ratio=%.2f\n", name.c_str(), cos, rel, self_rel,
-                  rel / std::max(self_rel, 1e-12));
+      const auto norm = [](const std::vector<double>& v) {
+        double s = 0;
+        for (double x : v) s += x * x;
+        return std::sqrt(s);
+      };
+      std::printf("  %-32s cos=%.8f rel_l2=%.3e |cpp|/|eager|=%.5f | self rel_l2=%.3e ratio=%.2f\n", name.c_str(), cos, rel,
+                  norm(act_clean[name]) / std::max(norm(ref), 1e-300), self_rel, rel / std::max(self_rel, 1e-12));
+      if (name.rfind("grad.adarms_mod.", 0) == 0 && ref.size() % 3 == 0) {  // (d scale, d shift, d gate) chunks
+        const size_t third = ref.size() / 3;
+        for (int c = 0; c < 3; ++c) {
+          const std::vector<double> g(act_clean[name].begin() + c * third, act_clean[name].begin() + (c + 1) * third);
+          const std::vector<double> r(ref.begin() + c * third, ref.begin() + (c + 1) * third);
+          const auto [ccos, crel] = metrics(g, r);
+          std::printf("      %-8s cos=%.8f rel_l2=%.3e |cpp|/|eager|=%.5f |eager|=%.3e\n", c == 0 ? "scale" : c == 1 ? "shift" : "gate", ccos, crel,
+                      norm(g) / std::max(norm(r), 1e-300), norm(r));
+        }
+      }
+      if (const char* dir = std::getenv("FRT_TRAIN_SAVE_ACT_GRADS")) {  // f32 raw dumps of the engine's values for offline analysis
+        std::ofstream f(std::string(dir) + "/" + name + ".f32", std::ios::binary);
+        for (double v : act_clean[name]) {
+          const float x = static_cast<float>(v);
+          f.write(reinterpret_cast<const char*>(&x), 4);
+        }
+      }
     }
   }
 
-  // reference gradients
+  // reference gradients, and the host's own noise: the same batch doubled, whose gradients equal the reference's in exact
+  // arithmetic and differ by the host's accumulation order
   const auto index = read_index(ref_dir + "/grads.index.json");
   std::map<std::string, std::unique_ptr<SafetensorsFile>> shards;
+  std::map<std::string, std::string> host_index;
+  std::map<std::string, std::unique_ptr<SafetensorsFile>> host_shards;
+  if (!host_noise_dir.empty()) {
+    host_index = read_index(host_noise_dir + "/grads.index.json");
+    std::printf("host noise yardstick: %s (%zu gradients)\n", host_noise_dir.c_str(), host_index.size());
+  }
   int failures = 0;
   size_t compared = 0;
   double total_sq = 0, ref_total_sq = 0;
@@ -260,6 +349,7 @@ int main(int argc, char** argv) {
     bool ok;
     bool noise = false;
     Metrics algo;
+    Metrics host;  // eager vs eager on the doubled batch (when given)
   };
   std::vector<Row> rows;
   std::vector<std::string> diagnostics;
@@ -267,29 +357,42 @@ int main(int argc, char** argv) {
   for (const auto& [name, shard] : index) {
     if (!shards.count(shard)) shards[shard] = std::make_unique<SafetensorsFile>(ref_dir + "/" + shard);
     const auto* e = shards[shard]->find(name);
-    if (!e || e->dtype != DType::BF16) throw std::runtime_error("reference grad missing or not bf16: " + name);
+    if (!e || (e->dtype != DType::BF16 && e->dtype != DType::F32)) throw std::runtime_error("reference grad missing or not bf16/f32: " + name);
     const auto& p = weights.get(name);
     if (!p.in_graph) {
       std::printf("[FAIL] %s has a reference grad but is marked out of graph\n", name.c_str());
       ++failures;
       continue;
     }
+    if (e->dtype != p.dtype) {
+      std::printf("[FAIL] %s: reference grad %s, engine parameter %s (profile mismatch)\n", name.c_str(), dtype_name(e->dtype), dtype_name(p.dtype));
+      ++failures;
+      continue;
+    }
     if (p.nbytes != e->end - e->begin) throw std::runtime_error("grad size mismatch: " + name);
-    const size_t n = p.nbytes / 2;
-    const uint16_t* ref = reinterpret_cast<const uint16_t*>(shards[shard]->data(*e));
-    Row row{name, compare_bf16(clean.data() + p.grad_offset / 2, ref, n), {}, true, false, {}};
+    const size_t n = numel(p.shape);
+    const std::vector<double> ref = to_double(shards[shard]->data(*e), e->dtype, n);
+    const std::vector<double> got = grad_values(clean, p);
+    const std::vector<double> self_values = perturb ? grad_values(perturbed, p) : got;
+    Row row{name, compare(got, ref), {}, true, false, {}, {}};
     if (perturb) {
-      row.self = compare_bf16(perturbed.data() + p.grad_offset / 2, clean.data() + p.grad_offset / 2, n);
+      row.self = compare(self_values, got);
       for (const auto& run : algo_runs) {
-        const Metrics m = compare_bf16(run.data() + p.grad_offset / 2, clean.data() + p.grad_offset / 2, n);
+        const Metrics m = compare(grad_values(run, p), got);
         if (m.rel_l2 >= row.algo.rel_l2) row.algo = m;
       }
+    }
+    if (host_index.count(name)) {
+      const std::string& hs = host_index.at(name);
+      if (!host_shards.count(hs)) host_shards[hs] = std::make_unique<SafetensorsFile>(host_noise_dir + "/" + hs);
+      const auto* he = host_shards[hs]->find(name);
+      if (he && he->dtype == e->dtype && numel(he->shape) == n) row.host = compare(to_double(host_shards[hs]->data(*he), he->dtype, n), ref);
     }
     // Noise scale: the largest deviation of the C++ gradient under an input perturbation or a GEMM algorithm swap.
     // Noise-dominated grads (true gradient ~0, e.g. SigLIP k_proj.bias: softmax is invariant to the per-row q.b
     // shift) differ run-to-run by O(1); for them only the noise gate is meaningful, and the cosine floor only
     // applies to well-conditioned grads.
-    const double sigma = perturb ? std::max(row.self.rel_l2, row.algo.rel_l2) : 0.0;
+    const double sigma = perturb ? std::max({row.self.rel_l2, row.algo.rel_l2, row.host.rel_l2}) : row.host.rel_l2;
     row.noise = perturb && sigma >= 0.5;
     const double bound = 2.0 * sigma + 1e-2;
     row.ok = (!perturb || row.eager.rel_l2 <= bound) && (row.noise || sigma >= 0.05 || row.eager.cosine >= 0.99);
@@ -297,25 +400,24 @@ int main(int argc, char** argv) {
     // Diagnostics for failing params and every VLM norm weight: norm ratio and the dims with the largest difference.
     const bool vlm_norm = name.find("language_model.layers.") != std::string::npos && name.find("layernorm") != std::string::npos;
     if (!row.ok || vlm_norm) {
-      const uint16_t* got = clean.data() + p.grad_offset / 2;
-      const uint16_t* self = perturb ? perturbed.data() + p.grad_offset / 2 : got;
+      const std::vector<double>& self = self_values;
       std::vector<size_t> order(n);
       for (size_t i = 0; i < n; ++i) order[i] = i;
       const size_t top = std::min<size_t>(4, n);
       std::partial_sort(order.begin(), order.begin() + top, order.end(), [&](size_t a, size_t b) {
-        return std::fabs(bf16_to_f32(got[a]) - bf16_to_f32(ref[a])) > std::fabs(bf16_to_f32(got[b]) - bf16_to_f32(ref[b]));
+        return std::fabs(got[a] - ref[a]) > std::fabs(got[b] - ref[b]);
       });
       char buffer[512];
-      const uint16_t* algo = perturb ? algo_runs.front().data() + p.grad_offset / 2 : got;
+      const std::vector<double> algo = perturb ? grad_values(algo_runs.front(), p) : got;
       int len = std::snprintf(buffer, sizeof(buffer),
-                              "  %s |g_cpp|/|g_eager|=%.5f eager_rel=%.3e self_rel=%.3e algo_rel=%.3e top diff dims:",
+                              "  %s |g_cpp|/|g_eager|=%.5f eager_rel=%.3e self_rel=%.3e algo_rel=%.3e host_rel=%.3e top diff dims:",
                               name.substr(name.find("model.", 6) == std::string::npos ? 0 : name.rfind("layers.")).c_str(),
                               row.eager.got_norm / std::max(row.eager.ref_norm, 1e-30), row.eager.rel_l2, row.self.rel_l2,
-                              row.algo.rel_l2);
+                              row.algo.rel_l2, row.host.rel_l2);
       for (size_t t = 0; t < top && len < 480; ++t) {
         const size_t i = order[t];
-        len += std::snprintf(buffer + len, sizeof(buffer) - len, " [%zu cpp %.4g eager %.4g self %.4g algo %.4g]", i,
-                             bf16_to_f32(got[i]), bf16_to_f32(ref[i]), bf16_to_f32(self[i]), bf16_to_f32(algo[i]));
+        len += std::snprintf(buffer + len, sizeof(buffer) - len, " [%zu cpp %.4g eager %.4g self %.4g algo %.4g]", i, got[i], ref[i],
+                             self[i], algo[i]);
       }
       diagnostics.emplace_back(buffer);
     }
@@ -333,9 +435,41 @@ int main(int argc, char** argv) {
   std::printf("compared %zu reference grads (C++ in-graph params: %zu)\n", compared, in_graph);
   if (compared != in_graph) ++failures;
   std::printf("global grad norm: cpp %.6f vs eager %.6f\n", std::sqrt(total_sq), std::sqrt(ref_total_sq));
+  {  // where the squared norm differs most (the clip coefficient depends on the total)
+    std::vector<const Row*> by_delta;
+    for (const Row& r : rows) by_delta.push_back(&r);
+    std::sort(by_delta.begin(), by_delta.end(), [](const Row* a, const Row* b) {
+      return std::fabs(a->eager.got_norm * a->eager.got_norm - a->eager.ref_norm * a->eager.ref_norm) >
+             std::fabs(b->eager.got_norm * b->eager.got_norm - b->eager.ref_norm * b->eager.ref_norm);
+    });
+    std::printf("largest |cpp|^2 - |eager|^2 contributions (total cpp %.5f eager %.5f):\n", total_sq, ref_total_sq);
+    for (size_t i = 0; i < std::min<size_t>(12, by_delta.size()); ++i) {
+      const Row& r = *by_delta[i];
+      std::printf("  %+.5f  |cpp|=%.5f |eager|=%.5f eager_rel=%.3e self=%.3e algo=%.3e  %s\n",
+                  r.eager.got_norm * r.eager.got_norm - r.eager.ref_norm * r.eager.ref_norm, r.eager.got_norm, r.eager.ref_norm, r.eager.rel_l2,
+                  r.self.rel_l2, r.algo.rel_l2, r.name.c_str());
+    }
+  }
 
   std::map<std::string, const Row*> by_name;
   for (const Row& r : rows) by_name[r.name] = &r;
+  // Every f32 parameter of the profile (norm weights, adaptive-norm dense layers, the policy-level projections): their
+  // gradients flow through the engine's f32 paths, so they are listed in full.
+  std::printf("f32 parameters (eager rel-L2 | self | algo-swap | host noise):\n");
+  for (const Row& r : rows) {
+    if (weights.get(r.name).dtype != DType::F32) continue;
+    std::printf("  %s cos=%.8f eager=%.3e self=%.3e algo=%.3e host=%.3e |g|=%.3e  %s\n", r.ok ? "    " : "FAIL", r.eager.cosine, r.eager.rel_l2,
+                r.self.rel_l2, r.algo.rel_l2, r.host.rel_l2, r.eager.ref_norm, r.name.c_str());
+  }
+  if (!host_index.empty()) {  // how noisy is the host against itself
+    std::vector<double> ratios;
+    for (const Row& r : rows)
+      if (!r.noise && r.host.rel_l2 > 0) ratios.push_back(r.eager.rel_l2 / r.host.rel_l2);
+    std::sort(ratios.begin(), ratios.end());
+    if (!ratios.empty())
+      std::printf("engine-vs-host over host-vs-host rel-L2: median %.2f p90 %.2f max %.2f (%zu params)\n", ratios[ratios.size() / 2],
+                  ratios[ratios.size() * 9 / 10], ratios.back(), ratios.size());
+  }
   std::printf("worst well-conditioned param per group (noise-dominated excluded):\n");
   for (const auto& [group, worst] : worst_by_group) {
     const Row& r = *by_name[worst.second];
@@ -377,8 +511,8 @@ int main(int argc, char** argv) {
     if (r.ok) continue;
     if (!header) std::printf("failing params (all):\n");
     header = true;
-    std::printf("  cos=%.8f rel_l2=%.3e self_rel_l2=%.3e noise=%d  %s\n", r.eager.cosine, r.eager.rel_l2, r.self.rel_l2, r.noise ? 1 : 0,
-                r.name.c_str());
+    std::printf("  cos=%.8f rel_l2=%.3e self_rel_l2=%.3e algo=%.3e host=%.3e noise=%d  %s\n", r.eager.cosine, r.eager.rel_l2, r.self.rel_l2,
+                r.algo.rel_l2, r.host.rel_l2, r.noise ? 1 : 0, r.name.c_str());
   }
   std::printf("diagnostics (failing params and VLM norm weights):\n");
   for (const auto& line : diagnostics) std::printf("%s\n", line.c_str());

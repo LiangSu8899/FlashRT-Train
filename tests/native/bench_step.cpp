@@ -77,11 +77,11 @@ int main(int argc, char** argv) {
 
   std::unique_ptr<StepGraph> graph;
   if (cuda_graph) graph = std::make_unique<StepGraph>();  // its stream becomes the compute stream for everything below
-  auto weights = ModelWeights::load(argv[1], out_of_graph);
+  const Config model_config;  // public π0.5: 200 text tokens, 50-step horizon
+  auto weights = ModelWeights::load(argv[1], out_of_graph, param_dtype_fn(model_config.profile));
   std::mt19937 rng(1234);
 
   // synthetic inputs
-  const Config model_config;  // public π0.5: 200 text tokens, 50-step horizon
   FlowMatchingObjective objective;
   const int64_t S = model_config.suffix_len, A = weights.get("model.action_out_proj.weight").shape[0], T = model_config.text_tokens;
   StepInputs in;

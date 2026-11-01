@@ -23,27 +23,38 @@ void mul_bf16(const uint16_t* a, const uint16_t* b, uint16_t* out, int64_t n);  
 void scale_bf16(const uint16_t* in, uint16_t* out, float scale, int64_t n);               // out may alias in
 void gelu_tanh_bf16(const uint16_t* in, uint16_t* out, int64_t n);                        // out may alias in
 void silu_bf16(const uint16_t* in, uint16_t* out, int64_t n);                             // out may alias in
+void silu_f32(const float* in, float* out, int64_t n);
 // x[rows * row_len * dim] += table[row_len * dim] (e.g. position embeddings); out may alias x.
 void add_broadcast_rows_bf16(const uint16_t* x, const uint16_t* table, uint16_t* out, int64_t rows, int64_t row_len,
                              int64_t dim);
+void add_broadcast_rows_f32(const float* x, const float* table, float* out, int64_t rows, int64_t row_len, int64_t dim);
 // out = x + y * gate, x/y [batch, len, dim], gate [batch, dim]; out may alias x.
 void gated_residual_bf16(const uint16_t* x, const uint16_t* y, const uint16_t* gate, uint16_t* out, int64_t batch,
                          int64_t len, int64_t dim);
 
 // ---- normalization -------------------------------------------------------------------------------
+// Activations are bf16 with fp32 statistics. The norm parameters (RMSNorm weight) and the AdaRMS modulation enter the
+// fp32 arithmetic as stored: the DTensor overloads take them in bf16 or f32 (a host that keeps its norm weights and
+// adaptive-norm dense layers in f32), the pointer overloads in bf16.
 // Gemma RMSNorm: out = x * rsqrt(mean(x^2) + eps) * (1 + weight); x/out [rows, dim].
 void rms_norm_bf16(const uint16_t* x, const uint16_t* weight, uint16_t* out, float eps, int64_t rows, int64_t dim);
-// AdaRMS: modulation [batch, 3*dim] = (scale, shift, gate); out = x_hat * (1 + scale) + shift; gate_out [batch, dim].
+void rms_norm_bf16(const uint16_t* x, const DTensor& weight, uint16_t* out, float eps, int64_t rows, int64_t dim);
+// AdaRMS: modulation [batch, 3*dim] = (scale, shift, gate); out = x_hat * (1 + scale) + shift; gate_out [batch, dim] bf16.
 void ada_rms_norm_bf16(const uint16_t* x, const uint16_t* modulation, uint16_t* out, uint16_t* gate_out, float eps,
                        int64_t batch, int64_t len, int64_t dim);
+void ada_rms_norm_bf16(const uint16_t* x, const DTensor& modulation, uint16_t* out, uint16_t* gate_out, float eps, int64_t batch, int64_t len,
+                       int64_t dim);
 // LayerNorm computed in fp32, written as bf16 (every consumer is an autocast bf16 Linear).
 void layer_norm_bf16(const uint16_t* x, const uint16_t* weight, const uint16_t* bias, uint16_t* out, float eps,
                      int64_t rows, int64_t dim);
 // The same three norms from per-row statistics already computed by row_inv_rms / row_mean_inv_std (identical
 // arithmetic, one elementwise pass).
 void rms_norm_from_inv_bf16(const uint16_t* x, const float* inv, const uint16_t* weight, uint16_t* out, int64_t rows, int64_t dim);
+void rms_norm_from_inv_bf16(const uint16_t* x, const float* inv, const DTensor& weight, uint16_t* out, int64_t rows, int64_t dim);
 void ada_rms_norm_from_inv_bf16(const uint16_t* x, const float* inv, const uint16_t* modulation, uint16_t* out, uint16_t* gate_out,
                                 int64_t batch, int64_t len, int64_t dim);
+void ada_rms_norm_from_inv_bf16(const uint16_t* x, const float* inv, const DTensor& modulation, uint16_t* out, uint16_t* gate_out, int64_t batch,
+                                int64_t len, int64_t dim);
 void layer_norm_from_stats_bf16(const uint16_t* x, const float* mean, const float* inv, const uint16_t* weight, const uint16_t* bias,
                                 uint16_t* out, int64_t rows, int64_t dim);
 
@@ -71,6 +82,8 @@ void embedding_gather_bf16(const uint16_t* table, const int64_t* ids, uint16_t* 
 // images [batch, channels, size, size] -> patches [batch, grid*grid, channels*patch*patch] (Conv2d weight order).
 void im2col_patches_bf16(const uint16_t* images, uint16_t* out, int64_t batch, int64_t channels, int64_t size,
                          int64_t patch);
+// Same with images and patches each bf16 or f32; a bf16 output rounds f32 pixels (pixel_values.to(weight.dtype)).
+void im2col_patches(const DTensor& images, const DTensor& out, int64_t batch, int64_t channels, int64_t size, int64_t patch);
 
 // ---- objective ------------------------------------------------------------------------------------
 // Blend of actions and noise with per-sample coefficients, fp32 math rounded once to bf16:
@@ -80,20 +93,27 @@ void blend_actions_noise_bf16(const uint16_t* actions, const float* noise, const
                               uint16_t* out, int64_t per_sample, int64_t n);
 void blend_actions_noise_f32(const float* actions, const float* noise, const float* time, float a0, float a1, float n0, float n1,
                              uint16_t* out, int64_t per_sample, int64_t n);
+// Same with the output dtype from `out` (bf16 or f32). An f32 output rounds the two products and their sum separately,
+// as the host's tensor ops do; n = out.numel().
+void blend_actions_noise(const DTensor& actions, const float* noise, const float* time, float a0, float a1, float n0, float n1,
+                         const DTensor& out, int64_t per_sample);
 // Regression target of a squared-error loss.
 enum class Target { kActions, kNoiseMinusActions };
 // out[i] (f32) = (pi[i] - target[i])^2, added to out when `accumulate` (fp32 math; actions bf16 or f32 by DTensor dtype).
 void squared_error_f32(const uint16_t* pi, const DTensor& actions, const float* noise, Target target, bool accumulate, float* out,
                        int64_t n);
-// grad[i] (bf16) = scale * (pi[i] - target[i]) (fp32 math).
+void squared_error_f32(const DTensor& pi, const DTensor& actions, const float* noise, Target target, bool accumulate, float* out);
+// grad[i] = scale * (pi[i] - target[i]) (fp32 math), in the dtype of pi (bf16 or f32 for the DTensor overload).
 void squared_error_backward_bf16(const uint16_t* pi, const DTensor& actions, const float* noise, Target target, float scale,
                                  uint16_t* grad, int64_t n);
+void squared_error_backward(const DTensor& pi, const DTensor& actions, const float* noise, Target target, float scale, const DTensor& grad);
 
 // ---- backward ------------------------------------------------------------------------------------
 // Gradients are bf16 unless noted. "accumulate" adds into an existing bf16 gradient buffer (PyTorch .grad += ...).
 // grad_in may alias grad_out.
 void gelu_tanh_backward_bf16(const uint16_t* x, const uint16_t* grad_out, uint16_t* grad_in, int64_t n);
 void silu_backward_bf16(const uint16_t* x, const uint16_t* grad_out, uint16_t* grad_in, int64_t n);
+void silu_backward_f32(const float* x, const float* grad_out, float* grad_in, int64_t n);
 // GeGLU out = bf16(gelu_tanh(gate)) * up, identical to gelu_tanh_bf16 followed by mul_bf16. out may alias gate or up.
 void geglu_bf16(const uint16_t* gate, const uint16_t* up, uint16_t* out, int64_t n);
 // Its backward, identical to grad_up = mul(grad_out, gelu(gate)); grad_gate = gelu_backward(gate, mul(grad_out, up)).
@@ -103,14 +123,19 @@ void geglu_backward_bf16(const uint16_t* gate, const uint16_t* up, const uint16_
 
 // Per-row 1 / sqrt(mean(x^2) + eps) in fp32, identical to the forward.
 void row_inv_rms(const uint16_t* x, float* inv, float eps, int64_t rows, int64_t dim);
-// Gemma RMSNorm(1 + w): grad_x overwritten, grad_weight accumulated.
+// Gemma RMSNorm(1 + w): grad_x overwritten, grad_weight accumulated (in the weight's dtype for the DTensor overload).
 void rms_norm_backward_bf16(const uint16_t* x, const float* inv, const uint16_t* weight, const uint16_t* grad_out,
                             uint16_t* grad_x, uint16_t* grad_weight, int64_t rows, int64_t dim);
+void rms_norm_backward_bf16(const uint16_t* x, const float* inv, const DTensor& weight, const uint16_t* grad_out, uint16_t* grad_x,
+                            const DTensor& grad_weight, int64_t rows, int64_t dim);
 // AdaRMS: grad_gate [batch, dim] is the gradient of the returned gate summed over len; grad_modulation
-// [batch, 3*dim] = (d scale, d shift, d gate) is overwritten; grad_x overwritten.
+// [batch, 3*dim] = (d scale, d shift, d gate) is overwritten (in the modulation's dtype); grad_x overwritten.
 void ada_rms_norm_backward_bf16(const uint16_t* x, const float* inv, const uint16_t* modulation, const uint16_t* grad_out,
                                 const uint16_t* grad_gate, uint16_t* grad_x, uint16_t* grad_modulation, int64_t batch,
                                 int64_t len, int64_t dim);
+void ada_rms_norm_backward_bf16(const uint16_t* x, const float* inv, const DTensor& modulation, const uint16_t* grad_out,
+                                const uint16_t* grad_gate, uint16_t* grad_x, const DTensor& grad_modulation, int64_t batch, int64_t len,
+                                int64_t dim);
 // LayerNorm: per-row mean and 1 / sqrt(var + eps) (fp32, identical to the forward).
 void row_mean_inv_std(const uint16_t* x, float* mean, float* inv, float eps, int64_t rows, int64_t dim);
 void layer_norm_backward_bf16(const uint16_t* x, const float* mean, const float* inv, const uint16_t* weight,
@@ -134,8 +159,9 @@ void masked_softmax_backward_from_probs_bf16(const float* probs, const uint8_t* 
 void gated_residual_backward_bf16(const uint16_t* grad_out, const uint16_t* y, const uint16_t* gate, uint16_t* grad_y,
                                   uint16_t* grad_gate, int64_t batch, int64_t len, int64_t dim);
 
-// accum[c] += sum over rows of grad[r, c] (bias grads, position-embedding table grads).
+// accum[c] += sum over rows of grad[r, c] (bias grads, position-embedding table grads); grad and accum bf16, or both f32.
 void sum_rows_accumulate_bf16(const uint16_t* grad, uint16_t* accum, int64_t rows, int64_t cols);
+void sum_rows_accumulate(const DTensor& grad, const DTensor& accum, int64_t rows, int64_t cols);
 // table_grad[unique_ids[u]] += sum of grad rows order[offsets[u] .. offsets[u+1]) for u < unique_count[0], a device
 // value, so the launch (max_unique ids) does not depend on the batch's tokens; unique_ids must be distinct.
 void embedding_backward_accumulate_bf16(const uint16_t* grad, const int64_t* unique_ids, const int64_t* offsets,

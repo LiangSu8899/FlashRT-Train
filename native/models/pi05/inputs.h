@@ -36,8 +36,12 @@ using CaptureFn = std::function<void(const std::string& name, const DTensor& val
 // Test hooks (e.g. perturb the prefix to measure the network's own sensitivity to bf16 rounding).
 struct ForwardHooks {
   std::function<void(DTensor& prefix)> after_prefix;
+  // The suffix (every block's projected actions, bf16 [B, blocks * S, D]) as the joint layers first see it.
+  std::function<void(DTensor& suffix)> after_suffix;
   // SigLIP layer-0 input (patch embeddings + position embeddings) per camera.
   std::function<void(int camera, DTensor& embeddings)> after_patch_embedding;
+  // Every joint layer's outputs (bf16 residual streams; the last layer's prefix is not computed and arrives empty).
+  std::function<void(int64_t layer, DTensor& prefix, DTensor& suffix)> after_joint_layer;
 };
 
 // Host-side construction shared with tests. joint = 3 * 256 + text_len + blocks * suffix_len.

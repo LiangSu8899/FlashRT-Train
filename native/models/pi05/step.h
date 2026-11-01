@@ -27,9 +27,9 @@ struct StepState {
   std::vector<DTensor> joint_prefix_inputs;                          // [layer] -> [B, P, 2048]
   std::vector<DTensor> joint_suffix_inputs;                          // [layer] -> [B, blocks * S, 1024]
   DTensor suffix_final;                                              // after the last joint layer
-  std::vector<DTensor> x;                                            // [block] action_in_proj inputs [B, S, A]
-  std::vector<DTensor> time_embedding, conditions;                   // [block] [B, 1024]
-  std::vector<DTensor> final_modulation, final_normed, pi;           // [block]
+  std::vector<DTensor> x;                                            // [block] action_in_proj inputs [B, S, A] (its weights' dtype)
+  std::vector<DTensor> time_embedding, conditions;                   // [block] [B, 1024] (the time MLP's dtype)
+  std::vector<DTensor> final_modulation, final_normed, pi;           // [block]; pi [B, S, A] in the action head's dtype
   DTensor mask_a, mask_b, rope_cos, rope_sin;
   DTensor loss_elements;
   int64_t text_len = 0;  // text columns kept in the prefix (Step::set_dynamic_text)
@@ -97,10 +97,10 @@ class Step {
   // Training forward; prepares `state` itself unless prepare() already ran (and then fills the masks and RoPE tables while
   // the towers run). Saved tensors live in the arena until the caller releases it.
   StepOutputs forward(const StepInputs& in, StepState& state, const CaptureFn& capture = {}, const ForwardHooks& hooks = {});
-  // Accumulates d(mean loss)/d(param) into `grads` (bf16, same flat layout as the weights).
+  // Accumulates d(mean loss)/d(param) into `grads` (each parameter's dtype, in the weights' gradient layout).
   // `capture` receives activation gradients at the reference dump's boundaries:
   // grad.action_out_in.<b>, grad.joint.<l>.{prefix,suffix}_out, grad.prefix_embs, grad.suffix_embs.<b>,
-  // grad.adarms_cond.<b>, grad.image_features.cam<c>.
+  // grad.adarms_cond.<b>, grad.adarms_mod.<l>.{input,post}.<b>, grad.adarms_mod.final.<b>, grad.image_features.cam<c>.
   void backward(const StepInputs& in, const StepState& state, DeviceBuffer& grads, const CaptureFn& capture = {});
 
  private:
@@ -137,6 +137,12 @@ class Step {
   DTensor copy_of(const DTensor& src);
   void* param(const std::string& name) const;
   uint16_t* grad(const std::string& name) const;
+  DTensor param_tensor(const std::string& name) const;  // with the parameter's shape and dtype
+  DTensor grad_tensor(const std::string& name) const;
+  // The tensor in `dtype`: itself when it already is, else a cast copy (the host's bf16 <-> f32 cast points).
+  DTensor as_dtype(const DTensor& t, DType dtype);
+  // Linear layers run in their weights' dtype; x (and y) must be in it.
+  void linear_into(const DTensor& x, const std::string& prefix, bool has_bias, const DTensor& y, int64_t in_features = 0);
   DTensor linear(const DTensor& x, const std::string& prefix, bool has_bias, int64_t out_features, int64_t in_features = 0);
   // Accumulates weight/bias grads; writes (or accumulates into) dx when non-null.
   void linear_backward(const DTensor& x, const std::string& prefix, bool has_bias, const DTensor& dy, DTensor* dx,
@@ -160,7 +166,8 @@ class Step {
   void joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTensor& prefix_out, DTensor& suffix_out, int64_t layer,
                    const StepState& state, JointCache& cache, bool outputs = true, bool save = false, bool save_mlp = false);
   void joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_in, const JointCache& cache, int64_t layer,
-                            const StepState& state, DTensor& d_prefix, DTensor& d_suffix, std::vector<DTensor>& d_cond);
+                            const StepState& state, DTensor& d_prefix, DTensor& d_suffix, std::vector<DTensor>& d_cond,
+                            const CaptureFn& capture = {});
 };
 
 // Forward-only entry point (forward parity gates); runs the training forward and discards the saved state.

@@ -1,22 +1,28 @@
 #include "core/weights.h"
 
 #include <stdexcept>
+#include <vector>
 
 #include "core/safetensors.h"
 
 namespace flashrt_train {
 
-ModelWeights ModelWeights::load(const std::string& safetensors_path, const OutOfGraphFn& out_of_graph, size_t alignment) {
+ModelWeights ModelWeights::load(const std::string& safetensors_path, const OutOfGraphFn& out_of_graph, const ParamDTypeFn& dtype_for,
+                                size_t alignment) {
   SafetensorsFile file(safetensors_path);
   ModelWeights weights;
 
   size_t cursor = 0;
   for (const auto& entry : file.entries()) {
-    const size_t nbytes = entry.end - entry.begin;
+    const DType dtype = dtype_for ? dtype_for(entry.name, entry.dtype) : entry.dtype;
+    if (dtype != entry.dtype && !((dtype == DType::BF16 && entry.dtype == DType::F32) || (dtype == DType::F32 && entry.dtype == DType::BF16))) {
+      throw std::runtime_error("ModelWeights: can only convert between f32 and bf16 at load (" + entry.name + ")");
+    }
+    const size_t nbytes = static_cast<size_t>(numel(entry.shape)) * dtype_size(dtype);
     cursor = (cursor + alignment - 1) / alignment * alignment;
     weights.index_[entry.name] = weights.params_.size();
     const bool in_graph = !(out_of_graph && out_of_graph(entry.name));
-    weights.params_.push_back({entry.name, entry.dtype, entry.shape, cursor, nbytes, in_graph, ParamView::kNoGrad});
+    weights.params_.push_back({entry.name, dtype, entry.dtype, entry.shape, cursor, nbytes, in_graph, ParamView::kNoGrad});
     cursor += nbytes;
   }
   // Gradient layout: cut each out-of-graph tensor together with the padding up to the next tensor.
@@ -37,9 +43,25 @@ ModelWeights ModelWeights::load(const std::string& safetensors_path, const OutOf
   }
 
   weights.buffer_ = DeviceBuffer(cursor);
+  std::vector<uint8_t> converted;
   for (const auto& param : weights.params_) {
     const auto* entry = file.find(param.name);
-    copy_host_to_device(weights.device_ptr(param), file.data(*entry), param.nbytes);
+    if (param.dtype == param.stored_dtype) {
+      copy_host_to_device(weights.device_ptr(param), file.data(*entry), param.nbytes);
+      continue;
+    }
+    const int64_t n = numel(param.shape);
+    converted.resize(param.nbytes);
+    if (param.dtype == DType::BF16) {  // f32 -> bf16, round to nearest even
+      const auto* src = reinterpret_cast<const float*>(file.data(*entry));
+      auto* dst = reinterpret_cast<uint16_t*>(converted.data());
+      for (int64_t i = 0; i < n; ++i) dst[i] = f32_to_bf16(src[i]);
+    } else {  // bf16 -> f32, exact
+      const auto* src = reinterpret_cast<const uint16_t*>(file.data(*entry));
+      auto* dst = reinterpret_cast<float*>(converted.data());
+      for (int64_t i = 0; i < n; ++i) dst[i] = bf16_to_f32(src[i]);
+    }
+    copy_host_to_device(weights.device_ptr(param), converted.data(), param.nbytes);
   }
   cuda_synchronize();
   return weights;

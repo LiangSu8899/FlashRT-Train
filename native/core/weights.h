@@ -15,7 +15,8 @@ struct ParamView {
   static constexpr size_t kNoGrad = static_cast<size_t>(-1);
 
   std::string name;
-  DType dtype;
+  DType dtype;         // on the device (ParamDTypeFn)
+  DType stored_dtype;  // in the checkpoint
   std::vector<int64_t> shape;
   size_t offset;       // byte offset into the flat device buffer
   size_t nbytes;
@@ -25,12 +26,17 @@ struct ParamView {
 
 // Every tensor of the checkpoint names a parameter that stays outside the training graph (PyTorch leaves its grad None).
 using OutOfGraphFn = std::function<bool(const std::string& name)>;
+// The dtype a parameter is held in on the device, given its name and the dtype the checkpoint stores it in (the host's
+// precision profile: e.g. a checkpoint stored in f32 loaded into a bf16 model keeps a few parameters in f32). Values are
+// converted on the host, f32 -> bf16 with round-to-nearest-even like `Tensor.to(bfloat16)`.
+using ParamDTypeFn = std::function<DType(const std::string& name, DType stored)>;
 
 // All parameters of a checkpoint in one contiguous device allocation, in file order: one gradient buffer and one
 // optimizer-state buffer of the same layout serve every parameter, so the clip and the optimizer run as a few launches.
 class ModelWeights {
  public:
-  static ModelWeights load(const std::string& safetensors_path, const OutOfGraphFn& out_of_graph = {}, size_t alignment = 64);
+  static ModelWeights load(const std::string& safetensors_path, const OutOfGraphFn& out_of_graph = {}, const ParamDTypeFn& dtype_for = {},
+                           size_t alignment = 64);
 
   const ParamView& get(const std::string& name) const;  // resolves checkpoint aliases
   bool contains(const std::string& name) const;

@@ -50,6 +50,12 @@ the reference implementation the gates compare against.
 Shapes that vary between hosts of the same model (text length, action
 dimension, number of cameras, number of flow-matching samples per step) are
 parameters of the contract, read from the checkpoint and the host configuration.
+So is the host's precision profile (see
+[EQUIVALENCE.md](EQUIVALENCE.md#precision-profiles)): which parameters it
+holds in fp32 inside a bf16 model, where it casts, and which optimizer
+implementation it runs. The contract carries each supported profile as data
+(a dtype per parameter name, the cast points); the step dispatches on the
+dtype each parameter was loaded in.
 
 ### Target bundles
 

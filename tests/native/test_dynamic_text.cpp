@@ -44,10 +44,10 @@ int main(int argc, char** argv) {
   }
   const int64_t batch = argc > 2 ? std::atoll(argv[2]) : 2;
   const int64_t text_valid = argc > 3 ? std::atoll(argv[3]) : 0;
-  auto weights = ModelWeights::load(argv[1], out_of_graph);
+  const Config config;  // public π0.5: 200 text tokens, 50-step horizon
+  auto weights = ModelWeights::load(argv[1], out_of_graph, param_dtype_fn(config.profile));
 
   // synthetic inputs, same distribution as bench_step
-  const Config config;  // public π0.5: 200 text tokens, 50-step horizon
   FlowMatchingObjective objective;
   const int64_t S = config.suffix_len, A = weights.get("model.action_out_proj.weight").shape[0], T = config.text_tokens;
   const int64_t IMG = arch::kCameras * arch::kVisionTokens, DV = arch::kVlmDim, DE = arch::kExpertDim;
