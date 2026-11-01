@@ -1,0 +1,27 @@
+#include "core/arena.h"
+
+#include <algorithm>
+#include <stdexcept>
+#include <string>
+
+namespace flashrt_train {
+
+Arena::Arena(size_t capacity_bytes) : buffer_(capacity_bytes) {}
+
+void* Arena::alloc(size_t nbytes, size_t alignment) {
+  const size_t start = (top_ + alignment - 1) / alignment * alignment;
+  if (start + nbytes > buffer_.nbytes()) {
+    throw std::runtime_error("arena out of memory: need " + std::to_string(start + nbytes) + " of " +
+                             std::to_string(buffer_.nbytes()) + " bytes");
+  }
+  top_ = start + nbytes;
+  peak_ = std::max(peak_, top_);
+  return static_cast<char*>(buffer_.data()) + start;
+}
+
+void Arena::release(size_t mark) {
+  if (mark > top_) throw std::runtime_error("arena release above top");
+  top_ = mark;
+}
+
+}  // namespace flashrt_train

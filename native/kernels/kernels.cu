@@ -1,0 +1,1106 @@
+#include "kernels/kernels.h"
+
+#include <cuda_runtime_api.h>
+
+#include "core/profile.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <limits>
+#include <stdexcept>
+#include <string>
+
+namespace flashrt_train::kernels {
+namespace {
+
+constexpr int kBlock = 256;
+constexpr int64_t kMaxGrid = 65535;
+
+struct Launch {
+  dim3 grid;
+  dim3 block;
+};
+
+Launch launch_for(int64_t n) {
+  const int64_t blocks = (n + kBlock - 1) / kBlock;
+  if (blocks <= kMaxGrid) return {dim3(static_cast<unsigned>(blocks)), dim3(kBlock)};
+  const int64_t rows = (blocks + kMaxGrid - 1) / kMaxGrid;
+  return {dim3(static_cast<unsigned>(kMaxGrid), static_cast<unsigned>(rows)), dim3(kBlock)};
+}
+
+void check_launch(const char* name) {
+  const cudaError err = cudaGetLastError();
+  if (err != cudaSuccess) throw std::runtime_error(std::string(name) + " launch failed: " + cudaGetErrorName(err));
+}
+
+inline __host__ __device__ int64_t global_index(dim3 block_idx, dim3 grid_dim, dim3 block_dim, dim3 thread_idx) {
+  return (static_cast<int64_t>(block_idx.y) * grid_dim.x + block_idx.x) * static_cast<int64_t>(block_dim.x) + thread_idx.x;
+}
+
+#define FRT_INDEX() global_index(blockIdx, gridDim, blockDim, threadIdx)
+
+#define FRT_LAUNCH(kernel, count, ...)                    \
+  do {                                                     \
+    const int64_t frt_n = (count);                        \
+    if (frt_n > 0) {                                      \
+      const ::flashrt_train::profile::Scope frt_scope("op:", #kernel, frt_n); \
+      const Launch frt_l = launch_for(frt_n);            \
+      kernel<<<frt_l.grid, frt_l.block, 0, static_cast<cudaStream_t>(::flashrt_train::compute_stream())>>>(__VA_ARGS__, frt_n); \
+      check_launch(#kernel);                               \
+    }                                                      \
+  } while (0)
+
+inline __host__ __device__ float bf16_load(uint16_t value) {
+  union {
+    uint32_t u;
+    float f;
+  } bits;
+  bits.u = static_cast<uint32_t>(value) << 16;
+  return bits.f;
+}
+
+inline __host__ __device__ float load_f32(uint16_t value) { return bf16_load(value); }
+inline __host__ __device__ float load_f32(float value) { return value; }
+
+inline __host__ __device__ uint16_t bf16_store(float value) {
+  union {
+    float f;
+    uint32_t u;
+  } bits;
+  bits.f = value;
+  const uint32_t sign = bits.u >> 31;
+  const uint32_t exponent = (bits.u >> 23) & 0xff;
+  const uint32_t mantissa = bits.u & 0x7fffff;
+  const uint32_t out = (sign << 15) | (exponent << 7) | (mantissa >> 16);
+  // Round half to even without branches (data-dependent branches diverge threads within a block).
+  const uint32_t remainder = mantissa & 0xffff;
+  const uint32_t round_up = (static_cast<uint32_t>(remainder > 0x8000) | (static_cast<uint32_t>(remainder == 0x8000) & (out & 1u))) &
+                            static_cast<uint32_t>(exponent != 0xff);
+  return static_cast<uint16_t>(out + round_up);
+}
+
+// ---- elementwise ---------------------------------------------------------------------------------
+__global__ void k_zero_words(uint32_t* dst, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i < n) dst[i] = 0;
+}
+
+__global__ void k_zero_bytes(uint8_t* dst, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i < n) dst[i] = 0;
+}
+
+__global__ void k_cast_bf16_f32(const uint16_t* in, float* out, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i < n) out[i] = bf16_load(in[i]);
+}
+
+__global__ void k_cast_f32_bf16(const float* in, uint16_t* out, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i < n) out[i] = bf16_store(in[i]);
+}
+
+__global__ void k_add(const uint16_t* a, const uint16_t* b, uint16_t* out, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i < n) out[i] = bf16_store(bf16_load(a[i]) + bf16_load(b[i]));
+}
+
+__global__ void k_mul(const uint16_t* a, const uint16_t* b, uint16_t* out, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i < n) out[i] = bf16_store(bf16_load(a[i]) * bf16_load(b[i]));
+}
+
+__global__ void k_scale(const uint16_t* in, uint16_t* out, float scale, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i < n) out[i] = bf16_store(bf16_load(in[i]) * scale);
+}
+
+__global__ void k_gelu_tanh(const uint16_t* in, uint16_t* out, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i < n) {
+    const float x = bf16_load(in[i]);
+    const float inner = 0.7978845608028654f * (x + 0.044715f * (x * x * x));
+    out[i] = bf16_store(0.5f * x * (1.0f + std::tanh(inner)));
+  }
+}
+
+__global__ void k_silu(const uint16_t* in, uint16_t* out, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i < n) {
+    const float x = bf16_load(in[i]);
+    out[i] = bf16_store(x / (1.0f + std::exp(-x)));
+  }
+}
+
+__global__ void k_add_broadcast_rows(const uint16_t* x, const uint16_t* table, uint16_t* out, int64_t row_elems, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i < n) out[i] = bf16_store(bf16_load(x[i]) + bf16_load(table[i % row_elems]));
+}
+
+__global__ void k_gated_residual(const uint16_t* x, const uint16_t* y, const uint16_t* gate, uint16_t* out, int64_t len,
+                                 int64_t dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i < n) {
+    const int64_t d = i % dim;
+    const int64_t b = i / (len * dim);
+    out[i] = bf16_store(bf16_load(x[i]) + bf16_load(y[i]) * bf16_load(gate[b * dim + d]));
+  }
+}
+
+// ---- normalization -------------------------------------------------------------------------------
+// Row statistics accumulate in fp32, as PyTorch's float reductions do (x.float().pow(2).mean(-1), fp32 LayerNorm).
+// Reductions run one thread per (row, chunk of kReduceChunk elements), then a short per-row pass sums the chunk
+// results in order: a thread per row looping over the whole row caps parallelism at the row count (256 for SigLIP).
+inline __host__ __device__ int64_t reduce_chunks(int64_t dim) { return (dim + kReduceChunk - 1) / kReduceChunk; }
+
+struct ChunkSpan {
+  int64_t row, begin, end;  // element range [begin, end) within the row
+};
+
+inline __host__ __device__ ChunkSpan chunk_span(int64_t i, int64_t dim) {
+  const int64_t chunks = reduce_chunks(dim);
+  const int64_t begin = (i % chunks) * kReduceChunk;
+  return {i / chunks, begin, begin + kReduceChunk < dim ? begin + kReduceChunk : dim};
+}
+
+__global__ void k_chunk_sum_sq(const uint16_t* x, float* out, int64_t dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const ChunkSpan s = chunk_span(i, dim);
+  const uint16_t* row = x + s.row * dim;
+  float acc = 0.0f;
+  for (int64_t d = s.begin; d < s.end; ++d) {
+    const float v = bf16_load(row[d]);
+    acc += v * v;
+  }
+  out[i] = acc;
+}
+
+__global__ void k_chunk_sum(const uint16_t* x, float* out, int64_t dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const ChunkSpan s = chunk_span(i, dim);
+  const uint16_t* row = x + s.row * dim;
+  float acc = 0.0f;
+  for (int64_t d = s.begin; d < s.end; ++d) acc += bf16_load(row[d]);
+  out[i] = acc;
+}
+
+__global__ void k_chunk_centered_sq(const uint16_t* x, const float* mean, float* out, int64_t dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const ChunkSpan s = chunk_span(i, dim);
+  const uint16_t* row = x + s.row * dim;
+  float acc = 0.0f;
+  for (int64_t d = s.begin; d < s.end; ++d) {
+    const float c = bf16_load(row[d]) - mean[s.row];
+    acc += c * c;
+  }
+  out[i] = acc;
+}
+
+// Chunk sum of g * x with g = dy * (1 + s): s = weight[d] (RMSNorm, len = 0) or the row's AdaRMS scale (len > 0).
+__global__ void k_chunk_rms_gx(const uint16_t* x, const uint16_t* scale, const uint16_t* grad_out, float* out, int64_t len, int64_t dim,
+                               int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const ChunkSpan s = chunk_span(i, dim);
+  const uint16_t* sc = len > 0 ? scale + (s.row / len) * 3 * dim : scale;
+  float acc = 0.0f;
+  for (int64_t d = s.begin; d < s.end; ++d) {
+    const float g = bf16_load(grad_out[s.row * dim + d]) * (1.0f + bf16_load(sc[d]));
+    acc += g * bf16_load(x[s.row * dim + d]);
+  }
+  out[i] = acc;
+}
+
+// LayerNorm backward chunk sums of g and g * x_hat, g = dy * w.
+__global__ void k_chunk_ln_sums(const uint16_t* x, const float* mean, const float* inv, const uint16_t* weight, const uint16_t* grad_out,
+                                float* out_g, float* out_gx, int64_t dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const ChunkSpan s = chunk_span(i, dim);
+  float sum_g = 0.0f, sum_gx = 0.0f;
+  for (int64_t d = s.begin; d < s.end; ++d) {
+    const float g = bf16_load(grad_out[s.row * dim + d]) * bf16_load(weight[d]);
+    const float x_hat = (bf16_load(x[s.row * dim + d]) - mean[s.row]) * inv[s.row];
+    sum_g += g;
+    sum_gx += g * x_hat;
+  }
+  out_g[i] = sum_g;
+  out_gx[i] = sum_gx;
+}
+
+__global__ void k_row_sum_chunks(const float* chunk_values, float* out, int64_t chunks, int64_t rows) {
+  const int64_t r = FRT_INDEX();
+  if (r >= rows) return;
+  float acc = 0.0f;
+  for (int64_t c = 0; c < chunks; ++c) acc += chunk_values[r * chunks + c];
+  out[r] = acc;
+}
+
+// inv = 1 / sqrt(sum / dim + eps) (RMS from sums of squares, inverse std from centered sums of squares)
+__global__ void k_inv_sqrt_mean(const float* sums, float* inv, float eps, int64_t dim, int64_t rows) {
+  const int64_t r = FRT_INDEX();
+  if (r < rows) inv[r] = 1.0f / std::sqrt(sums[r] / static_cast<float>(dim) + eps);
+}
+
+__global__ void k_row_mean(const float* sums, float* mean, int64_t dim, int64_t rows) {
+  const int64_t r = FRT_INDEX();
+  if (r < rows) mean[r] = sums[r] / static_cast<float>(dim);
+}
+
+// Elementwise outputs from precomputed per-row statistics (identical arithmetic to the row kernels above).
+__global__ void k_rms_norm_from_inv(const uint16_t* x, const float* inv, const uint16_t* weight, uint16_t* out, int64_t dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  out[i] = bf16_store(bf16_load(x[i]) * inv[i / dim] * (1.0f + bf16_load(weight[i % dim])));
+}
+
+__global__ void k_ada_rms_norm_from_inv(const uint16_t* x, const float* inv, const uint16_t* modulation, uint16_t* out, int64_t len,
+                                        int64_t dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t r = i / dim, d = i % dim;
+  const uint16_t* mod = modulation + (r / len) * 3 * dim;
+  const float normed = bf16_load(x[i]) * inv[r];
+  out[i] = bf16_store(normed * (1.0f + bf16_load(mod[d])) + bf16_load(mod[dim + d]));
+}
+
+__global__ void k_layer_norm_from_stats(const uint16_t* x, const float* mean, const float* inv, const uint16_t* weight, const uint16_t* bias,
+                                        uint16_t* out, int64_t dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t r = i / dim, d = i % dim;
+  out[i] = bf16_store((bf16_load(x[i]) - mean[r]) * inv[r] * bf16_load(weight[d]) + bf16_load(bias[d]));
+}
+
+__global__ void k_ada_gate(const uint16_t* modulation, uint16_t* gate_out, int64_t dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i < n) {
+    const int64_t b = i / dim;
+    gate_out[i] = modulation[b * 3 * dim + 2 * dim + i % dim];
+  }
+}
+
+
+// ---- attention -----------------------------------------------------------------------------------
+__global__ void k_rope(const uint16_t* x, const uint16_t* cos, const uint16_t* sin, uint16_t* out, int64_t len,
+                       int64_t heads, int64_t head_dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t d = i % head_dim;
+  const int64_t l = (i / (head_dim * heads)) % len;
+  const int64_t b = i / (head_dim * heads * len);
+  const int64_t half = head_dim / 2;
+  const float value = bf16_load(x[i]);
+  const float rotated = d < half ? -bf16_load(x[i + half]) : bf16_load(x[i - half]);
+  const int64_t t = (b * len + l) * head_dim + d;
+  out[i] = bf16_store(value * bf16_load(cos[t]) + rotated * bf16_load(sin[t]));
+}
+
+// Masked softmax over rows t of z = bf16(logit * scale) in fp32, like PyTorch's float softmax: row max and count of
+// allowed keys, then sum(exp(z - max)) over allowed keys, both chunked; outputs elementwise. A row with no allowed key
+// yields the uniform distribution. The mask row of t is allowed[(b * q_len + q) * k_len ..] (query rows grouped as
+// (position, head)).
+constexpr float kLowestFloat = -3.4028235e38f;  // numeric_limits is host-only in device code
+
+inline __host__ __device__ float scaled_logit(uint16_t logit, float scale) { return bf16_load(bf16_store(bf16_load(logit) * scale)); }
+
+inline __host__ __device__ const uint8_t* mask_row(const uint8_t* allowed, int64_t t, int64_t q_len, int64_t heads, int64_t k_len) {
+  const int64_t per_batch = q_len * heads;
+  return allowed + ((t / per_batch) * q_len + (t % per_batch) / heads) * k_len;
+}
+
+__global__ void k_chunk_softmax_max(const uint16_t* logits, const uint8_t* allowed, float* out_max, float* out_count, float scale,
+                                    int64_t q_len, int64_t heads, int64_t k_len, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const ChunkSpan s = chunk_span(i, k_len);
+  const uint16_t* row = logits + s.row * k_len;
+  float max_z = kLowestFloat, count = 0.0f;
+  if (allowed) {
+    const uint8_t* mask = mask_row(allowed, s.row, q_len, heads, k_len);
+    for (int64_t k = s.begin; k < s.end; ++k) {
+      const bool on = mask[k] != 0;
+      const float z = scaled_logit(row[k], scale);
+      max_z = (on && z > max_z) ? z : max_z;
+      count += on ? 1.0f : 0.0f;
+    }
+  } else {
+    for (int64_t k = s.begin; k < s.end; ++k) {
+      const float z = scaled_logit(row[k], scale);
+      max_z = z > max_z ? z : max_z;
+    }
+    count = static_cast<float>(s.end - s.begin);
+  }
+  out_max[i] = max_z;
+  out_count[i] = count;
+}
+
+__global__ void k_row_max_chunks(const float* chunk_max, const float* chunk_count, float* row_max, float* row_count, int64_t chunks,
+                                 int64_t rows) {
+  const int64_t r = FRT_INDEX();
+  if (r >= rows) return;
+  float max_z = kLowestFloat, count = 0.0f;
+  for (int64_t c = 0; c < chunks; ++c) {
+    const float m = chunk_max[r * chunks + c];
+    max_z = m > max_z ? m : max_z;
+    count += chunk_count[r * chunks + c];
+  }
+  row_max[r] = max_z;
+  row_count[r] = count;
+}
+
+__global__ void k_chunk_softmax_expsum(const uint16_t* logits, const uint8_t* allowed, const float* row_max, float* out, float scale,
+                                       int64_t q_len, int64_t heads, int64_t k_len, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const ChunkSpan s = chunk_span(i, k_len);
+  const uint16_t* row = logits + s.row * k_len;
+  const float max_z = row_max[s.row];
+  float acc = 0.0f;
+  if (allowed) {
+    const uint8_t* mask = mask_row(allowed, s.row, q_len, heads, k_len);
+    for (int64_t k = s.begin; k < s.end; ++k) {
+      const float e = std::exp(scaled_logit(row[k], scale) - max_z);
+      acc += mask[k] != 0 ? e : 0.0f;
+    }
+  } else {
+    for (int64_t k = s.begin; k < s.end; ++k) acc += std::exp(scaled_logit(row[k], scale) - max_z);
+  }
+  out[i] = acc;
+}
+
+__global__ void k_softmax_out(const uint16_t* logits, const uint8_t* allowed, const float* row_max, const float* row_count,
+                              const float* row_sum, uint16_t* out, float scale, int64_t q_len, int64_t heads, int64_t k_len, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t t = i / k_len, k = i % k_len;
+  const bool on = allowed ? mask_row(allowed, t, q_len, heads, k_len)[k] != 0 : true;
+  const uint16_t p = bf16_store(std::exp(scaled_logit(logits[i], scale) - row_max[t]) / row_sum[t]);
+  const uint16_t uniform = bf16_store(1.0f / static_cast<float>(k_len));
+  out[i] = row_count[t] == 0.0f ? uniform : (on ? p : static_cast<uint16_t>(0));
+}
+
+// Backward: p is the fp32 probability the forward produced before rounding (uniform for rows with no allowed key).
+// dot = sum(p * dp) is chunked; as in eager, the fp32 softmax grad is rounded to bf16 at the cast back to the bf16
+// scaled logits, then the bf16 `* scale` backward rounds again.
+inline __host__ __device__ float softmax_prob(uint16_t logit, float scale, float max_z, float count, float sum, int64_t k_len) {
+  return count == 0.0f ? 1.0f / static_cast<float>(k_len) : std::exp(scaled_logit(logit, scale) - max_z) / sum;
+}
+
+__global__ void k_chunk_softmax_dot(const uint16_t* logits, const uint8_t* allowed, const float* row_max, const float* row_count,
+                                    const float* row_sum, const uint16_t* grad_probs, float* out, float scale, int64_t q_len, int64_t heads,
+                                    int64_t k_len, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const ChunkSpan s = chunk_span(i, k_len);
+  const int64_t t = s.row;
+  const bool empty = row_count[t] == 0.0f;
+  const uint8_t* mask = allowed ? mask_row(allowed, t, q_len, heads, k_len) : nullptr;
+  float acc = 0.0f;
+  for (int64_t k = s.begin; k < s.end; ++k) {
+    const bool on = empty || mask == nullptr || mask[k] != 0;
+    const float p = softmax_prob(logits[t * k_len + k], scale, row_max[t], row_count[t], row_sum[t], k_len);
+    acc += on ? p * bf16_load(grad_probs[t * k_len + k]) : 0.0f;
+  }
+  out[i] = acc;
+}
+
+__global__ void k_softmax_bwd_out(const uint16_t* logits, const uint8_t* allowed, const float* row_max, const float* row_count,
+                                  const float* row_sum, const float* row_dot, const uint16_t* grad_probs, uint16_t* grad_logits, float scale,
+                                  int64_t q_len, int64_t heads, int64_t k_len, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t t = i / k_len, k = i % k_len;
+  const bool on = row_count[t] == 0.0f || allowed == nullptr || mask_row(allowed, t, q_len, heads, k_len)[k] != 0;
+  const float p = softmax_prob(logits[i], scale, row_max[t], row_count[t], row_sum[t], k_len);
+  const uint16_t g = bf16_store(bf16_load(bf16_store(p * (bf16_load(grad_probs[i]) - row_dot[t]))) * scale);
+  grad_logits[i] = on ? g : static_cast<uint16_t>(0);
+}
+
+// k_softmax_out that also writes the fp32 probabilities it rounds: 0 for masked keys, uniform for rows without an
+// allowed key. With those, a key takes part in the backward iff it is unmasked or its probability is nonzero, which is
+// exactly the logits-based rule (empty rows are uniform, masked keys of other rows are 0).
+__global__ void k_softmax_out_probs(const uint16_t* logits, const uint8_t* allowed, const float* row_max, const float* row_count,
+                                    const float* row_sum, uint16_t* out, float* probs, float scale, int64_t q_len, int64_t heads,
+                                    int64_t k_len, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t t = i / k_len, k = i % k_len;
+  const bool on = allowed ? mask_row(allowed, t, q_len, heads, k_len)[k] != 0 : true;
+  const bool empty = row_count[t] == 0.0f;
+  const float p = std::exp(scaled_logit(logits[i], scale) - row_max[t]) / row_sum[t];
+  const float uniform = 1.0f / static_cast<float>(k_len);
+  probs[i] = empty ? uniform : (on ? p : 0.0f);
+  out[i] = empty ? bf16_store(uniform) : (on ? bf16_store(p) : static_cast<uint16_t>(0));
+}
+
+__global__ void k_chunk_probs_dot(const float* probs, const uint8_t* allowed, const uint16_t* grad_probs, float* out, int64_t q_len,
+                                  int64_t heads, int64_t k_len, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const ChunkSpan s = chunk_span(i, k_len);
+  const int64_t t = s.row;
+  const uint8_t* mask = allowed ? mask_row(allowed, t, q_len, heads, k_len) : nullptr;
+  float acc = 0.0f;
+  for (int64_t k = s.begin; k < s.end; ++k) {
+    const float p = probs[t * k_len + k];
+    const bool on = mask == nullptr || mask[k] != 0 || p != 0.0f;
+    acc += on ? p * bf16_load(grad_probs[t * k_len + k]) : 0.0f;
+  }
+  out[i] = acc;
+}
+
+__global__ void k_softmax_bwd_from_probs(const float* probs, const uint8_t* allowed, const float* row_dot, const uint16_t* grad_probs,
+                                         uint16_t* grad_logits, float scale, int64_t q_len, int64_t heads, int64_t k_len, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t t = i / k_len, k = i % k_len;
+  const float p = probs[i];
+  const bool on = allowed == nullptr || mask_row(allowed, t, q_len, heads, k_len)[k] != 0 || p != 0.0f;
+  const uint16_t g = bf16_store(bf16_load(bf16_store(p * (bf16_load(grad_probs[i]) - row_dot[t]))) * scale);
+  grad_logits[i] = on ? g : static_cast<uint16_t>(0);
+}
+
+__global__ void k_permute_blhd_bhld(const uint16_t* in, uint16_t* out, int64_t len, int64_t heads, int64_t head_dim,
+                                    int64_t n) {
+  const int64_t i = FRT_INDEX();  // index in the [b, h, l, d] output
+  if (i >= n) return;
+  const int64_t d = i % head_dim;
+  const int64_t l = (i / head_dim) % len;
+  const int64_t h = (i / (head_dim * len)) % heads;
+  const int64_t b = i / (head_dim * len * heads);
+  out[i] = in[((b * len + l) * heads + h) * head_dim + d];
+}
+
+__global__ void k_permute_bhld_blhd(const uint16_t* in, uint16_t* out, int64_t len, int64_t heads, int64_t head_dim,
+                                    int64_t n) {
+  const int64_t i = FRT_INDEX();  // index in the [b, l, h, d] output
+  if (i >= n) return;
+  const int64_t d = i % head_dim;
+  const int64_t h = (i / head_dim) % heads;
+  const int64_t l = (i / (head_dim * heads)) % len;
+  const int64_t b = i / (head_dim * heads * len);
+  out[i] = in[((b * heads + h) * len + l) * head_dim + d];
+}
+
+// ---- inputs --------------------------------------------------------------------------------------
+__global__ void k_embedding_gather(const uint16_t* table, const int64_t* ids, uint16_t* out, int64_t dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i < n) out[i] = table[ids[i / dim] * dim + i % dim];
+}
+
+__global__ void k_im2col(const uint16_t* images, uint16_t* out, int64_t channels, int64_t size, int64_t patch, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t grid = size / patch;
+  const int64_t patch_elems = channels * patch * patch;
+  const int64_t e = i % patch_elems;
+  const int64_t p = (i / patch_elems) % (grid * grid);
+  const int64_t b = i / (patch_elems * grid * grid);
+  const int64_t kx = e % patch;
+  const int64_t ky = (e / patch) % patch;
+  const int64_t c = e / (patch * patch);
+  const int64_t py = p / grid, px = p % grid;
+  out[i] = images[((b * channels + c) * size + (py * patch + ky)) * size + (px * patch + kx)];
+}
+
+template <typename A>
+__global__ void k_blend_actions_noise(const A* actions, const float* noise, const float* time, float a0, float a1, float n0, float n1,
+                                      uint16_t* out, int64_t per_sample, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const float t = time ? time[i / per_sample] : 1.0f;
+  const float alpha = a0 + a1 * t, beta = n0 + n1 * t;
+  out[i] = bf16_store(alpha * load_f32(actions[i]) + beta * noise[i]);
+}
+
+template <typename A>
+__global__ void k_squared_error(const uint16_t* pi, const A* actions, const float* noise, int target, bool accumulate, float* out,
+                                int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const float a = load_f32(actions[i]);
+  const float ref = target == 0 ? a : noise[i] - a;
+  const float d = bf16_load(pi[i]) - ref;
+  out[i] = accumulate ? out[i] + d * d : d * d;
+}
+
+// ---- backward --------------------------------------------------------------------------------------
+constexpr float kGeluBeta = 0.7978845608028654f;  // sqrt(2 / pi)
+constexpr float kGeluKappa = 0.044715f;
+
+__global__ void k_gelu_tanh_bwd(const uint16_t* x, const uint16_t* grad_out, uint16_t* grad_in, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const float v = bf16_load(x[i]);
+  const float x_sq = v * v;
+  const float t = std::tanh(kGeluBeta * (v + kGeluKappa * x_sq * v));
+  const float left_derivative = 0.5f * (1.0f + t);
+  const float right_derivative = 0.5f * v * (1.0f - t * t) * kGeluBeta * (1.0f + 3.0f * kGeluKappa * x_sq);
+  grad_in[i] = bf16_store(bf16_load(grad_out[i]) * (left_derivative + right_derivative));
+}
+
+// GeGLU product gelu_tanh(gate) * up and its backward in one pass each, with exactly the per-element arithmetic and
+// bf16 rounding points of gelu_tanh_bf16 -> mul_bf16 (forward) and mul_bf16, mul_bf16 -> gelu_tanh_backward_bf16
+// (backward), so no gelu output tensor is kept.
+__global__ void k_geglu(const uint16_t* gate, const uint16_t* up, uint16_t* out, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const float x = bf16_load(gate[i]);
+  const float inner = 0.7978845608028654f * (x + 0.044715f * (x * x * x));
+  const uint16_t act = bf16_store(0.5f * x * (1.0f + std::tanh(inner)));
+  out[i] = bf16_store(bf16_load(act) * bf16_load(up[i]));
+}
+
+__global__ void k_geglu_bwd(const uint16_t* gate, const uint16_t* up, const uint16_t* grad_out, uint16_t* grad_up, uint16_t* grad_gate,
+                            int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  // All inputs are read before any output is written, so grad_up may alias up and grad_gate may alias gate or grad_out.
+  const float d = bf16_load(grad_out[i]);
+  const float x = bf16_load(gate[i]);
+  const float u = bf16_load(up[i]);
+  const float inner = 0.7978845608028654f * (x + 0.044715f * (x * x * x));
+  const uint16_t act = bf16_store(0.5f * x * (1.0f + std::tanh(inner)));
+  grad_up[i] = bf16_store(d * bf16_load(act));
+  const uint16_t d_act = bf16_store(d * u);
+  const float x_sq = x * x;
+  const float t = std::tanh(kGeluBeta * (x + kGeluKappa * x_sq * x));
+  const float left_derivative = 0.5f * (1.0f + t);
+  const float right_derivative = 0.5f * x * (1.0f - t * t) * kGeluBeta * (1.0f + 3.0f * kGeluKappa * x_sq);
+  grad_gate[i] = bf16_store(bf16_load(d_act) * (left_derivative + right_derivative));
+}
+
+__global__ void k_silu_bwd(const uint16_t* x, const uint16_t* grad_out, uint16_t* grad_in, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const float v = bf16_load(x[i]);
+  const float sigmoid = 1.0f / (1.0f + std::exp(-v));
+  grad_in[i] = bf16_store(bf16_load(grad_out[i]) * sigmoid * (1.0f + v * (1.0f - sigmoid)));
+}
+
+// dx = r * g - (r^3 / D) * x * sum(g * x), g = dy * (1 + s); s = weight[d] (len = 0) or the row's AdaRMS scale.
+// sum_gx comes from k_chunk_rms_gx + k_row_sum_chunks. grad_x may alias grad_out.
+__global__ void k_rms_bwd_dx(const uint16_t* x, const float* inv, const uint16_t* scale, const uint16_t* grad_out, const float* sum_gx,
+                             uint16_t* grad_x, int64_t len, int64_t dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t r = i / dim, d = i % dim;
+  const uint16_t* sc = len > 0 ? scale + (r / len) * 3 * dim : scale;
+  const float rr = inv[r];
+  const float g = bf16_load(grad_out[i]) * (1.0f + bf16_load(sc[d]));
+  const float coef = rr * rr * rr / static_cast<float>(dim) * sum_gx[r];
+  grad_x[i] = bf16_store(rr * g - coef * bf16_load(x[i]));
+}
+
+// dw[d] += sum_r dy * x * r: chunk sums per (dimension, chunk of rows); k_accumulate_chunk_sums adds them in order.
+__global__ void k_chunk_rms_dw(const uint16_t* x, const float* inv, const uint16_t* grad_out, float* out, int64_t rows, int64_t dim,
+                               int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const ChunkSpan s = chunk_span(i, rows);  // s.row is the dimension
+  float acc = 0.0f;
+  for (int64_t r = s.begin; r < s.end; ++r) acc += bf16_load(grad_out[r * dim + s.row]) * (bf16_load(x[r * dim + s.row]) * inv[r]);
+  out[i] = acc;
+}
+
+// d scale = sum_l dy * x_hat, d shift = sum_l dy, d gate = grad_gate
+__global__ void k_ada_bwd_mod(const uint16_t* x, const float* inv, const uint16_t* grad_out, const uint16_t* grad_gate,
+                              uint16_t* grad_modulation, int64_t len, int64_t dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t b = i / dim, d = i % dim;
+  float d_scale = 0.0f, d_shift = 0.0f;
+  for (int64_t l = 0; l < len; ++l) {
+    const int64_t r = b * len + l;
+    const float dy = bf16_load(grad_out[r * dim + d]);
+    d_scale += dy * (bf16_load(x[r * dim + d]) * inv[r]);
+    d_shift += dy;
+  }
+  grad_modulation[b * 3 * dim + d] = bf16_store(d_scale);
+  grad_modulation[b * 3 * dim + dim + d] = bf16_store(d_shift);
+  grad_modulation[b * 3 * dim + 2 * dim + d] = grad_gate[b * dim + d];
+}
+
+// dx = inv * (g - mean(g) - x_hat * mean(g * x_hat)), g = dy * w; sums from k_chunk_ln_sums + k_row_sum_chunks.
+// grad_x may alias grad_out.
+__global__ void k_ln_bwd_dx(const uint16_t* x, const float* mean, const float* inv, const uint16_t* weight, const uint16_t* grad_out,
+                            const float* sum_g, const float* sum_gx, uint16_t* grad_x, int64_t dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t r = i / dim, d = i % dim;
+  const float g = bf16_load(grad_out[i]) * bf16_load(weight[d]);
+  const float x_hat = (bf16_load(x[i]) - mean[r]) * inv[r];
+  const float mean_g = sum_g[r] / static_cast<float>(dim), mean_gx = sum_gx[r] / static_cast<float>(dim);
+  grad_x[i] = bf16_store(inv[r] * (g - mean_g - x_hat * mean_gx));
+}
+
+// LayerNorm dw[d] += sum_r dy * x_hat, db[d] += sum_r dy: chunk sums per (dimension, chunk of rows).
+__global__ void k_chunk_ln_wb(const uint16_t* x, const float* mean, const float* inv, const uint16_t* grad_out, float* out_w, float* out_b,
+                              int64_t rows, int64_t dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const ChunkSpan s = chunk_span(i, rows);  // s.row is the dimension
+  const int64_t d = s.row;
+  float dw = 0.0f, db = 0.0f;
+  for (int64_t r = s.begin; r < s.end; ++r) {
+    const float dy = bf16_load(grad_out[r * dim + d]);
+    dw += dy * ((bf16_load(x[r * dim + d]) - mean[r]) * inv[r]);
+    db += dy;
+  }
+  out_w[i] = dw;
+  out_b[i] = db;
+}
+
+// dx_d = dy_d cos_d + (d < half ? dy_{d+half} sin_{d+half} : -dy_{d-half} sin_{d-half})
+__global__ void k_rope_bwd(const uint16_t* grad_out, const uint16_t* cos, const uint16_t* sin, uint16_t* grad_in, int64_t len,
+                           int64_t heads, int64_t head_dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t d = i % head_dim;
+  const int64_t l = (i / (head_dim * heads)) % len;
+  const int64_t b = i / (head_dim * heads * len);
+  const int64_t half = head_dim / 2;
+  const int64_t t = (b * len + l) * head_dim;
+  const float direct = bf16_load(grad_out[i]) * bf16_load(cos[t + d]);
+  const float rotated = d < half ? bf16_load(grad_out[i + half]) * bf16_load(sin[t + d + half])
+                                 : -bf16_load(grad_out[i - half]) * bf16_load(sin[t + d - half]);
+  grad_in[i] = bf16_store(direct + rotated);
+}
+
+__global__ void k_gated_residual_bwd_gate(const uint16_t* grad_out, const uint16_t* y, uint16_t* grad_gate, int64_t len,
+                                          int64_t dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t b = i / dim, d = i % dim;
+  double acc = 0.0;
+  for (int64_t l = 0; l < len; ++l) {
+    const int64_t e = (b * len + l) * dim + d;
+    acc += static_cast<double>(bf16_load(grad_out[e])) * bf16_load(y[e]);
+  }
+  grad_gate[i] = bf16_store(static_cast<float>(acc));
+}
+
+__global__ void k_gated_residual_bwd_y(const uint16_t* grad_out, const uint16_t* gate, uint16_t* grad_y, int64_t len, int64_t dim,
+                                       int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t b = i / (len * dim), d = i % dim;
+  grad_y[i] = bf16_store(bf16_load(grad_out[i]) * bf16_load(gate[b * dim + d]));
+}
+
+// Column sums for accum[c] += sum_r grad[r, c]: one thread per (column, chunk of kReduceChunk rows), then per column
+// the chunk sums in order, accumulated into bf16.
+__global__ void k_chunk_col_sum(const uint16_t* grad, float* out, int64_t rows, int64_t cols, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const ChunkSpan s = chunk_span(i, rows);  // s.row is the column
+  float acc = 0.0f;
+  for (int64_t r = s.begin; r < s.end; ++r) acc += bf16_load(grad[r * cols + s.row]);
+  out[i] = acc;
+}
+
+__global__ void k_accumulate_chunk_sums(const float* chunk_sums, uint16_t* accum, int64_t chunks, int64_t cols) {
+  const int64_t c = FRT_INDEX();
+  if (c >= cols) return;
+  float acc = 0.0f;
+  for (int64_t k = 0; k < chunks; ++k) acc += chunk_sums[c * chunks + k];
+  accum[c] = bf16_store(bf16_load(accum[c]) + acc);
+}
+
+__global__ void k_embedding_bwd(const uint16_t* grad, const int64_t* unique_ids, const int64_t* offsets, const int64_t* order,
+                                const int64_t* unique_count, uint16_t* table_grad, int64_t dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t u = i / dim, d = i % dim;
+  if (u >= unique_count[0]) return;
+  double acc = 0.0;
+  for (int64_t j = offsets[u]; j < offsets[u + 1]; ++j) acc += bf16_load(grad[order[j] * dim + d]);
+  const int64_t e = unique_ids[u] * dim + d;
+  table_grad[e] = bf16_store(static_cast<float>(bf16_load(table_grad[e]) + acc));
+}
+
+template <typename A>
+__global__ void k_squared_error_bwd(const uint16_t* pi, const A* actions, const float* noise, int target, float scale, uint16_t* grad,
+                                    int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const float a = load_f32(actions[i]);
+  const float ref = target == 0 ? a : noise[i] - a;
+  grad[i] = bf16_store(scale * (bf16_load(pi[i]) - ref));
+}
+
+// ---- optimizer -----------------------------------------------------------------------------------------
+__global__ void k_range_sum_squares(const uint16_t* x, const int64_t* begin, const int64_t* end, double* out, int64_t tasks) {
+  const int64_t t = FRT_INDEX();
+  if (t >= tasks) return;
+  double acc = 0.0;
+  for (int64_t i = begin[t]; i < end[t]; ++i) {
+    const double v = bf16_load(x[i]);
+    acc += v * v;
+  }
+  out[t] = acc;
+}
+
+__global__ void k_range_sum_f64(const double* values, const int64_t* first, const int64_t* last, double* out, int64_t ranges) {
+  const int64_t r = FRT_INDEX();
+  if (r >= ranges) return;
+  double acc = 0.0;
+  for (int64_t i = first[r]; i < last[r]; ++i) acc += values[i];
+  out[r] = acc;
+}
+
+// Mirrors ATen adam_math (torch 2.8) for bf16 parameters: opmath_t = float; lr, betas, weight_decay and eps are double;
+// the bias corrections are computed in double and enter the update as opmath_t (float), so sqrt(v) / bc2_sqrt is a
+// float division. Loop-invariant subexpressions (lr * weight_decay, 1 - beta, lr / bias_correction1) are evaluated on
+// the host with the same types and order. grad_scale applies the clip coefficient exactly as an in-place bf16
+// `grad *= coefficient` would (bf16 round trip, exact for 1).
+// decay = false when lr * weight_decay < 2^-27: for finite p the exact p - lr * wd * p lies within 2^-27 |p| of p,
+// less than half the float spacing around p, so the float result is p itself; `p + 0.0f` keeps ATen's -0 -> +0.
+// The moment updates spell out the multiply-add contraction torch's build uses (the second product fused with the
+// add; tools/adamw_contraction_probe.cpp: 0 mismatches vs torch, the other forms differ where m nearly cancels), so
+// the result does not depend on how this compiler would contract the expression.
+__global__ void k_adamw_step(uint16_t* param, const uint16_t* grad, uint16_t* exp_avg, uint16_t* exp_avg_sq, float grad_scale, bool decay,
+                             double lr_weight_decay, double beta1, double one_minus_beta1, double beta2, double one_minus_beta2, double eps,
+                             float step_size, float bias_correction2_sqrt, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  float p = bf16_load(param[i]);
+  const float g = bf16_load(bf16_store(bf16_load(grad[i]) * grad_scale));
+  float m = bf16_load(exp_avg[i]);
+  float v = bf16_load(exp_avg_sq[i]);
+  if (decay) {
+    p -= lr_weight_decay * p;
+  } else {
+    p = p + 0.0f;
+  }
+  m = std::fma(one_minus_beta1, static_cast<double>(g), beta1 * m);
+  v = std::fma(one_minus_beta2 * g, static_cast<double>(g), beta2 * v);
+  const float denom = (std::sqrt(v) / bias_correction2_sqrt) + eps;
+  p -= step_size * m / denom;
+  param[i] = bf16_store(p);
+  exp_avg[i] = bf16_store(m);
+  exp_avg_sq[i] = bf16_store(v);
+}
+
+}  // namespace
+
+void range_sum_squares_bf16(const uint16_t* x, const int64_t* begin, const int64_t* end, double* out, int64_t tasks) {
+  FRT_LAUNCH(k_range_sum_squares, tasks, x, begin, end, out);
+}
+
+void range_sum_f64(const double* values, const int64_t* first, const int64_t* last, double* out, int64_t ranges) {
+  FRT_LAUNCH(k_range_sum_f64, ranges, values, first, last, out);
+}
+
+void adamw_step_bf16(uint16_t* param, const uint16_t* grad, uint16_t* exp_avg, uint16_t* exp_avg_sq, int64_t n, float grad_scale, double lr,
+                     double beta1, double beta2, double eps, double weight_decay, double bias_correction1,
+                     double bias_correction2_sqrt) {
+  // FusedAdamMathFunctor hands the double bias corrections to adam_math as opmath_t (float).
+  const float bc1 = static_cast<float>(bias_correction1), bc2_sqrt = static_cast<float>(bias_correction2_sqrt);
+  const float step_size = static_cast<float>(lr / bc1);
+  const double lr_weight_decay = lr * weight_decay;
+  const bool decay = !(std::fabs(lr_weight_decay) < 0x1p-27);
+  FRT_LAUNCH(k_adamw_step, n, param, grad, exp_avg, exp_avg_sq, grad_scale, decay, lr_weight_decay, beta1, 1 - beta1, beta2, 1 - beta2, eps,
+              step_size, bc2_sqrt);
+}
+
+void gelu_tanh_backward_bf16(const uint16_t* x, const uint16_t* grad_out, uint16_t* grad_in, int64_t n) {
+  FRT_LAUNCH(k_gelu_tanh_bwd, n, x, grad_out, grad_in);
+}
+
+void geglu_bf16(const uint16_t* gate, const uint16_t* up, uint16_t* out, int64_t n) { FRT_LAUNCH(k_geglu, n, gate, up, out); }
+
+void geglu_backward_bf16(const uint16_t* gate, const uint16_t* up, const uint16_t* grad_out, uint16_t* grad_up, uint16_t* grad_gate,
+                         int64_t n) {
+  FRT_LAUNCH(k_geglu_bwd, n, gate, up, grad_out, grad_up, grad_gate);
+}
+
+void silu_backward_bf16(const uint16_t* x, const uint16_t* grad_out, uint16_t* grad_in, int64_t n) {
+  FRT_LAUNCH(k_silu_bwd, n, x, grad_out, grad_in);
+}
+
+namespace {
+
+// Grow-only device scratch for reduction intermediates. Leaked on purpose so static destruction never races CUDA
+// runtime teardown; growth frees through cudaFree, which synchronizes, so queued kernels never see a freed buffer.
+enum ScratchSlot { kChunkA, kChunkB, kRowA, kRowB, kRowC, kRowD, kStatsA, kStatsB, kScratchSlots };
+
+float* scratch(ScratchSlot slot, int64_t count) {
+  static DeviceBuffer* buffers = new DeviceBuffer[kScratchSlots];
+  const size_t bytes = static_cast<size_t>(count > 0 ? count : 1) * sizeof(float);
+  if (buffers[slot].nbytes() < bytes) buffers[slot] = DeviceBuffer(bytes);
+  return static_cast<float*>(buffers[slot].data());
+}
+
+// Per-row softmax statistics (max and count of allowed z, sum(exp(z - max))) in scratch rows A, B, C.
+struct SoftmaxStats {
+  float* max_z;
+  float* count;
+  float* sum;
+};
+
+SoftmaxStats softmax_stats(const uint16_t* logits, const uint8_t* allowed, float scale, int64_t rows, int64_t q_len, int64_t heads,
+                           int64_t k_len) {
+  const int64_t chunks = reduce_chunks(k_len);
+  float* chunk_a = scratch(kChunkA, rows * chunks);
+  float* chunk_b = scratch(kChunkB, rows * chunks);
+  const SoftmaxStats s{scratch(kRowA, rows), scratch(kRowB, rows), scratch(kRowC, rows)};
+  FRT_LAUNCH(k_chunk_softmax_max, rows * chunks, logits, allowed, chunk_a, chunk_b, scale, q_len, heads, k_len);
+  FRT_LAUNCH(k_row_max_chunks, rows, chunk_a, chunk_b, s.max_z, s.count, chunks);
+  FRT_LAUNCH(k_chunk_softmax_expsum, rows * chunks, logits, allowed, s.max_z, chunk_a, scale, q_len, heads, k_len);
+  FRT_LAUNCH(k_row_sum_chunks, rows, chunk_a, s.sum, chunks);
+  return s;
+}
+
+}  // namespace
+
+void row_inv_rms(const uint16_t* x, float* inv, float eps, int64_t rows, int64_t dim) {
+  const int64_t chunks = reduce_chunks(dim);
+  float* chunk = scratch(kChunkA, rows * chunks);
+  float* sums = scratch(kRowA, rows);
+  FRT_LAUNCH(k_chunk_sum_sq, rows * chunks, x, chunk, dim);
+  FRT_LAUNCH(k_row_sum_chunks, rows, chunk, sums, chunks);
+  FRT_LAUNCH(k_inv_sqrt_mean, rows, sums, inv, eps, dim);
+}
+
+void rms_norm_backward_bf16(const uint16_t* x, const float* inv, const uint16_t* weight, const uint16_t* grad_out,
+                            uint16_t* grad_x, uint16_t* grad_weight, int64_t rows, int64_t dim) {
+  const int64_t row_chunks = reduce_chunks(rows);
+  float* dw_chunk = scratch(kChunkA, dim * row_chunks);
+  FRT_LAUNCH(k_chunk_rms_dw, dim * row_chunks, x, inv, grad_out, dw_chunk, rows, dim);
+  FRT_LAUNCH(k_accumulate_chunk_sums, dim, dw_chunk, grad_weight, row_chunks);
+  const int64_t chunks = reduce_chunks(dim);
+  float* chunk = scratch(kChunkA, rows * chunks);
+  float* sum_gx = scratch(kRowA, rows);
+  FRT_LAUNCH(k_chunk_rms_gx, rows * chunks, x, weight, grad_out, chunk, int64_t{0}, dim);
+  FRT_LAUNCH(k_row_sum_chunks, rows, chunk, sum_gx, chunks);
+  FRT_LAUNCH(k_rms_bwd_dx, rows * dim, x, inv, weight, grad_out, sum_gx, grad_x, int64_t{0}, dim);
+}
+
+void ada_rms_norm_backward_bf16(const uint16_t* x, const float* inv, const uint16_t* modulation, const uint16_t* grad_out,
+                                const uint16_t* grad_gate, uint16_t* grad_x, uint16_t* grad_modulation, int64_t batch,
+                                int64_t len, int64_t dim) {
+  FRT_LAUNCH(k_ada_bwd_mod, batch * dim, x, inv, grad_out, grad_gate, grad_modulation, len, dim);
+  const int64_t rows = batch * len, chunks = reduce_chunks(dim);
+  float* chunk = scratch(kChunkA, rows * chunks);
+  float* sum_gx = scratch(kRowA, rows);
+  FRT_LAUNCH(k_chunk_rms_gx, rows * chunks, x, modulation, grad_out, chunk, len, dim);
+  FRT_LAUNCH(k_row_sum_chunks, rows, chunk, sum_gx, chunks);
+  FRT_LAUNCH(k_rms_bwd_dx, rows * dim, x, inv, modulation, grad_out, sum_gx, grad_x, len, dim);
+}
+
+void row_mean_inv_std(const uint16_t* x, float* mean, float* inv, float eps, int64_t rows, int64_t dim) {
+  const int64_t chunks = reduce_chunks(dim);
+  float* chunk = scratch(kChunkA, rows * chunks);
+  float* sums = scratch(kRowA, rows);
+  FRT_LAUNCH(k_chunk_sum, rows * chunks, x, chunk, dim);
+  FRT_LAUNCH(k_row_sum_chunks, rows, chunk, sums, chunks);
+  FRT_LAUNCH(k_row_mean, rows, sums, mean, dim);
+  FRT_LAUNCH(k_chunk_centered_sq, rows * chunks, x, mean, chunk, dim);
+  FRT_LAUNCH(k_row_sum_chunks, rows, chunk, sums, chunks);
+  FRT_LAUNCH(k_inv_sqrt_mean, rows, sums, inv, eps, dim);
+}
+
+void layer_norm_backward_bf16(const uint16_t* x, const float* mean, const float* inv, const uint16_t* weight,
+                              const uint16_t* grad_out, uint16_t* grad_x, uint16_t* grad_weight, uint16_t* grad_bias,
+                              int64_t rows, int64_t dim) {
+  const int64_t row_chunks = reduce_chunks(rows);
+  float* dw_chunk = scratch(kChunkA, dim * row_chunks);
+  float* db_chunk = scratch(kChunkB, dim * row_chunks);
+  FRT_LAUNCH(k_chunk_ln_wb, dim * row_chunks, x, mean, inv, grad_out, dw_chunk, db_chunk, rows, dim);
+  FRT_LAUNCH(k_accumulate_chunk_sums, dim, dw_chunk, grad_weight, row_chunks);
+  FRT_LAUNCH(k_accumulate_chunk_sums, dim, db_chunk, grad_bias, row_chunks);
+  const int64_t chunks = reduce_chunks(dim);
+  float* chunk_g = scratch(kChunkA, rows * chunks);
+  float* chunk_gx = scratch(kChunkB, rows * chunks);
+  float* sum_g = scratch(kRowA, rows);
+  float* sum_gx = scratch(kRowB, rows);
+  FRT_LAUNCH(k_chunk_ln_sums, rows * chunks, x, mean, inv, weight, grad_out, chunk_g, chunk_gx, dim);
+  FRT_LAUNCH(k_row_sum_chunks, rows, chunk_g, sum_g, chunks);
+  FRT_LAUNCH(k_row_sum_chunks, rows, chunk_gx, sum_gx, chunks);
+  FRT_LAUNCH(k_ln_bwd_dx, rows * dim, x, mean, inv, weight, grad_out, sum_g, sum_gx, grad_x, dim);
+}
+
+void rope_backward_bf16(const uint16_t* grad_out, const uint16_t* cos, const uint16_t* sin, uint16_t* grad_in, int64_t batch,
+                        int64_t len, int64_t heads, int64_t head_dim) {
+  FRT_LAUNCH(k_rope_bwd, batch * len * heads * head_dim, grad_out, cos, sin, grad_in, len, heads, head_dim);
+}
+
+void masked_softmax_backward_bf16(const uint16_t* logits, const uint8_t* allowed, const uint16_t* grad_probs,
+                                  uint16_t* grad_logits, float scale, int64_t batch, int64_t q_len, int64_t heads,
+                                  int64_t k_len) {
+  const int64_t rows = batch * q_len * heads, chunks = reduce_chunks(k_len);
+  const SoftmaxStats s = softmax_stats(logits, allowed, scale, rows, q_len, heads, k_len);
+  float* chunk = scratch(kChunkA, rows * chunks);
+  float* dot = scratch(kRowD, rows);
+  FRT_LAUNCH(k_chunk_softmax_dot, rows * chunks, logits, allowed, s.max_z, s.count, s.sum, grad_probs, chunk, scale, q_len, heads, k_len);
+  FRT_LAUNCH(k_row_sum_chunks, rows, chunk, dot, chunks);
+  FRT_LAUNCH(k_softmax_bwd_out, rows * k_len, logits, allowed, s.max_z, s.count, s.sum, dot, grad_probs, grad_logits, scale, q_len, heads,
+              k_len);
+}
+
+void masked_softmax_backward_from_probs_bf16(const float* probs, const uint8_t* allowed, const uint16_t* grad_probs, uint16_t* grad_logits,
+                                             float scale, int64_t batch, int64_t q_len, int64_t heads, int64_t k_len) {
+  const int64_t rows = batch * q_len * heads, chunks = reduce_chunks(k_len);
+  float* chunk = scratch(kChunkA, rows * chunks);
+  float* dot = scratch(kRowD, rows);
+  FRT_LAUNCH(k_chunk_probs_dot, rows * chunks, probs, allowed, grad_probs, chunk, q_len, heads, k_len);
+  FRT_LAUNCH(k_row_sum_chunks, rows, chunk, dot, chunks);
+  FRT_LAUNCH(k_softmax_bwd_from_probs, rows * k_len, probs, allowed, dot, grad_probs, grad_logits, scale, q_len, heads, k_len);
+}
+
+void gated_residual_backward_bf16(const uint16_t* grad_out, const uint16_t* y, const uint16_t* gate, uint16_t* grad_y,
+                                  uint16_t* grad_gate, int64_t batch, int64_t len, int64_t dim) {
+  // gate first: grad_y may alias grad_out
+  FRT_LAUNCH(k_gated_residual_bwd_gate, batch * dim, grad_out, y, grad_gate, len, dim);
+  FRT_LAUNCH(k_gated_residual_bwd_y, batch * len * dim, grad_out, gate, grad_y, len, dim);
+}
+
+void sum_rows_accumulate_bf16(const uint16_t* grad, uint16_t* accum, int64_t rows, int64_t cols) {
+  const int64_t chunks = reduce_chunks(rows);
+  float* chunk = scratch(kChunkA, cols * chunks);
+  FRT_LAUNCH(k_chunk_col_sum, cols * chunks, grad, chunk, rows, cols);
+  FRT_LAUNCH(k_accumulate_chunk_sums, cols, chunk, accum, chunks);
+}
+
+void embedding_backward_accumulate_bf16(const uint16_t* grad, const int64_t* unique_ids, const int64_t* offsets,
+                                        const int64_t* order, uint16_t* table_grad, const int64_t* unique_count, int64_t max_unique,
+                                        int64_t dim) {
+  FRT_LAUNCH(k_embedding_bwd, max_unique * dim, grad, unique_ids, offsets, order, unique_count, table_grad, dim);
+}
+
+void zero_bytes(void* dst, int64_t nbytes) {
+  const int64_t words = nbytes / 4;
+  FRT_LAUNCH(k_zero_words, words, static_cast<uint32_t*>(dst));
+  FRT_LAUNCH(k_zero_bytes, nbytes - words * 4, static_cast<uint8_t*>(dst) + words * 4);
+}
+
+void cast_bf16_to_f32(const uint16_t* in, float* out, int64_t n) { FRT_LAUNCH(k_cast_bf16_f32, n, in, out); }
+void cast_f32_to_bf16(const float* in, uint16_t* out, int64_t n) { FRT_LAUNCH(k_cast_f32_bf16, n, in, out); }
+void add_bf16(const uint16_t* a, const uint16_t* b, uint16_t* out, int64_t n) { FRT_LAUNCH(k_add, n, a, b, out); }
+void mul_bf16(const uint16_t* a, const uint16_t* b, uint16_t* out, int64_t n) { FRT_LAUNCH(k_mul, n, a, b, out); }
+void scale_bf16(const uint16_t* in, uint16_t* out, float scale, int64_t n) { FRT_LAUNCH(k_scale, n, in, out, scale); }
+void gelu_tanh_bf16(const uint16_t* in, uint16_t* out, int64_t n) { FRT_LAUNCH(k_gelu_tanh, n, in, out); }
+void silu_bf16(const uint16_t* in, uint16_t* out, int64_t n) { FRT_LAUNCH(k_silu, n, in, out); }
+
+void add_broadcast_rows_bf16(const uint16_t* x, const uint16_t* table, uint16_t* out, int64_t rows, int64_t row_len,
+                             int64_t dim) {
+  FRT_LAUNCH(k_add_broadcast_rows, rows * row_len * dim, x, table, out, row_len * dim);
+}
+
+void gated_residual_bf16(const uint16_t* x, const uint16_t* y, const uint16_t* gate, uint16_t* out, int64_t batch,
+                         int64_t len, int64_t dim) {
+  FRT_LAUNCH(k_gated_residual, batch * len * dim, x, y, gate, out, len, dim);
+}
+
+void rms_norm_bf16(const uint16_t* x, const uint16_t* weight, uint16_t* out, float eps, int64_t rows, int64_t dim) {
+  float* inv = scratch(kStatsA, rows);
+  row_inv_rms(x, inv, eps, rows, dim);
+  rms_norm_from_inv_bf16(x, inv, weight, out, rows, dim);
+}
+
+void ada_rms_norm_bf16(const uint16_t* x, const uint16_t* modulation, uint16_t* out, uint16_t* gate_out, float eps,
+                       int64_t batch, int64_t len, int64_t dim) {
+  float* inv = scratch(kStatsA, batch * len);
+  row_inv_rms(x, inv, eps, batch * len, dim);
+  ada_rms_norm_from_inv_bf16(x, inv, modulation, out, gate_out, batch, len, dim);
+}
+
+void layer_norm_bf16(const uint16_t* x, const uint16_t* weight, const uint16_t* bias, uint16_t* out, float eps,
+                     int64_t rows, int64_t dim) {
+  float* mean = scratch(kStatsA, rows);
+  float* inv = scratch(kStatsB, rows);
+  row_mean_inv_std(x, mean, inv, eps, rows, dim);
+  layer_norm_from_stats_bf16(x, mean, inv, weight, bias, out, rows, dim);
+}
+
+void rms_norm_from_inv_bf16(const uint16_t* x, const float* inv, const uint16_t* weight, uint16_t* out, int64_t rows, int64_t dim) {
+  FRT_LAUNCH(k_rms_norm_from_inv, rows * dim, x, inv, weight, out, dim);
+}
+
+void ada_rms_norm_from_inv_bf16(const uint16_t* x, const float* inv, const uint16_t* modulation, uint16_t* out, uint16_t* gate_out,
+                                int64_t batch, int64_t len, int64_t dim) {
+  FRT_LAUNCH(k_ada_rms_norm_from_inv, batch * len * dim, x, inv, modulation, out, len, dim);
+  FRT_LAUNCH(k_ada_gate, batch * dim, modulation, gate_out, dim);
+}
+
+void layer_norm_from_stats_bf16(const uint16_t* x, const float* mean, const float* inv, const uint16_t* weight, const uint16_t* bias,
+                                uint16_t* out, int64_t rows, int64_t dim) {
+  FRT_LAUNCH(k_layer_norm_from_stats, rows * dim, x, mean, inv, weight, bias, out, dim);
+}
+
+void rope_bf16(const uint16_t* x, const uint16_t* cos, const uint16_t* sin, uint16_t* out, int64_t batch, int64_t len,
+               int64_t heads, int64_t head_dim) {
+  FRT_LAUNCH(k_rope, batch * len * heads * head_dim, x, cos, sin, out, len, heads, head_dim);
+}
+
+void masked_softmax_bf16(const uint16_t* logits, const uint8_t* allowed, uint16_t* out, float scale, int64_t batch,
+                         int64_t q_len, int64_t heads, int64_t k_len) {
+  const int64_t rows = batch * q_len * heads;
+  const SoftmaxStats s = softmax_stats(logits, allowed, scale, rows, q_len, heads, k_len);
+  FRT_LAUNCH(k_softmax_out, rows * k_len, logits, allowed, s.max_z, s.count, s.sum, out, scale, q_len, heads, k_len);
+}
+
+void masked_softmax_with_probs_bf16(const uint16_t* logits, const uint8_t* allowed, uint16_t* out, float* probs, float scale, int64_t batch,
+                                    int64_t q_len, int64_t heads, int64_t k_len) {
+  const int64_t rows = batch * q_len * heads;
+  const SoftmaxStats s = softmax_stats(logits, allowed, scale, rows, q_len, heads, k_len);
+  FRT_LAUNCH(k_softmax_out_probs, rows * k_len, logits, allowed, s.max_z, s.count, s.sum, out, probs, scale, q_len, heads, k_len);
+}
+
+void permute_blhd_to_bhld_bf16(const uint16_t* in, uint16_t* out, int64_t batch, int64_t len, int64_t heads,
+                               int64_t head_dim) {
+  FRT_LAUNCH(k_permute_blhd_bhld, batch * len * heads * head_dim, in, out, len, heads, head_dim);
+}
+
+void permute_bhld_to_blhd_bf16(const uint16_t* in, uint16_t* out, int64_t batch, int64_t len, int64_t heads,
+                               int64_t head_dim) {
+  FRT_LAUNCH(k_permute_bhld_blhd, batch * len * heads * head_dim, in, out, len, heads, head_dim);
+}
+
+void embedding_gather_bf16(const uint16_t* table, const int64_t* ids, uint16_t* out, int64_t count, int64_t dim) {
+  FRT_LAUNCH(k_embedding_gather, count * dim, table, ids, out, dim);
+}
+
+void im2col_patches_bf16(const uint16_t* images, uint16_t* out, int64_t batch, int64_t channels, int64_t size,
+                         int64_t patch) {
+  const int64_t grid = size / patch;
+  FRT_LAUNCH(k_im2col, batch * grid * grid * channels * patch * patch, images, out, channels, size, patch);
+}
+
+void blend_actions_noise_bf16(const uint16_t* actions, const float* noise, const float* time, float a0, float a1, float n0, float n1,
+                              uint16_t* out, int64_t per_sample, int64_t n) {
+  FRT_LAUNCH(k_blend_actions_noise<uint16_t>, n, actions, noise, time, a0, a1, n0, n1, out, per_sample);
+}
+
+void blend_actions_noise_f32(const float* actions, const float* noise, const float* time, float a0, float a1, float n0, float n1,
+                             uint16_t* out, int64_t per_sample, int64_t n) {
+  FRT_LAUNCH(k_blend_actions_noise<float>, n, actions, noise, time, a0, a1, n0, n1, out, per_sample);
+}
+
+void squared_error_f32(const uint16_t* pi, const DTensor& actions, const float* noise, Target target, bool accumulate, float* out,
+                       int64_t n) {
+  const int t = target == Target::kActions ? 0 : 1;
+  if (actions.dtype == DType::F32) {
+    FRT_LAUNCH(k_squared_error<float>, n, pi, actions.as<float>(), noise, t, accumulate, out);
+  } else {
+    FRT_LAUNCH(k_squared_error<uint16_t>, n, pi, actions.as<uint16_t>(), noise, t, accumulate, out);
+  }
+}
+
+void squared_error_backward_bf16(const uint16_t* pi, const DTensor& actions, const float* noise, Target target, float scale,
+                                 uint16_t* grad, int64_t n) {
+  const int t = target == Target::kActions ? 0 : 1;
+  if (actions.dtype == DType::F32) {
+    FRT_LAUNCH(k_squared_error_bwd<float>, n, pi, actions.as<float>(), noise, t, scale, grad);
+  } else {
+    FRT_LAUNCH(k_squared_error_bwd<uint16_t>, n, pi, actions.as<uint16_t>(), noise, t, scale, grad);
+  }
+}
+
+}  // namespace flashrt_train::kernels

@@ -1,0 +1,30 @@
+# Native tests and benchmarks. Kernel-level tests need a GPU and no checkpoint; the reference gates need a public π0.5
+# checkpoint and a reference dump (tools/dump_reference.py); the benchmarks need only the checkpoint.
+function(frt_train_test name)
+  add_executable(${name} ${ARGN})
+  target_link_libraries(${name} PRIVATE flashrt_train_native)
+endfunction()
+
+# Host-only: finite-difference check of the backward formulas.
+add_executable(test_backward_math test_backward_math.cpp)
+
+# Kernel level (GPU, no checkpoint).
+frt_train_test(test_kernels_forward test_m1_kernels.cpp)
+frt_train_test(test_kernels_backward test_m2_kernels.cpp)
+frt_train_test(test_adamw_torch test_adamw_torch.cpp)
+
+# Checkpoint level.
+frt_train_test(test_weights_load test_m0_load.cpp)
+frt_train_test(test_forward_reference test_m1_forward.cpp)
+frt_train_test(test_backward_reference test_m2_backward.cpp)
+frt_train_test(test_step_reference test_m3_step.cpp)
+frt_train_test(test_activation_policy test_activation_policy.cpp)
+frt_train_test(test_dynamic_text test_dynamic_text.cpp)
+frt_train_test(step_digest step_digest.cpp)
+
+# Benchmarks and probes.
+frt_train_test(bench_step bench_step.cpp)
+frt_train_test(bench_gemm bench_gemm.cpp)
+frt_train_test(bench_gemm_fp8 bench_gemm_fp8.cpp)
+frt_train_test(bench_adamw bench_adamw.cu)
+frt_train_test(probe_batched_gemm probe_batched_gemm.cpp)

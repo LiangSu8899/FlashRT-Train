@@ -1,0 +1,179 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "core/arena.h"
+#include "core/blas.h"
+#include "core/cuda_buffer.h"
+#include "core/tensor.h"
+#include "core/weights.h"
+#include "models/pi05/config.h"
+#include "models/pi05/inputs.h"
+#include "models/pi05/objective.h"
+
+namespace flashrt_train {
+namespace pi05 {
+
+// Tensors kept from the forward for the backward pass. Like the eager step with per-layer checkpointing, only layer
+// inputs are kept; layer internals are recomputed during the backward unless the activation plan saved them.
+struct StepState {
+  int64_t batch = 0;
+  std::array<std::vector<DTensor>, arch::kCameras> siglip_inputs;  // [camera][layer] -> [B, 256, 1152]
+  std::array<DTensor, arch::kCameras> siglip_outputs;               // tower output before post_layernorm
+  std::vector<DTensor> joint_prefix_inputs;                          // [layer] -> [B, P, 2048]
+  std::vector<DTensor> joint_suffix_inputs;                          // [layer] -> [B, blocks * S, 1024]
+  DTensor suffix_final;                                              // after the last joint layer
+  std::vector<DTensor> x;                                            // [block] action_in_proj inputs [B, S, A]
+  std::vector<DTensor> time_embedding, conditions;                   // [block] [B, 1024]
+  std::vector<DTensor> final_modulation, final_normed, pi;           // [block]
+  DTensor mask_a, mask_b, rope_cos, rope_sin;
+  DTensor loss_elements;
+  int64_t text_len = 0;  // text columns kept in the prefix (Step::set_dynamic_text)
+  DTensor text_ids;      // [B * text_len] token ids of the kept columns
+  DTensor time_dev;      // f32 [B] copy of StepInputs::time (objectives that use per-sample times)
+  // Host part of the step (Step::prepare).
+  bool prepared = false;         // prepare() allocated and uploaded this state's host-derived inputs
+  bool tables_uploaded = false;  // masks and RoPE tables filled (else forward() fills them while the towers run)
+  bool defer_loss_read = false;  // forward() leaves StepOutputs::loss_mean at 0 (read later with Step::loss_mean)
+  // Text-embedding backward grouping of the token ids: unique ids, group offsets into the positions ordered by id, and
+  // the unique count; host copies and device uploads sized for the batch.
+  std::vector<int64_t> embed_unique, embed_offsets, embed_order;
+  DTensor embed_unique_ids, embed_group_offsets, embed_group_order, embed_unique_count;
+  // Per-layer internals kept by the forward when the activation plan saves them (owned by Step's types; the tensors live
+  // in the arena like everything above). The backward consumes them: run it once per forward.
+  std::shared_ptr<void> saved;
+};
+
+// The native π0.5 training step: forward, backward and the host part of a step, on weights held in a ModelWeights
+// buffer, with activations in an Arena. One instance per (config, objective); the objective decides the suffix blocks
+// and the loss, the step owns the backbone.
+class Step {
+ public:
+  Step(const ModelWeights& weights, Blas& blas, Arena& arena, const Config& config, const Objective& objective);
+
+  const Config& config() const { return config_; }
+  int blocks() const { return blocks_; }
+
+  // Activation memory budget. The forward keeps what the backward needs for as many layer parts as fit, in order of
+  // recompute time saved per byte: joint layer cores, then their VLM MLP activations, then SigLIP layers; the backward
+  // recomputes the rest. 0 recomputes everything (like eager with per-layer checkpointing). Gradients are bit-identical
+  // for every budget: the recompute repeats the forward's calls exactly.
+  static constexpr size_t kSaveEverything = static_cast<size_t>(-1);
+  void set_activation_budget(size_t bytes) { activation_budget_ = bytes; }
+  size_t activation_budget() const { return activation_budget_; }
+
+  struct ActivationPlan {
+    std::vector<bool> joint_core, joint_mlp;              // [joint layer]
+    std::array<std::vector<bool>, arch::kCameras> siglip;  // [camera][layer]
+    size_t bytes = 0;                                     // what the kept parts hold
+  };
+  ActivationPlan plan_activations(int64_t batch) const;  // at the text length of the last prepared step
+
+  // Cut the text columns no sample uses (padding past the batch's last valid token), so the prefix shrinks from
+  // 3 * 256 + text_tokens to 3 * 256 + text_len tokens. Padding contributes nothing to the loss or the gradients: the
+  // step's math is unchanged, while its GEMMs run on fewer rows (another fp32 accumulation order, the class of cuBLASLt
+  // algorithm noise). Off by default: the host's full layout, bit-identical to the reference. `bucket` rounds the kept
+  // length up to a multiple (extra columns are padding too), so batches of slightly different prompt lengths share
+  // shapes, plans and a captured step graph.
+  void set_dynamic_text(bool on, int64_t bucket = 1) {
+    dynamic_text_ = on;
+    text_bucket_ = bucket > 0 ? bucket : 1;
+  }
+  int64_t prefix_len() const { return arch::kCameras * arch::kVisionTokens + text_len_; }
+  int64_t joint_len() const { return prefix_len() + blocks_ * config_.suffix_len; }
+
+  // Host part of a step: resets `state`, reads the token ids (synchronizes) and fills the inputs derived on the host (time
+  // embeddings, text-embedding backward indices and, with `tables`, attention masks and RoPE tables) through queued
+  // uploads. Its tensors are the step's first arena allocations, so they land at the same addresses whenever the arena is
+  // at the same mark. After it, forward() and backward() only queue device work, as graph capture requires.
+  void prepare(const StepInputs& in, StepState& state, bool tables = true);
+  // Mean of a finished forward's loss elements (reads them to the host).
+  double loss_mean(const StepState& state) const;
+
+  // Training forward; prepares `state` itself unless prepare() already ran (and then fills the masks and RoPE tables while
+  // the towers run). Saved tensors live in the arena until the caller releases it.
+  StepOutputs forward(const StepInputs& in, StepState& state, const CaptureFn& capture = {}, const ForwardHooks& hooks = {});
+  // Accumulates d(mean loss)/d(param) into `grads` (bf16, same flat layout as the weights).
+  // `capture` receives activation gradients at the reference dump's boundaries:
+  // grad.action_out_in.<b>, grad.joint.<l>.{prefix,suffix}_out, grad.prefix_embs, grad.suffix_embs.<b>,
+  // grad.adarms_cond.<b>, grad.image_features.cam<c>.
+  void backward(const StepInputs& in, const StepState& state, DeviceBuffer& grads, const CaptureFn& capture = {});
+
+ private:
+  struct SiglipCache;
+  struct ExpertBlockCache;
+  struct JointCache;
+  struct AttentionScratch;
+  struct SavedActivations;
+
+  const ModelWeights& weights_;
+  Blas& blas_;
+  Arena& arena_;
+  Config config_;
+  const Objective& objective_;
+  int blocks_ = 1;
+  uint16_t* grads_ = nullptr;
+  size_t activation_budget_ = 0;
+  bool dynamic_text_ = false;
+  int64_t text_bucket_ = 1;
+  int64_t text_len_ = 0;  // set by prepare()
+
+  // Page-locked staging for the step's uploads, grow-only. Uploads are queued copies that read these buffers when the
+  // device gets to them, so each slot is written once per step.
+  enum StagingSlot {
+    kStageMaskA, kStageMaskB, kStageCos, kStageSin, kStageUnique, kStageOffsets, kStageOrder, kStageCount, kStageTokens, kStageTime,
+    kStageTimeEmbed0, kStageSlots = kStageTimeEmbed0 + 8  // one time-embedding slot per block
+  };
+  std::array<PinnedBuffer, kStageSlots> staging_;
+  void* staging(int slot, size_t nbytes);
+  void upload_tables(const StepInputs& in, StepState& state);
+
+  DTensor alloc(DType dtype, std::vector<int64_t> shape);
+  DTensor zeros(DType dtype, std::vector<int64_t> shape);
+  DTensor copy_of(const DTensor& src);
+  void* param(const std::string& name) const;
+  uint16_t* grad(const std::string& name) const;
+  DTensor linear(const DTensor& x, const std::string& prefix, bool has_bias, int64_t out_features, int64_t in_features = 0);
+  // Accumulates weight/bias grads; writes (or accumulates into) dx when non-null.
+  void linear_backward(const DTensor& x, const std::string& prefix, bool has_bias, const DTensor& dy, DTensor* dx,
+                       bool accumulate_dx, int64_t in_features = 0);
+  DTensor gather_block(const DTensor& suffix, int block);
+
+  // outputs = false (the backward's recompute) fills only the cache and skips work whose sole consumer is the layer
+  // output (SigLIP fc2, the whole VLM MLP, the final residuals); the output tensors are not touched. The joint layer's
+  // attention probabilities and VLM MLP activations are never cached: the backward recomputes them per sample / per
+  // MLP chunk with the same calls as the forward, keeping activation memory per layer small.
+  // lean (forward only): the kept cache leaves out what the backward rebuilds elementwise (softmax probabilities from
+  // the logits, the GELU output from its input).
+  void siglip_layer(const DTensor& h_in, DTensor& h_out, int64_t batch, int64_t layer, SiglipCache& cache, bool outputs = true,
+                    bool lean = false);
+  void siglip_layer_backward(const DTensor& h_in, const SiglipCache& cache, int64_t batch, int64_t layer, const DTensor& d_out,
+                             DTensor& d_in);
+  AttentionScratch attention_scratch();
+  void gather_block_b_kv(const JointCache& cache, int64_t sample, AttentionScratch& scratch);
+  void attention_probs(const JointCache& cache, const StepState& state, int64_t sample, AttentionScratch& scratch,
+                       float* probs_a = nullptr, float* probs_b = nullptr);
+  void joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTensor& prefix_out, DTensor& suffix_out, int64_t layer,
+                   const StepState& state, JointCache& cache, bool outputs = true, bool save = false, bool save_mlp = false);
+  void joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_in, const JointCache& cache, int64_t layer,
+                            const StepState& state, DTensor& d_prefix, DTensor& d_suffix, std::vector<DTensor>& d_cond);
+};
+
+// Forward-only entry point (forward parity gates); runs the training forward and discards the saved state.
+class Forward {
+ public:
+  Forward(const ModelWeights& weights, Blas& blas, Arena& arena, const Config& config, const Objective& objective)
+      : step_(weights, blas, arena, config, objective) {}
+
+  StepOutputs run(const StepInputs& inputs, const CaptureFn& capture = {}, const ForwardHooks& hooks = {});
+
+ private:
+  Step step_;
+};
+
+}  // namespace pi05
+}  // namespace flashrt_train

@@ -1,0 +1,53 @@
+cmake_minimum_required(VERSION 3.24)
+project(flashrt_train_native LANGUAGES CXX CUDA)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CUDA_STANDARD 17)
+set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+  message(FATAL_ERROR "Set -DCMAKE_CUDA_ARCHITECTURES to the training GPU (80 for A100/A800 class, 90 for H100/H800 class).")
+endif()
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+find_package(CUDAToolkit REQUIRED)
+
+# cuBLAS / cuBLASLt may come from a Python wheel when the system toolkit lacks them: point FRT_TRAIN_CUBLAS_ROOT at a
+# directory holding include/cublasLt.h and lib/libcublasLt.so.12.
+set(FRT_TRAIN_CUBLAS_ROOT "" CACHE PATH "Directory with include/cublasLt.h and lib/libcublasLt.so.12")
+if(FRT_TRAIN_CUBLAS_ROOT)
+  find_library(FRT_TRAIN_CUBLASLT_LIB NAMES cublasLt libcublasLt.so.12 PATHS ${FRT_TRAIN_CUBLAS_ROOT}/lib NO_DEFAULT_PATH REQUIRED)
+  find_library(FRT_TRAIN_CUBLAS_LIB NAMES cublas libcublas.so.12 PATHS ${FRT_TRAIN_CUBLAS_ROOT}/lib NO_DEFAULT_PATH REQUIRED)
+  set(FRT_TRAIN_CUBLAS_INCLUDE ${FRT_TRAIN_CUBLAS_ROOT}/include)
+else()
+  set(FRT_TRAIN_CUBLASLT_LIB CUDA::cublasLt)
+  set(FRT_TRAIN_CUBLAS_LIB CUDA::cublas)
+  set(FRT_TRAIN_CUBLAS_INCLUDE ${CUDAToolkit_INCLUDE_DIRS})
+endif()
+
+# Model-agnostic core plus every model's step: one static library the tests, the C ABI and host bindings link.
+add_library(flashrt_train_native STATIC
+  core/tensor.cpp
+  core/safetensors.cpp
+  core/cuda_buffer.cpp
+  core/arena.cpp
+  core/weights.cpp
+  core/blas.cpp
+  core/optimizer.cpp
+  core/step_graph.cpp
+  kernels/kernels.cu
+  models/pi05/inputs.cpp
+  models/pi05/flow_matching.cpp
+  models/pi05/step.cpp
+)
+target_include_directories(flashrt_train_native PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${FRT_TRAIN_CUBLAS_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+target_link_libraries(flashrt_train_native PUBLIC CUDA::cudart ${FRT_TRAIN_CUBLASLT_LIB} ${FRT_TRAIN_CUBLAS_LIB})
+target_compile_options(flashrt_train_native PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
+set_target_properties(flashrt_train_native PROPERTIES CUDA_SEPARABLE_COMPILATION ON POSITION_INDEPENDENT_CODE ON)
+
+option(FRT_TRAIN_BUILD_TESTS "Build the native tests and benchmarks" ON)
+if(FRT_TRAIN_BUILD_TESTS)
+  add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../tests/native ${CMAKE_CURRENT_BINARY_DIR}/tests)
+endif()

@@ -1,0 +1,41 @@
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+#include "core/tensor.h"
+#include "models/pi05/inputs.h"
+
+namespace flashrt_train {
+namespace pi05 {
+
+// The training objective: how many suffix blocks the action expert runs in one step, what each block's input and
+// conditioning time are, and how the loss on the block outputs is formed. The step owns the backbone (vision towers,
+// prefix, joint layers, action head); the objective owns everything that depends on the training target.
+//
+// Every method only queues device work on the compute stream (graph capture replays the step), except block_times,
+// which runs on the host before the step's uploads.
+class Objective {
+ public:
+  virtual ~Objective() = default;
+
+  // Suffix blocks per step. Each block is `suffix_len` tokens through the action expert with its own adaptive-norm
+  // condition; block b attends the prefix and itself.
+  virtual int blocks() const = 0;
+
+  // Conditioning time of every sample for block `blk` (what the sinusoidal time embedding sees), host side.
+  virtual std::vector<float> block_times(int blk, const StepInputs& in) const = 0;
+
+  // Fills x (bf16 [B, S, A]), the action-expert input of block `blk`, from the actions, noise and times. `time_dev` is the
+  // step's device copy of StepInputs::time (f32 [B]; empty when the host passed no times).
+  virtual void block_input(int blk, const StepInputs& in, const DTensor& time_dev, const DTensor& x) const = 0;
+
+  // Per-element loss (f32 [B, S, A]) from the block outputs pi[blk] (bf16 [B, S, A]); the step reports its mean.
+  virtual void loss(const StepInputs& in, const std::vector<DTensor>& pi, const DTensor& loss_elements) const = 0;
+
+  // d(mean loss) / d pi[blk] into d_pi[blk] (bf16 [B, S, A]).
+  virtual void loss_backward(const StepInputs& in, const std::vector<DTensor>& pi, const std::vector<DTensor>& d_pi) const = 0;
+};
+
+}  // namespace pi05
+}  // namespace flashrt_train

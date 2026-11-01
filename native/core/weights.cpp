@@ -1,0 +1,71 @@
+#include "core/weights.h"
+
+#include <stdexcept>
+
+#include "core/safetensors.h"
+
+namespace flashrt_train {
+
+ModelWeights ModelWeights::load(const std::string& safetensors_path, const OutOfGraphFn& out_of_graph, size_t alignment) {
+  SafetensorsFile file(safetensors_path);
+  ModelWeights weights;
+
+  size_t cursor = 0;
+  for (const auto& entry : file.entries()) {
+    const size_t nbytes = entry.end - entry.begin;
+    cursor = (cursor + alignment - 1) / alignment * alignment;
+    weights.index_[entry.name] = weights.params_.size();
+    const bool in_graph = !(out_of_graph && out_of_graph(entry.name));
+    weights.params_.push_back({entry.name, entry.dtype, entry.shape, cursor, nbytes, in_graph, ParamView::kNoGrad});
+    cursor += nbytes;
+  }
+  // Gradient layout: cut each out-of-graph tensor together with the padding up to the next tensor.
+  size_t removed = 0;
+  for (size_t i = 0; i < weights.params_.size(); ++i) {
+    ParamView& p = weights.params_[i];
+    const size_t next = i + 1 < weights.params_.size() ? weights.params_[i + 1].offset : cursor;
+    if (p.in_graph) {
+      p.grad_offset = p.offset - removed;
+    } else {
+      removed += next - p.offset;
+    }
+  }
+  weights.grad_bytes_ = cursor - removed;
+  // safetensors metadata stores tied parameters as {alias: stored_name}.
+  for (const auto& [alias, stored] : file.metadata()) {
+    if (weights.index_.count(stored) && !weights.index_.count(alias)) weights.aliases_[alias] = stored;
+  }
+
+  weights.buffer_ = DeviceBuffer(cursor);
+  for (const auto& param : weights.params_) {
+    const auto* entry = file.find(param.name);
+    copy_host_to_device(weights.device_ptr(param), file.data(*entry), param.nbytes);
+  }
+  cuda_synchronize();
+  return weights;
+}
+
+// Resolves a name against the stored names: as given, through the checkpoint's tied-parameter aliases, and without a
+// leading "model." (checkpoints exported without the policy wrapper store the same tensors under the shorter names).
+const ParamView* ModelWeights::find(const std::string& name) const {
+  for (const std::string& candidate : {name, name.starts_with("model.") ? name.substr(6) : std::string()}) {
+    if (candidate.empty()) continue;
+    auto it = index_.find(candidate);
+    if (it == index_.end()) {
+      const auto alias = aliases_.find(candidate);
+      if (alias != aliases_.end()) it = index_.find(alias->second);
+    }
+    if (it != index_.end()) return &params_[it->second];
+  }
+  return nullptr;
+}
+
+bool ModelWeights::contains(const std::string& name) const { return find(name) != nullptr; }
+
+const ParamView& ModelWeights::get(const std::string& name) const {
+  const ParamView* p = find(name);
+  if (!p) throw std::runtime_error("unknown parameter: " + name);
+  return *p;
+}
+
+}  // namespace flashrt_train

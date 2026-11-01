@@ -1,0 +1,27 @@
+#pragma once
+
+#include <cstddef>
+
+#include "core/cuda_buffer.h"
+
+namespace flashrt_train {
+
+// Bump allocator over one device allocation; mark()/release() scope per-step activations.
+class Arena {
+ public:
+  explicit Arena(size_t capacity_bytes);
+
+  void* alloc(size_t nbytes, size_t alignment = 64);
+  size_t mark() const { return top_; }
+  void release(size_t mark);
+  size_t used() const { return top_; }
+  size_t peak() const { return peak_; }
+  size_t capacity() const { return buffer_.nbytes(); }
+
+ private:
+  DeviceBuffer buffer_;
+  size_t top_ = 0;
+  size_t peak_ = 0;
+};
+
+}  // namespace flashrt_train

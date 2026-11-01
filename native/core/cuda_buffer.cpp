@@ -1,0 +1,105 @@
+#include "core/cuda_buffer.h"
+
+#include <cuda_runtime_api.h>
+
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+namespace flashrt_train {
+
+void check_cuda(int status, const char* what) {
+  if (status != 0) {
+    const char* name = cudaGetErrorName(static_cast<cudaError>(status));
+    throw std::runtime_error(std::string(what) + " failed: " + (name ? name : "unknown cuda error"));
+  }
+}
+
+void cuda_synchronize() { check_cuda(cudaDeviceSynchronize(), "cudaDeviceSynchronize"); }
+
+namespace {
+cudaStream_t g_compute_stream = nullptr;
+}  // namespace
+
+void set_compute_stream(void* stream) { g_compute_stream = static_cast<cudaStream_t>(stream); }
+void* compute_stream() { return g_compute_stream; }
+
+void copy_host_to_device(void* dst, const void* src, size_t nbytes) {
+  check_cuda(cudaMemcpy(dst, src, nbytes, cudaMemcpyHostToDevice), "cudaMemcpy H2D");
+}
+
+void copy_device_to_host(void* dst, const void* src, size_t nbytes) {
+  if (g_compute_stream) check_cuda(cudaStreamSynchronize(g_compute_stream), "cudaStreamSynchronize");  // work queued before the read
+  check_cuda(cudaMemcpy(dst, src, nbytes, cudaMemcpyDeviceToHost), "cudaMemcpy D2H");
+}
+
+// Queued on the compute stream like every kernel and cuBLAS call (cudaMemcpy would block the host until the device
+// catches up, turning each per-sample copy into a synchronization point). Host reads go through the D2H copy, which
+// synchronizes.
+void copy_device_to_device(void* dst, const void* src, size_t nbytes) {
+  if (nbytes) check_cuda(cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyDeviceToDevice, g_compute_stream), "cudaMemcpyAsync D2D");
+}
+
+void copy_host_to_device_async(void* dst, const void* src, size_t nbytes) {
+  if (nbytes) check_cuda(cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyHostToDevice, g_compute_stream), "cudaMemcpyAsync H2D");
+}
+
+void zero_device(void* dst, size_t nbytes) {
+  if (nbytes) check_cuda(cudaMemset(dst, 0, nbytes), "cudaMemset");
+}
+
+PinnedBuffer::PinnedBuffer(size_t nbytes) : nbytes_(nbytes) {
+  if (nbytes_ > 0) check_cuda(cudaHostAlloc(&ptr_, nbytes_, cudaHostAllocDefault), "cudaHostAlloc");
+}
+
+PinnedBuffer::~PinnedBuffer() { reset(); }
+
+PinnedBuffer::PinnedBuffer(PinnedBuffer&& other) noexcept
+    : ptr_(std::exchange(other.ptr_, nullptr)), nbytes_(std::exchange(other.nbytes_, 0)) {}
+
+PinnedBuffer& PinnedBuffer::operator=(PinnedBuffer&& other) noexcept {
+  if (this != &other) {
+    reset();
+    ptr_ = std::exchange(other.ptr_, nullptr);
+    nbytes_ = std::exchange(other.nbytes_, 0);
+  }
+  return *this;
+}
+
+void PinnedBuffer::reset() {
+  if (ptr_) cudaFreeHost(ptr_);
+  ptr_ = nullptr;
+  nbytes_ = 0;
+}
+
+size_t cuda_free_bytes() {
+  size_t free_bytes = 0, total_bytes = 0;
+  check_cuda(cudaMemGetInfo(&free_bytes, &total_bytes), "cudaMemGetInfo");
+  return free_bytes;
+}
+
+DeviceBuffer::DeviceBuffer(size_t nbytes) : nbytes_(nbytes) {
+  if (nbytes_ > 0) check_cuda(cudaMalloc(&ptr_, nbytes_), "cudaMalloc");
+}
+
+DeviceBuffer::~DeviceBuffer() { reset(); }
+
+DeviceBuffer::DeviceBuffer(DeviceBuffer&& other) noexcept
+    : ptr_(std::exchange(other.ptr_, nullptr)), nbytes_(std::exchange(other.nbytes_, 0)) {}
+
+DeviceBuffer& DeviceBuffer::operator=(DeviceBuffer&& other) noexcept {
+  if (this != &other) {
+    reset();
+    ptr_ = std::exchange(other.ptr_, nullptr);
+    nbytes_ = std::exchange(other.nbytes_, 0);
+  }
+  return *this;
+}
+
+void DeviceBuffer::reset() {
+  if (ptr_) cudaFree(ptr_);
+  ptr_ = nullptr;
+  nbytes_ = 0;
+}
+
+}  // namespace flashrt_train

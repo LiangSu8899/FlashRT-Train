@@ -1,0 +1,416 @@
+// M1a: every forward kernel against a host reference computed with the same fp32/fp64 arithmetic.
+// Elementwise-style kernels must land within one bf16 code of the reference; GEMM is checked by cosine.
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "core/blas.h"
+#include "core/cuda_buffer.h"
+#include "kernels/kernels.h"
+#include "core/tensor.h"
+
+using namespace flashrt_train;
+
+namespace {
+
+int failures = 0;
+std::mt19937 rng(20260915);
+
+std::vector<uint16_t> random_bf16(size_t n, float std_dev = 1.0f, float mean = 0.0f) {
+  std::normal_distribution<float> normal(mean, std_dev);
+  std::vector<uint16_t> out(n);
+  for (auto& v : out) v = f32_to_bf16(normal(rng));
+  return out;
+}
+
+template <typename T>
+struct Dev {
+  DeviceBuffer buffer;
+  size_t count;
+  explicit Dev(size_t n) : buffer(std::max<size_t>(n, 1) * sizeof(T)), count(n) {}
+  explicit Dev(const std::vector<T>& host) : Dev(host.size()) { upload(host); }
+  T* ptr() const { return static_cast<T*>(buffer.data()); }
+  void upload(const std::vector<T>& host) { copy_host_to_device(buffer.data(), host.data(), host.size() * sizeof(T)); }
+  std::vector<T> download() const {
+    std::vector<T> host(count);
+    copy_device_to_host(host.data(), buffer.data(), count * sizeof(T));
+    return host;
+  }
+};
+
+int code_distance(uint16_t a, uint16_t b) {
+  if (a == b) return 0;
+  if ((a >> 15) != (b >> 15)) return (a & 0x7fff) == 0 && (b & 0x7fff) == 0 ? 0 : 1 << 15;
+  return std::abs(static_cast<int>(a & 0x7fff) - static_cast<int>(b & 0x7fff));
+}
+
+// abs_tolerance > 0 additionally accepts entries whose absolute error is below it (fp32 accumulation noise near zero,
+// where one bf16 code is far smaller than the summation error of a GEMM).
+void check_codes(const char* name, const std::vector<uint16_t>& got, const std::vector<uint16_t>& ref, int tolerance = 1,
+                 float abs_tolerance = 0.0f) {
+  int worst = 0;
+  size_t worst_at = 0, off = 0;
+  for (size_t i = 0; i < got.size(); ++i) {
+    int d = code_distance(got[i], ref[i]);
+    if (d > tolerance && abs_tolerance > 0.0f && std::fabs(bf16_to_f32(got[i]) - bf16_to_f32(ref[i])) <= abs_tolerance) d = 0;
+    if (d > worst) {
+      worst = d;
+      worst_at = i;
+    }
+    off += d > 0 ? 1 : 0;
+  }
+  const bool ok = worst <= tolerance;
+  std::printf("[%s] %-28s n=%zu max_code_dist=%d (at %zu: got %g ref %g) differing=%zu\n", ok ? "PASS" : "FAIL", name,
+              got.size(), worst, worst_at, bf16_to_f32(got[worst_at]), bf16_to_f32(ref[worst_at]), off);
+  if (!ok) ++failures;
+}
+
+void check_cosine(const char* name, const std::vector<double>& got, const std::vector<double>& ref, double min_cos,
+                  double max_rel) {
+  double dot = 0, gn = 0, rn = 0, worst = 0;
+  for (size_t i = 0; i < got.size(); ++i) {
+    dot += got[i] * ref[i];
+    gn += got[i] * got[i];
+    rn += ref[i] * ref[i];
+    worst = std::max(worst, std::fabs(got[i] - ref[i]) / std::max(1e-2, std::fabs(ref[i])));
+  }
+  const double cosine = dot / std::sqrt(gn * rn);
+  const bool ok = cosine >= min_cos && worst <= max_rel;
+  std::printf("[%s] %-28s n=%zu cosine=%.9f max_rel=%.3e\n", ok ? "PASS" : "FAIL", name, got.size(), cosine, worst);
+  if (!ok) ++failures;
+}
+
+float L(uint16_t v) { return bf16_to_f32(v); }
+uint16_t S(float v) { return f32_to_bf16(v); }
+
+// fp32 sum in the device reduction order: consecutive chunks of kernels::kReduceChunk, then the chunk sums in order.
+template <typename F>
+float chunked_sum(int64_t n, F term) {
+  float total = 0.0f;
+  for (int64_t c = 0; c < n; c += kernels::kReduceChunk) {
+    float acc = 0.0f;
+    for (int64_t j = c; j < std::min(n, c + kernels::kReduceChunk); ++j) acc += term(j);
+    total += acc;
+  }
+  return total;
+}
+
+std::vector<double> to_double(const std::vector<uint16_t>& v) {
+  std::vector<double> out(v.size());
+  for (size_t i = 0; i < v.size(); ++i) out[i] = L(v[i]);
+  return out;
+}
+
+void test_elementwise() {
+  const size_t n = 100003;
+  auto a = random_bf16(n, 2.0f), b = random_bf16(n, 2.0f);
+  Dev<uint16_t> da(a), db(b), dout(n);
+  std::vector<uint16_t> ref(n);
+
+  kernels::add_bf16(da.ptr(), db.ptr(), dout.ptr(), n);
+  for (size_t i = 0; i < n; ++i) ref[i] = S(L(a[i]) + L(b[i]));
+  check_codes("add_bf16", dout.download(), ref, 0);
+
+  kernels::mul_bf16(da.ptr(), db.ptr(), dout.ptr(), n);
+  for (size_t i = 0; i < n; ++i) ref[i] = S(L(a[i]) * L(b[i]));
+  check_codes("mul_bf16", dout.download(), ref, 0);
+
+  const float scale = std::sqrt(2048.0f);
+  kernels::scale_bf16(da.ptr(), dout.ptr(), scale, n);
+  for (size_t i = 0; i < n; ++i) ref[i] = S(L(a[i]) * scale);
+  check_codes("scale_bf16", dout.download(), ref, 0);
+
+  kernels::gelu_tanh_bf16(da.ptr(), dout.ptr(), n);
+  for (size_t i = 0; i < n; ++i) {
+    const float x = L(a[i]);
+    ref[i] = S(0.5f * x * (1.0f + std::tanh(0.7978845608028654f * (x + 0.044715f * (x * x * x)))));
+  }
+  check_codes("gelu_tanh_bf16", dout.download(), ref);
+
+  kernels::silu_bf16(da.ptr(), dout.ptr(), n);
+  for (size_t i = 0; i < n; ++i) ref[i] = S(L(a[i]) / (1.0f + std::exp(-L(a[i]))));
+  check_codes("silu_bf16", dout.download(), ref);
+
+  std::vector<float> f(n);
+  std::vector<uint16_t> back(n);
+  for (size_t i = 0; i < n; ++i) f[i] = L(a[i]);
+  Dev<float> df(n);
+  kernels::cast_bf16_to_f32(da.ptr(), df.ptr(), n);
+  kernels::cast_f32_to_bf16(df.ptr(), dout.ptr(), n);
+  check_codes("cast bf16<->f32 roundtrip", dout.download(), a, 0);
+}
+
+void test_broadcast_and_residual() {
+  const int64_t rows = 3, len = 256, dim = 1152;
+  auto x = random_bf16(rows * len * dim), table = random_bf16(len * dim, 0.1f);
+  Dev<uint16_t> dx(x), dt(table), dout(x.size());
+  kernels::add_broadcast_rows_bf16(dx.ptr(), dt.ptr(), dout.ptr(), rows, len, dim);
+  std::vector<uint16_t> ref(x.size());
+  for (size_t i = 0; i < x.size(); ++i) ref[i] = S(L(x[i]) + L(table[i % (len * dim)]));
+  check_codes("add_broadcast_rows_bf16", dout.download(), ref, 0);
+
+  const int64_t batch = 2, slen = 50, sdim = 1024;
+  auto hx = random_bf16(batch * slen * sdim), hy = random_bf16(batch * slen * sdim), gate = random_bf16(batch * sdim, 0.5f);
+  Dev<uint16_t> dhx(hx), dhy(hy), dg(gate), dr(hx.size());
+  kernels::gated_residual_bf16(dhx.ptr(), dhy.ptr(), dg.ptr(), dr.ptr(), batch, slen, sdim);
+  std::vector<uint16_t> rref(hx.size());
+  for (size_t i = 0; i < hx.size(); ++i) {
+    const size_t b = i / (slen * sdim), d = i % sdim;
+    rref[i] = S(L(hx[i]) + L(hy[i]) * L(gate[b * sdim + d]));
+  }
+  check_codes("gated_residual_bf16", dr.download(), rref, 0);
+}
+
+void test_norms() {
+  const int64_t rows = 1152 * 2, dim = 2048;
+  const float eps = 1e-6f;
+  auto x = random_bf16(rows * dim, 3.0f), w = random_bf16(dim, 0.3f);
+  Dev<uint16_t> dx(x), dw(w), dout(x.size());
+  kernels::rms_norm_bf16(dx.ptr(), dw.ptr(), dout.ptr(), eps, rows, dim);
+  std::vector<uint16_t> ref(x.size());
+  for (int64_t r = 0; r < rows; ++r) {
+    const float acc = chunked_sum(dim, [&](int64_t d) { return L(x[r * dim + d]) * L(x[r * dim + d]); });
+    const float inv = 1.0f / std::sqrt(acc / float(dim) + eps);
+    for (int64_t d = 0; d < dim; ++d) ref[r * dim + d] = S(L(x[r * dim + d]) * inv * (1.0f + L(w[d])));
+  }
+  check_codes("rms_norm_bf16", dout.download(), ref);
+
+  const int64_t batch = 3, len = 50, edim = 1024;
+  auto ex = random_bf16(batch * len * edim, 2.0f), mod = random_bf16(batch * 3 * edim, 0.5f);
+  Dev<uint16_t> dex(ex), dmod(mod), deout(ex.size()), dgate(batch * edim);
+  kernels::ada_rms_norm_bf16(dex.ptr(), dmod.ptr(), deout.ptr(), dgate.ptr(), eps, batch, len, edim);
+  std::vector<uint16_t> eref(ex.size()), gref(batch * edim);
+  for (int64_t r = 0; r < batch * len; ++r) {
+    const int64_t b = r / len;
+    const float acc = chunked_sum(edim, [&](int64_t d) { return L(ex[r * edim + d]) * L(ex[r * edim + d]); });
+    const float inv = 1.0f / std::sqrt(acc / float(edim) + eps);
+    for (int64_t d = 0; d < edim; ++d) {
+      eref[r * edim + d] = S(L(ex[r * edim + d]) * inv * (1.0f + L(mod[b * 3 * edim + d])) + L(mod[b * 3 * edim + edim + d]));
+    }
+  }
+  for (int64_t b = 0; b < batch; ++b)
+    for (int64_t d = 0; d < edim; ++d) gref[b * edim + d] = mod[b * 3 * edim + 2 * edim + d];
+  check_codes("ada_rms_norm_bf16", deout.download(), eref);
+  check_codes("ada_rms_norm gate", dgate.download(), gref, 0);
+
+  const int64_t lrows = 768, ldim = 1152;
+  auto lx = random_bf16(lrows * ldim, 4.0f, 0.5f), lw = random_bf16(ldim, 0.5f, 1.0f), lb = random_bf16(ldim, 0.1f);
+  Dev<uint16_t> dlx(lx), dlw(lw), dlb(lb), dlout(lx.size());
+  kernels::layer_norm_bf16(dlx.ptr(), dlw.ptr(), dlb.ptr(), dlout.ptr(), eps, lrows, ldim);
+  std::vector<uint16_t> lref(lx.size());
+  for (int64_t r = 0; r < lrows; ++r) {
+    const float mean = chunked_sum(ldim, [&](int64_t d) { return L(lx[r * ldim + d]); }) / float(ldim);
+    const float var = chunked_sum(ldim, [&](int64_t d) {
+      const float c = L(lx[r * ldim + d]) - mean;
+      return c * c;
+    });
+    const float inv = 1.0f / std::sqrt(var / float(ldim) + eps);
+    for (int64_t d = 0; d < ldim; ++d) lref[r * ldim + d] = S((L(lx[r * ldim + d]) - mean) * inv * L(lw[d]) + L(lb[d]));
+  }
+  check_codes("layer_norm_bf16", dlout.download(), lref);
+}
+
+void test_attention_helpers() {
+  const int64_t batch = 2, len = 37, heads = 8, hd = 256;
+  auto x = random_bf16(batch * len * heads * hd), cs = random_bf16(batch * len * hd, 0.7f), sn = random_bf16(batch * len * hd, 0.7f);
+  Dev<uint16_t> dx(x), dc(cs), ds(sn), dout(x.size());
+  kernels::rope_bf16(dx.ptr(), dc.ptr(), ds.ptr(), dout.ptr(), batch, len, heads, hd);
+  std::vector<uint16_t> ref(x.size());
+  for (int64_t b = 0; b < batch; ++b)
+    for (int64_t l = 0; l < len; ++l)
+      for (int64_t h = 0; h < heads; ++h)
+        for (int64_t d = 0; d < hd; ++d) {
+          const int64_t i = ((b * len + l) * heads + h) * hd + d;
+          const float rot = d < hd / 2 ? -L(x[i + hd / 2]) : L(x[i - hd / 2]);
+          const int64_t t = (b * len + l) * hd + d;
+          ref[i] = S(L(x[i]) * L(cs[t]) + rot * L(sn[t]));
+        }
+  check_codes("rope_bf16", dout.download(), ref, 0);
+
+  Dev<uint16_t> dp(x.size()), dback(x.size());
+  kernels::permute_blhd_to_bhld_bf16(dx.ptr(), dp.ptr(), batch, len, heads, hd);
+  kernels::permute_bhld_to_blhd_bf16(dp.ptr(), dback.ptr(), batch, len, heads, hd);
+  check_codes("permute roundtrip", dback.download(), x, 0);
+  auto permuted = dp.download();
+  std::vector<uint16_t> pref(x.size());
+  for (int64_t b = 0; b < batch; ++b)
+    for (int64_t h = 0; h < heads; ++h)
+      for (int64_t l = 0; l < len; ++l)
+        for (int64_t d = 0; d < hd; ++d)
+          pref[((b * heads + h) * len + l) * hd + d] = x[((b * len + l) * heads + h) * hd + d];
+  check_codes("permute blhd->bhld", permuted, pref, 0);
+
+  const int64_t q_len = 11, k_len = 1202;
+  auto logits = random_bf16(batch * q_len * heads * k_len, 40.0f);
+  std::vector<uint8_t> allowed(batch * q_len * k_len);
+  std::bernoulli_distribution keep(0.6);
+  for (auto& a : allowed) a = keep(rng) ? 1 : 0;
+  for (int64_t k = 0; k < k_len; ++k) allowed[(1 * q_len + 3) * k_len + k] = 0;  // fully masked row
+  Dev<uint16_t> dl(logits), dsm(logits.size());
+  Dev<uint8_t> da(allowed);
+  const float scale = 1.0f / 16.0f;
+  kernels::masked_softmax_bf16(dl.ptr(), da.ptr(), dsm.ptr(), scale, batch, q_len, heads, k_len);
+  std::vector<uint16_t> sref(logits.size());
+  for (int64_t t = 0; t < batch * q_len * heads; ++t) {
+    const int64_t b = t / (q_len * heads), q = (t % (q_len * heads)) / heads;
+    const uint8_t* m = allowed.data() + (b * q_len + q) * k_len;
+    float max_z = -INFINITY;
+    int64_t count = 0;
+    for (int64_t k = 0; k < k_len; ++k)
+      if (m[k]) {
+        max_z = std::max(max_z, L(S(L(logits[t * k_len + k]) * scale)));
+        ++count;
+      }
+    if (!count) {
+      for (int64_t k = 0; k < k_len; ++k) sref[t * k_len + k] = S(1.0f / k_len);
+      continue;
+    }
+    const float sum = chunked_sum(k_len, [&](int64_t k) { return m[k] ? std::exp(L(S(L(logits[t * k_len + k]) * scale)) - max_z) : 0.0f; });
+    for (int64_t k = 0; k < k_len; ++k) {
+      if (!m[k]) {
+        sref[t * k_len + k] = 0;
+        continue;
+      }
+      const float z = L(S(L(logits[t * k_len + k]) * scale));
+      sref[t * k_len + k] = S(std::exp(z - max_z) / sum);
+    }
+  }
+  check_codes("masked_softmax_bf16", dsm.download(), sref);
+
+  // The variant that also returns the fp32 probabilities gives the same codes, and those probabilities round to them.
+  Dev<uint16_t> dsm_probs(logits.size());
+  Dev<float> dp32(logits.size());
+  kernels::masked_softmax_with_probs_bf16(dl.ptr(), da.ptr(), dsm_probs.ptr(), dp32.ptr(), scale, batch, q_len, heads, k_len);
+  const auto with_probs = dsm_probs.download();
+  check_codes("masked_softmax_with_probs codes", with_probs, dsm.download(), 0);
+  const auto p32 = dp32.download();
+  std::vector<uint16_t> rounded(p32.size());
+  for (size_t i = 0; i < p32.size(); ++i) rounded[i] = S(p32[i]);
+  check_codes("masked_softmax fp32 probs round", rounded, with_probs, 0);
+}
+
+void test_inputs_and_loss() {
+  const int64_t vocab = 5000, dim = 2048, count = 3 * 384;
+  auto table = random_bf16(vocab * dim);
+  std::vector<int64_t> ids(count);
+  std::uniform_int_distribution<int64_t> pick(0, vocab - 1);
+  for (auto& id : ids) id = pick(rng);
+  Dev<uint16_t> dt(table), dout(count * dim);
+  Dev<int64_t> di(ids);
+  kernels::embedding_gather_bf16(dt.ptr(), di.ptr(), dout.ptr(), count, dim);
+  std::vector<uint16_t> ref(count * dim);
+  for (int64_t i = 0; i < count; ++i)
+    for (int64_t d = 0; d < dim; ++d) ref[i * dim + d] = table[ids[i] * dim + d];
+  check_codes("embedding_gather_bf16", dout.download(), ref, 0);
+
+  const int64_t batch = 2, ch = 3, size = 224, patch = 14, grid = size / patch;
+  auto images = random_bf16(batch * ch * size * size);
+  Dev<uint16_t> dimg(images), dcol(batch * grid * grid * ch * patch * patch);
+  kernels::im2col_patches_bf16(dimg.ptr(), dcol.ptr(), batch, ch, size, patch);
+  std::vector<uint16_t> cref(dcol.count);
+  size_t o = 0;
+  for (int64_t b = 0; b < batch; ++b)
+    for (int64_t py = 0; py < grid; ++py)
+      for (int64_t px = 0; px < grid; ++px)
+        for (int64_t c = 0; c < ch; ++c)
+          for (int64_t ky = 0; ky < patch; ++ky)
+            for (int64_t kx = 0; kx < patch; ++kx)
+              cref[o++] = images[((b * ch + c) * size + py * patch + ky) * size + px * patch + kx];
+  check_codes("im2col_patches_bf16", dcol.download(), cref, 0);
+
+  const int64_t n = 2 * 50 * 48;
+  auto actions = random_bf16(n);
+  std::vector<float> noise(n);
+  std::normal_distribution<float> normal(0.0f, 1.0f);
+  for (auto& v : noise) v = normal(rng);
+  Dev<uint16_t> dact(actions), dxt(n);
+  Dev<float> dnoise(noise);
+  // per-sample blend x = (1 - t) * actions + t * noise (flow matching), two samples with different times
+  const int64_t per_sample = n / 2;
+  std::vector<float> times = {0.25f, 0.9f};
+  Dev<float> dtime(times);
+  kernels::blend_actions_noise_bf16(dact.ptr(), dnoise.ptr(), dtime.ptr(), 1.0f, -1.0f, 0.0f, 1.0f, dxt.ptr(), per_sample, n);
+  std::vector<uint16_t> xref(n);
+  for (int64_t i = 0; i < n; ++i) {
+    const float t = times[i / per_sample];
+    xref[i] = S((1.0f - t) * L(actions[i]) + t * noise[i]);
+  }
+  check_codes("blend_actions_noise_bf16", dxt.download(), xref, 0);
+
+  auto pt = random_bf16(n), p0 = random_bf16(n);
+  Dev<uint16_t> dpt(pt), dp0(p0);
+  Dev<float> dloss(n);
+  const DTensor act_view{dact.ptr(), {n}, DType::BF16};
+  kernels::squared_error_f32(dpt.ptr(), act_view, dnoise.ptr(), kernels::Target::kNoiseMinusActions, false, dloss.ptr(), n);
+  kernels::squared_error_f32(dp0.ptr(), act_view, dnoise.ptr(), kernels::Target::kActions, true, dloss.ptr(), n);
+  auto got = dloss.download();
+  std::vector<double> gd(n), rd(n);
+  for (int64_t i = 0; i < n; ++i) {
+    const float a = L(actions[i]), d1 = L(pt[i]) - (noise[i] - a), d0 = L(p0[i]) - a;
+    rd[i] = d1 * d1 + d0 * d0;
+    gd[i] = got[i];
+  }
+  check_cosine("squared_error_f32 (two targets, accumulated)", gd, rd, 0.99999999, 1e-6);
+}
+
+// GEMM outputs are bf16: the reference is the exact product rounded to bf16 (cuBLAS accumulates in fp32, so a value
+// sitting on a rounding boundary may take the neighbouring code).
+void test_matmul() {
+  Blas blas;
+  const int64_t batch = 3, m = 50 * 8, k = 256, n = 1202;
+  auto a = random_bf16(batch * m * k, 0.5f), bmat = random_bf16(batch * n * k, 0.5f);  // A [m,k], B stored [n,k] (use B^T)
+  Dev<uint16_t> da(a), db(bmat), dc(batch * m * n);
+  blas.matmul_bf16(false, da.ptr(), m, k, true, db.ptr(), n, k, dc.ptr(), batch);
+  std::vector<uint16_t> cref(batch * m * n);
+  for (int64_t b = 0; b < batch; ++b)
+    for (int64_t i = 0; i < m; ++i)
+      for (int64_t j = 0; j < n; ++j) {
+        double s = 0;
+        for (int64_t t = 0; t < k; ++t) s += double(L(a[(b * m + i) * k + t])) * L(bmat[(b * n + j) * k + t]);
+        cref[(b * m + i) * n + j] = S(float(s));
+      }
+  check_codes("matmul A*B^T batched", dc.download(), cref, 1, 1e-5f);
+
+  const int64_t rows = 7, in = 1024, out = 4096;
+  auto x = random_bf16(rows * in), w = random_bf16(out * in, 0.05f);
+  Dev<uint16_t> dx(x), dw(w), dy(rows * out), dg(out * in);
+  blas.linear_bf16(dx.ptr(), dw.ptr(), nullptr, dy.ptr(), rows, in, out);
+  auto y = dy.download();
+  std::vector<uint16_t> yref(rows * out);
+  for (int64_t r = 0; r < rows; ++r)
+    for (int64_t o2 = 0; o2 < out; ++o2) {
+      double s = 0;
+      for (int64_t i = 0; i < in; ++i) s += double(L(x[r * in + i])) * L(w[o2 * in + i]);
+      yref[r * out + o2] = S(float(s));
+    }
+  check_codes("linear_bf16 no bias", y, yref);
+
+  // wgrad form: dW[out, in] = dY^T * X
+  blas.matmul_bf16(true, dy.ptr(), rows, out, false, dx.ptr(), rows, in, dg.ptr(), 1);
+  std::vector<uint16_t> wref(out * in);
+  for (int64_t o2 = 0; o2 < out; ++o2)
+    for (int64_t i = 0; i < in; ++i) {
+      double s = 0;
+      for (int64_t r = 0; r < rows; ++r) s += double(L(y[r * out + o2])) * L(x[r * in + i]);
+      wref[o2 * in + i] = S(float(s));
+    }
+  check_codes("matmul dY^T * X (wgrad)", dg.download(), wref);
+}
+
+}  // namespace
+
+int main() {
+  test_elementwise();
+  test_broadcast_and_residual();
+  test_norms();
+  test_attention_helpers();
+  test_inputs_and_loss();
+  test_matmul();
+  cuda_synchronize();
+  std::printf("M1 kernels %s (%d failures)\n", failures == 0 ? "OK" : "FAILED", failures);
+  return failures == 0 ? 0 : 1;
+}
