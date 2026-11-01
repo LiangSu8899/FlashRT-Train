@@ -1,0 +1,25 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+dist/
+
+# Build
+build/
+build*/
+*.so
+*.o
+*.a
+
+# Weights, data, dumps
+*.safetensors
+*.npz
+*.pt
+*.bin
+
+# Logs and local scratch
+*.log
+out/
+local.sh
+local.cmake

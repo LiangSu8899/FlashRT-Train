@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flashrt-train"
+version = "0.0.1"
+description = "FlashRT-Train: native step-execution engine for Physical AI training, bound to PyTorch and JAX through a C ABI, accepted only through equivalence gates."
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Environment :: GPU :: NVIDIA CUDA",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "numpy",
+]
+
+[project.optional-dependencies]
+torch = ["torch", "safetensors"]
+jax = ["jax", "safetensors"]
+dev = ["ruff", "pytest"]
+
+[project.urls]
+Homepage = "https://github.com/LiangSu8899/FlashRT-Train"
+FlashRT = "https://github.com/flashrt-project/FlashRT"
+
+[tool.setuptools.packages.find]
+include = ["flashrt_train", "flashrt_train.*"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "B", "UP"]
