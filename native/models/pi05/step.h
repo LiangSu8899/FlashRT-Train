@@ -22,8 +22,9 @@ namespace pi05 {
 // inputs are kept; layer internals are recomputed during the backward unless the activation plan saved them.
 struct StepState {
   int64_t batch = 0;
-  std::array<std::vector<DTensor>, arch::kCameras> siglip_inputs;  // [camera][layer] -> [B, 256, 1152]
-  std::array<DTensor, arch::kCameras> siglip_outputs;               // tower output before post_layernorm
+  // The three cameras run through the SigLIP tower as one batch of 3 * B images (camera-major rows).
+  std::vector<DTensor> siglip_inputs;  // [layer] -> [3 * B, 256, 1152]
+  DTensor siglip_outputs;              // tower output before post_layernorm, [3 * B, 256, 1152]
   std::vector<DTensor> joint_prefix_inputs;                          // [layer] -> [B, P, 2048]
   std::vector<DTensor> joint_suffix_inputs;                          // [layer] -> [B, blocks * S, 1024]
   DTensor suffix_final;                                              // after the last joint layer
@@ -67,8 +68,8 @@ class Step {
   size_t activation_budget() const { return activation_budget_; }
 
   struct ActivationPlan {
-    std::vector<bool> joint_core, joint_mlp;              // [joint layer]
-    std::array<std::vector<bool>, arch::kCameras> siglip;  // [camera][layer]
+    std::vector<bool> joint_core, joint_mlp;  // [joint layer]
+    std::vector<bool> siglip;                 // [vision layer], the three cameras as one batch
     size_t bytes = 0;                                     // what the kept parts hold
   };
   ActivationPlan plan_activations(int64_t batch) const;  // at the text length of the last prepared step

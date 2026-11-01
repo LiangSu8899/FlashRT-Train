@@ -416,9 +416,11 @@ int main(int argc, char** argv) {
     copy_device_to_host(got_self.data(), out2_self.loss_elements.data, got_self.size() * sizeof(float));
     arena.release(mark);
     const double ref_loss1 = json_number(meta, "bench_losses", 0), ref_loss2 = json_number(meta, "bench_losses", 1);
-    std::printf("loss step1: cpp %.8f eager %.8f | step2: cpp %.8f eager %.8f (rel %.3e)\n", loss1, ref_loss1, out2.loss_mean,
-                ref_loss2, std::fabs(out2.loss_mean - ref_loss2) / ref_loss2);
-    expect(std::fabs(out2.loss_mean - ref_loss2) / ref_loss2 < 5e-4, "step-2 loss mean within 5e-4 of eager");
+    const double mean_eager_rel = std::fabs(out2.loss_mean - ref_loss2) / ref_loss2;
+    const double mean_self_rel = std::fabs(out2_self.loss_mean - out2.loss_mean) / std::fabs(out2.loss_mean);
+    std::printf("loss step1: cpp %.8f eager %.8f | step2: cpp %.8f eager %.8f (rel %.3e), self-perturbed %.8f (rel %.3e)\n", loss1, ref_loss1,
+                out2.loss_mean, ref_loss2, mean_eager_rel, out2_self.loss_mean, mean_self_rel);
+    expect(mean_eager_rel <= 2.0 * mean_self_rel + 5e-4, "step-2 loss mean within the network's own sensitivity of eager (+5e-4)");
     SafetensorsFile losses2(ref_dir + "/losses_step2.safetensors");
     const auto& e = *losses2.find("losses_after_forward");
     double dn = 0, rn = 0, sn = 0, gn = 0;

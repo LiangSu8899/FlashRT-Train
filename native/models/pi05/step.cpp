@@ -130,8 +130,8 @@ struct Step::AttentionScratch {
 };
 
 struct Step::SavedActivations {
-  std::array<std::vector<SiglipCache>, 3> siglip;  // [camera][layer]
-  std::vector<JointCache> joint;                   // [layer]
+  std::vector<SiglipCache> siglip;  // [layer] (the three cameras batched)
+  std::vector<JointCache> joint;    // [layer]
 };
 
 Step::Step(const ModelWeights& weights, Blas& blas, Arena& arena, const Config& config, const Objective& objective)
@@ -157,8 +157,9 @@ Step::ActivationPlan Step::plan_activations(int64_t B) const {
   ActivationPlan plan;
   plan.joint_core.assign(kLayers, false);
   plan.joint_mlp.assign(kLayers, false);
-  for (auto& layers : plan.siglip) layers.assign(kVisionLayers, false);
+  plan.siglip.assign(kVisionLayers, false);
   if (activation_budget_ == 0) return plan;
+  const int64_t BV = kCameras * B;  // the tower's batch
 
   // Bytes of what joint_layer / siglip_layer keep, tensor by tensor (4 bytes for fp32 statistics, 2 for bf16).
   size_t expert_block = 0;
@@ -175,8 +176,8 @@ Step::ActivationPlan Step::plan_activations(int64_t B) const {
   const size_t vlm_post = 3 * arena_bytes(B * P * DV * 2) + arena_bytes(B * P * 4);  // att_p, r1_p, hn2_p, inv2_p
   const size_t mlp = 2 * arena_bytes(B * P * kVlmMlp * 2);
   size_t siglip = 0;
-  for (int64_t n : {B * T * 4, B * T * 4, B * T * VD * 2, B * VH * T * VHD * 2, B * VH * T * VHD * 2, B * VH * T * VHD * 2,
-                    B * VH * T * T * 2, B * T * VD * 2, B * T * VD * 2, B * T * 4, B * T * 4, B * T * VD * 2, B * T * kVisionMlp * 2}) {
+  for (int64_t n : {BV * T * 4, BV * T * 4, BV * T * VD * 2, BV * VH * T * VHD * 2, BV * VH * T * VHD * 2, BV * VH * T * VHD * 2,
+                    BV * VH * T * T * 2, BV * T * VD * 2, BV * T * VD * 2, BV * T * 4, BV * T * 4, BV * T * VD * 2, BV * T * kVisionMlp * 2}) {
     siglip += arena_bytes(n);  // lean cache: no probabilities, no GELU output
   }
 
@@ -188,9 +189,7 @@ Step::ActivationPlan Step::plan_activations(int64_t B) const {
   };
   for (int64_t l = 0; l < kLayers; ++l) plan.joint_core[l] = take(core + (l == kLayers - 1 ? 0 : vlm_post));
   for (int64_t l = 0; l < kLayers - 1; ++l) plan.joint_mlp[l] = plan.joint_core[l] && take(mlp);
-  for (auto& layers : plan.siglip) {
-    for (int64_t l = 0; l < kVisionLayers; ++l) layers[l] = take(siglip);
-  }
+  for (int64_t l = 0; l < kVisionLayers; ++l) plan.siglip[l] = take(siglip);
   return plan;
 }
 
@@ -967,58 +966,71 @@ StepOutputs Step::forward(const StepInputs& in, StepState& st, const CaptureFn& 
   std::shared_ptr<SavedActivations> saved;
   if (plan.bytes > 0) {
     saved = std::make_shared<SavedActivations>();
-    for (auto& layers : saved->siglip) layers.resize(kVisionLayers);
+    saved->siglip.resize(kVisionLayers);
     saved->joint.resize(kLayers);
     st.saved = saved;
   }
   NvtxRange forward_range("forward");
 
-  // prefix: SigLIP towers + text
+  // prefix: the SigLIP tower over the three cameras as one batch (camera-major rows), then text
+  const int64_t BV = kCameras * B;
   DTensor prefix = alloc(DType::BF16, {B, P, DV});
-  for (int cam = 0; cam < kCameras; ++cam) {
-    NvtxRange cam_range("fwd.siglip.cam" + std::to_string(cam));
-    DTensor h = alloc(DType::BF16, {B, T, VD});
-    {
-      // The patch embedding runs in its weights' dtype (pixel_values.to(weight.dtype)), adds the position embedding in
-      // that dtype and hands the encoder bf16.
-      const size_t mark = arena_.mark();
-      const DTensor patch_w = param_tensor(kVision + "embeddings.patch_embedding.weight");
-      const DTensor pos = param_tensor(kVision + "embeddings.position_embedding.weight");
-      if (pos.dtype != patch_w.dtype) throw std::runtime_error("patch and position embeddings must share a dtype");
+  DTensor h = alloc(DType::BF16, {BV, T, VD});
+  {
+    NvtxRange embed_range("fwd.siglip.embed");
+    // The patch embedding runs in its weights' dtype (pixel_values.to(weight.dtype)), adds the position embedding in
+    // that dtype and hands the encoder bf16; one camera at a time into its rows of h.
+    const size_t mark = arena_.mark();
+    const DTensor patch_w = param_tensor(kVision + "embeddings.patch_embedding.weight");
+    const DTensor pos = param_tensor(kVision + "embeddings.position_embedding.weight");
+    if (pos.dtype != patch_w.dtype) throw std::runtime_error("patch and position embeddings must share a dtype");
+    for (int cam = 0; cam < kCameras; ++cam) {
+      const size_t cam_mark = arena_.mark();
+      DTensor h_cam = view(h, cam * B * T * VD, {B, T, VD});
       DTensor patches = alloc(patch_w.dtype, {B, T, 3 * kPatch * kPatch});
       kernels::im2col_patches(in.images[cam], patches, B, 3, kImage, kPatch);
-      DTensor embedded = patch_w.dtype == DType::BF16 ? h : alloc(DType::F32, {B, T, VD});
+      DTensor embedded = patch_w.dtype == DType::BF16 ? h_cam : alloc(DType::F32, {B, T, VD});
       linear_into(patches, kVision + "embeddings.patch_embedding", true, embedded, 3 * kPatch * kPatch);
       if (patch_w.dtype == DType::BF16) {
-        kernels::add_broadcast_rows_bf16(u16(h), u16(pos), u16(h), B, T, VD);
+        kernels::add_broadcast_rows_bf16(u16(h_cam), u16(pos), u16(h_cam), B, T, VD);
       } else {
         kernels::add_broadcast_rows_f32(f32(embedded), f32(pos), f32(embedded), B, T, VD);
-        kernels::cast_f32_to_bf16(f32(embedded), u16(h), h.numel());
+        kernels::cast_f32_to_bf16(f32(embedded), u16(h_cam), h_cam.numel());
       }
-      arena_.release(mark);
+      arena_.release(cam_mark);
+      if (hooks.after_patch_embedding) hooks.after_patch_embedding(cam, h_cam);
     }
-    if (hooks.after_patch_embedding) hooks.after_patch_embedding(cam, h);
+    arena_.release(mark);
+  }
+  {
+    NvtxRange tower_range("fwd.siglip");
     for (int64_t layer = 0; layer < kVisionLayers; ++layer) {
-      st.siglip_inputs[cam].push_back(copy_of(h));
+      st.siglip_inputs.push_back(copy_of(h));
       const size_t mark = arena_.mark();
       SiglipCache cache;
-      const bool keep = plan.siglip[cam][layer];
-      siglip_layer(st.siglip_inputs[cam].back(), h, B, layer, cache, true, keep);
+      const bool keep = plan.siglip[layer];
+      siglip_layer(st.siglip_inputs.back(), h, BV, layer, cache, true, keep);
       if (keep) {
-        saved->siglip[cam][layer] = cache;
+        saved->siglip[layer] = cache;
       } else {
         arena_.release(mark);
       }
-      if (capture) capture("siglip.cam" + std::to_string(cam) + ".layer" + std::to_string(layer) + ".out", h);
+      if (capture) {
+        for (int cam = 0; cam < kCameras; ++cam)
+          capture("siglip.cam" + std::to_string(cam) + ".layer" + std::to_string(layer) + ".out", view(h, cam * B * T * VD, {B, T, VD}));
+      }
     }
-    st.siglip_outputs[cam] = h;
+    st.siglip_outputs = h;
     const size_t mark = arena_.mark();
-    DTensor post = alloc(DType::BF16, {B, T, VD});
+    DTensor post = alloc(DType::BF16, {BV, T, VD});
     kernels::layer_norm_bf16(u16(h), static_cast<uint16_t*>(param(kVision + "post_layernorm.weight")),
-                             static_cast<uint16_t*>(param(kVision + "post_layernorm.bias")), u16(post), kEps, B * T, VD);
+                             static_cast<uint16_t*>(param(kVision + "post_layernorm.bias")), u16(post), kEps, BV * T, VD);
     DTensor features = linear(post, kProjector, true, DV);
-    if (capture) capture("image_features.cam" + std::to_string(cam), features);
-    copy_tokens(prefix, P, cam * T, features, T, 0, T, DV, B);
+    for (int cam = 0; cam < kCameras; ++cam) {
+      const DTensor features_cam = view(features, cam * B * T * DV, {B, T, DV});
+      if (capture) capture("image_features.cam" + std::to_string(cam), features_cam);
+      copy_tokens(prefix, P, cam * T, features_cam, T, 0, T, DV, B);
+    }
     arena_.release(mark);
   }
   {
@@ -1228,46 +1240,55 @@ void Step::backward(const StepInputs& in, const StepState& st, DeviceBuffer& gra
     arena_.release(mark);
   }
 
-  // vision towers
-  for (int cam = 0; cam < kCameras; ++cam) {
-    NvtxRange cam_range("bwd.siglip.cam" + std::to_string(cam));
+  // vision tower: the three cameras as one batch (camera-major rows), the patch embedding per camera
+  {
+    NvtxRange tower_range("bwd.siglip");
+    const int64_t BV = kCameras * B;
     const size_t mark = arena_.mark();
-    DTensor d_features = alloc(DType::BF16, {B, T, DV});
-    copy_tokens(d_features, T, 0, d_prefix, P, cam * T, T, DV, B);
-    if (capture) capture("grad.image_features.cam" + std::to_string(cam), d_features);
-    const DTensor& tower_out = st.siglip_outputs[cam];
-    DTensor mean = alloc(DType::F32, {B * T}), inv = alloc(DType::F32, {B * T});
-    kernels::row_mean_inv_std(u16(tower_out), f32(mean), f32(inv), kEps, B * T, VD);
-    DTensor post = alloc(DType::BF16, {B, T, VD});
+    DTensor d_features = alloc(DType::BF16, {BV, T, DV});
+    for (int cam = 0; cam < kCameras; ++cam) {
+      DTensor d_cam = view(d_features, cam * B * T * DV, {B, T, DV});
+      copy_tokens(d_cam, T, 0, d_prefix, P, cam * T, T, DV, B);
+      if (capture) capture("grad.image_features.cam" + std::to_string(cam), d_cam);
+    }
+    const DTensor& tower_out = st.siglip_outputs;
+    DTensor mean = alloc(DType::F32, {BV * T}), inv = alloc(DType::F32, {BV * T});
+    kernels::row_mean_inv_std(u16(tower_out), f32(mean), f32(inv), kEps, BV * T, VD);
+    DTensor post = alloc(DType::BF16, {BV, T, VD});
     kernels::layer_norm_bf16(u16(tower_out), static_cast<uint16_t*>(param(kVision + "post_layernorm.weight")),
-                             static_cast<uint16_t*>(param(kVision + "post_layernorm.bias")), u16(post), kEps, B * T, VD);
-    DTensor d_post = alloc(DType::BF16, {B, T, VD});
+                             static_cast<uint16_t*>(param(kVision + "post_layernorm.bias")), u16(post), kEps, BV * T, VD);
+    DTensor d_post = alloc(DType::BF16, {BV, T, VD});
     linear_backward(post, kProjector, true, d_features, &d_post, false);
-    DTensor d_h = alloc(DType::BF16, {B, T, VD});
+    DTensor d_h = alloc(DType::BF16, {BV, T, VD});
     kernels::layer_norm_backward_bf16(u16(tower_out), f32(mean), f32(inv), static_cast<uint16_t*>(param(kVision + "post_layernorm.weight")),
                                       u16(d_post), u16(d_h), grad(kVision + "post_layernorm.weight"), grad(kVision + "post_layernorm.bias"),
-                                      B * T, VD);
+                                      BV * T, VD);
     for (int64_t layer = kVisionLayers - 1; layer >= 0; --layer) {
       const size_t lmark = arena_.mark();
       SiglipCache recomputed;
-      const SiglipCache* cache = saved && saved->siglip[cam][layer].ln1.data ? &saved->siglip[cam][layer] : nullptr;
+      const SiglipCache* cache = saved && saved->siglip[layer].ln1.data ? &saved->siglip[layer] : nullptr;
       if (!cache) {
         DTensor h_out;  // not written by the recompute
-        siglip_layer(st.siglip_inputs[cam][layer], h_out, B, layer, recomputed, false);
+        siglip_layer(st.siglip_inputs[layer], h_out, BV, layer, recomputed, false);
         cache = &recomputed;
       }
-      DTensor d_in = alloc(DType::BF16, {B, T, VD});
-      siglip_layer_backward(st.siglip_inputs[cam][layer], *cache, B, layer, d_h, d_in);
+      DTensor d_in = alloc(DType::BF16, {BV, T, VD});
+      siglip_layer_backward(st.siglip_inputs[layer], *cache, BV, layer, d_h, d_in);
       copy_device_to_device(d_h.data, d_in.data, d_in.nbytes());
       arena_.release(lmark);
     }
     // the gradient of the embedding's cast to bf16 returns to the embedding's dtype
     const DTensor patch_w = param_tensor(kVision + "embeddings.patch_embedding.weight");
-    DTensor patches = alloc(patch_w.dtype, {B, T, 3 * kPatch * kPatch});
-    kernels::im2col_patches(in.images[cam], patches, B, 3, kImage, kPatch);
     const DTensor d_embedded = as_dtype(d_h, patch_w.dtype);
-    linear_backward(patches, kVision + "embeddings.patch_embedding", true, d_embedded, nullptr, false, 3 * kPatch * kPatch);
-    kernels::sum_rows_accumulate(d_embedded, grad_tensor(kVision + "embeddings.position_embedding.weight"), B, T * VD);
+    for (int cam = 0; cam < kCameras; ++cam) {
+      const size_t cam_mark = arena_.mark();
+      DTensor patches = alloc(patch_w.dtype, {B, T, 3 * kPatch * kPatch});
+      kernels::im2col_patches(in.images[cam], patches, B, 3, kImage, kPatch);
+      linear_backward(patches, kVision + "embeddings.patch_embedding", true, view(d_embedded, cam * B * T * VD, {B, T, VD}), nullptr, false,
+                      3 * kPatch * kPatch);
+      arena_.release(cam_mark);
+    }
+    kernels::sum_rows_accumulate(d_embedded, grad_tensor(kVision + "embeddings.position_embedding.weight"), BV, T * VD);
     arena_.release(mark);
   }
   arena_.release(backward_mark);
