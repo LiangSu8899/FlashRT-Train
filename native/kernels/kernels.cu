@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <limits>
 #include <stdexcept>
@@ -770,16 +771,67 @@ __global__ void k_squared_error_bwd(const P* pi, const A* actions, const float* 
 }
 
 // ---- optimizer -----------------------------------------------------------------------------------------
+// 16-byte vectors of the flat buffers: 8 bf16 or 4 f32 per thread, so the memory-bound optimizer kernels run at bandwidth.
 template <typename T>
-__global__ void k_range_sum_squares(const T* x, const int64_t* begin, const int64_t* end, double* out, int64_t tasks) {
-  const int64_t t = FRT_INDEX();
-  if (t >= tasks) return;
+struct Vec16;
+template <>
+struct Vec16<uint16_t> {
+  static constexpr int kN = 8;
+  __device__ static void load(const uint16_t* p, float* out) {
+    const uint4 v = *reinterpret_cast<const uint4*>(p);
+    const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+    for (int i = 0; i < 4; ++i) {
+      out[2 * i] = bf16_load(static_cast<uint16_t>(w[i] & 0xffffu));
+      out[2 * i + 1] = bf16_load(static_cast<uint16_t>(w[i] >> 16));
+    }
+  }
+  __device__ static void store(uint16_t* p, const float* in) {
+    uint32_t w[4];
+    for (int i = 0; i < 4; ++i) w[i] = static_cast<uint32_t>(bf16_store(in[2 * i])) | (static_cast<uint32_t>(bf16_store(in[2 * i + 1])) << 16);
+    *reinterpret_cast<uint4*>(p) = make_uint4(w[0], w[1], w[2], w[3]);
+  }
+};
+template <>
+struct Vec16<float> {
+  static constexpr int kN = 4;
+  __device__ static void load(const float* p, float* out) {
+    const float4 v = *reinterpret_cast<const float4*>(p);
+    out[0] = v.x;
+    out[1] = v.y;
+    out[2] = v.z;
+    out[3] = v.w;
+  }
+  __device__ static void store(float* p, const float* in) { *reinterpret_cast<float4*>(p) = make_float4(in[0], in[1], in[2], in[3]); }
+};
+
+constexpr int kReduceBlock = 256;
+
+// Sum of squares over [begin[t], end[t]) by one block per task: threads stride over the range in 16-byte vectors
+// (coalesced), accumulate in fp64, and reduce through shared memory. Ranges start on 16-byte boundaries (parameters are
+// 64-byte aligned, tasks are multiples of 4096 elements); a tail shorter than a vector is read element by element.
+template <typename T>
+__global__ void k_range_sum_squares(const T* x, const int64_t* begin, const int64_t* end, double* out) {
+  constexpr int kN = Vec16<T>::kN;
+  const int64_t t = blockIdx.x, b = begin[t], e = end[t];
+  const int64_t vectors = (e - b) / kN;
   double acc = 0.0;
-  for (int64_t i = begin[t]; i < end[t]; ++i) {
+  for (int64_t j = threadIdx.x; j < vectors; j += blockDim.x) {
+    float v[kN];
+    Vec16<T>::load(x + b + j * kN, v);
+    for (int i = 0; i < kN; ++i) acc += static_cast<double>(v[i]) * v[i];
+  }
+  for (int64_t i = b + vectors * kN + threadIdx.x; i < e; i += blockDim.x) {
     const double v = load_f32(x[i]);
     acc += v * v;
   }
-  out[t] = acc;
+  __shared__ double sh[kReduceBlock];
+  sh[threadIdx.x] = acc;
+  __syncthreads();
+  for (int s = kReduceBlock / 2; s > 0; s >>= 1) {
+    if (threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) out[t] = sh[0];
 }
 
 __global__ void k_range_sum_f64(const double* values, const int64_t* first, const int64_t* last, double* out, int64_t ranges) {
@@ -800,63 +852,108 @@ __global__ void k_range_sum_f64(const double* values, const int64_t* first, cons
 // The moment updates spell out the multiply-add contraction torch's build uses (the second product fused with the
 // add; tools/adamw_contraction_probe.cpp: 0 mismatches vs torch, the other forms differ where m nearly cancels), so
 // the result does not depend on how this compiler would contract the expression.
-__global__ void k_adamw_step(uint16_t* param, const uint16_t* grad, uint16_t* exp_avg, uint16_t* exp_avg_sq, float grad_scale, bool decay,
-                             double lr_weight_decay, double beta1, double one_minus_beta1, double beta2, double one_minus_beta2, double eps,
-                             float step_size, float bias_correction2_sqrt, int64_t n) {
+struct FusedAdamW {
+  float grad_scale;
+  bool decay;
+  double lr_weight_decay, beta1, one_minus_beta1, beta2, one_minus_beta2, eps;
+  float step_size, bias_correction2_sqrt;
+  // p, m, v: the element's current values (fp32 of the bf16 codes), updated in place; g_raw the unscaled gradient.
+  __device__ __forceinline__ void operator()(float& p, float g_raw, float& m, float& v) const {
+    const float g = bf16_load(bf16_store(g_raw * grad_scale));
+    if (decay) {
+      p -= lr_weight_decay * p;
+    } else {
+      p = p + 0.0f;
+    }
+    m = std::fma(one_minus_beta1, static_cast<double>(g), beta1 * m);
+    v = std::fma(one_minus_beta2 * g, static_cast<double>(g), beta2 * v);
+    const float denom = (std::sqrt(v) / bias_correction2_sqrt) + eps;
+    p -= step_size * m / denom;
+  }
+};
+
+// Element-wise update of a flat run: one 16-byte vector of each of param / grad / exp_avg / exp_avg_sq per thread, the
+// per-element math in `Update` (FusedAdamW or ForeachAdamW<T>); results round to T on the store.
+template <typename T, typename Update>
+__global__ void k_adamw_vec(T* param, const T* grad, T* exp_avg, T* exp_avg_sq, Update update, int64_t vectors) {
+  constexpr int kN = Vec16<T>::kN;
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  const int64_t o = j * kN;
+  float p[kN], g[kN], m[kN], v[kN];
+  Vec16<T>::load(param + o, p);
+  Vec16<T>::load(grad + o, g);
+  Vec16<T>::load(exp_avg + o, m);
+  Vec16<T>::load(exp_avg_sq + o, v);
+  for (int i = 0; i < kN; ++i) update(p[i], g[i], m[i], v[i]);
+  Vec16<T>::store(param + o, p);
+  Vec16<T>::store(exp_avg + o, m);
+  Vec16<T>::store(exp_avg_sq + o, v);
+}
+
+// The same, one element per thread (the tail of a run).
+template <typename T, typename Update>
+__global__ void k_adamw_elem(T* param, const T* grad, T* exp_avg, T* exp_avg_sq, Update update, int64_t n) {
   const int64_t i = FRT_INDEX();
   if (i >= n) return;
-  float p = bf16_load(param[i]);
-  const float g = bf16_load(bf16_store(bf16_load(grad[i]) * grad_scale));
-  float m = bf16_load(exp_avg[i]);
-  float v = bf16_load(exp_avg_sq[i]);
-  if (decay) {
-    p -= lr_weight_decay * p;
-  } else {
-    p = p + 0.0f;
-  }
-  m = std::fma(one_minus_beta1, static_cast<double>(g), beta1 * m);
-  v = std::fma(one_minus_beta2 * g, static_cast<double>(g), beta2 * v);
-  const float denom = (std::sqrt(v) / bias_correction2_sqrt) + eps;
-  p -= step_size * m / denom;
-  param[i] = bf16_store(p);
-  exp_avg[i] = bf16_store(m);
-  exp_avg_sq[i] = bf16_store(v);
+  float p = load_f32(param[i]), m = load_f32(exp_avg[i]), v = load_f32(exp_avg_sq[i]);
+  update(p, load_f32(grad[i]), m, v);
+  param[i] = store_as<T>(p);
+  exp_avg[i] = store_as<T>(m);
+  exp_avg_sq[i] = store_as<T>(v);
 }
 
 // torch's foreach AdamW (torch/optim/adam.py _multi_tensor_adam, non-capturable) as a sequence of list ops, each in
 // fp32 opmath and rounded to the tensor dtype T; the scalars enter as opmath_t (float). The multiply-adds are written
 // as the fused form nvcc produces for ATen's `a + scalar * op(b, c)` and `self + weight * (end - self)`.
 template <typename T>
-__global__ void k_adamw_foreach(T* param, const T* grad, T* exp_avg, T* exp_avg_sq, float grad_scale, bool decay, float decay_factor,
-                                float lerp_weight, float beta2, float one_minus_beta2, float bias_correction2_sqrt, float eps,
-                                float step_size, int64_t n) {
-  const int64_t i = FRT_INDEX();
-  if (i >= n) return;
-  const auto round = [](float v) { return load_f32(store_as<T>(v)); };
-  const float g = round(load_f32(grad[i]) * grad_scale);
-  float p = load_f32(param[i]);
-  if (decay) p = round(p * decay_factor);
-  float m = load_f32(exp_avg[i]);
-  m = round(std::fma(lerp_weight, g - m, m));
-  float v = load_f32(exp_avg_sq[i]);
-  v = round(v * beta2);
-  v = round(std::fma(one_minus_beta2, g * g, v));
-  float denom = round(std::sqrt(v));
-  denom = round(denom / bias_correction2_sqrt);
-  denom = round(denom + eps);
-  param[i] = store_as<T>(std::fma(step_size, m / denom, p));
-  exp_avg[i] = store_as<T>(m);
-  exp_avg_sq[i] = store_as<T>(v);
+struct ForeachAdamW {
+  float grad_scale;
+  bool decay;
+  float decay_factor, lerp_weight, beta2, one_minus_beta2, bias_correction2_sqrt, eps, step_size;
+  __device__ __forceinline__ void operator()(float& p, float g_raw, float& m, float& v) const {
+    const auto round = [](float x) { return load_f32(store_as<T>(x)); };
+    const float g = round(g_raw * grad_scale);
+    if (decay) p = round(p * decay_factor);
+    m = round(std::fma(lerp_weight, g - m, m));
+    v = round(v * beta2);
+    v = round(std::fma(one_minus_beta2, g * g, v));
+    float denom = round(std::sqrt(v));
+    denom = round(denom / bias_correction2_sqrt);
+    denom = round(denom + eps);
+    p = std::fma(step_size, m / denom, p);  // rounds to T on the store
+  }
+};
+
+// A run of n elements of T: the 16-byte-vector kernel over the aligned part, the element kernel over the tail.
+template <typename T, typename Update>
+void adamw_run(T* param, const T* grad, T* exp_avg, T* exp_avg_sq, int64_t n, const Update& update) {
+  constexpr int kN = Vec16<T>::kN;
+  const bool aligned = (reinterpret_cast<uintptr_t>(param) | reinterpret_cast<uintptr_t>(grad) | reinterpret_cast<uintptr_t>(exp_avg) |
+                        reinterpret_cast<uintptr_t>(exp_avg_sq)) % 16 == 0;
+  const int64_t vectors = aligned ? n / kN : 0;
+  FRT_LAUNCH((k_adamw_vec<T, Update>), vectors, param, grad, exp_avg, exp_avg_sq, update);
+  const int64_t done = vectors * kN;
+  FRT_LAUNCH((k_adamw_elem<T, Update>), n - done, param + done, grad + done, exp_avg + done, exp_avg_sq + done, update);
+}
+
+// One block per task on the compute stream (the norm reduction; tasks may exceed the 1-D grid FRT_LAUNCH tiles).
+template <typename K, typename... Args>
+void launch_blocks(const char* name, int64_t blocks, K kernel, Args... args) {
+  if (blocks <= 0) return;
+  const ::flashrt_train::profile::Scope scope("op:", name, blocks);
+  kernel<<<static_cast<unsigned>(blocks), kReduceBlock, 0, static_cast<cudaStream_t>(::flashrt_train::compute_stream())>>>(args...);
+  check_launch(name);
 }
 
 }  // namespace
 
 void range_sum_squares_bf16(const uint16_t* x, const int64_t* begin, const int64_t* end, double* out, int64_t tasks) {
-  FRT_LAUNCH(k_range_sum_squares<uint16_t>, tasks, x, begin, end, out);
+  launch_blocks("k_range_sum_squares<uint16_t>", tasks, k_range_sum_squares<uint16_t>, x, begin, end, out);
 }
 
 void range_sum_squares_f32(const float* x, const int64_t* begin, const int64_t* end, double* out, int64_t tasks) {
-  FRT_LAUNCH(k_range_sum_squares<float>, tasks, x, begin, end, out);
+  launch_blocks("k_range_sum_squares<float>", tasks, k_range_sum_squares<float>, x, begin, end, out);
 }
 
 void adamw_step_foreach(DType dtype, void* param, const void* grad, void* exp_avg, void* exp_avg_sq, int64_t n, float grad_scale, double lr,
@@ -871,14 +968,15 @@ void adamw_step_foreach(DType dtype, void* param, const void* grad, void* exp_av
   const float lerp_weight = static_cast<float>(1.0 - beta1), beta2_f = static_cast<float>(beta2), omb2 = static_cast<float>(1.0 - beta2);
   const float eps_f = static_cast<float>(eps);
   if (dtype == DType::F32) {
-    FRT_LAUNCH(k_adamw_foreach<float>, n, static_cast<float*>(param), static_cast<const float*>(grad), static_cast<float*>(exp_avg),
-               static_cast<float*>(exp_avg_sq), grad_scale, decay, decay_factor, lerp_weight, beta2_f, omb2, bc2_sqrt, eps_f, step_size);
+    const ForeachAdamW<float> update{grad_scale, decay, decay_factor, lerp_weight, beta2_f, omb2, bc2_sqrt, eps_f, step_size};
+    adamw_run(static_cast<float*>(param), static_cast<const float*>(grad), static_cast<float*>(exp_avg), static_cast<float*>(exp_avg_sq), n, update);
   } else if (dtype == DType::BF16) {
     // clip_grad_norm_'s in-place multiply of a bf16 gradient by its 0-dim f32 coefficient computes in bf16: the
     // coefficient is rounded to bf16 first (a bf16 coefficient, the all-bf16 case, is unchanged).
     const float scale_bf16 = bf16_to_f32(f32_to_bf16(grad_scale));
-    FRT_LAUNCH(k_adamw_foreach<uint16_t>, n, static_cast<uint16_t*>(param), static_cast<const uint16_t*>(grad), static_cast<uint16_t*>(exp_avg),
-               static_cast<uint16_t*>(exp_avg_sq), scale_bf16, decay, decay_factor, lerp_weight, beta2_f, omb2, bc2_sqrt, eps_f, step_size);
+    const ForeachAdamW<uint16_t> update{scale_bf16, decay, decay_factor, lerp_weight, beta2_f, omb2, bc2_sqrt, eps_f, step_size};
+    adamw_run(static_cast<uint16_t*>(param), static_cast<const uint16_t*>(grad), static_cast<uint16_t*>(exp_avg), static_cast<uint16_t*>(exp_avg_sq), n,
+              update);
   } else {
     throw std::runtime_error("adamw_step_foreach: dtype must be bf16 or f32");
   }
@@ -896,8 +994,8 @@ void adamw_step_bf16(uint16_t* param, const uint16_t* grad, uint16_t* exp_avg, u
   const float step_size = static_cast<float>(lr / bc1);
   const double lr_weight_decay = lr * weight_decay;
   const bool decay = !(std::fabs(lr_weight_decay) < 0x1p-27);
-  FRT_LAUNCH(k_adamw_step, n, param, grad, exp_avg, exp_avg_sq, grad_scale, decay, lr_weight_decay, beta1, 1 - beta1, beta2, 1 - beta2, eps,
-              step_size, bc2_sqrt);
+  const FusedAdamW update{grad_scale, decay, lr_weight_decay, beta1, 1 - beta1, beta2, 1 - beta2, eps, step_size, bc2_sqrt};
+  adamw_run(param, grad, exp_avg, exp_avg_sq, n, update);
 }
 
 void gelu_tanh_backward_bf16(const uint16_t* x, const uint16_t* grad_out, uint16_t* grad_in, int64_t n) {

@@ -168,7 +168,8 @@ void embedding_backward_accumulate_bf16(const uint16_t* grad, const int64_t* uni
                                         const int64_t* order, uint16_t* table_grad, const int64_t* unique_count, int64_t max_unique,
                                         int64_t dim);
 // ---- optimizer -----------------------------------------------------------------------------------
-// out[t] = sum of x^2 over elements [begin[t], end[t]) of a flat buffer (fp64), one task per short range.
+// out[t] = sum of x^2 over elements [begin[t], end[t]) of a flat buffer (fp64), one block per task (ranges start on 16-byte
+// boundaries; a range is read in 16-byte vectors plus an element-wise tail).
 void range_sum_squares_bf16(const uint16_t* x, const int64_t* begin, const int64_t* end, double* out, int64_t tasks);
 void range_sum_squares_f32(const float* x, const int64_t* begin, const int64_t* end, double* out, int64_t tasks);
 // out[r] = sum of values[first[r] .. last[r]) (fp64).
