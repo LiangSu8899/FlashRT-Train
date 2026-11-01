@@ -763,12 +763,13 @@ __global__ void k_squared_error_bwd(const P* pi, const A* actions, const float* 
 }
 
 // ---- optimizer -----------------------------------------------------------------------------------------
-__global__ void k_range_sum_squares(const uint16_t* x, const int64_t* begin, const int64_t* end, double* out, int64_t tasks) {
+template <typename T>
+__global__ void k_range_sum_squares(const T* x, const int64_t* begin, const int64_t* end, double* out, int64_t tasks) {
   const int64_t t = FRT_INDEX();
   if (t >= tasks) return;
   double acc = 0.0;
   for (int64_t i = begin[t]; i < end[t]; ++i) {
-    const double v = bf16_load(x[i]);
+    const double v = load_f32(x[i]);
     acc += v * v;
   }
   out[t] = acc;
@@ -815,10 +816,65 @@ __global__ void k_adamw_step(uint16_t* param, const uint16_t* grad, uint16_t* ex
   exp_avg_sq[i] = bf16_store(v);
 }
 
+// torch's foreach AdamW (torch/optim/adam.py _multi_tensor_adam, non-capturable) as a sequence of list ops, each in
+// fp32 opmath and rounded to the tensor dtype T; the scalars enter as opmath_t (float). The multiply-adds are written
+// as the fused form nvcc produces for ATen's `a + scalar * op(b, c)` and `self + weight * (end - self)`.
+template <typename T>
+__global__ void k_adamw_foreach(T* param, const T* grad, T* exp_avg, T* exp_avg_sq, float grad_scale, bool decay, float decay_factor,
+                                float lerp_weight, float beta2, float one_minus_beta2, float bias_correction2_sqrt, float eps,
+                                float step_size, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const auto round = [](float v) { return load_f32(store_as<T>(v)); };
+  const float g = round(load_f32(grad[i]) * grad_scale);
+  float p = load_f32(param[i]);
+  if (decay) p = round(p * decay_factor);
+  float m = load_f32(exp_avg[i]);
+  m = round(std::fma(lerp_weight, g - m, m));
+  float v = load_f32(exp_avg_sq[i]);
+  v = round(v * beta2);
+  v = round(std::fma(one_minus_beta2, g * g, v));
+  float denom = round(std::sqrt(v));
+  denom = round(denom / bias_correction2_sqrt);
+  denom = round(denom + eps);
+  param[i] = store_as<T>(std::fma(step_size, m / denom, p));
+  exp_avg[i] = store_as<T>(m);
+  exp_avg_sq[i] = store_as<T>(v);
+}
+
 }  // namespace
 
 void range_sum_squares_bf16(const uint16_t* x, const int64_t* begin, const int64_t* end, double* out, int64_t tasks) {
-  FRT_LAUNCH(k_range_sum_squares, tasks, x, begin, end, out);
+  FRT_LAUNCH(k_range_sum_squares<uint16_t>, tasks, x, begin, end, out);
+}
+
+void range_sum_squares_f32(const float* x, const int64_t* begin, const int64_t* end, double* out, int64_t tasks) {
+  FRT_LAUNCH(k_range_sum_squares<float>, tasks, x, begin, end, out);
+}
+
+void adamw_step_foreach(DType dtype, void* param, const void* grad, void* exp_avg, void* exp_avg_sq, int64_t n, float grad_scale, double lr,
+                        double beta1, double beta2, double eps, double weight_decay, int64_t step) {
+  // python-float hyperparameters as the list ops receive them (opmath float); bias corrections from double like the host
+  const double bias_correction1 = 1.0 - std::pow(beta1, static_cast<double>(step));
+  const double bias_correction2 = 1.0 - std::pow(beta2, static_cast<double>(step));
+  const float step_size = static_cast<float>((lr / bias_correction1) * -1.0);
+  const float bc2_sqrt = static_cast<float>(std::pow(bias_correction2, 0.5));
+  const bool decay = weight_decay != 0.0;
+  const float decay_factor = static_cast<float>(1.0 - lr * weight_decay);
+  const float lerp_weight = static_cast<float>(1.0 - beta1), beta2_f = static_cast<float>(beta2), omb2 = static_cast<float>(1.0 - beta2);
+  const float eps_f = static_cast<float>(eps);
+  if (dtype == DType::F32) {
+    FRT_LAUNCH(k_adamw_foreach<float>, n, static_cast<float*>(param), static_cast<const float*>(grad), static_cast<float*>(exp_avg),
+               static_cast<float*>(exp_avg_sq), grad_scale, decay, decay_factor, lerp_weight, beta2_f, omb2, bc2_sqrt, eps_f, step_size);
+  } else if (dtype == DType::BF16) {
+    // clip_grad_norm_'s in-place multiply of a bf16 gradient by its 0-dim f32 coefficient computes in bf16: the
+    // coefficient is rounded to bf16 first (a bf16 coefficient, the all-bf16 case, is unchanged).
+    const float scale_bf16 = bf16_to_f32(f32_to_bf16(grad_scale));
+    FRT_LAUNCH(k_adamw_foreach<uint16_t>, n, static_cast<uint16_t*>(param), static_cast<const uint16_t*>(grad), static_cast<uint16_t*>(exp_avg),
+               static_cast<uint16_t*>(exp_avg_sq), scale_bf16, decay, decay_factor, lerp_weight, beta2_f, omb2, bc2_sqrt, eps_f, step_size);
+  } else {
+    throw std::runtime_error("adamw_step_foreach: dtype must be bf16 or f32");
+  }
 }
 
 void range_sum_f64(const double* values, const int64_t* first, const int64_t* last, double* out, int64_t ranges) {

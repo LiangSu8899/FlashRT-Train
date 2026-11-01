@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 #include <vector>
 
 #include "kernels/kernels.h"
@@ -16,11 +17,12 @@ namespace {
 constexpr int64_t kNormChunk = 1 << 12;
 constexpr int64_t kNormGroup = 256;
 
-uint16_t* bf16_at(const DeviceBuffer& buffer, size_t offset) {
-  return static_cast<uint16_t*>(static_cast<void*>(static_cast<char*>(buffer.data()) + offset));
-}
+char* byte_at(const DeviceBuffer& buffer, size_t offset) { return static_cast<char*>(buffer.data()) + offset; }
 
 float round_bf16(double value) { return bf16_to_f32(f32_to_bf16(static_cast<float>(value))); }
+
+// A double as the given dtype holds it (what a torch tensor of that dtype stores).
+float round_to(DType dtype, double value) { return dtype == DType::BF16 ? round_bf16(value) : static_cast<float>(value); }
 
 DeviceBuffer upload(const std::vector<int64_t>& host) {
   DeviceBuffer buffer(std::max<size_t>(host.size(), 1) * sizeof(int64_t));
@@ -48,6 +50,12 @@ double lr_at(const AdamWConfig& c, int64_t step) {
   return c.lr * factor;
 }
 
+int FlatAdamW::plan_index(DType dtype) {
+  if (dtype == DType::BF16) return 0;
+  if (dtype == DType::F32) return 1;
+  throw std::runtime_error("FlatAdamW: parameters must be bf16 or f32");
+}
+
 FlatAdamW::FlatAdamW(ModelWeights& weights, const AdamWConfig& config)
     : weights_(weights), config_(config), exp_avg_(weights.grad_total_bytes()), exp_avg_sq_(weights.grad_total_bytes()) {
   zero_device(exp_avg_.data(), exp_avg_.nbytes());
@@ -55,69 +63,97 @@ FlatAdamW::FlatAdamW(ModelWeights& weights, const AdamWConfig& config)
   const ParamView& first = weights_.params().front();
   param_base_ = static_cast<char*>(weights_.device_ptr(first)) - first.offset;
 
-  // AdamW launches: maximal runs of consecutive in-graph parameters (params() is in layout order). Alignment padding
-  // inside a run is zero in grads and states and never read as a parameter.
+  // AdamW launches: maximal runs of consecutive in-graph parameters of one dtype (params() is in layout order).
+  // Alignment padding inside a run is zero in grads and states and never read as a parameter.
   bool open = false;
+  bool has_bf16 = false, has_f32 = false;
   for (const auto& p : weights_.params()) {
     if (!p.in_graph) {
       open = false;
       continue;
     }
-    if (!open) update_ranges_.push_back({p.offset, p.grad_offset, 0});
+    plan_index(p.dtype);
+    (p.dtype == DType::BF16 ? has_bf16 : has_f32) = true;
+    if (config_.impl == AdamWImpl::kFusedBf16 && p.dtype != DType::BF16) {
+      throw std::runtime_error("FlatAdamW: the fused bf16 implementation needs bf16 parameters (" + p.name + " is " + dtype_name(p.dtype) + ")");
+    }
+    if (!open || update_ranges_.back().dtype != p.dtype) update_ranges_.push_back({p.dtype, p.offset, p.grad_offset, 0});
     update_ranges_.back().nbytes = p.offset + p.nbytes - update_ranges_.back().param_offset;
     open = true;
   }
+  // torch.stack of the per-tensor norms promotes to f32 when dtypes mix.
+  stack_dtype_ = has_bf16 && has_f32 ? DType::F32 : has_f32 ? DType::F32 : DType::BF16;
 
-  std::vector<int64_t> begin, end, group_first, group_last;
+  std::array<std::vector<int64_t>, 2> begin, end, group_first, group_last;
   for (const auto& p : weights_.params()) {
     if (!p.in_graph) continue;
-    const int64_t start = static_cast<int64_t>(p.grad_offset / 2), n = static_cast<int64_t>(p.nbytes / 2);
-    const int64_t first_task = static_cast<int64_t>(begin.size());
+    const int k = plan_index(p.dtype);
+    const int64_t elem = static_cast<int64_t>(dtype_size(p.dtype));
+    const int64_t start = static_cast<int64_t>(p.grad_offset) / elem, n = static_cast<int64_t>(p.nbytes) / elem;
+    const int64_t first_task = static_cast<int64_t>(begin[k].size());
     for (int64_t s = 0; s < n; s += kNormChunk) {
-      begin.push_back(start + s);
-      end.push_back(start + std::min(n, s + kNormChunk));
+      begin[k].push_back(start + s);
+      end[k].push_back(start + std::min(n, s + kNormChunk));
     }
-    const int64_t last_task = static_cast<int64_t>(begin.size());
-    param_group_first_.push_back(static_cast<int64_t>(group_first.size()));
+    const int64_t last_task = static_cast<int64_t>(begin[k].size());
+    ParamNorm pn{p.dtype, static_cast<int64_t>(group_first[k].size()), 0};
     for (int64_t g = first_task; g < last_task; g += kNormGroup) {
-      group_first.push_back(g);
-      group_last.push_back(std::min(last_task, g + kNormGroup));
+      group_first[k].push_back(g);
+      group_last[k].push_back(std::min(last_task, g + kNormGroup));
     }
-    param_group_last_.push_back(static_cast<int64_t>(group_first.size()));
+    pn.group_last = static_cast<int64_t>(group_first[k].size());
+    param_norms_.push_back(pn);
   }
-  norm_tasks_ = static_cast<int64_t>(begin.size());
-  norm_groups_ = static_cast<int64_t>(group_first.size());
-  task_begin_ = upload(begin);
-  task_end_ = upload(end);
-  group_first_ = upload(group_first);
-  group_last_ = upload(group_last);
-  task_sums_ = DeviceBuffer(static_cast<size_t>(norm_tasks_) * sizeof(double));
-  group_sums_ = DeviceBuffer(static_cast<size_t>(norm_groups_) * sizeof(double));
+  for (int k = 0; k < 2; ++k) {
+    NormPlan& plan = norm_plans_[k];
+    plan.tasks = static_cast<int64_t>(begin[k].size());
+    plan.groups = static_cast<int64_t>(group_first[k].size());
+    if (plan.tasks == 0) continue;
+    plan.task_begin = upload(begin[k]);
+    plan.task_end = upload(end[k]);
+    plan.group_first = upload(group_first[k]);
+    plan.group_last = upload(group_last[k]);
+    plan.task_sums = DeviceBuffer(static_cast<size_t>(plan.tasks) * sizeof(double));
+    plan.group_sums = DeviceBuffer(static_cast<size_t>(plan.groups) * sizeof(double));
+  }
 }
 
 FlatAdamW::ClipResult FlatAdamW::clip(const DeviceBuffer& grads) {
   NvtxRange range("optimizer.clip");
   ClipResult result;
-  kernels::range_sum_squares_bf16(static_cast<const uint16_t*>(grads.data()), task_begin_.as_int64(), task_end_.as_int64(),
-                                  static_cast<double*>(task_sums_.data()), norm_tasks_);
-  kernels::range_sum_f64(static_cast<const double*>(task_sums_.data()), group_first_.as_int64(), group_last_.as_int64(),
-                         static_cast<double*>(group_sums_.data()), norm_groups_);
-  std::vector<double> groups(norm_groups_);
-  copy_device_to_host(groups.data(), group_sums_.data(), groups.size() * sizeof(double));
+  std::array<std::vector<double>, 2> groups;
+  for (int k = 0; k < 2; ++k) {
+    const NormPlan& plan = norm_plans_[k];
+    if (plan.tasks == 0) continue;
+    if (k == 0) {
+      kernels::range_sum_squares_bf16(static_cast<const uint16_t*>(grads.data()), plan.task_begin.as_int64(), plan.task_end.as_int64(),
+                                      static_cast<double*>(plan.task_sums.data()), plan.tasks);
+    } else {
+      kernels::range_sum_squares_f32(static_cast<const float*>(grads.data()), plan.task_begin.as_int64(), plan.task_end.as_int64(),
+                                     static_cast<double*>(plan.task_sums.data()), plan.tasks);
+    }
+    kernels::range_sum_f64(static_cast<const double*>(plan.task_sums.data()), plan.group_first.as_int64(), plan.group_last.as_int64(),
+                           static_cast<double*>(plan.group_sums.data()), plan.groups);
+    groups[k].resize(plan.groups);
+    copy_device_to_host(groups[k].data(), plan.group_sums.data(), groups[k].size() * sizeof(double));
+  }
+  // _foreach_norm returns each tensor's norm in the tensor's dtype; vector_norm over the stacked norms accumulates in
+  // fp32 and returns the stack's dtype. The accumulation runs in double here and rounds once (torch's fp32 reduction
+  // order is not reproduced; the difference is below the dtype's resolution for bf16 and ~1 ulp for f32).
   double sum_of_rounded_norms_sq = 0.0, sum_sq_fp64 = 0.0;
-  for (size_t k = 0; k < param_group_first_.size(); ++k) {
+  for (const ParamNorm& pn : param_norms_) {
+    const std::vector<double>& g = groups[plan_index(pn.dtype)];
     double sq = 0.0;
-    for (int64_t g = param_group_first_[k]; g < param_group_last_[k]; ++g) sq += groups[g];
+    for (int64_t i = pn.group_first; i < pn.group_last; ++i) sq += g[i];
     sum_sq_fp64 += sq;
-    // _foreach_norm returns norms in the gradient dtype (bf16).
-    const float norm_bf16 = round_bf16(std::sqrt(sq));
-    sum_of_rounded_norms_sq += static_cast<double>(norm_bf16) * norm_bf16;
+    const float norm = round_to(pn.dtype, std::sqrt(sq));
+    sum_of_rounded_norms_sq += static_cast<double>(norm) * norm;
   }
   result.total_norm_fp64 = std::sqrt(sum_sq_fp64);
-  result.total_norm = round_bf16(std::sqrt(sum_of_rounded_norms_sq));
-  // max_norm / (total + 1e-6) evaluated on a bf16 tensor, then clamp(max=1).
-  const float denominator = round_bf16(static_cast<double>(result.total_norm) + 1e-6);
-  const float coefficient = round_bf16(config_.max_grad_norm / static_cast<double>(denominator));
+  result.total_norm = round_to(stack_dtype_, std::sqrt(sum_of_rounded_norms_sq));
+  // max_norm / (total + 1e-6) on a tensor of the stack's dtype (the python floats enter as fp32), then clamp(max=1).
+  const float denominator = round_to(stack_dtype_, static_cast<double>(result.total_norm) + static_cast<double>(static_cast<float>(1e-6)));
+  const float coefficient = round_to(stack_dtype_, static_cast<double>(static_cast<float>(config_.max_grad_norm)) / static_cast<double>(denominator));
   result.coefficient = std::min(coefficient, 1.0f);
   pending_grad_scale_ = result.coefficient;
   return result;
@@ -129,10 +165,18 @@ void FlatAdamW::step(DeviceBuffer& grads, double lr) {
   const double bias_correction1 = 1.0 - std::pow(config_.beta1, static_cast<double>(step_));
   const double bias_correction2_sqrt = std::sqrt(1.0 - std::pow(config_.beta2, static_cast<double>(step_)));
   for (const UpdateRange& r : update_ranges_) {
-    kernels::adamw_step_bf16(static_cast<uint16_t*>(static_cast<void*>(param_base_ + r.param_offset)), bf16_at(grads, r.grad_offset),
-                             bf16_at(exp_avg_, r.grad_offset), bf16_at(exp_avg_sq_, r.grad_offset), static_cast<int64_t>(r.nbytes / 2),
-                             pending_grad_scale_, lr, config_.beta1, config_.beta2, config_.eps, config_.weight_decay, bias_correction1,
-                             bias_correction2_sqrt);
+    const int64_t n = static_cast<int64_t>(r.nbytes / dtype_size(r.dtype));
+    if (config_.impl == AdamWImpl::kFusedBf16) {
+      kernels::adamw_step_bf16(static_cast<uint16_t*>(static_cast<void*>(param_base_ + r.param_offset)),
+                               static_cast<const uint16_t*>(static_cast<void*>(byte_at(grads, r.grad_offset))),
+                               static_cast<uint16_t*>(static_cast<void*>(byte_at(exp_avg_, r.grad_offset))),
+                               static_cast<uint16_t*>(static_cast<void*>(byte_at(exp_avg_sq_, r.grad_offset))), n, pending_grad_scale_, lr,
+                               config_.beta1, config_.beta2, config_.eps, config_.weight_decay, bias_correction1, bias_correction2_sqrt);
+    } else {
+      kernels::adamw_step_foreach(r.dtype, param_base_ + r.param_offset, byte_at(grads, r.grad_offset), byte_at(exp_avg_, r.grad_offset),
+                                  byte_at(exp_avg_sq_, r.grad_offset), n, pending_grad_scale_, lr, config_.beta1, config_.beta2, config_.eps,
+                                  config_.weight_decay, step_);
+    }
   }
   pending_grad_scale_ = 1.0f;
   cuda_synchronize();

@@ -170,6 +170,7 @@ void embedding_backward_accumulate_bf16(const uint16_t* grad, const int64_t* uni
 // ---- optimizer -----------------------------------------------------------------------------------
 // out[t] = sum of x^2 over elements [begin[t], end[t]) of a flat buffer (fp64), one task per short range.
 void range_sum_squares_bf16(const uint16_t* x, const int64_t* begin, const int64_t* end, double* out, int64_t tasks);
+void range_sum_squares_f32(const float* x, const int64_t* begin, const int64_t* end, double* out, int64_t tasks);
 // out[r] = sum of values[first[r] .. last[r]) (fp64).
 void range_sum_f64(const double* values, const int64_t* first, const int64_t* last, double* out, int64_t ranges);
 // torch fused AdamW (decoupled weight decay) element update: param/grad/states read as fp32, mixed with fp64
@@ -179,5 +180,14 @@ void range_sum_f64(const double* values, const int64_t* first, const int64_t* la
 void adamw_step_bf16(uint16_t* param, const uint16_t* grad, uint16_t* exp_avg, uint16_t* exp_avg_sq, int64_t n, float grad_scale, double lr,
                      double beta1, double beta2, double eps, double weight_decay, double bias_correction1,
                      double bias_correction2_sqrt);
+// torch.optim.AdamW's default (foreach, non-fused) implementation on parameters of `dtype` (bf16 or f32) with grads and
+// states in the same dtype: the sequence of list ops, each computed in fp32 and rounded to the dtype
+//   grad *= grad_scale (clip_grad_norm_'s multiply, the f32 coefficient rounded to the gradient's dtype first);
+//   param *= 1 - lr * wd; exp_avg = lerp(exp_avg, grad, 1 - beta1);
+//   exp_avg_sq *= beta2; exp_avg_sq += (1 - beta2) * grad * grad; denom = sqrt(exp_avg_sq) / sqrt(bc2) + eps;
+//   param += -(lr / bc1) * exp_avg / denom
+// with the python-float hyperparameters entering each op as fp32. `step` is the step count after the increment.
+void adamw_step_foreach(DType dtype, void* param, const void* grad, void* exp_avg, void* exp_avg_sq, int64_t n, float grad_scale, double lr,
+                        double beta1, double beta2, double eps, double weight_decay, int64_t step);
 
 }  // namespace flashrt_train::kernels
