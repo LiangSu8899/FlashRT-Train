@@ -1,0 +1,334 @@
+// Reduction-order contract: every row / column statistic the kernels compute equals, bit for bit, a host evaluation of the
+// same arithmetic in the same order (fp32 partials over chunks of kReduceChunk elements, chunk partials summed in order).
+// The engine's results must not depend on how a reduction is scheduled on the device.
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "core/cuda_buffer.h"
+#include "core/tensor.h"
+#include "kernels/kernels.h"
+
+using namespace flashrt_train;
+
+namespace {
+
+int failures = 0;
+std::mt19937 rng(11);
+
+std::vector<uint16_t> random_bf16(size_t n, float scale) {
+  std::normal_distribution<float> normal(0.0f, scale);
+  std::vector<uint16_t> out(n);
+  for (auto& v : out) v = f32_to_bf16(normal(rng));
+  return out;
+}
+
+struct Dev {
+  DeviceBuffer buf;
+  size_t n;
+  explicit Dev(size_t bytes) : buf(bytes), n(bytes) {}
+  template <typename T>
+  T* as() { return static_cast<T*>(buf.data()); }
+};
+
+template <typename T>
+Dev upload(const std::vector<T>& host) {
+  Dev d(host.size() * sizeof(T));
+  copy_host_to_device(d.buf.data(), host.data(), host.size() * sizeof(T));
+  return d;
+}
+
+template <typename T>
+std::vector<T> download(Dev& d, size_t count) {
+  std::vector<T> host(count);
+  copy_device_to_host(host.data(), d.buf.data(), count * sizeof(T));
+  return host;
+}
+
+template <typename T>
+void expect_bitwise(const char* what, const std::vector<T>& got, const std::vector<T>& ref) {
+  size_t mismatches = 0, first = got.size();
+  for (size_t i = 0; i < got.size(); ++i) {
+    if (std::memcmp(&got[i], &ref[i], sizeof(T)) != 0) {
+      if (!mismatches) first = i;
+      ++mismatches;
+    }
+  }
+  std::printf("[%s] %-34s %zu of %zu differ", mismatches ? "FAIL" : "PASS", what, mismatches, got.size());
+  if (mismatches) {
+    std::printf(" (first at %zu: device %a host %a)", first, double(got[first]), double(ref[first]));
+    ++failures;
+  }
+  std::printf("\n");
+}
+
+// Chunked row sum in the kernels' order: fp32 partials over chunks of kReduceChunk, summed in chunk order. `term(d)`
+// returns the value to add; `product(d, a, b)` sets a and b for a fused multiply-add into the partial (the kernels
+// write those accumulations as std::fma).
+template <typename F>
+float chunked_sum(int64_t dim, F term) {
+  const int64_t chunks = (dim + kernels::kReduceChunk - 1) / kernels::kReduceChunk;
+  float total = 0.0f;
+  for (int64_t c = 0; c < chunks; ++c) {
+    float acc = 0.0f;
+    const int64_t begin = c * kernels::kReduceChunk, end = std::min(dim, begin + kernels::kReduceChunk);
+    for (int64_t d = begin; d < end; ++d) acc += term(d);
+    total += acc;
+  }
+  return total;
+}
+
+template <typename F>
+float chunked_fma_sum(int64_t dim, F product) {  // product(d, a, b): acc = fma(a, b, acc)
+  const int64_t chunks = (dim + kernels::kReduceChunk - 1) / kernels::kReduceChunk;
+  float total = 0.0f;
+  for (int64_t c = 0; c < chunks; ++c) {
+    float acc = 0.0f;
+    const int64_t begin = c * kernels::kReduceChunk, end = std::min(dim, begin + kernels::kReduceChunk);
+    for (int64_t d = begin; d < end; ++d) {
+      float a, b;
+      product(d, a, b);
+      acc = std::fma(a, b, acc);
+    }
+    total += acc;
+  }
+  return total;
+}
+
+float L(uint16_t v) { return bf16_to_f32(v); }
+
+void test_norm_statistics(int64_t rows, int64_t dim) {
+  const auto x = random_bf16(rows * dim, 3.0f);
+  Dev dx = upload(x);
+  Dev inv(rows * 4), mean(rows * 4), inv2(rows * 4);
+  const float eps = 1e-6f;
+  kernels::row_inv_rms(dx.as<uint16_t>(), inv.as<float>(), eps, rows, dim);
+  kernels::row_mean_inv_std(dx.as<uint16_t>(), mean.as<float>(), inv2.as<float>(), eps, rows, dim);
+  std::vector<float> inv_ref(rows), mean_ref(rows), inv2_ref(rows);
+  for (int64_t r = 0; r < rows; ++r) {
+    const uint16_t* row = x.data() + r * dim;
+    inv_ref[r] = 1.0f / std::sqrt(chunked_fma_sum(dim, [&](int64_t d, float& a, float& b) { a = b = L(row[d]); }) / static_cast<float>(dim) + eps);
+    mean_ref[r] = chunked_sum(dim, [&](int64_t d) { return L(row[d]); }) / static_cast<float>(dim);
+    const float m = mean_ref[r];
+    inv2_ref[r] = 1.0f / std::sqrt(chunked_fma_sum(dim, [&](int64_t d, float& a, float& b) { a = b = L(row[d]) - m; }) / static_cast<float>(dim) + eps);
+  }
+  char name[96];
+  std::snprintf(name, sizeof name, "row_inv_rms rows=%lld dim=%lld", (long long)rows, (long long)dim);
+  expect_bitwise(name, download<float>(inv, rows), inv_ref);
+  std::snprintf(name, sizeof name, "row_mean rows=%lld dim=%lld", (long long)rows, (long long)dim);
+  expect_bitwise(name, download<float>(mean, rows), mean_ref);
+  std::snprintf(name, sizeof name, "row_inv_std rows=%lld dim=%lld", (long long)rows, (long long)dim);
+  expect_bitwise(name, download<float>(inv2, rows), inv2_ref);
+}
+
+void test_softmax(int64_t rows, int64_t k_len, bool masked) {
+  // rows = batch * q_len * heads with q_len = rows / heads, heads 2, batch 1
+  const int64_t heads = 2, q_len = rows / heads, batch = 1;
+  const float scale = 0.125f;
+  const auto logits = random_bf16(rows * k_len, 2.0f);
+  std::vector<uint8_t> allowed(q_len * k_len, 1);
+  if (masked) {
+    std::bernoulli_distribution coin(0.7);
+    for (auto& a : allowed) a = coin(rng) ? 1 : 0;
+  }
+  Dev dl = upload(logits), da = upload(allowed), out(rows * k_len * 2);
+  kernels::masked_softmax_bf16(dl.as<uint16_t>(), masked ? da.as<uint8_t>() : nullptr, out.as<uint16_t>(), scale, batch, q_len, heads, k_len);
+  std::vector<uint16_t> ref(rows * k_len);
+  for (int64_t t = 0; t < rows; ++t) {
+    const uint16_t* row = logits.data() + t * k_len;
+    const uint8_t* mask = masked ? allowed.data() + (t / heads) * k_len : nullptr;
+    const auto z = [&](int64_t k) { return L(f32_to_bf16(L(row[k]) * scale)); };
+    // chunked max / count, then chunked exp sum, as the kernels order them
+    const int64_t chunks = (k_len + kernels::kReduceChunk - 1) / kernels::kReduceChunk;
+    float max_z = -3.4028235e38f, count = 0.0f;
+    for (int64_t c = 0; c < chunks; ++c) {
+      float cm = -3.4028235e38f, cc = 0.0f;
+      const int64_t begin = c * kernels::kReduceChunk, end = std::min(k_len, begin + kernels::kReduceChunk);
+      if (masked) {
+        for (int64_t k = begin; k < end; ++k) {
+          const bool on = mask[k] != 0;
+          cm = (on && z(k) > cm) ? z(k) : cm;
+          cc += on ? 1.0f : 0.0f;
+        }
+      } else {
+        for (int64_t k = begin; k < end; ++k) cm = z(k) > cm ? z(k) : cm;
+        cc = static_cast<float>(end - begin);
+      }
+      max_z = cm > max_z ? cm : max_z;
+      count += cc;
+    }
+    const float sum = chunked_sum(k_len, [&](int64_t k) { const float e = std::exp(z(k) - max_z); return masked ? (mask[k] != 0 ? e : 0.0f) : e; });
+    for (int64_t k = 0; k < k_len; ++k) {
+      const bool on = masked ? mask[k] != 0 : true;
+      const uint16_t p = f32_to_bf16(std::exp(z(k) - max_z) / sum);
+      ref[t * k_len + k] = count == 0.0f ? f32_to_bf16(1.0f / static_cast<float>(k_len)) : (on ? p : static_cast<uint16_t>(0));
+    }
+  }
+  char name[96];
+  std::snprintf(name, sizeof name, "masked_softmax %s rows=%lld k=%lld", masked ? "masked" : "unmasked", (long long)rows, (long long)k_len);
+  expect_bitwise(name, download<uint16_t>(out, rows * k_len), ref);
+}
+
+void test_column_sums(int64_t rows, int64_t cols) {
+  const auto g = random_bf16(rows * cols, 0.5f), acc0 = random_bf16(cols, 0.1f);
+  Dev dg = upload(g), dacc = upload(acc0);
+  kernels::sum_rows_accumulate_bf16(dg.as<uint16_t>(), dacc.as<uint16_t>(), rows, cols);
+  std::vector<uint16_t> ref(cols);
+  for (int64_t d = 0; d < cols; ++d) ref[d] = f32_to_bf16(L(acc0[d]) + chunked_sum(rows, [&](int64_t r) { return L(g[r * cols + d]); }));
+  char name[96];
+  std::snprintf(name, sizeof name, "sum_rows_accumulate rows=%lld cols=%lld", (long long)rows, (long long)cols);
+  expect_bitwise(name, download<uint16_t>(dacc, cols), ref);
+}
+
+void test_layer_norm_backward(int64_t rows, int64_t dim) {
+  const auto x = random_bf16(rows * dim, 3.0f), w = random_bf16(dim, 0.5f), dy = random_bf16(rows * dim, 0.3f);
+  const auto gw0 = random_bf16(dim, 0.05f), gb0 = random_bf16(dim, 0.05f);
+  Dev dx = upload(x), dw = upload(w), ddy = upload(dy), dgw = upload(gw0), dgb = upload(gb0);
+  Dev mean(rows * 4), inv(rows * 4), dgx(rows * dim * 2);
+  const float eps = 1e-6f;
+  kernels::row_mean_inv_std(dx.as<uint16_t>(), mean.as<float>(), inv.as<float>(), eps, rows, dim);
+  const auto mean_h = download<float>(mean, rows), inv_h = download<float>(inv, rows);
+  kernels::layer_norm_backward_bf16(dx.as<uint16_t>(), mean.as<float>(), inv.as<float>(), dw.as<uint16_t>(), ddy.as<uint16_t>(), dgx.as<uint16_t>(),
+                                    dgw.as<uint16_t>(), dgb.as<uint16_t>(), rows, dim);
+  std::vector<uint16_t> gw_ref(dim), gb_ref(dim), gx_ref(rows * dim), gx_alt(rows * dim);
+  for (int64_t d = 0; d < dim; ++d) {
+    const float sw = chunked_fma_sum(rows, [&](int64_t r, float& a, float& b) { a = L(dy[r * dim + d]); b = (L(x[r * dim + d]) - mean_h[r]) * inv_h[r]; });
+    const float sb = chunked_sum(rows, [&](int64_t r) { return L(dy[r * dim + d]); });
+    gw_ref[d] = f32_to_bf16(L(gw0[d]) + sw);
+    gb_ref[d] = f32_to_bf16(L(gb0[d]) + sb);
+  }
+  for (int64_t r = 0; r < rows; ++r) {
+    const auto g = [&](int64_t d) { return L(dy[r * dim + d]) * L(w[d]); };
+    const auto xh = [&](int64_t d) { return (L(x[r * dim + d]) - mean_h[r]) * inv_h[r]; };
+    const float sum_g = chunked_sum(dim, [&](int64_t d) { return g(d); });
+    const float sum_gx = chunked_fma_sum(dim, [&](int64_t d, float& a, float& b) { a = g(d); b = xh(d); });
+    const float mean_g = sum_g / static_cast<float>(dim), mean_gx = sum_gx / static_cast<float>(dim);
+    for (int64_t d = 0; d < dim; ++d) {
+      // inv * (g - mean_g - x_hat * mean_gx): the device contracts the inner multiply-subtract (probed below)
+      gx_ref[r * dim + d] = f32_to_bf16(inv_h[r] * std::fma(-xh(d), mean_gx, g(d) - mean_g));
+      gx_alt[r * dim + d] = f32_to_bf16(inv_h[r] * (g(d) - mean_g - xh(d) * mean_gx));
+    }
+  }
+  char name[96];
+  std::snprintf(name, sizeof name, "layer_norm_backward dw rows=%lld dim=%lld", (long long)rows, (long long)dim);
+  expect_bitwise(name, download<uint16_t>(dgw, dim), gw_ref);
+  std::snprintf(name, sizeof name, "layer_norm_backward db rows=%lld dim=%lld", (long long)rows, (long long)dim);
+  expect_bitwise(name, download<uint16_t>(dgb, dim), gb_ref);
+  std::snprintf(name, sizeof name, "layer_norm_backward dx (fma form) rows=%lld dim=%lld", (long long)rows, (long long)dim);
+  const auto gx = download<uint16_t>(dgx, rows * dim);
+  size_t alt_mismatch = 0;
+  for (size_t i = 0; i < gx.size(); ++i) alt_mismatch += gx[i] != gx_alt[i];
+  std::printf("       (unfused form of the same: %zu differ)\n", alt_mismatch);
+  expect_bitwise(name, gx, gx_ref);
+}
+
+void test_rms_norm_backward(int64_t rows, int64_t dim) {
+  const auto x = random_bf16(rows * dim, 3.0f), w = random_bf16(dim, 0.3f), dy = random_bf16(rows * dim, 0.3f), gw0 = random_bf16(dim, 0.05f);
+  Dev dx = upload(x), dw = upload(w), ddy = upload(dy), dgw = upload(gw0), inv(rows * 4), dgx(rows * dim * 2);
+  kernels::row_inv_rms(dx.as<uint16_t>(), inv.as<float>(), 1e-6f, rows, dim);
+  const auto inv_h = download<float>(inv, rows);
+  kernels::rms_norm_backward_bf16(dx.as<uint16_t>(), inv.as<float>(), dw.as<uint16_t>(), ddy.as<uint16_t>(), dgx.as<uint16_t>(), dgw.as<uint16_t>(), rows, dim);
+  std::vector<uint16_t> gw_ref(dim), gx_ref(rows * dim);
+  std::vector<uint16_t> gx_alt1(rows * dim), gx_alt2(rows * dim);
+  for (int64_t d = 0; d < dim; ++d)
+    gw_ref[d] = f32_to_bf16(L(gw0[d]) + chunked_fma_sum(rows, [&](int64_t r, float& a, float& b) { a = L(dy[r * dim + d]); b = L(x[r * dim + d]) * inv_h[r]; }));
+  for (int64_t r = 0; r < rows; ++r) {
+    const auto g = [&](int64_t d) { return L(dy[r * dim + d]) * (1.0f + L(w[d])); };
+    const float sum_gx = chunked_fma_sum(dim, [&](int64_t d, float& a, float& b) { a = g(d); b = L(x[r * dim + d]); });
+    const float rr = inv_h[r], coef = rr * rr * rr / static_cast<float>(dim) * sum_gx;
+    for (int64_t d = 0; d < dim; ++d) {
+      // rr * g - coef * x: three candidate contractions
+      const float xv = L(x[r * dim + d]);
+      gx_ref[r * dim + d] = f32_to_bf16(std::fma(rr, g(d), -(coef * xv)));
+      gx_alt1[r * dim + d] = f32_to_bf16(std::fma(-coef, xv, rr * g(d)));
+      gx_alt2[r * dim + d] = f32_to_bf16(rr * g(d) - coef * xv);
+    }
+  }
+  char name[96];
+  std::snprintf(name, sizeof name, "rms_norm_backward dw rows=%lld dim=%lld", (long long)rows, (long long)dim);
+  expect_bitwise(name, download<uint16_t>(dgw, dim), gw_ref);
+  const auto gx = download<uint16_t>(dgx, rows * dim);
+  size_t m1 = 0, m2 = 0;
+  for (size_t i = 0; i < gx.size(); ++i) {
+    m1 += gx[i] != gx_alt1[i];
+    m2 += gx[i] != gx_alt2[i];
+  }
+  std::printf("       (fma(-coef, x, rr*g): %zu differ; unfused: %zu differ)\n", m1, m2);
+  std::snprintf(name, sizeof name, "rms_norm_backward dx (fma(rr,g,-coef*x)) rows=%lld dim=%lld", (long long)rows, (long long)dim);
+  expect_bitwise(name, gx, gx_ref);
+}
+
+void test_softmax_backward(int64_t rows, int64_t k_len, bool masked) {
+  const int64_t heads = 2, q_len = rows / heads, batch = 1;
+  const float scale = 0.125f;
+  const auto logits = random_bf16(rows * k_len, 2.0f), dp = random_bf16(rows * k_len, 0.1f);
+  std::vector<uint8_t> allowed(q_len * k_len, 1);
+  if (masked) {
+    std::bernoulli_distribution coin(0.7);
+    for (auto& a : allowed) a = coin(rng) ? 1 : 0;
+  }
+  Dev dl = upload(logits), da = upload(allowed), ddp = upload(dp), out(rows * k_len * 2);
+  kernels::masked_softmax_backward_bf16(dl.as<uint16_t>(), masked ? da.as<uint8_t>() : nullptr, ddp.as<uint16_t>(), out.as<uint16_t>(), scale, batch, q_len,
+                                        heads, k_len);
+  std::vector<uint16_t> ref(rows * k_len);
+  const int64_t chunks = (k_len + kernels::kReduceChunk - 1) / kernels::kReduceChunk;
+  for (int64_t t = 0; t < rows; ++t) {
+    const uint16_t* row = logits.data() + t * k_len;
+    const uint8_t* mask = masked ? allowed.data() + (t / heads) * k_len : nullptr;
+    const auto z = [&](int64_t k) { return L(f32_to_bf16(L(row[k]) * scale)); };
+    float max_z = -3.4028235e38f, count = 0.0f;
+    for (int64_t c = 0; c < chunks; ++c) {
+      float cm = -3.4028235e38f, cc = 0.0f;
+      const int64_t begin = c * kernels::kReduceChunk, end = std::min(k_len, begin + kernels::kReduceChunk);
+      if (masked) {
+        for (int64_t k = begin; k < end; ++k) {
+          const bool on = mask[k] != 0;
+          cm = (on && z(k) > cm) ? z(k) : cm;
+          cc += on ? 1.0f : 0.0f;
+        }
+      } else {
+        for (int64_t k = begin; k < end; ++k) cm = z(k) > cm ? z(k) : cm;
+        cc = static_cast<float>(end - begin);
+      }
+      max_z = cm > max_z ? cm : max_z;
+      count += cc;
+    }
+    const float sum = chunked_sum(k_len, [&](int64_t k) { const float e = std::exp(z(k) - max_z); return masked ? (mask[k] != 0 ? e : 0.0f) : e; });
+    const bool empty = count == 0.0f;
+    const auto prob = [&](int64_t k) { return empty ? 1.0f / static_cast<float>(k_len) : std::exp(z(k) - max_z) / sum; };
+    const auto on = [&](int64_t k) { return empty || !masked || mask[k] != 0; };
+    const float dot = chunked_fma_sum(k_len, [&](int64_t k, float& a, float& b) { a = on(k) ? prob(k) : 0.0f; b = on(k) ? L(dp[t * k_len + k]) : 0.0f; });
+    for (int64_t k = 0; k < k_len; ++k) {
+      const uint16_t g = f32_to_bf16(L(f32_to_bf16(prob(k) * (L(dp[t * k_len + k]) - dot))) * scale);
+      ref[t * k_len + k] = on(k) ? g : static_cast<uint16_t>(0);
+    }
+  }
+  char name[96];
+  std::snprintf(name, sizeof name, "softmax_backward %s rows=%lld k=%lld", masked ? "masked" : "unmasked", (long long)rows, (long long)k_len);
+  expect_bitwise(name, download<uint16_t>(out, rows * k_len), ref);
+}
+
+}  // namespace
+
+int main() {
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
+  test_norm_statistics(256, 1152);
+  test_norm_statistics(37, 2048);
+  test_norm_statistics(50, 1024);
+  test_softmax(64, 256, false);
+  test_softmax(64, 1018, true);
+  test_softmax(16, 1018, false);
+  test_column_sums(1024, 1152);
+  test_column_sums(3872, 2048);
+  test_column_sums(4, 1152 * 256);
+  test_layer_norm_backward(256, 1152);
+  test_layer_norm_backward(1024, 1152);
+  test_rms_norm_backward(968, 2048);
+  test_softmax_backward(64, 256, false);
+  test_softmax_backward(64, 1018, true);
+  std::printf("reduction order %s (%d failures)\n", failures == 0 ? "OK" : "FAILED", failures);
+  return failures == 0 ? 0 : 1;
+}
