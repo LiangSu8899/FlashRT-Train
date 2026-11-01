@@ -319,7 +319,7 @@ void test_residual_sums_embedding_loss() {
       double acc = 0;
       for (int64_t l = 0; l < len; ++l) {
         const int64_t e = (b * len + l) * dim + d;
-        acc += double(L(dout[e])) * L(y[e]);
+        acc += double(L(S(L(dout[e]) * L(y[e]))));  // the host sums the bf16 product tensor
         gy_ref[e] = S(L(dout[e]) * L(gate[b * dim + d]));
       }
       gg_ref[b * dim + d] = S(float(acc));

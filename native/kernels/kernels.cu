@@ -150,13 +150,18 @@ __global__ void k_add_broadcast_rows(const T* x, const T* table, T* out, int64_t
   if (i < n) out[i] = store_as<T>(load_f32(x[i]) + load_f32(table[i % row_elems]));
 }
 
+// x + y * gate with the host's two rounding points: y * gate is a bf16 tensor before the add. A single rounding of the
+// fused expression would land on the other side where y * gate sits near half an ulp of x, and on massive-activation
+// channels (x in the hundreds, ulp 2-4) the increment is nearly the same for every token, so such a difference is a
+// coherent shift of a whole channel, not noise.
 __global__ void k_gated_residual(const uint16_t* x, const uint16_t* y, const uint16_t* gate, uint16_t* out, int64_t len,
                                  int64_t dim, int64_t n) {
   const int64_t i = FRT_INDEX();
   if (i < n) {
     const int64_t d = i % dim;
     const int64_t b = i / (len * dim);
-    out[i] = bf16_store(bf16_load(x[i]) + bf16_load(y[i]) * bf16_load(gate[b * dim + d]));
+    const float gated = bf16_load(bf16_store(bf16_load(y[i]) * bf16_load(gate[b * dim + d])));
+    out[i] = bf16_store(bf16_load(x[i]) + gated);
   }
 }
 
@@ -698,6 +703,8 @@ __global__ void k_rope_bwd(const uint16_t* grad_out, const uint16_t* cos, const 
   grad_in[i] = bf16_store(direct + rotated);
 }
 
+// d gate = sum over the sequence of (grad_out * y): the host forms the bf16 product tensor and reduces it, so each
+// product rounds to bf16 before the sum (the sum accumulates in fp32 there; in double here, below bf16 resolution).
 __global__ void k_gated_residual_bwd_gate(const uint16_t* grad_out, const uint16_t* y, uint16_t* grad_gate, int64_t len,
                                           int64_t dim, int64_t n) {
   const int64_t i = FRT_INDEX();
@@ -706,7 +713,7 @@ __global__ void k_gated_residual_bwd_gate(const uint16_t* grad_out, const uint16
   double acc = 0.0;
   for (int64_t l = 0; l < len; ++l) {
     const int64_t e = (b * len + l) * dim + d;
-    acc += static_cast<double>(bf16_load(grad_out[e])) * bf16_load(y[e]);
+    acc += bf16_load(bf16_store(bf16_load(grad_out[e]) * bf16_load(y[e])));
   }
   grad_gate[i] = bf16_store(static_cast<float>(acc));
 }

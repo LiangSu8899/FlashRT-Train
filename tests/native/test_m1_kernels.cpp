@@ -160,7 +160,7 @@ void test_broadcast_and_residual() {
   std::vector<uint16_t> rref(hx.size());
   for (size_t i = 0; i < hx.size(); ++i) {
     const size_t b = i / (slen * sdim), d = i % sdim;
-    rref[i] = S(L(hx[i]) + L(hy[i]) * L(gate[b * sdim + d]));
+    rref[i] = S(L(hx[i]) + L(S(L(hy[i]) * L(gate[b * sdim + d]))));  // y * gate rounds to bf16 before the add
   }
   check_codes("gated_residual_bf16", dr.download(), rref, 0);
 }

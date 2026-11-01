@@ -28,7 +28,7 @@ void silu_f32(const float* in, float* out, int64_t n);
 void add_broadcast_rows_bf16(const uint16_t* x, const uint16_t* table, uint16_t* out, int64_t rows, int64_t row_len,
                              int64_t dim);
 void add_broadcast_rows_f32(const float* x, const float* table, float* out, int64_t rows, int64_t row_len, int64_t dim);
-// out = x + y * gate, x/y [batch, len, dim], gate [batch, dim]; out may alias x.
+// out = x + bf16(y * gate) (the host's two rounding points), x/y [batch, len, dim], gate [batch, dim]; out may alias x.
 void gated_residual_bf16(const uint16_t* x, const uint16_t* y, const uint16_t* gate, uint16_t* out, int64_t batch,
                          int64_t len, int64_t dim);
 
@@ -154,8 +154,8 @@ void masked_softmax_backward_bf16(const uint16_t* logits, const uint8_t* allowed
 // grad_logits may alias grad_probs.
 void masked_softmax_backward_from_probs_bf16(const float* probs, const uint8_t* allowed, const uint16_t* grad_probs, uint16_t* grad_logits,
                                              float scale, int64_t batch, int64_t q_len, int64_t heads, int64_t k_len);
-// out = x + y * gate: grad_y [batch, len, dim] and grad_gate [batch, dim] (summed over len) overwritten.
-// grad_y may alias grad_out.
+// out = x + bf16(y * gate): grad_y = bf16(grad_out * gate) [batch, len, dim]; grad_gate [batch, dim] = sum over len of
+// bf16(grad_out * y) (each product rounded as the host's product tensor is). Both overwritten; grad_y may alias grad_out.
 void gated_residual_backward_bf16(const uint16_t* grad_out, const uint16_t* y, const uint16_t* gate, uint16_t* grad_y,
                                   uint16_t* grad_gate, int64_t batch, int64_t len, int64_t dim);
 
