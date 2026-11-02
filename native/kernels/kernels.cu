@@ -277,6 +277,59 @@ __global__ void k_row_reduce(Fn fn) {
   if (threadIdx.x == 0) fn.finish(r, parts);
 }
 
+// The lane-cooperative form of k_row_reduce for functors with kCoop: four consecutive lanes share a chunk, each loading
+// the eight consecutive elements of its quarter (one 16-byte bf16 vector, so a warp's load covers 512 contiguous bytes
+// instead of 32 scattered 2-byte pieces), and the chunk's sequential arithmetic passes through the four lanes in
+// element order: lane l applies Fn::step to its elements starting from the partial lane l - 1 hands over by shuffle.
+// The same operations in the same order as Fn::chunk; every warp runs the same trip count so the shuffles stay uniform.
+constexpr int kRowLanes = 4, kRowRun = static_cast<int>(kReduceChunk) / kRowLanes;  // 8 elements per lane
+
+inline __host__ __device__ bool aligned16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0; }
+
+template <typename T>
+__device__ __forceinline__ void load_run8(const T* p, int n, bool vec, float* out) {
+  if (vec && n == kRowRun) {
+    if constexpr (std::is_same<T, uint16_t>::value) {
+      Vec16<uint16_t>::load(p, out);
+    } else {
+      Vec16<float>::load(p, out);
+      Vec16<float>::load(p + 4, out + 4);
+    }
+    return;
+  }
+#pragma unroll
+  for (int i = 0; i < kRowRun; ++i) out[i] = i < n ? load_f32(p[i]) : 0.0f;
+}
+
+template <typename Fn>
+__global__ void k_row_reduce_coop(Fn fn, bool vec) {
+  extern __shared__ float parts[];
+  const int64_t r = blockIdx.x;
+  const int lane = threadIdx.x & 31, sub = threadIdx.x & (kRowLanes - 1);
+  const int64_t groups = blockDim.x / kRowLanes, trips = (fn.chunks + groups - 1) / groups;
+  for (int64_t t = 0; t < trips; ++t) {
+    const int64_t c = threadIdx.x / kRowLanes + t * groups;
+    const int64_t k0 = c * kReduceChunk + sub * kRowRun;
+    const int64_t left = c < fn.chunks ? fn.dim - k0 : 0;
+    const int n = left <= 0 ? 0 : (left < kRowRun ? static_cast<int>(left) : kRowRun);
+    float in[Fn::kIn][kRowRun];
+    fn.run(r, k0, n, vec, in);
+    float acc[Fn::kOut];
+    for (int o = 0; o < Fn::kOut; ++o) acc[o] = 0.0f;
+#pragma unroll
+    for (int l = 0; l < kRowLanes; ++l) {
+      if (l > 0)
+        for (int o = 0; o < Fn::kOut; ++o) acc[o] = __shfl_sync(0xffffffffu, acc[o], (lane & ~(kRowLanes - 1)) + l - 1);
+      if (sub == l)
+        for (int i = 0; i < n; ++i) fn.step(r, k0 + i, in, i, acc);
+    }
+    if (sub == kRowLanes - 1 && c < fn.chunks)
+      for (int o = 0; o < Fn::kOut; ++o) parts[o * fn.chunks + c] = acc[o];
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) fn.finish(r, parts);
+}
+
 // Sum of the partials of output o in chunk order (the order the chunk buffers were summed in).
 template <typename Fn>
 __device__ __forceinline__ float ordered_sum(const Fn& fn, const float* parts, int o) {
@@ -287,11 +340,15 @@ __device__ __forceinline__ float ordered_sum(const Fn& fn, const float* parts, i
 
 // Row statistics over `dim` elements (one row per block).
 struct RowInvRms {  // inv = 1 / sqrt(mean(x^2) + eps)
-  static constexpr int kOut = 1;
+  static constexpr int kOut = 1, kIn = 1;
+  static constexpr bool kCoop = true;
   int64_t chunks, dim;
   const uint16_t* x;
   float* inv;
   float eps;
+  __host__ __device__ bool aligned() const { return aligned16(x); }
+  __device__ void run(int64_t r, int64_t k0, int n, bool vec, float (&in)[kIn][kRowRun]) const { load_run8(x + r * dim + k0, n, vec, in[0]); }
+  __device__ void step(int64_t, int64_t, const float (&in)[kIn][kRowRun], int i, float* acc) const { acc[0] = std::fma(in[0][i], in[0][i], acc[0]); }
   __device__ void chunk(int64_t r, int64_t c, float* out) const {
     const ChunkSpan s = chunk_of(r, c, dim);
     float acc = 0.0f;
@@ -305,10 +362,14 @@ struct RowInvRms {  // inv = 1 / sqrt(mean(x^2) + eps)
 };
 
 struct RowMean {
-  static constexpr int kOut = 1;
+  static constexpr int kOut = 1, kIn = 1;
+  static constexpr bool kCoop = true;
   int64_t chunks, dim;
   const uint16_t* x;
   float* mean;
+  __host__ __device__ bool aligned() const { return aligned16(x); }
+  __device__ void run(int64_t r, int64_t k0, int n, bool vec, float (&in)[kIn][kRowRun]) const { load_run8(x + r * dim + k0, n, vec, in[0]); }
+  __device__ void step(int64_t, int64_t, const float (&in)[kIn][kRowRun], int i, float* acc) const { acc[0] += in[0][i]; }
   __device__ void chunk(int64_t r, int64_t c, float* out) const {
     const ChunkSpan s = chunk_of(r, c, dim);
     float acc = 0.0f;
@@ -319,12 +380,19 @@ struct RowMean {
 };
 
 struct RowCenteredInvStd {  // inv = 1 / sqrt(mean((x - mean)^2) + eps)
-  static constexpr int kOut = 1;
+  static constexpr int kOut = 1, kIn = 1;
+  static constexpr bool kCoop = true;
   int64_t chunks, dim;
   const uint16_t* x;
   const float* mean;
   float* inv;
   float eps;
+  __host__ __device__ bool aligned() const { return aligned16(x); }
+  __device__ void run(int64_t r, int64_t k0, int n, bool vec, float (&in)[kIn][kRowRun]) const { load_run8(x + r * dim + k0, n, vec, in[0]); }
+  __device__ void step(int64_t r, int64_t, const float (&in)[kIn][kRowRun], int i, float* acc) const {
+    const float v = in[0][i] - mean[r];
+    acc[0] = std::fma(v, v, acc[0]);
+  }
   __device__ void chunk(int64_t r, int64_t c, float* out) const {
     const ChunkSpan s = chunk_of(r, c, dim);
     float acc = 0.0f;
@@ -340,12 +408,24 @@ struct RowCenteredInvStd {  // inv = 1 / sqrt(mean((x - mean)^2) + eps)
 // sum over d of g * x with g = dy * (1 + s): s = weight[d] (RMSNorm, len = 0) or the row's AdaRMS scale (len > 0).
 template <typename S>
 struct RowRmsGx {
-  static constexpr int kOut = 1;
+  static constexpr int kOut = 1, kIn = 3;  // grad_out, scale, x
+  static constexpr bool kCoop = true;
   int64_t chunks, dim, len;
   const uint16_t* x;
   const S* scale;
   const uint16_t* grad_out;
   float* sum_gx;
+  __host__ __device__ bool aligned() const { return aligned16(x) && aligned16(scale) && aligned16(grad_out); }
+  __device__ void run(int64_t r, int64_t k0, int n, bool vec, float (&in)[kIn][kRowRun]) const {
+    const S* sc = len > 0 ? scale + (r / len) * 3 * dim : scale;
+    load_run8(grad_out + r * dim + k0, n, vec, in[0]);
+    load_run8(sc + k0, n, vec, in[1]);
+    load_run8(x + r * dim + k0, n, vec, in[2]);
+  }
+  __device__ void step(int64_t, int64_t, const float (&in)[kIn][kRowRun], int i, float* acc) const {
+    const float g = in[0][i] * (1.0f + in[1][i]);
+    acc[0] = std::fma(g, in[2][i], acc[0]);
+  }
   __device__ void chunk(int64_t r, int64_t c, float* out) const {
     const ChunkSpan s = chunk_of(r, c, dim);
     const S* sc = len > 0 ? scale + (r / len) * 3 * dim : scale;
@@ -361,7 +441,8 @@ struct RowRmsGx {
 
 // LayerNorm backward sums of g and g * x_hat, g = dy * w.
 struct RowLnSums {
-  static constexpr int kOut = 2;
+  static constexpr int kOut = 2, kIn = 3;  // grad_out, weight, x
+  static constexpr bool kCoop = true;
   int64_t chunks, dim;
   const uint16_t* x;
   const float* mean;
@@ -370,6 +451,18 @@ struct RowLnSums {
   const uint16_t* grad_out;
   float* sum_g;
   float* sum_gx;
+  __host__ __device__ bool aligned() const { return aligned16(x) && aligned16(weight) && aligned16(grad_out); }
+  __device__ void run(int64_t r, int64_t k0, int n, bool vec, float (&in)[kIn][kRowRun]) const {
+    load_run8(grad_out + r * dim + k0, n, vec, in[0]);
+    load_run8(weight + k0, n, vec, in[1]);
+    load_run8(x + r * dim + k0, n, vec, in[2]);
+  }
+  __device__ void step(int64_t r, int64_t, const float (&in)[kIn][kRowRun], int i, float* acc) const {
+    const float g = in[0][i] * in[1][i];
+    const float x_hat = (in[2][i] - mean[r]) * inv[r];
+    acc[0] += g;
+    acc[1] = std::fma(g, x_hat, acc[1]);
+  }
   __device__ void chunk(int64_t r, int64_t c, float* out) const {
     const ChunkSpan s = chunk_of(r, c, dim);
     float sg = 0.0f, sgx = 0.0f;
@@ -572,6 +665,7 @@ __host__ __device__ __forceinline__ void for_softmax_set(int64_t c, int64_t k_le
 
 // Row max and count of allowed keys of z = bf16(logit * scale).
 struct SoftmaxMaxCount {
+  static constexpr bool kCoop = false;
   static constexpr int kOut = 2;
   int64_t chunks, k_len, k_pitch, q_len, heads;
   const uint16_t* logits;
@@ -606,6 +700,7 @@ struct SoftmaxMaxCount {
 
 // sum over allowed keys of exp(z - max).
 struct SoftmaxExpSum {
+  static constexpr bool kCoop = false;
   static constexpr int kOut = 1;
   int64_t chunks, k_len, k_pitch, q_len, heads;
   const uint16_t* logits;
@@ -647,6 +742,7 @@ inline __host__ __device__ float softmax_prob(uint16_t logit, float scale, float
 
 // sum over keys of p * dp with p recomputed from the logits and the row statistics (softmax backward).
 struct SoftmaxDot {
+  static constexpr bool kCoop = false;
   static constexpr int kOut = 1;
   int64_t chunks, k_len, k_pitch, q_len, heads;
   const uint16_t* logits;
@@ -673,6 +769,7 @@ struct SoftmaxDot {
 
 // The same from kept fp32 probabilities.
 struct ProbsDot {
+  static constexpr bool kCoop = false;
   static constexpr int kOut = 1;
   int64_t chunks, k_len, k_pitch, q_len, heads;
   const float* probs;
@@ -1603,18 +1700,30 @@ void col_reduce(const char* name, int64_t cols, const Fn& fn) {
 template <typename Fn>
 void row_reduce(const char* name, int64_t rows, const Fn& fn) {
   if (rows <= 0) return;
-  const int64_t threads = std::min<int64_t>(1024, (fn.chunks + 31) / 32 * 32);
   const size_t shared = static_cast<size_t>(Fn::kOut) * static_cast<size_t>(fn.chunks) * sizeof(float);
-  if (shared > size_t{48} << 10) {
+  const auto allow_shared = [&](const void* kernel, auto attribute_target) {
+    if (shared <= size_t{48} << 10) return;
     static std::map<const void*, bool> raised;  // one attribute call per instantiation
-    const void* fnptr = reinterpret_cast<const void*>(&k_row_reduce<Fn>);
-    if (!raised[fnptr]) {
-      if (cudaFuncSetAttribute(k_row_reduce<Fn>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(shared)) != cudaSuccess) {
+    if (!raised[kernel]) {
+      if (cudaFuncSetAttribute(attribute_target, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(shared)) != cudaSuccess) {
         throw std::runtime_error(std::string(name) + ": reduction needs " + std::to_string(shared) + " bytes of shared memory");
       }
-      raised[fnptr] = true;
+      raised[kernel] = true;
+    }
+  };
+  if constexpr (Fn::kCoop) {
+    if (fn.chunks * kRowLanes <= 1024) {
+      const int64_t threads = (fn.chunks * kRowLanes + 31) / 32 * 32;
+      const bool vec = fn.dim % kRowRun == 0 && fn.aligned();
+      allow_shared(reinterpret_cast<const void*>(&k_row_reduce_coop<Fn>), k_row_reduce_coop<Fn>);
+      const ::flashrt_train::profile::Scope scope("op:", name, rows * fn.chunks);
+      k_row_reduce_coop<Fn><<<static_cast<unsigned>(rows), static_cast<unsigned>(threads), shared, static_cast<cudaStream_t>(::flashrt_train::compute_stream())>>>(fn, vec);
+      check_launch(name);
+      return;
     }
   }
+  const int64_t threads = std::min<int64_t>(1024, (fn.chunks + 31) / 32 * 32);
+  allow_shared(reinterpret_cast<const void*>(&k_row_reduce<Fn>), k_row_reduce<Fn>);
   const ::flashrt_train::profile::Scope scope("op:", name, rows * fn.chunks);
   k_row_reduce<Fn><<<static_cast<unsigned>(rows), static_cast<unsigned>(threads), shared, static_cast<cudaStream_t>(::flashrt_train::compute_stream())>>>(fn);
   check_launch(name);
