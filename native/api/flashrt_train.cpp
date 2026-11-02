@@ -2,6 +2,8 @@
 // a thin translation of pointers and strings into the engine's types, with exceptions turned into error codes.
 #include "api/flashrt_train.h"
 
+#include <cuda_runtime.h>
+
 #include <cstring>
 #include <exception>
 #include <memory>
@@ -65,7 +67,9 @@ struct frt_trainer {
   std::unique_ptr<FlatAdamW> optimizer;
   AdamWConfig adamw_config;
   void* stream = nullptr;
-  std::string unproduced;  // last backward's unproduced gradient names, newline-separated
+  int device = 0;
+  std::string unproduced;
+  void make_current() const { check_cuda(cudaSetDevice(device), "cudaSetDevice"); }  // last backward's unproduced gradient names, newline-separated
   std::vector<std::string> names;  // parameter names in index order (frt_param_info::name points into them)
 
   StepInputs inputs(const frt_step_inputs& in) const {
@@ -142,6 +146,7 @@ void frt_trainer_config_default(frt_trainer_config* c) {
   c->max_grad_norm = adamw.max_grad_norm;
   c->activation_budget = static_cast<size_t>(-1);
   c->optimizer = 1;
+  c->device = -1;
 }
 
 int frt_trainer_create(const frt_trainer_config* config, frt_trainer** out) {
@@ -150,6 +155,12 @@ int frt_trainer_create(const frt_trainer_config* config, frt_trainer** out) {
   try {
     if (!config->model_path) throw std::runtime_error("model_path is required");
     auto t = std::make_unique<frt_trainer>();
+    if (config->device >= 0) {
+      t->device = config->device;
+    } else {
+      check_cuda(cudaGetDevice(&t->device), "cudaGetDevice");
+    }
+    t->make_current();
     t->model_config.text_tokens = config->text_tokens;
     t->model_config.suffix_len = config->suffix_len;
     t->model_config.profile = parse_profile(config->profile ? config->profile : "openpi_bf16");
@@ -191,6 +202,7 @@ int frt_trainer_create(const frt_trainer_config* config, frt_trainer** out) {
 void frt_trainer_destroy(frt_trainer* trainer) {
   if (!trainer) return;
   try {
+    trainer->make_current();
     cuda_synchronize();
   } catch (...) {
   }
@@ -200,6 +212,7 @@ void frt_trainer_destroy(frt_trainer* trainer) {
 int frt_trainer_set_stream(frt_trainer* trainer, void* cuda_stream) {
   if (!trainer) return fail("trainer is null");
   try {
+    trainer->make_current();
     set_compute_stream(cuda_stream);
     trainer->stream = cuda_stream;
     return 0;
@@ -211,6 +224,7 @@ int frt_trainer_set_stream(frt_trainer* trainer, void* cuda_stream) {
 int frt_trainer_step(frt_trainer* trainer, const frt_step_inputs* inputs, double lr, frt_step_result* result) {
   if (!trainer || !inputs || !result) return fail("trainer, inputs and result are required");
   try {
+    trainer->make_current();
     std::memset(result, 0, sizeof(*result));
     trainer->forward_backward(*inputs, *result);
     if (trainer->optimizer) trainer->optimizer_step(lr, *result);
@@ -224,6 +238,7 @@ int frt_trainer_step(frt_trainer* trainer, const frt_step_inputs* inputs, double
 int frt_trainer_forward_backward(frt_trainer* trainer, const frt_step_inputs* inputs, frt_step_result* result) {
   if (!trainer || !inputs || !result) return fail("trainer, inputs and result are required");
   try {
+    trainer->make_current();
     std::memset(result, 0, sizeof(*result));
     trainer->forward_backward(*inputs, *result);
     if (trainer->optimizer) result->optimizer_steps = trainer->optimizer->steps();
@@ -237,6 +252,7 @@ int frt_trainer_forward_backward(frt_trainer* trainer, const frt_step_inputs* in
 int frt_trainer_optimizer_step(frt_trainer* trainer, double lr, frt_step_result* result) {
   if (!trainer || !result) return fail("trainer and result are required");
   try {
+    trainer->make_current();
     trainer->optimizer_step(lr, *result);
     trainer->finish();
     return 0;
@@ -292,6 +308,7 @@ int frt_trainer_read_param(const frt_trainer* trainer, int64_t index, void* dst_
   const ParamView& p = params[static_cast<size_t>(index)];
   if (nbytes != p.nbytes) return fail("size mismatch for parameter " + p.name);
   try {
+    trainer->make_current();
     copy_device_to_device(dst_device, trainer->weights->device_ptr(p), nbytes);
     trainer->finish();
     return 0;
@@ -307,6 +324,7 @@ int frt_trainer_write_param(frt_trainer* trainer, int64_t index, const void* src
   const ParamView& p = params[static_cast<size_t>(index)];
   if (nbytes != p.nbytes) return fail("size mismatch for parameter " + p.name);
   try {
+    trainer->make_current();
     copy_device_to_device(trainer->weights->device_ptr(p), src_device, nbytes);
     if (p.shadow) trainer->weights->refresh_shadows();
     trainer->finish();
@@ -321,6 +339,7 @@ int64_t frt_trainer_prefix_len(const frt_trainer* trainer) { return trainer ? tr
 int frt_trainer_synchronize(frt_trainer* trainer) {
   if (!trainer) return fail("trainer is null");
   try {
+    trainer->make_current();
     cuda_synchronize();
     return 0;
   } catch (const std::exception& e) {

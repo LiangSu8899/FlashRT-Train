@@ -5,8 +5,9 @@
 // optimizer states live in the trainer's device buffers; the host reads or writes them by parameter (checkpointing).
 //
 // Every function returns 0 on success or a nonzero code; frt_last_error() describes the last failure on this thread.
-// Device work runs on the trainer's compute stream; a step synchronizes the device before it returns unless a stream
-// was given with frt_trainer_set_stream (then the host synchronizes or orders its own work on that stream).
+// Device work runs on the trainer's device (frt_trainer_config::device; every call makes it the current device) and its
+// compute stream; a step synchronizes the device before it returns unless a stream was given with
+// frt_trainer_set_stream (then the host synchronizes or orders its own work on that stream).
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -36,6 +37,7 @@ typedef struct frt_trainer_config {
   int dynamic_text;            /* 1: cut the text columns no sample uses (another accumulation order; see Step) */
   int64_t text_bucket;         /* with dynamic_text: round the kept length up to a multiple */
   int optimizer;               /* 1: allocate AdamW states and let frt_trainer_step update; 0: forward + backward only */
+  int device;                  /* CUDA device ordinal the trainer lives on; -1 = the calling thread's current device */
 } frt_trainer_config;
 
 /* Fills every field with its default (no checkpoint, flow_matching, openpi_bf16, foreach, openpi hyper-parameters). */

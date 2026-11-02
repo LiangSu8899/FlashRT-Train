@@ -39,6 +39,7 @@ class _Config(ctypes.Structure):
         ("dynamic_text", ctypes.c_int),
         ("text_bucket", ctypes.c_int64),
         ("optimizer", ctypes.c_int),
+        ("device", ctypes.c_int),
     ]
 
 
@@ -170,13 +171,16 @@ class StepResult:
 
 
 class Trainer:
-    """One native training step of a model: forward, backward, clip and AdamW on the trainer's own parameters."""
+    """One native training step of a model: forward, backward, clip and AdamW on the trainer's own parameters.
+
+    The trainer lives on one CUDA device (`device`, default the current one); input tensors must be on that device.
+    """
 
     def __init__(self, model_path: str, *, profile: str = "openpi_bf16", objective: str = "flow_matching", adamw: str = "foreach",
                  text_tokens: int | None = None, suffix_len: int | None = None, beta1: float | None = None, beta2: float | None = None,
                  eps: float | None = None, weight_decay: float | None = None, max_grad_norm: float | None = None,
                  arena_bytes: int = 0, arena_margin_bytes: int = 0, activation_budget: int | None = None, dynamic_text: bool = False,
-                 text_bucket: int = 1, optimizer: bool = True):
+                 text_bucket: int = 1, optimizer: bool = True, device: int = -1):
         lib = _load()
         c = _Config()
         lib.frt_trainer_config_default(ctypes.byref(c))
@@ -196,6 +200,7 @@ class Trainer:
         c.dynamic_text = int(dynamic_text)
         c.text_bucket = text_bucket
         c.optimizer = int(optimizer)
+        c.device = int(device)  # CUDA ordinal; -1 = the current device
         handle = ctypes.c_void_p()
         self._check(lib.frt_trainer_create(ctypes.byref(c), ctypes.byref(handle)))
         self._lib = lib
