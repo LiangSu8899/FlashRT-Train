@@ -50,12 +50,12 @@ cudaDataType cuda_type(DType dtype) {
   }
 }
 
-cublasLtMatrixLayoutOpaque_t* make_layout(DType dtype, int64_t rows, int64_t cols, int64_t batch) {
+// Column-major layout of rows x cols with leading dimension ld (the row pitch of the row-major matrix it views).
+cublasLtMatrixLayoutOpaque_t* make_layout(DType dtype, int64_t rows, int64_t cols, int64_t ld, int64_t stride, int64_t batch) {
   cublasLtMatrixLayoutOpaque_t* layout = nullptr;
-  check_cublas(cublasLtMatrixLayoutCreate(&layout, cuda_type(dtype), rows, cols, rows), "cublasLtMatrixLayoutCreate");
+  check_cublas(cublasLtMatrixLayoutCreate(&layout, cuda_type(dtype), rows, cols, ld), "cublasLtMatrixLayoutCreate");
   if (batch > 1) {
     const int batch_count = static_cast<int>(batch);
-    const int64_t stride = rows * cols;
     check_cublas(cublasLtMatrixLayoutSetAttribute(layout, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch_count, sizeof(batch_count)),
                  "batch count");
     check_cublas(cublasLtMatrixLayoutSetAttribute(layout, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride, sizeof(stride)),
@@ -79,7 +79,7 @@ Blas::Plan& Blas::plan(const PlanKey& key) {
   auto it = plans_.find(key);
   if (it != plans_.end()) return *it->second;
   const auto [kind, dtype_code, transpose_first, transpose_second, first_rows, first_cols, second_rows, second_cols, out_rows, out_cols,
-              batch, has_bias] = key;
+              batch, has_bias, first_ld, second_ld, out_ld, first_stride, second_stride, out_stride] = key;
   (void)kind;
   const DType dtype = static_cast<DType>(dtype_code);
   auto plan = std::make_unique<Plan>();
@@ -96,9 +96,9 @@ Blas::Plan& Blas::plan(const PlanKey& key) {
     check_cublas(cublasLtMatmulDescSetAttribute(plan->desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bias_type, sizeof(bias_type)),
                  "bias dtype");
   }
-  plan->first = make_layout(dtype, first_rows, first_cols, batch);
-  plan->second = make_layout(dtype, second_rows, second_cols, batch);
-  plan->out = make_layout(dtype, out_rows, out_cols, batch);
+  plan->first = make_layout(dtype, first_rows, first_cols, first_ld, first_stride, batch);
+  plan->second = make_layout(dtype, second_rows, second_cols, second_ld, second_stride, batch);
+  plan->out = make_layout(dtype, out_rows, out_cols, out_ld, out_stride, batch);
 
   cublasLtMatmulPreferenceOpaque_t* preference = nullptr;
   check_cublas(cublasLtMatmulPreferenceCreate(&preference), "cublasLtMatmulPreferenceCreate");
@@ -135,7 +135,8 @@ void Blas::linear(DType dtype, const void* x, const void* weight, const void* bi
                   static_cast<long long>(out_features), static_cast<long long>(n), bias ? " bias" : "", dtype == DType::F32 ? " f32" : "");
   }
   const profile::Scope scope("op:", label);
-  Plan& p = plan({0, static_cast<int>(dtype), true, false, in_features, out_features, in_features, n, out_features, n, 1, bias != nullptr});
+  Plan& p = plan({0, static_cast<int>(dtype), true, false, in_features, out_features, in_features, n, out_features, n, 1, bias != nullptr,
+                  in_features, in_features, out_features, in_features * out_features, in_features * n, out_features * n});
   if (bias) {
     check_cublas(cublasLtMatmulDescSetAttribute(p.desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)), "bias pointer");
   }
@@ -147,20 +148,32 @@ void Blas::linear(DType dtype, const void* x, const void* weight, const void* bi
 
 void Blas::matmul(DType dtype, bool transpose_a, const void* a, int64_t a_rows, int64_t a_cols, bool transpose_b, const void* b,
                   int64_t b_rows, int64_t b_cols, void* c, int64_t batch, float alpha, float beta) {
+  const int64_t n = transpose_b ? b_rows : b_cols, m = transpose_a ? a_cols : a_rows;
+  matmul(dtype, transpose_a, a, a_rows, a_cols, a_cols, a_rows * a_cols, transpose_b, b, b_rows, b_cols, b_cols, b_rows * b_cols, c, n, m * n,
+         batch, alpha, beta);
+}
+
+void Blas::matmul(DType dtype, bool transpose_a, const void* a, int64_t a_rows, int64_t a_cols, int64_t a_pitch, int64_t a_stride,
+                  bool transpose_b, const void* b, int64_t b_rows, int64_t b_cols, int64_t b_pitch, int64_t b_stride, void* c, int64_t c_pitch,
+                  int64_t c_stride, int64_t batch, float alpha, float beta) {
   const int64_t m = transpose_a ? a_cols : a_rows;
   const int64_t k = transpose_a ? a_rows : a_cols;
   const int64_t kb = transpose_b ? b_cols : b_rows;
   const int64_t n = transpose_b ? b_rows : b_cols;
   if (k != kb) throw std::runtime_error("matmul inner dimension mismatch");
+  if (a_pitch < a_cols || b_pitch < b_cols || c_pitch < n) throw std::runtime_error("matmul pitch smaller than the row");
+  const bool pitched = a_pitch != a_cols || b_pitch != b_cols || c_pitch != n;
   char label[96] = "";
   if (profile::enabled()) {
-    std::snprintf(label, sizeof(label), "gemm.matmul %lldx%lldx%lld batch=%lld%s%s", static_cast<long long>(m),
+    std::snprintf(label, sizeof(label), "gemm.matmul %lldx%lldx%lld batch=%lld%s%s%s", static_cast<long long>(m),
                   static_cast<long long>(k), static_cast<long long>(n), static_cast<long long>(batch), beta != 0.0f ? " acc" : "",
-                  dtype == DType::F32 ? " f32" : "");
+                  dtype == DType::F32 ? " f32" : "", pitched ? " pitched" : "");
   }
   const profile::Scope scope("op:", label);
-  // Column-major: C_cm (n x m) = op(B_cm) * op(A_cm), where X_cm = X^T and op flags carry over unchanged.
-  Plan& p = plan({1, static_cast<int>(dtype), transpose_b, transpose_a, b_cols, b_rows, a_cols, a_rows, n, m, batch, false});
+  // Column-major: C_cm (n x m) = op(B_cm) * op(A_cm), where X_cm = X^T and op flags carry over unchanged; a row-major
+  // matrix's row pitch is its column-major view's leading dimension.
+  Plan& p = plan({1, static_cast<int>(dtype), transpose_b, transpose_a, b_cols, b_rows, a_cols, a_rows, n, m, batch, false, b_pitch, a_pitch,
+                  c_pitch, b_stride, a_stride, c_stride});
   check_cublas(cublasLtMatmul(handle_, p.desc, &alpha, b, p.first, a, p.second, &beta, c, p.out, c, p.out, &p.algo,
                               workspace_.data(), workspace_.nbytes(), static_cast<cudaStream_t>(compute_stream())),
                "cublasLtMatmul");

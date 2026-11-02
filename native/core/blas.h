@@ -35,6 +35,12 @@ class Blas {
   // a_rows/a_cols and b_rows/b_cols are the stored (untransposed) shapes of one batch element.
   void matmul(DType dtype, bool transpose_a, const void* a, int64_t a_rows, int64_t a_cols, bool transpose_b, const void* b,
               int64_t b_rows, int64_t b_cols, void* c, int64_t batch, float alpha = 1.0f, float beta = 0.0f);
+  // The same with explicit row pitches (elements between consecutive rows of a stored matrix) and batch strides
+  // (elements between consecutive batch elements): the packed form has pitch = cols and stride = rows * cols. A pitch
+  // that keeps every row 16-byte aligned lets cuBLASLt use its aligned kernels where the packed shape would not.
+  void matmul(DType dtype, bool transpose_a, const void* a, int64_t a_rows, int64_t a_cols, int64_t a_pitch, int64_t a_stride,
+              bool transpose_b, const void* b, int64_t b_rows, int64_t b_cols, int64_t b_pitch, int64_t b_stride, void* c,
+              int64_t c_pitch, int64_t c_stride, int64_t batch, float alpha = 1.0f, float beta = 0.0f);
   void matmul_bf16(bool transpose_a, const void* a, int64_t a_rows, int64_t a_cols, bool transpose_b, const void* b,
                    int64_t b_rows, int64_t b_cols, void* c, int64_t batch, float alpha = 1.0f, float beta = 0.0f) {
     matmul(DType::BF16, transpose_a, a, a_rows, a_cols, transpose_b, b, b_rows, b_cols, c, batch, alpha, beta);
@@ -51,7 +57,9 @@ class Blas {
   struct Plan;
   // (kind, dtype, transpose first, transpose second, first rows, first cols, second rows, second cols, out rows, out cols,
   //  batch, has bias) in cuBLAS column-major terms.
-  using PlanKey = std::tuple<int, int, bool, bool, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, bool>;
+  // kind, dtype, transposes, shapes (first, second, out), batch, bias, pitches (first, second, out), batch strides
+  using PlanKey = std::tuple<int, int, bool, bool, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, bool, int64_t, int64_t, int64_t,
+                             int64_t, int64_t, int64_t>;
 
   Plan& plan(const PlanKey& key);
 

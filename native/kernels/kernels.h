@@ -25,6 +25,8 @@ void scale_bf16(const uint16_t* in, uint16_t* out, float scale, int64_t n);     
 void gelu_tanh_bf16(const uint16_t* in, uint16_t* out, int64_t n);                        // out may alias in
 void silu_bf16(const uint16_t* in, uint16_t* out, int64_t n);                             // out may alias in
 void silu_f32(const float* in, float* out, int64_t n);
+// out = exp(in) with the device's expf (the order tests evaluate the softmax exponentials with it).
+void exp_f32(const float* in, float* out, int64_t n);
 // x[rows * row_len * dim] += table[row_len * dim] (e.g. position embeddings); out may alias x.
 void add_broadcast_rows_bf16(const uint16_t* x, const uint16_t* table, uint16_t* out, int64_t rows, int64_t row_len,
                              int64_t dim);
@@ -65,13 +67,15 @@ void rope_bf16(const uint16_t* x, const uint16_t* cos, const uint16_t* sin, uint
                int64_t heads, int64_t head_dim);
 // Row softmax of (logits * scale) in fp32. logits/out [batch, q_len * heads, k_len] with query rows grouped as
 // (position, head). allowed [batch, q_len, k_len] (1 = attend) may be null. Rows with no allowed key produce
-// the uniform distribution (what fp32 softmax over an all -2.38e38 row yields in PyTorch).
+// the uniform distribution (what fp32 softmax over an all -2.38e38 row yields in PyTorch). k_pitch, when nonzero, is
+// the row pitch of logits, out, probs, grad_probs, grad_logits and allowed (elements, resp. bytes, between consecutive
+// rows; the first k_len of each row are the keys), for buffers padded to keep rows 16-byte aligned.
 void masked_softmax_bf16(const uint16_t* logits, const uint8_t* allowed, uint16_t* out, float scale, int64_t batch,
-                         int64_t q_len, int64_t heads, int64_t k_len);
+                         int64_t q_len, int64_t heads, int64_t k_len, int64_t k_pitch = 0);
 // Same, also writing the fp32 probabilities that were rounded (0 for masked keys, uniform for rows with no allowed key)
 // for masked_softmax_backward_from_probs_bf16.
 void masked_softmax_with_probs_bf16(const uint16_t* logits, const uint8_t* allowed, uint16_t* out, float* probs, float scale, int64_t batch,
-                                    int64_t q_len, int64_t heads, int64_t k_len);
+                                    int64_t q_len, int64_t heads, int64_t k_len, int64_t k_pitch = 0);
 // [b, l, h, d] <-> [b, h, l, d]
 void permute_blhd_to_bhld_bf16(const uint16_t* in, uint16_t* out, int64_t batch, int64_t len, int64_t heads,
                                int64_t head_dim);
@@ -150,11 +154,11 @@ void rope_backward_bf16(const uint16_t* grad_out, const uint16_t* cos, const uin
 // grad_logits = scale * p * (dp - sum(p * dp)). grad_logits may alias grad_probs.
 void masked_softmax_backward_bf16(const uint16_t* logits, const uint8_t* allowed, const uint16_t* grad_probs,
                                   uint16_t* grad_logits, float scale, int64_t batch, int64_t q_len, int64_t heads,
-                                  int64_t k_len);
+                                  int64_t k_len, int64_t k_pitch = 0);
 // The same backward from masked_softmax_with_probs_bf16's fp32 probabilities (identical result, no recomputation).
 // grad_logits may alias grad_probs.
 void masked_softmax_backward_from_probs_bf16(const float* probs, const uint8_t* allowed, const uint16_t* grad_probs, uint16_t* grad_logits,
-                                             float scale, int64_t batch, int64_t q_len, int64_t heads, int64_t k_len);
+                                             float scale, int64_t batch, int64_t q_len, int64_t heads, int64_t k_len, int64_t k_pitch = 0);
 // out = x + bf16(y * gate): grad_y = bf16(grad_out * gate) [batch, len, dim]; grad_gate [batch, dim] = sum over len of
 // bf16(grad_out * y) (each product rounded as the host's product tensor is). Both overwritten; grad_y may alias grad_out.
 void gated_residual_backward_bf16(const uint16_t* grad_out, const uint16_t* y, const uint16_t* gate, uint16_t* grad_y,

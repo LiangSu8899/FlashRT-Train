@@ -1,6 +1,7 @@
 // Reduction-order contract: every row / column statistic the kernels compute equals, bit for bit, a host evaluation of the
 // same arithmetic in the same order (fp32 partials over chunks of kReduceChunk elements, chunk partials summed in order).
 // The engine's results must not depend on how a reduction is scheduled on the device.
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -46,6 +47,14 @@ std::vector<T> download(Dev& d, size_t count) {
   std::vector<T> host(count);
   copy_device_to_host(host.data(), d.buf.data(), count * sizeof(T));
   return host;
+}
+
+// exp of every element, evaluated on the device: libm's expf and the device's can differ in the last bit, and the
+// order contract is about the sums.
+std::vector<float> device_exp(const std::vector<float>& x) {
+  Dev in = upload(x), out(x.size() * sizeof(float));
+  kernels::exp_f32(in.as<float>(), out.as<float>(), static_cast<int64_t>(x.size()));
+  return download<float>(out, x.size());
 }
 
 template <typename T>
@@ -154,52 +163,52 @@ void test_norm_statistics(int64_t rows, int64_t dim) {
   expect_bitwise(name, download<float>(inv2, rows), inv2_ref);
 }
 
-void test_softmax(int64_t rows, int64_t k_len, bool masked) {
+// The first k_len entries of every row of a [rows, pitch] buffer.
+std::vector<uint16_t> keys_only(const std::vector<uint16_t>& v, int64_t rows, int64_t k_len, int64_t pitch) {
+  std::vector<uint16_t> out(static_cast<size_t>(rows * k_len));
+  for (int64_t t = 0; t < rows; ++t) std::copy(v.begin() + t * pitch, v.begin() + t * pitch + k_len, out.begin() + t * k_len);
+  return out;
+}
+
+void test_softmax(int64_t rows, int64_t k_len, bool masked, int64_t pitch = 0) {
+  pitch = pitch > 0 ? pitch : k_len;
   // rows = batch * q_len * heads with q_len = rows / heads, heads 2, batch 1
   const int64_t heads = 2, q_len = rows / heads, batch = 1;
   const float scale = 0.125f;
-  const auto logits = random_bf16(rows * k_len, 2.0f);
-  std::vector<uint8_t> allowed(q_len * k_len, 1);
+  const auto logits = random_bf16(rows * pitch, 2.0f);
+  std::vector<uint8_t> allowed(q_len * pitch, 1);
   if (masked) {
     std::bernoulli_distribution coin(0.7);
     for (auto& a : allowed) a = coin(rng) ? 1 : 0;
   }
-  Dev dl = upload(logits), da = upload(allowed), out(rows * k_len * 2);
-  kernels::masked_softmax_bf16(dl.as<uint16_t>(), masked ? da.as<uint8_t>() : nullptr, out.as<uint16_t>(), scale, batch, q_len, heads, k_len);
-  std::vector<uint16_t> ref(rows * k_len);
+  Dev dl = upload(logits), da = upload(allowed), out(rows * pitch * 2);
+  kernels::masked_softmax_bf16(dl.as<uint16_t>(), masked ? da.as<uint8_t>() : nullptr, out.as<uint16_t>(), scale, batch, q_len, heads, k_len, pitch);
+  // z = bf16(logit * scale); max and count are exact in any order; exp(z - max) from the device; the sum in the
+  // softmax order
+  const auto z = [&](int64_t t, int64_t k) { return L(f32_to_bf16(L(logits[t * pitch + k]) * scale)); };
+  const auto on = [&](int64_t t, int64_t k) { return !masked || allowed[(t / heads) * pitch + k] != 0; };
+  std::vector<float> max_z(rows, -3.4028235e38f), count(rows, 0.0f), arg(rows * k_len);
   for (int64_t t = 0; t < rows; ++t) {
-    const uint16_t* row = logits.data() + t * k_len;
-    const uint8_t* mask = masked ? allowed.data() + (t / heads) * k_len : nullptr;
-    const auto z = [&](int64_t k) { return L(f32_to_bf16(L(row[k]) * scale)); };
-    // max / count (exact in any order), then the exp sum in the softmax order
-    const int64_t chunks = (k_len + kernels::kReduceChunk - 1) / kernels::kReduceChunk;
-    float max_z = -3.4028235e38f, count = 0.0f;
-    for (int64_t c = 0; c < chunks; ++c) {
-      float cm = -3.4028235e38f, cc = 0.0f;
-      const int64_t begin = c * kernels::kReduceChunk, end = std::min(k_len, begin + kernels::kReduceChunk);
-      if (masked) {
-        for (int64_t k = begin; k < end; ++k) {
-          const bool on = mask[k] != 0;
-          cm = (on && z(k) > cm) ? z(k) : cm;
-          cc += on ? 1.0f : 0.0f;
-        }
-      } else {
-        for (int64_t k = begin; k < end; ++k) cm = z(k) > cm ? z(k) : cm;
-        cc = static_cast<float>(end - begin);
+    for (int64_t k = 0; k < k_len; ++k)
+      if (on(t, k)) {
+        max_z[t] = std::max(max_z[t], z(t, k));
+        count[t] += 1.0f;
       }
-      max_z = cm > max_z ? cm : max_z;
-      count += cc;
-    }
-    const float sum = softmax_sum(k_len, [&](int64_t k) { const float e = std::exp(z(k) - max_z); return masked ? (mask[k] != 0 ? e : 0.0f) : e; });
+    for (int64_t k = 0; k < k_len; ++k) arg[t * k_len + k] = z(t, k) - max_z[t];
+  }
+  const std::vector<float> ex = device_exp(arg);
+  std::vector<uint16_t> ref(rows * pitch, 0);
+  for (int64_t t = 0; t < rows; ++t) {
+    const float sum = softmax_sum(k_len, [&](int64_t k) { return on(t, k) ? ex[t * k_len + k] : 0.0f; });
     for (int64_t k = 0; k < k_len; ++k) {
-      const bool on = masked ? mask[k] != 0 : true;
-      const uint16_t p = f32_to_bf16(std::exp(z(k) - max_z) / sum);
-      ref[t * k_len + k] = count == 0.0f ? f32_to_bf16(1.0f / static_cast<float>(k_len)) : (on ? p : static_cast<uint16_t>(0));
+      const uint16_t p = f32_to_bf16(ex[t * k_len + k] / sum);
+      ref[t * pitch + k] = count[t] == 0.0f ? f32_to_bf16(1.0f / static_cast<float>(k_len)) : (on(t, k) ? p : static_cast<uint16_t>(0));
     }
   }
   char name[96];
-  std::snprintf(name, sizeof name, "masked_softmax %s rows=%lld k=%lld", masked ? "masked" : "unmasked", (long long)rows, (long long)k_len);
-  expect_bitwise(name, download<uint16_t>(out, rows * k_len), ref);
+  std::snprintf(name, sizeof name, "masked_softmax %s rows=%lld k=%lld pitch=%lld", masked ? "masked" : "unmasked", (long long)rows, (long long)k_len,
+                (long long)pitch);
+  expect_bitwise(name, keys_only(download<uint16_t>(out, rows * pitch), rows, k_len, pitch), keys_only(ref, rows, k_len, pitch));
 }
 
 void test_column_sums(int64_t rows, int64_t cols) {
@@ -291,54 +300,50 @@ void test_rms_norm_backward(int64_t rows, int64_t dim) {
   expect_bitwise(name, gx, gx_ref);
 }
 
-void test_softmax_backward(int64_t rows, int64_t k_len, bool masked) {
+void test_softmax_backward(int64_t rows, int64_t k_len, bool masked, int64_t pitch = 0) {
+  pitch = pitch > 0 ? pitch : k_len;
   const int64_t heads = 2, q_len = rows / heads, batch = 1;
   const float scale = 0.125f;
-  const auto logits = random_bf16(rows * k_len, 2.0f), dp = random_bf16(rows * k_len, 0.1f);
-  std::vector<uint8_t> allowed(q_len * k_len, 1);
+  const auto logits = random_bf16(rows * pitch, 2.0f), dp = random_bf16(rows * pitch, 0.1f);
+  std::vector<uint8_t> allowed(q_len * pitch, 1);
   if (masked) {
     std::bernoulli_distribution coin(0.7);
     for (auto& a : allowed) a = coin(rng) ? 1 : 0;
   }
-  Dev dl = upload(logits), da = upload(allowed), ddp = upload(dp), out(rows * k_len * 2);
+  Dev dl = upload(logits), da = upload(allowed), ddp = upload(dp), out(rows * pitch * 2);
   kernels::masked_softmax_backward_bf16(dl.as<uint16_t>(), masked ? da.as<uint8_t>() : nullptr, ddp.as<uint16_t>(), out.as<uint16_t>(), scale, batch, q_len,
-                                        heads, k_len);
-  std::vector<uint16_t> ref(rows * k_len);
-  const int64_t chunks = (k_len + kernels::kReduceChunk - 1) / kernels::kReduceChunk;
+                                        heads, k_len, pitch);
+  const auto z = [&](int64_t t, int64_t k) { return L(f32_to_bf16(L(logits[t * pitch + k]) * scale)); };
+  const auto on = [&](int64_t t, int64_t k) { return !masked || allowed[(t / heads) * pitch + k] != 0; };
+  std::vector<float> max_z(rows, -3.4028235e38f), count(rows, 0.0f), arg(rows * k_len);
   for (int64_t t = 0; t < rows; ++t) {
-    const uint16_t* row = logits.data() + t * k_len;
-    const uint8_t* mask = masked ? allowed.data() + (t / heads) * k_len : nullptr;
-    const auto z = [&](int64_t k) { return L(f32_to_bf16(L(row[k]) * scale)); };
-    float max_z = -3.4028235e38f, count = 0.0f;
-    for (int64_t c = 0; c < chunks; ++c) {
-      float cm = -3.4028235e38f, cc = 0.0f;
-      const int64_t begin = c * kernels::kReduceChunk, end = std::min(k_len, begin + kernels::kReduceChunk);
-      if (masked) {
-        for (int64_t k = begin; k < end; ++k) {
-          const bool on = mask[k] != 0;
-          cm = (on && z(k) > cm) ? z(k) : cm;
-          cc += on ? 1.0f : 0.0f;
-        }
-      } else {
-        for (int64_t k = begin; k < end; ++k) cm = z(k) > cm ? z(k) : cm;
-        cc = static_cast<float>(end - begin);
+    for (int64_t k = 0; k < k_len; ++k)
+      if (on(t, k)) {
+        max_z[t] = std::max(max_z[t], z(t, k));
+        count[t] += 1.0f;
       }
-      max_z = cm > max_z ? cm : max_z;
-      count += cc;
-    }
-    const float sum = softmax_sum(k_len, [&](int64_t k) { const float e = std::exp(z(k) - max_z); return masked ? (mask[k] != 0 ? e : 0.0f) : e; });
-    const bool empty = count == 0.0f;
-    const auto prob = [&](int64_t k) { return empty ? 1.0f / static_cast<float>(k_len) : std::exp(z(k) - max_z) / sum; };
-    const auto on = [&](int64_t k) { return empty || !masked || mask[k] != 0; };
-    const float dot = softmax_fma_sum(k_len, [&](int64_t k, float& a, float& b) { a = on(k) ? prob(k) : 0.0f; b = on(k) ? L(dp[t * k_len + k]) : 0.0f; });
+    for (int64_t k = 0; k < k_len; ++k) arg[t * k_len + k] = z(t, k) - max_z[t];
+  }
+  const std::vector<float> ex = device_exp(arg);
+  std::vector<uint16_t> ref(rows * pitch, 0);
+  for (int64_t t = 0; t < rows; ++t) {
+    const float sum = softmax_sum(k_len, [&](int64_t k) { return on(t, k) ? ex[t * k_len + k] : 0.0f; });
+    const bool empty = count[t] == 0.0f;
+    const auto prob = [&](int64_t k) { return empty ? 1.0f / static_cast<float>(k_len) : ex[t * k_len + k] / sum; };
+    const auto takes = [&](int64_t k) { return empty || on(t, k); };
+    const float dot = softmax_fma_sum(k_len, [&](int64_t k, float& a, float& b) {
+      a = takes(k) ? prob(k) : 0.0f;
+      b = takes(k) ? L(dp[t * pitch + k]) : 0.0f;
+    });
     for (int64_t k = 0; k < k_len; ++k) {
-      const uint16_t g = f32_to_bf16(L(f32_to_bf16(prob(k) * (L(dp[t * k_len + k]) - dot))) * scale);
-      ref[t * k_len + k] = on(k) ? g : static_cast<uint16_t>(0);
+      const uint16_t g = f32_to_bf16(L(f32_to_bf16(prob(k) * (L(dp[t * pitch + k]) - dot))) * scale);
+      ref[t * pitch + k] = takes(k) ? g : static_cast<uint16_t>(0);
     }
   }
   char name[96];
-  std::snprintf(name, sizeof name, "softmax_backward %s rows=%lld k=%lld", masked ? "masked" : "unmasked", (long long)rows, (long long)k_len);
-  expect_bitwise(name, download<uint16_t>(out, rows * k_len), ref);
+  std::snprintf(name, sizeof name, "softmax_backward %s rows=%lld k=%lld pitch=%lld", masked ? "masked" : "unmasked", (long long)rows, (long long)k_len,
+                (long long)pitch);
+  expect_bitwise(name, keys_only(download<uint16_t>(out, rows * pitch), rows, k_len, pitch), keys_only(ref, rows, k_len, pitch));
 }
 
 }  // namespace
@@ -353,6 +358,7 @@ int main() {
   test_softmax(16, 1018, false);
   test_softmax(16, 1017, true);
   test_softmax(8, 2100, true);
+  test_softmax(64, 1018, true, 1024);
   test_column_sums(1024, 1152);
   test_column_sums(3872, 2048);
   test_column_sums(4, 1152 * 256);
@@ -364,6 +370,7 @@ int main() {
   test_softmax_backward(64, 256, true);
   test_softmax_backward(16, 1017, true);
   test_softmax_backward(8, 2100, false);
+  test_softmax_backward(64, 1018, true, 1024);
   std::printf("reduction order %s (%d failures)\n", failures == 0 ? "OK" : "FAILED", failures);
   return failures == 0 ? 0 : 1;
 }
