@@ -16,6 +16,7 @@
 #include "core/arena.h"
 #include "core/blas.h"
 #include "core/cuda_buffer.h"
+#include "host_form.h"
 #include "models/pi05/flow_matching.h"
 #include "models/pi05/step.h"
 #include "core/weights.h"
@@ -44,11 +45,14 @@ int main(int argc, char** argv) {
   }
   const int64_t batch = argc > 2 ? std::atoll(argv[2]) : 2;
   const int64_t text_valid = argc > 3 ? std::atoll(argv[3]) : 0;
-  const Config config;  // public π0.5: 200 text tokens, 50-step horizon
+  const HostForm form0 = HostForm::from_env();
+  const Config config = form0.config;
   auto weights = ModelWeights::load(argv[1], out_of_graph, param_dtype_fn(config.profile));
 
   // synthetic inputs, same distribution as bench_step
-  FlowMatchingObjective objective;
+  const HostForm form = HostForm::from_env();
+  const auto objective_ptr = form.make_objective();
+  const Objective& objective = *objective_ptr;
   const int64_t S = config.suffix_len, A = weights.get("model.action_out_proj.weight").shape[0], T = config.text_tokens;
   const int64_t IMG = arch::kCameras * arch::kVisionTokens, DV = arch::kVlmDim, DE = arch::kExpertDim;
   std::mt19937 rng(1234);

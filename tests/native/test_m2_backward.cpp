@@ -24,6 +24,7 @@
 #include "core/cuda_buffer.h"
 #include "kernels/kernels.h"
 #include "core/safetensors.h"
+#include "host_form.h"
 #include "models/pi05/flow_matching.h"
 #include "models/pi05/step.h"
 #include "core/weights.h"
@@ -131,7 +132,8 @@ int main(int argc, char** argv) {
   const bool perturb = !(argc > 3 && std::string(argv[3]) == "noperturb");
   const std::string host_noise_dir = argc > 3 && std::string(argv[3]) != "noperturb" ? argv[3] : "";
 
-  const Config config;
+  const HostForm form0 = HostForm::from_env();
+  const Config config = form0.config;
   auto weights = ModelWeights::load(argv[1], out_of_graph, param_dtype_fn(config.profile));
   SafetensorsFile inputs(ref_dir + "/inputs.safetensors");
   StepInputs in;
@@ -150,7 +152,9 @@ int main(int argc, char** argv) {
 
   Blas blas;
   Arena arena(static_cast<size_t>(12) << 30);
-  FlowMatchingObjective objective;
+  const HostForm form = HostForm::from_env();
+  const auto objective_ptr = form.make_objective();
+  const Objective& objective = *objective_ptr;
   Step trainer(weights, blas, arena, config, objective);
   DeviceBuffer grads(weights.grad_total_bytes());
 

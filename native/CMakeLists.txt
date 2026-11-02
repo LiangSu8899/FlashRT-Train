@@ -41,6 +41,7 @@ add_library(flashrt_train_native STATIC
   kernels/attention.cu
   models/pi05/inputs.cpp
   models/pi05/flow_matching.cpp
+  models/pi05/objectives.cpp
   models/pi05/step.cpp
 )
 target_include_directories(flashrt_train_native PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${FRT_TRAIN_CUBLAS_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/third_party)

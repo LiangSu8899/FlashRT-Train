@@ -20,6 +20,7 @@
 #include "core/optimizer.h"
 #include "core/profile.h"
 #include "core/step_graph.h"
+#include "host_form.h"
 #include "models/pi05/flow_matching.h"
 #include "models/pi05/step.h"
 #include "core/weights.h"
@@ -77,12 +78,15 @@ int main(int argc, char** argv) {
 
   std::unique_ptr<StepGraph> graph;
   if (cuda_graph) graph = std::make_unique<StepGraph>();  // its stream becomes the compute stream for everything below
-  const Config model_config;  // public π0.5: 200 text tokens, 50-step horizon
+  const HostForm form0 = HostForm::from_env();
+  const Config model_config = form0.config;
   auto weights = ModelWeights::load(argv[1], out_of_graph, param_dtype_fn(model_config.profile));
   std::mt19937 rng(1234);
 
   // synthetic inputs
-  FlowMatchingObjective objective;
+  const HostForm form = HostForm::from_env();
+  const auto objective_ptr = form.make_objective();
+  const Objective& objective = *objective_ptr;
   const int64_t S = model_config.suffix_len, A = weights.get("model.action_out_proj.weight").shape[0], T = model_config.text_tokens;
   StepInputs in;
   in.batch = batch;
@@ -136,6 +140,7 @@ int main(int argc, char** argv) {
   DeviceBuffer grads(weights.grad_total_bytes());
   kernels::zero_bytes(grads.data(), static_cast<int64_t>(grads.nbytes()));  // once: the backward writes every gradient, padding stays zero
   AdamWConfig config;
+  config.impl = form0.adamw;
   std::unique_ptr<FlatAdamW> optimizer;
   if (use_optimizer) optimizer = std::make_unique<FlatAdamW>(weights, config);
   const size_t free_bytes = cuda_free_bytes();

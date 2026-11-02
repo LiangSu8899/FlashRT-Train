@@ -24,6 +24,7 @@
 #include "core/arena.h"
 #include "core/blas.h"
 #include "core/cuda_buffer.h"
+#include "host_form.h"
 #include "models/pi05/flow_matching.h"
 #include "models/pi05/step.h"
 #include "kernels/kernels.h"
@@ -171,9 +172,12 @@ int main(int argc, char** argv) {
   const double sanity_cosine = argc > 3 ? std::atof(argv[3]) : 0.995;
   const bool perturb = !(argc > 4 && std::string(argv[4]) == "noperturb");
 
-  const Config config;
+  const HostForm form0 = HostForm::from_env();
+  const Config config = form0.config;
   auto weights = ModelWeights::load(argv[1], out_of_graph, param_dtype_fn(config.profile));
-  FlowMatchingObjective objective;
+  const HostForm form = HostForm::from_env();
+  const auto objective_ptr = form.make_objective();
+  const Objective& objective = *objective_ptr;
   SafetensorsFile inputs(ref_dir + "/inputs.safetensors");
   Reference inter(ref_dir + "/intermediates.safetensors");
 

@@ -25,6 +25,7 @@
 #include "kernels/kernels.h"
 #include "core/optimizer.h"
 #include "core/safetensors.h"
+#include "host_form.h"
 #include "models/pi05/flow_matching.h"
 #include "models/pi05/step.h"
 #include "core/weights.h"
@@ -150,16 +151,20 @@ int main(int argc, char** argv) {
   const std::string host_noise_dir = argc > 3 ? argv[3] : "";  // the same batch doubled: the host's own noise
   const std::string meta = read_text(ref_dir + "/meta.json");
 
-  const Config model_config;
+  const HostForm form0 = HostForm::from_env();
+  const Config model_config = form0.config;
   auto weights = ModelWeights::load(argv[1], out_of_graph, param_dtype_fn(model_config.profile));
   std::vector<DeviceBuffer> keep;
   StepInputs in = load_inputs(ref_dir + "/inputs.safetensors", keep);
 
   Blas blas;
   Arena arena(static_cast<size_t>(in.batch > 1 ? 5 : 2) << 30);
-  FlowMatchingObjective objective;
+  const HostForm form = HostForm::from_env();
+  const auto objective_ptr = form.make_objective();
+  const Objective& objective = *objective_ptr;
   Step trainer(weights, blas, arena, model_config, objective);
   AdamWConfig config;
+  config.impl = form0.adamw;
   FlatAdamW optimizer(weights, config);
   DeviceBuffer grads(weights.grad_total_bytes());
   zero_device(grads.data(), grads.nbytes());
