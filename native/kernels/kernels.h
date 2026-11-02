@@ -76,6 +76,14 @@ void masked_softmax_bf16(const uint16_t* logits, const uint8_t* allowed, uint16_
 // for masked_softmax_backward_from_probs_bf16.
 void masked_softmax_with_probs_bf16(const uint16_t* logits, const uint8_t* allowed, uint16_t* out, float* probs, float scale, int64_t batch,
                                     int64_t q_len, int64_t heads, int64_t k_len, int64_t k_pitch = 0);
+// Fused masked attention forward (attention.cu): out = softmax(bf16(bf16(q k^T) * scale), masked) v with the eager
+// rounding points, without materializing logits or probabilities. q/out [batch, q_tokens * heads, head_dim] (token-major
+// rows; a token's heads share its mask row), k/v [batch, k_len, head_dim], allowed [batch, q_tokens, k_len] or null.
+// row_max/row_sum/row_count (fp32 [batch, q_tokens * heads], all three or all null) keep the row statistics for the
+// backward. head_dim must be 256; heads must divide 64 with at most 8 tokens per 64-row block.
+void fused_attention_forward_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v, const uint8_t* allowed, uint16_t* out, float* row_max,
+                                  float* row_sum, float* row_count, float scale, int64_t batch, int64_t q_tokens, int64_t heads, int64_t k_len,
+                                  int64_t head_dim);
 // [b, l, h, d] <-> [b, h, l, d]
 void permute_blhd_to_bhld_bf16(const uint16_t* in, uint16_t* out, int64_t batch, int64_t len, int64_t heads,
                                int64_t head_dim);

@@ -13,6 +13,7 @@ frt_train_test(test_kernels_forward test_m1_kernels.cpp)
 frt_train_test(test_kernels_backward test_m2_kernels.cpp)
 frt_train_test(test_adamw_torch test_adamw_torch.cpp)
 frt_train_test(test_reduction_order test_reduction_order.cpp)
+frt_train_test(test_attention test_attention.cpp)
 
 # Checkpoint level.
 frt_train_test(test_weights_load test_m0_load.cpp)

@@ -38,6 +38,7 @@ add_library(flashrt_train_native STATIC
   core/optimizer.cpp
   core/step_graph.cpp
   kernels/kernels.cu
+  kernels/attention.cu
   models/pi05/inputs.cpp
   models/pi05/flow_matching.cpp
   models/pi05/step.cpp
