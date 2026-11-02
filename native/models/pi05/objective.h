@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "core/tensor.h"
@@ -37,6 +38,13 @@ class Objective {
 
   // d(mean loss) / d pi[blk] into d_pi[blk] ([B, S, A], the dtype of pi[blk]).
   virtual void loss_backward(const StepInputs& in, const std::vector<DTensor>& pi, const std::vector<DTensor>& d_pi) const = 0;
+
+  // Parameters this objective's host leaves out of the training graph (their gradient is None there) beyond the
+  // architecture's own (config.h out_of_graph): the step computes no gradient for them, the optimizer skips them.
+  virtual bool out_of_graph(const std::string& name) const {
+    (void)name;
+    return false;
+  }
 };
 
 }  // namespace pi05

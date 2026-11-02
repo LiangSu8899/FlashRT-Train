@@ -67,7 +67,7 @@ int main(int argc, char** argv) {
   const size_t free_before = cuda_free_bytes();
   const auto t0 = std::chrono::steady_clock::now();
   const Config config;
-  auto weights = ModelWeights::load(path, out_of_graph, param_dtype_fn(config.profile));
+  auto weights = ModelWeights::load(path, out_of_graph, param_dtype_fn(config.profile), 64, shadow_fn(config.profile));
   const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
   size_t in_graph = 0;

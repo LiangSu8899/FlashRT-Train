@@ -179,6 +179,7 @@ void FlatAdamW::step(DeviceBuffer& grads, double lr) {
     }
   }
   pending_grad_scale_ = 1.0f;
+  weights_.refresh_shadows();  // the bf16 operand copies follow the updated fp32 masters (no-op without shadows)
   cuda_synchronize();
 }
 

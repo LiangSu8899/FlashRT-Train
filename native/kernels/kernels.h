@@ -31,6 +31,22 @@ void exp_f32(const float* in, float* out, int64_t n);
 void add_broadcast_rows_bf16(const uint16_t* x, const uint16_t* table, uint16_t* out, int64_t rows, int64_t row_len,
                              int64_t dim);
 void add_broadcast_rows_f32(const float* x, const float* table, float* out, int64_t rows, int64_t row_len, int64_t dim);
+// ---- fp32 activation streams (a host with fp32 parameters under bf16 autocast keeps its residual streams in fp32;
+// linears read bf16 casts of them and write bf16, norms read fp32 and hand the next linear bf16) ----
+void add_broadcast_rows_bf16_f32(const uint16_t* x, const float* table, float* out, int64_t rows, int64_t row_len, int64_t dim);
+void add_f32(const float* a, const float* b, float* out, int64_t n);          // out may alias a or b
+void add_f32_bf16(const float* a, const uint16_t* b, float* out, int64_t n);  // out may alias a
+void scale_f32(const float* in, float* out, float scale, int64_t n);           // out may alias in
+void add_bf16_into_f32(const uint16_t* src, float* dst, int64_t n, bool accumulate);  // dst = [dst +] widen(src)
+void row_inv_rms_f32(const float* x, float* inv, float eps, int64_t rows, int64_t dim);
+void row_mean_inv_std_f32(const float* x, float* mean, float* inv, float eps, int64_t rows, int64_t dim);
+void rms_norm_from_inv_f32_to_bf16(const float* x, const float* inv, const float* weight, uint16_t* out, int64_t rows, int64_t dim);
+void layer_norm_from_stats_f32_to_bf16(const float* x, const float* mean, const float* inv, const float* weight, const float* bias, uint16_t* out,
+                                       int64_t rows, int64_t dim);
+void layer_norm_f32_to_bf16(const float* x, const float* weight, const float* bias, uint16_t* out, float eps, int64_t rows, int64_t dim);
+void embedding_gather_f32(const float* table, const int64_t* ids, float* out, int64_t count, int64_t dim);
+// bf16 copies of fp32 parameter ranges [begin, end) (element indices shared by the fp32 and bf16 layouts).
+void cast_ranges_f32_to_bf16(const float* src, uint16_t* dst, const int64_t* begin, const int64_t* end, int64_t tasks);
 // out = x + bf16(y * gate) (the host's two rounding points), x/y [batch, len, dim], gate [batch, dim]; out may alias x.
 void gated_residual_bf16(const uint16_t* x, const uint16_t* y, const uint16_t* gate, uint16_t* out, int64_t batch,
                          int64_t len, int64_t dim);
@@ -154,6 +170,11 @@ void row_mean_inv_std(const uint16_t* x, float* mean, float* inv, float eps, int
 void layer_norm_backward_bf16(const uint16_t* x, const float* mean, const float* inv, const uint16_t* weight,
                               const uint16_t* grad_out, uint16_t* grad_x, uint16_t* grad_weight, uint16_t* grad_bias,
                               int64_t rows, int64_t dim, bool accumulate = true);
+// fp32 residual streams: the norm's input, output gradient and input gradient are fp32, as are its parameters.
+void rms_norm_backward_f32(const float* x, const float* inv, const float* weight, const float* grad_out, float* grad_x, float* grad_weight,
+                           int64_t rows, int64_t dim, bool accumulate = true);
+void layer_norm_backward_f32(const float* x, const float* mean, const float* inv, const float* weight, const float* grad_out, float* grad_x,
+                             float* grad_weight, float* grad_bias, int64_t rows, int64_t dim, bool accumulate = true);
 
 // RoPE backward; grad_in must not alias grad_out.
 void rope_backward_bf16(const uint16_t* grad_out, const uint16_t* cos, const uint16_t* sin, uint16_t* grad_in, int64_t batch,
@@ -181,6 +202,8 @@ void sum_rows_accumulate(const DTensor& grad, const DTensor& accum, int64_t rows
 void embedding_backward_accumulate_bf16(const uint16_t* grad, const int64_t* unique_ids, const int64_t* offsets,
                                         const int64_t* order, uint16_t* table_grad, const int64_t* unique_count, int64_t max_unique,
                                         int64_t dim);
+void embedding_backward_accumulate_f32(const float* grad, const int64_t* unique_ids, const int64_t* offsets, const int64_t* order,
+                                       float* table_grad, const int64_t* unique_count, int64_t max_unique, int64_t dim);
 // ---- optimizer -----------------------------------------------------------------------------------
 // out[t] = sum of x^2 over elements [begin[t], end[t]) of a flat buffer (fp64), one block per task (ranges start on 16-byte
 // boundaries; a range is read in 16-byte vectors plus an element-wise tail).

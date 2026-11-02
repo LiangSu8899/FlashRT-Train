@@ -153,15 +153,15 @@ int main(int argc, char** argv) {
 
   const HostForm form0 = HostForm::from_env();
   const Config model_config = form0.config;
-  auto weights = ModelWeights::load(argv[1], out_of_graph, param_dtype_fn(model_config.profile));
+  const HostForm form = HostForm::from_env();
+  const auto objective_ptr = form.make_objective();
+  const Objective& objective = *objective_ptr;
+  auto weights = ModelWeights::load(argv[1], HostForm::out_of_graph_fn(objective), param_dtype_fn(model_config.profile), 64, shadow_fn(model_config.profile));
   std::vector<DeviceBuffer> keep;
   StepInputs in = load_inputs(ref_dir + "/inputs.safetensors", keep);
 
   Blas blas;
   Arena arena(static_cast<size_t>(in.batch > 1 ? 5 : 2) << 30);
-  const HostForm form = HostForm::from_env();
-  const auto objective_ptr = form.make_objective();
-  const Objective& objective = *objective_ptr;
   Step trainer(weights, blas, arena, model_config, objective);
   AdamWConfig config;
   config.impl = form0.adamw;

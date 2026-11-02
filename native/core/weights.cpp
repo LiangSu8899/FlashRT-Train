@@ -1,5 +1,7 @@
 #include "core/weights.h"
 
+#include "kernels/kernels.h"
+
 #include <stdexcept>
 #include <vector>
 
@@ -7,8 +9,14 @@
 
 namespace flashrt_train {
 
+void ModelWeights::refresh_shadows() {
+  if (shadow_tasks_ == 0) return;
+  kernels::cast_ranges_f32_to_bf16(static_cast<const float*>(buffer_.data()), static_cast<uint16_t*>(shadow_.data()),
+                                   static_cast<const int64_t*>(shadow_begin_.data()), static_cast<const int64_t*>(shadow_end_.data()), shadow_tasks_);
+}
+
 ModelWeights ModelWeights::load(const std::string& safetensors_path, const OutOfGraphFn& out_of_graph, const ParamDTypeFn& dtype_for,
-                                size_t alignment) {
+                                size_t alignment, const ShadowFn& shadow_for) {
   SafetensorsFile file(safetensors_path);
   ModelWeights weights;
 
@@ -64,6 +72,26 @@ ModelWeights ModelWeights::load(const std::string& safetensors_path, const OutOf
     copy_host_to_device(weights.device_ptr(param), converted.data(), param.nbytes);
   }
   cuda_synchronize();
+  if (shadow_for) {
+    std::vector<int64_t> begin, end;
+    for (ParamView& p : weights.params_) {
+      if (!shadow_for(p.name)) continue;
+      if (p.dtype != DType::F32) throw std::runtime_error("ModelWeights: only fp32 parameters take a bf16 shadow (" + p.name + ")");
+      p.shadow = true;
+      begin.push_back(static_cast<int64_t>(p.offset / 4));
+      end.push_back(static_cast<int64_t>((p.offset + p.nbytes) / 4));
+    }
+    if (!begin.empty()) {
+      weights.shadow_ = DeviceBuffer(weights.buffer_.nbytes() / 2);
+      weights.shadow_begin_ = DeviceBuffer(begin.size() * sizeof(int64_t));
+      weights.shadow_end_ = DeviceBuffer(end.size() * sizeof(int64_t));
+      copy_host_to_device(weights.shadow_begin_.data(), begin.data(), begin.size() * sizeof(int64_t));
+      copy_host_to_device(weights.shadow_end_.data(), end.data(), end.size() * sizeof(int64_t));
+      weights.shadow_tasks_ = static_cast<int64_t>(begin.size());
+      weights.refresh_shadows();
+      cuda_synchronize();
+    }
+  }
   return weights;
 }
 

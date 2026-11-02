@@ -127,6 +127,7 @@ class Step {
   Config config_;
   const Objective& objective_;
   int blocks_ = 1;
+  bool f32_stream_ = false;  // the VLM's residual streams (SigLIP, language model) in fp32 (Profile::kF32MasterAutocast)
   uint16_t* grads_ = nullptr;
   std::unordered_set<std::string> grads_written_;  // stored names of the parameters whose gradient this backward has written
   std::vector<std::string> grads_unproduced_;      // in-graph parameters no producer wrote this step (their gradient is zeroed)
@@ -159,11 +160,19 @@ class Step {
   // The tensor in `dtype`: itself when it already is, else a cast copy (the host's bf16 <-> f32 cast points).
   DTensor as_dtype(const DTensor& t, DType dtype);
   // Linear layers run in their weights' dtype; x (and y) must be in it.
+  // The dtype a linear named `prefix` computes and writes in: bf16 when its weights carry a bf16 shadow (autocast), else
+  // the weights' dtype; operand_ptr gives the pointer a GEMM reads (the shadow when there is one).
+  DType compute_dtype(const std::string& prefix) const;
+  const void* operand_ptr(const std::string& name) const;
   void linear_into(const DTensor& x, const std::string& prefix, bool has_bias, const DTensor& y, int64_t in_features = 0);
   DTensor linear(const DTensor& x, const std::string& prefix, bool has_bias, int64_t out_features, int64_t in_features = 0);
   // Accumulates weight/bias grads; writes (or accumulates into) dx when non-null.
   void linear_backward(const DTensor& x, const std::string& prefix, bool has_bias, const DTensor& dy, DTensor* dx,
                        bool accumulate_dx, int64_t in_features = 0);
+  // The input gradient of a linear whose input was cast from an fp32 stream: the bf16 gradient is widened and added
+  // into (or written to) the fp32 `dx`.
+  void linear_backward_f32_input(const DTensor& x, const std::string& prefix, bool has_bias, const DTensor& dy, const DTensor& dx,
+                                 bool accumulate_dx, int64_t in_features = 0);
   DTensor gather_block(const DTensor& suffix, int block);
 
   // outputs = false (the backward's recompute) fills only the cache and skips work whose sole consumer is the layer

@@ -135,7 +135,7 @@ struct Step::SavedActivations {
 };
 
 Step::Step(const ModelWeights& weights, Blas& blas, Arena& arena, const Config& config, const Objective& objective)
-    : weights_(weights), blas_(blas), arena_(arena), config_(config), objective_(objective), blocks_(objective.blocks()),
+    : weights_(weights), blas_(blas), arena_(arena), config_(config), objective_(objective), blocks_(objective.blocks()), f32_stream_(config.profile == Profile::kF32MasterAutocast),
       text_len_(config.text_tokens) {
   if (blocks_ < 1 || blocks_ > 2) throw std::runtime_error("pi05 step: an objective runs 1 or 2 suffix blocks");
   if (config_.text_tokens <= 0 || config_.suffix_len <= 0) throw std::runtime_error("pi05 step: text_tokens and suffix_len must be positive");
@@ -260,6 +260,16 @@ DTensor Step::as_dtype(const DTensor& t, DType dtype) {
 
 // Linear layers run in the dtype of their weights: bf16 for the backbone, f32 where the host keeps the layer in f32
 // (ModelWeights dtype). The input must already be in that dtype; the step casts at the host's cast points.
+DType Step::compute_dtype(const std::string& prefix) const {
+  const auto& w = weights_.get(prefix + ".weight");
+  return w.shadow ? DType::BF16 : w.dtype;
+}
+
+const void* Step::operand_ptr(const std::string& name) const {
+  const ParamView& p = weights_.get(name);
+  return p.shadow ? static_cast<const void*>(weights_.shadow_ptr(p)) : weights_.device_ptr(p);
+}
+
 void Step::linear_into(const DTensor& x, const std::string& prefix, bool has_bias, const DTensor& y, int64_t in_features) {
   const auto& w = weights_.get(prefix + ".weight");
   if (in_features == 0) in_features = w.shape[1];
@@ -268,12 +278,13 @@ void Step::linear_into(const DTensor& x, const std::string& prefix, bool has_bia
     throw std::runtime_error("linear shape mismatch at " + prefix + ": weight " + shape_str(w.shape) + " input " + shape_str(x.shape) +
                              " output " + shape_str(y.shape));
   }
-  if (x.dtype != w.dtype || y.dtype != w.dtype) {
-    throw std::runtime_error("linear dtype mismatch at " + prefix + ": weight " + dtype_name(w.dtype) + " input " + dtype_name(x.dtype) +
+  const DType cd = compute_dtype(prefix);  // autocast: bf16 from the shadows, whatever the fp32 master holds
+  if (x.dtype != cd || y.dtype != cd) {
+    throw std::runtime_error("linear dtype mismatch at " + prefix + ": computes in " + dtype_name(cd) + ", input " + dtype_name(x.dtype) +
                              " output " + dtype_name(y.dtype));
   }
-  blas_.linear(w.dtype, x.data, weights_.device_ptr(w), has_bias ? param(prefix + ".bias") : nullptr, y.data, x.numel() / in_features,
-               in_features, out_features);
+  blas_.linear(cd, x.data, operand_ptr(prefix + ".weight"), has_bias ? operand_ptr(prefix + ".bias") : nullptr, y.data,
+               x.numel() / in_features, in_features, out_features);
 }
 
 DTensor Step::linear(const DTensor& x, const std::string& prefix, bool has_bias, int64_t out_features,
@@ -284,7 +295,7 @@ DTensor Step::linear(const DTensor& x, const std::string& prefix, bool has_bias,
   }
   std::vector<int64_t> shape = x.shape;
   shape.back() = out_features;
-  DTensor y = alloc(w.dtype, shape);
+  DTensor y = alloc(compute_dtype(prefix), shape);
   linear_into(x, prefix, has_bias, y, in_features);
   return y;
 }
@@ -296,19 +307,52 @@ void Step::linear_backward(const DTensor& x, const std::string& prefix, bool has
   if (in_features == 0) in_features = w.shape[1];
   const int64_t rows = x.numel() / in_features;
   if (dy.numel() != rows * out_features) throw std::runtime_error("linear_backward shape mismatch at " + prefix);
-  if (x.dtype != w.dtype || dy.dtype != w.dtype || (dx && dx->dtype != w.dtype)) {
-    throw std::runtime_error("linear_backward dtype mismatch at " + prefix + ": weight " + dtype_name(w.dtype) + " input " +
+  const DType cd = compute_dtype(prefix);
+  if (x.dtype != cd || dy.dtype != cd || (dx && dx->dtype != cd)) {
+    throw std::runtime_error("linear_backward dtype mismatch at " + prefix + ": computes in " + dtype_name(cd) + ", input " +
                              dtype_name(x.dtype) + " grad " + dtype_name(dy.dtype));
   }
-  // dW[out, in] (+)= dY^T X: the first producer of a gradient writes it, the others accumulate
+  // dW[out, in] (+)= dY^T X: the first producer of a gradient writes it, the others accumulate. A parameter outside the
+  // training graph (ParamView::in_graph) gets no gradient; its input gradient still flows.
+  if (!w.in_graph) {
+    if (dx) {
+      blas_.matmul(cd, false, dy.data, rows, out_features, false, operand_ptr(prefix + ".weight"), out_features, in_features, dx->data, 1, 1.0f,
+                   accumulate_dx ? 1.0f : 0.0f);
+    }
+    return;
+  }
   const bool accumulate_w = touch(prefix + ".weight");
-  blas_.matmul(w.dtype, true, dy.data, rows, out_features, false, x.data, rows, in_features, grad(prefix + ".weight"), 1, 1.0f,
-               accumulate_w ? 1.0f : 0.0f);
-  if (has_bias) kernels::sum_rows_accumulate(dy, grad_tensor(prefix + ".bias"), rows, out_features, touch(prefix + ".bias"));
+  if (w.dtype == cd) {
+    blas_.matmul(cd, true, dy.data, rows, out_features, false, x.data, rows, in_features, grad(prefix + ".weight"), 1, 1.0f,
+                 accumulate_w ? 1.0f : 0.0f);
+    if (has_bias) kernels::sum_rows_accumulate(dy, grad_tensor(prefix + ".bias"), rows, out_features, touch(prefix + ".bias"));
+  } else {
+    // autocast: the gradients of the bf16 copies, rounded to bf16, return through the cast to the fp32 master's gradients
+    const size_t mark = arena_.mark();
+    DTensor dw = alloc(cd, {out_features, in_features});
+    blas_.matmul(cd, true, dy.data, rows, out_features, false, x.data, rows, in_features, dw.data, 1, 1.0f, 0.0f);
+    kernels::add_bf16_into_f32(u16(dw), f32(grad_tensor(prefix + ".weight")), dw.numel(), accumulate_w);
+    if (has_bias) {
+      DTensor db = alloc(cd, {out_features});
+      kernels::sum_rows_accumulate(dy, db, rows, out_features, false);
+      kernels::add_bf16_into_f32(u16(db), f32(grad_tensor(prefix + ".bias")), out_features, touch(prefix + ".bias"));
+    }
+    arena_.release(mark);
+  }
   if (dx) {
-    blas_.matmul(w.dtype, false, dy.data, rows, out_features, false, weights_.device_ptr(w), out_features, in_features, dx->data, 1, 1.0f,
+    blas_.matmul(cd, false, dy.data, rows, out_features, false, operand_ptr(prefix + ".weight"), out_features, in_features, dx->data, 1, 1.0f,
                  accumulate_dx ? 1.0f : 0.0f);
   }
+}
+
+void Step::linear_backward_f32_input(const DTensor& x, const std::string& prefix, bool has_bias, const DTensor& dy, const DTensor& dx,
+                                            bool accumulate_dx, int64_t in_features) {
+  if (dx.dtype != DType::F32) throw std::runtime_error("linear_backward_f32_input: dx must be fp32 at " + prefix);
+  const size_t mark = arena_.mark();
+  DTensor dx_b = alloc(DType::BF16, dx.shape);
+  linear_backward(x, prefix, has_bias, dy, &dx_b, false, in_features);
+  kernels::add_bf16_into_f32(u16(dx_b), f32(dx), dx.numel(), accumulate_dx);
+  arena_.release(mark);
 }
 
 DTensor Step::gather_block(const DTensor& suffix, int block) {
@@ -322,12 +366,20 @@ DTensor Step::gather_block(const DTensor& suffix, int block) {
 void Step::siglip_layer(const DTensor& h_in, DTensor& h_out, int64_t B, int64_t layer, SiglipCache& c, bool outputs, bool lean) {
   const int64_t T = kVisionTokens, D = kVisionDim, H = kVisionHeads, HD = kVisionHeadDim;
   const std::string base = kVision + "encoder.layers." + std::to_string(layer) + ".";
+  const bool f32s = h_in.dtype == DType::F32;  // fp32 residual stream (norms read fp32, hand the linears bf16)
   c.ln1_mean = alloc(DType::F32, {B * T});
   c.ln1_inv = alloc(DType::F32, {B * T});
-  kernels::row_mean_inv_std(u16(h_in), f32(c.ln1_mean), f32(c.ln1_inv), kEps, B * T, D);
   c.ln1 = alloc(DType::BF16, {B, T, D});
-  kernels::layer_norm_from_stats_bf16(u16(h_in), f32(c.ln1_mean), f32(c.ln1_inv), static_cast<uint16_t*>(param(base + "layer_norm1.weight")),
-                                      static_cast<uint16_t*>(param(base + "layer_norm1.bias")), u16(c.ln1), B * T, D);
+  if (f32s) {
+    kernels::row_mean_inv_std_f32(f32(h_in), f32(c.ln1_mean), f32(c.ln1_inv), kEps, B * T, D);
+    kernels::layer_norm_from_stats_f32_to_bf16(f32(h_in), f32(c.ln1_mean), f32(c.ln1_inv),
+                                               static_cast<const float*>(param(base + "layer_norm1.weight")),
+                                               static_cast<const float*>(param(base + "layer_norm1.bias")), u16(c.ln1), B * T, D);
+  } else {
+    kernels::row_mean_inv_std(u16(h_in), f32(c.ln1_mean), f32(c.ln1_inv), kEps, B * T, D);
+    kernels::layer_norm_from_stats_bf16(u16(h_in), f32(c.ln1_mean), f32(c.ln1_inv), static_cast<uint16_t*>(param(base + "layer_norm1.weight")),
+                                        static_cast<uint16_t*>(param(base + "layer_norm1.bias")), u16(c.ln1), B * T, D);
+  }
   // Temporaries the backward never reads (q/k/v before the head permute, the mixed values, the projections) are scoped
   // so a cache the forward keeps holds only what the backward uses.
   c.qh = alloc(DType::BF16, {B * H, T, HD});
@@ -351,7 +403,7 @@ void Step::siglip_layer(const DTensor& h_in, DTensor& h_out, int64_t B, int64_t 
     kernels::masked_softmax_bf16(u16(c.logits), nullptr, u16(c.probs), scale, B * H, T, 1, T);
   }
   c.attn = alloc(DType::BF16, {B, T, D});
-  c.h_mid = alloc(DType::BF16, {B, T, D});
+  c.h_mid = alloc(h_in.dtype, {B, T, D});
   {
     const size_t mark = arena_.mark();
     DTensor probs = c.probs;
@@ -363,16 +415,27 @@ void Step::siglip_layer(const DTensor& h_in, DTensor& h_out, int64_t B, int64_t 
     blas_.matmul_bf16(false, probs.data, T, T, false, c.vh.data, T, HD, mixed.data, B * H);
     kernels::permute_bhld_to_blhd_bf16(u16(mixed), u16(c.attn), B, T, H, HD);
     DTensor attn_out = linear(c.attn, base + "self_attn.out_proj", true, D);
-    kernels::add_bf16(u16(h_in), u16(attn_out), u16(c.h_mid), c.h_mid.numel());
+    if (f32s) {
+      kernels::add_f32_bf16(f32(h_in), u16(attn_out), f32(c.h_mid), c.h_mid.numel());
+    } else {
+      kernels::add_bf16(u16(h_in), u16(attn_out), u16(c.h_mid), c.h_mid.numel());
+    }
     arena_.release(mark);
   }
 
   c.ln2_mean = alloc(DType::F32, {B * T});
   c.ln2_inv = alloc(DType::F32, {B * T});
-  kernels::row_mean_inv_std(u16(c.h_mid), f32(c.ln2_mean), f32(c.ln2_inv), kEps, B * T, D);
   c.ln2 = alloc(DType::BF16, {B, T, D});
-  kernels::layer_norm_from_stats_bf16(u16(c.h_mid), f32(c.ln2_mean), f32(c.ln2_inv), static_cast<uint16_t*>(param(base + "layer_norm2.weight")),
-                                      static_cast<uint16_t*>(param(base + "layer_norm2.bias")), u16(c.ln2), B * T, D);
+  if (f32s) {
+    kernels::row_mean_inv_std_f32(f32(c.h_mid), f32(c.ln2_mean), f32(c.ln2_inv), kEps, B * T, D);
+    kernels::layer_norm_from_stats_f32_to_bf16(f32(c.h_mid), f32(c.ln2_mean), f32(c.ln2_inv),
+                                               static_cast<const float*>(param(base + "layer_norm2.weight")),
+                                               static_cast<const float*>(param(base + "layer_norm2.bias")), u16(c.ln2), B * T, D);
+  } else {
+    kernels::row_mean_inv_std(u16(c.h_mid), f32(c.ln2_mean), f32(c.ln2_inv), kEps, B * T, D);
+    kernels::layer_norm_from_stats_bf16(u16(c.h_mid), f32(c.ln2_mean), f32(c.ln2_inv), static_cast<uint16_t*>(param(base + "layer_norm2.weight")),
+                                        static_cast<uint16_t*>(param(base + "layer_norm2.bias")), u16(c.ln2), B * T, D);
+  }
   c.fc1_pre = linear(c.ln2, base + "mlp.fc1", true, kVisionMlp);
   if (!lean) {
     c.fc1_act = alloc(DType::BF16, c.fc1_pre.shape);
@@ -386,7 +449,11 @@ void Step::siglip_layer(const DTensor& h_in, DTensor& h_out, int64_t B, int64_t 
     kernels::gelu_tanh_bf16(u16(c.fc1_pre), u16(act), c.fc1_pre.numel());
   }
   DTensor fc2 = linear(act, base + "mlp.fc2", true, D);
-  kernels::add_bf16(u16(c.h_mid), u16(fc2), u16(h_out), h_out.numel());
+  if (f32s) {
+    kernels::add_f32_bf16(f32(c.h_mid), u16(fc2), f32(h_out), h_out.numel());
+  } else {
+    kernels::add_bf16(u16(c.h_mid), u16(fc2), u16(h_out), h_out.numel());
+  }
   arena_.release(mark);
 }
 
@@ -395,6 +462,8 @@ void Step::siglip_layer_backward(const DTensor& h_in, const SiglipCache& c, int6
   const int64_t T = kVisionTokens, D = kVisionDim, H = kVisionHeads, HD = kVisionHeadDim;
   const std::string base = kVision + "encoder.layers." + std::to_string(layer) + ".";
   const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
+  const bool f32s = h_in.dtype == DType::F32;  // fp32 residual stream: the linears' bf16 gradients return through the casts
+  if (d_out.dtype != h_in.dtype || d_in.dtype != h_in.dtype) throw std::runtime_error("siglip_layer_backward: stream dtype mismatch");
   // A lean cache rebuilds the GELU output and the softmax probabilities with the forward's kernels.
   DTensor fc1_act = c.fc1_act, probs = c.probs;
   if (!fc1_act.data) {
@@ -408,18 +477,27 @@ void Step::siglip_layer_backward(const DTensor& h_in, const SiglipCache& c, int6
   // h_out = h_mid + fc2(gelu(fc1(ln2(h_mid))))
   DTensor d_h_mid = copy_of(d_out);
   DTensor d_fc1 = alloc(DType::BF16, fc1_act.shape);
-  linear_backward(fc1_act, base + "mlp.fc2", true, d_out, &d_fc1, false);
+  linear_backward(fc1_act, base + "mlp.fc2", true, as_dtype(d_out, DType::BF16), &d_fc1, false);
   kernels::gelu_tanh_backward_bf16(u16(c.fc1_pre), u16(d_fc1), u16(d_fc1), d_fc1.numel());
-  DTensor d_ln2 = alloc(DType::BF16, {B, T, D});
-  linear_backward(c.ln2, base + "mlp.fc1", true, d_fc1, &d_ln2, false);
-  DTensor d_norm2 = alloc(DType::BF16, {B, T, D});
-  kernels::layer_norm_backward_bf16(u16(c.h_mid), f32(c.ln2_mean), f32(c.ln2_inv), static_cast<uint16_t*>(param(base + "layer_norm2.weight")),
-                                    u16(d_ln2), u16(d_norm2), grad(base + "layer_norm2.weight"), grad(base + "layer_norm2.bias"), B * T, D, ln_touch(base + "layer_norm2.weight", base + "layer_norm2.bias"));
-  kernels::add_bf16(u16(d_h_mid), u16(d_norm2), u16(d_h_mid), d_h_mid.numel());
+  DTensor d_norm2 = alloc(h_in.dtype, {B, T, D});
+  if (f32s) {
+    DTensor d_ln2 = alloc(DType::F32, {B, T, D});
+    linear_backward_f32_input(c.ln2, base + "mlp.fc1", true, d_fc1, d_ln2, false);
+    kernels::layer_norm_backward_f32(f32(c.h_mid), f32(c.ln2_mean), f32(c.ln2_inv), static_cast<const float*>(param(base + "layer_norm2.weight")),
+                                     f32(d_ln2), f32(d_norm2), f32(grad_tensor(base + "layer_norm2.weight")), f32(grad_tensor(base + "layer_norm2.bias")),
+                                     B * T, D, ln_touch(base + "layer_norm2.weight", base + "layer_norm2.bias"));
+    kernels::add_f32(f32(d_h_mid), f32(d_norm2), f32(d_h_mid), d_h_mid.numel());
+  } else {
+    DTensor d_ln2 = alloc(DType::BF16, {B, T, D});
+    linear_backward(c.ln2, base + "mlp.fc1", true, d_fc1, &d_ln2, false);
+    kernels::layer_norm_backward_bf16(u16(c.h_mid), f32(c.ln2_mean), f32(c.ln2_inv), static_cast<uint16_t*>(param(base + "layer_norm2.weight")),
+                                      u16(d_ln2), u16(d_norm2), grad(base + "layer_norm2.weight"), grad(base + "layer_norm2.bias"), B * T, D, ln_touch(base + "layer_norm2.weight", base + "layer_norm2.bias"));
+    kernels::add_bf16(u16(d_h_mid), u16(d_norm2), u16(d_h_mid), d_h_mid.numel());
+  }
 
   // h_mid = h_in + out_proj(attention(ln1(h_in)))
   DTensor d_attn = alloc(DType::BF16, {B, T, D});
-  linear_backward(c.attn, base + "self_attn.out_proj", true, d_h_mid, &d_attn, false);
+  linear_backward(c.attn, base + "self_attn.out_proj", true, as_dtype(d_h_mid, DType::BF16), &d_attn, false);
   DTensor d_mixed = alloc(DType::BF16, {B * H, T, HD});
   kernels::permute_blhd_to_bhld_bf16(u16(d_attn), u16(d_mixed), B, T, H, HD);
   DTensor d_probs = alloc(DType::BF16, {B * H, T, T});
@@ -434,14 +512,25 @@ void Step::siglip_layer_backward(const DTensor& h_in, const SiglipCache& c, int6
   kernels::permute_bhld_to_blhd_bf16(u16(d_qh), u16(d_q), B, T, H, HD);
   kernels::permute_bhld_to_blhd_bf16(u16(d_kh), u16(d_k), B, T, H, HD);
   kernels::permute_bhld_to_blhd_bf16(u16(d_vh), u16(d_v), B, T, H, HD);
-  DTensor d_ln1 = alloc(DType::BF16, {B, T, D});
-  linear_backward(c.ln1, base + "self_attn.q_proj", true, d_q, &d_ln1, false);
-  linear_backward(c.ln1, base + "self_attn.k_proj", true, d_k, &d_ln1, true);
-  linear_backward(c.ln1, base + "self_attn.v_proj", true, d_v, &d_ln1, true);
-  DTensor d_norm1 = alloc(DType::BF16, {B, T, D});
-  kernels::layer_norm_backward_bf16(u16(h_in), f32(c.ln1_mean), f32(c.ln1_inv), static_cast<uint16_t*>(param(base + "layer_norm1.weight")),
-                                    u16(d_ln1), u16(d_norm1), grad(base + "layer_norm1.weight"), grad(base + "layer_norm1.bias"), B * T, D, ln_touch(base + "layer_norm1.weight", base + "layer_norm1.bias"));
-  kernels::add_bf16(u16(d_h_mid), u16(d_norm1), u16(d_in), d_in.numel());
+  DTensor d_norm1 = alloc(h_in.dtype, {B, T, D});
+  if (f32s) {  // the three projections' input gradients return to fp32 and are summed there
+    DTensor d_ln1 = alloc(DType::F32, {B, T, D});
+    linear_backward_f32_input(c.ln1, base + "self_attn.q_proj", true, d_q, d_ln1, false);
+    linear_backward_f32_input(c.ln1, base + "self_attn.k_proj", true, d_k, d_ln1, true);
+    linear_backward_f32_input(c.ln1, base + "self_attn.v_proj", true, d_v, d_ln1, true);
+    kernels::layer_norm_backward_f32(f32(h_in), f32(c.ln1_mean), f32(c.ln1_inv), static_cast<const float*>(param(base + "layer_norm1.weight")),
+                                     f32(d_ln1), f32(d_norm1), f32(grad_tensor(base + "layer_norm1.weight")), f32(grad_tensor(base + "layer_norm1.bias")),
+                                     B * T, D, ln_touch(base + "layer_norm1.weight", base + "layer_norm1.bias"));
+    kernels::add_f32(f32(d_h_mid), f32(d_norm1), f32(d_in), d_in.numel());
+  } else {
+    DTensor d_ln1 = alloc(DType::BF16, {B, T, D});
+    linear_backward(c.ln1, base + "self_attn.q_proj", true, d_q, &d_ln1, false);
+    linear_backward(c.ln1, base + "self_attn.k_proj", true, d_k, &d_ln1, true);
+    linear_backward(c.ln1, base + "self_attn.v_proj", true, d_v, &d_ln1, true);
+    kernels::layer_norm_backward_bf16(u16(h_in), f32(c.ln1_mean), f32(c.ln1_inv), static_cast<uint16_t*>(param(base + "layer_norm1.weight")),
+                                      u16(d_ln1), u16(d_norm1), grad(base + "layer_norm1.weight"), grad(base + "layer_norm1.bias"), B * T, D, ln_touch(base + "layer_norm1.weight", base + "layer_norm1.bias"));
+    kernels::add_bf16(u16(d_h_mid), u16(d_norm1), u16(d_in), d_in.numel());
+  }
 }
 
 // ---- joint layer -------------------------------------------------------------------------------------------
@@ -501,10 +590,16 @@ void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTens
 
   // input norms
   c.inv_p = alloc(DType::F32, {B * P});
-  kernels::row_inv_rms(u16(prefix_in), f32(c.inv_p), kEps, B * P, DV);
   c.hn_p = alloc(DType::BF16, {B, P, DV});
-  kernels::rms_norm_from_inv_bf16(u16(prefix_in), f32(c.inv_p), param_tensor(layer_name(kVlm, layer, "input_layernorm.weight")), u16(c.hn_p),
-                                  B * P, DV);
+  if (f32_stream_) {
+    kernels::row_inv_rms_f32(f32(prefix_in), f32(c.inv_p), kEps, B * P, DV);
+    kernels::rms_norm_from_inv_f32_to_bf16(f32(prefix_in), f32(c.inv_p), static_cast<const float*>(param(layer_name(kVlm, layer, "input_layernorm.weight"))),
+                                           u16(c.hn_p), B * P, DV);
+  } else {
+    kernels::row_inv_rms(u16(prefix_in), f32(c.inv_p), kEps, B * P, DV);
+    kernels::rms_norm_from_inv_bf16(u16(prefix_in), f32(c.inv_p), param_tensor(layer_name(kVlm, layer, "input_layernorm.weight")), u16(c.hn_p),
+                                    B * P, DV);
+  }
   for (int blk = 0; blk < blocks_; ++blk) {
     ExpertBlockCache& e = c.blocks[blk];
     e.x_in = gather_block(suffix_in, blk);
@@ -602,18 +697,29 @@ void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTens
   if (!last) {
     c.att_p = alloc(DType::BF16, {B, P, DV});
     copy_tokens(c.att_p, P, 0, c.att, J, 0, P, DV, B);
-    c.r1_p = alloc(DType::BF16, {B, P, DV});
+    c.r1_p = alloc(prefix_in.dtype, {B, P, DV});
     c.inv2_p = alloc(DType::F32, {B * P});
     c.hn2_p = alloc(DType::BF16, {B, P, DV});
     {
       const size_t mark = arena_.mark();
       DTensor o = linear(c.att_p, layer_name(kVlm, layer, "self_attn.o_proj"), false, DV);
-      kernels::add_bf16(u16(prefix_in), u16(o), u16(c.r1_p), c.r1_p.numel());
+      if (f32_stream_) {
+        kernels::add_f32_bf16(f32(prefix_in), u16(o), f32(c.r1_p), c.r1_p.numel());
+      } else {
+        kernels::add_bf16(u16(prefix_in), u16(o), u16(c.r1_p), c.r1_p.numel());
+      }
       arena_.release(mark);
     }
-    kernels::row_inv_rms(u16(c.r1_p), f32(c.inv2_p), kEps, B * P, DV);
-    kernels::rms_norm_from_inv_bf16(u16(c.r1_p), f32(c.inv2_p), param_tensor(layer_name(kVlm, layer, "post_attention_layernorm.weight")),
-                                    u16(c.hn2_p), B * P, DV);
+    if (f32_stream_) {
+      kernels::row_inv_rms_f32(f32(c.r1_p), f32(c.inv2_p), kEps, B * P, DV);
+      kernels::rms_norm_from_inv_f32_to_bf16(f32(c.r1_p), f32(c.inv2_p),
+                                             static_cast<const float*>(param(layer_name(kVlm, layer, "post_attention_layernorm.weight"))), u16(c.hn2_p),
+                                             B * P, DV);
+    } else {
+      kernels::row_inv_rms(u16(c.r1_p), f32(c.inv2_p), kEps, B * P, DV);
+      kernels::rms_norm_from_inv_bf16(u16(c.r1_p), f32(c.inv2_p), param_tensor(layer_name(kVlm, layer, "post_attention_layernorm.weight")),
+                                      u16(c.hn2_p), B * P, DV);
+    }
     if (outputs && save_mlp) {
       c.g_pre_p = alloc(DType::BF16, {B, P, kVlmMlp});
       c.up_p = alloc(DType::BF16, {B, P, kVlmMlp});
@@ -627,12 +733,16 @@ void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTens
       // Same GEMM calls (and chunks) as the backward's recompute, into kept tensors or scratch.
       DTensor g_pre = save_mlp ? view(c.g_pre_p, s0 * P * kVlmMlp, {n, P, kVlmMlp}) : alloc(DType::BF16, {n, P, kVlmMlp});
       DTensor up = save_mlp ? view(c.up_p, s0 * P * kVlmMlp, {n, P, kVlmMlp}) : alloc(DType::BF16, {n, P, kVlmMlp});
-      blas_.linear_bf16(x.data, weights_.device_ptr(gate_w), nullptr, g_pre.data, n * P, DV, kVlmMlp);
-      blas_.linear_bf16(x.data, weights_.device_ptr(up_w), nullptr, up.data, n * P, DV, kVlmMlp);
+      blas_.linear_bf16(x.data, operand_ptr(gate_w.name), nullptr, g_pre.data, n * P, DV, kVlmMlp);
+      blas_.linear_bf16(x.data, operand_ptr(up_w.name), nullptr, up.data, n * P, DV, kVlmMlp);
       DTensor prod = save_mlp ? alloc(DType::BF16, g_pre.shape) : g_pre;  // without saving, the product goes in place
       kernels::geglu_bf16(u16(g_pre), u16(up), u16(prod), prod.numel());
       DTensor down = linear(prod, layer_name(kVlm, layer, "mlp.down_proj"), false, DV);
-      kernels::add_bf16(u16(view(c.r1_p, s0 * P * DV, {n, P, DV})), u16(down), u16(view(prefix_out, s0 * P * DV, {n, P, DV})), n * P * DV);
+      if (f32_stream_) {
+        kernels::add_f32_bf16(f32(view(c.r1_p, s0 * P * DV, {n, P, DV})), u16(down), f32(view(prefix_out, s0 * P * DV, {n, P, DV})), n * P * DV);
+      } else {
+        kernels::add_bf16(u16(view(c.r1_p, s0 * P * DV, {n, P, DV})), u16(down), u16(view(prefix_out, s0 * P * DV, {n, P, DV})), n * P * DV);
+      }
       arena_.release(mark);
     }
   }
@@ -706,17 +816,19 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
   }
 
   // ---- VLM post-attention ----
-  DTensor d_prefix_in = zeros(DType::BF16, {B, P, DV});
+  const DType sd = d_prefix.dtype;  // the VLM's residual stream: fp32 under autocast, else bf16
+  if (sd != prefix_in.dtype) throw std::runtime_error("joint_layer_backward: prefix stream dtype mismatch");
+  DTensor d_prefix_in = zeros(sd, {B, P, DV});
   if (!last) {
     // MLP: recompute and backpropagate per forward chunk. prod is freed after down_proj's dW, before d_prod exists;
     // the GeGLU grads overwrite up and g_pre.
-    DTensor d_hn2 = alloc(DType::BF16, {B, P, DV});
-    const ParamView& down_w = weights_.get(layer_name(kVlm, layer, "mlp.down_proj.weight"));
+    DTensor d_hn2 = alloc(sd, {B, P, DV});
+    const std::string down_w = layer_name(kVlm, layer, "mlp.down_proj.weight");
     for (int64_t s0 = 0; s0 < B; s0 += kMlpChunkSamples) {
       const int64_t n = std::min(kMlpChunkSamples, B - s0);
       const size_t mark = arena_.mark();
       const DTensor x = view(c.hn2_p, s0 * P * DV, {n, P, DV});
-      const DTensor dy = view(d_prefix, s0 * P * DV, {n, P, DV});
+      const DTensor dy = as_dtype(view(d_prefix, s0 * P * DV, {n, P, DV}), DType::BF16);  // down_proj's output is bf16
       DTensor d_x = view(d_hn2, s0 * P * DV, {n, P, DV});
       const bool kept = c.g_pre_p.data != nullptr;
       DTensor g_pre = kept ? view(c.g_pre_p, s0 * P * kVlmMlp, {n, P, kVlmMlp}) : linear(x, layer_name(kVlm, layer, "mlp.gate_proj"), false, kVlmMlp);
@@ -729,20 +841,31 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
         arena_.release(prod_mark);
       }
       DTensor d_prod = alloc(DType::BF16, g_pre.shape);
-      blas_.matmul_bf16(false, dy.data, n * P, DV, false, weights_.device_ptr(down_w), DV, kVlmMlp, d_prod.data, 1);
+      blas_.matmul_bf16(false, dy.data, n * P, DV, false, operand_ptr(down_w), DV, kVlmMlp, d_prod.data, 1);
       kernels::geglu_backward_bf16(u16(g_pre), u16(up), u16(d_prod), u16(up), u16(g_pre), d_prod.numel());
-      linear_backward(x, layer_name(kVlm, layer, "mlp.up_proj"), false, up, &d_x, false);
-      linear_backward(x, layer_name(kVlm, layer, "mlp.gate_proj"), false, g_pre, &d_x, true);
+      if (sd == DType::F32) {
+        linear_backward_f32_input(x, layer_name(kVlm, layer, "mlp.up_proj"), false, up, d_x, false);
+        linear_backward_f32_input(x, layer_name(kVlm, layer, "mlp.gate_proj"), false, g_pre, d_x, true);
+      } else {
+        linear_backward(x, layer_name(kVlm, layer, "mlp.up_proj"), false, up, &d_x, false);
+        linear_backward(x, layer_name(kVlm, layer, "mlp.gate_proj"), false, g_pre, &d_x, true);
+      }
       arena_.release(mark);
     }
     DTensor d_r1 = copy_of(d_prefix);
-    DTensor d_r1_norm = alloc(DType::BF16, {B, P, DV});
-    kernels::rms_norm_backward_bf16(u16(c.r1_p), f32(c.inv2_p), param_tensor(layer_name(kVlm, layer, "post_attention_layernorm.weight")),
-                                    u16(d_hn2), u16(d_r1_norm), grad_tensor(layer_name(kVlm, layer, "post_attention_layernorm.weight")), B * P,
-                                    DV, touch(layer_name(kVlm, layer, "post_attention_layernorm.weight")));
-    kernels::add_bf16(u16(d_r1), u16(d_r1_norm), u16(d_r1), d_r1.numel());
+    DTensor d_r1_norm = alloc(sd, {B, P, DV});
+    const std::string post_norm_w = layer_name(kVlm, layer, "post_attention_layernorm.weight");
+    if (sd == DType::F32) {
+      kernels::rms_norm_backward_f32(f32(c.r1_p), f32(c.inv2_p), static_cast<const float*>(param(post_norm_w)), f32(d_hn2), f32(d_r1_norm),
+                                     f32(grad_tensor(post_norm_w)), B * P, DV, touch(post_norm_w));
+      kernels::add_f32(f32(d_r1), f32(d_r1_norm), f32(d_r1), d_r1.numel());
+    } else {
+      kernels::rms_norm_backward_bf16(u16(c.r1_p), f32(c.inv2_p), param_tensor(post_norm_w), u16(d_hn2), u16(d_r1_norm), grad_tensor(post_norm_w), B * P,
+                                      DV, touch(post_norm_w));
+      kernels::add_bf16(u16(d_r1), u16(d_r1_norm), u16(d_r1), d_r1.numel());
+    }
     DTensor d_att_p = alloc(DType::BF16, {B, P, DV});
-    linear_backward(c.att_p, layer_name(kVlm, layer, "self_attn.o_proj"), false, d_r1, &d_att_p, false);
+    linear_backward(c.att_p, layer_name(kVlm, layer, "self_attn.o_proj"), false, as_dtype(d_r1, DType::BF16), &d_att_p, false);
     copy_tokens(d_att, J, 0, d_att_p, P, 0, P, DV, B);
     copy_device_to_device(d_prefix_in.data, d_r1.data, d_r1.nbytes());
   }
@@ -855,14 +978,23 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
     copy_tokens(d_q, P, 0, d_q_all, J, 0, P, H * HD, B);
     copy_tokens(d_k, P, 0, d_k_all, J, 0, P, HD, B);
     copy_tokens(d_v, P, 0, d_v_all, J, 0, P, HD, B);
-    DTensor d_hn = alloc(DType::BF16, {B, P, DV});
-    linear_backward(c.hn_p, layer_name(kVlm, layer, "self_attn.q_proj"), false, d_q, &d_hn, false);
-    linear_backward(c.hn_p, layer_name(kVlm, layer, "self_attn.k_proj"), false, d_k, &d_hn, true);
-    linear_backward(c.hn_p, layer_name(kVlm, layer, "self_attn.v_proj"), false, d_v, &d_hn, true);
-    DTensor d_norm = alloc(DType::BF16, {B, P, DV});
-    kernels::rms_norm_backward_bf16(u16(prefix_in), f32(c.inv_p), param_tensor(layer_name(kVlm, layer, "input_layernorm.weight")), u16(d_hn),
-                                    u16(d_norm), grad_tensor(layer_name(kVlm, layer, "input_layernorm.weight")), B * P, DV, touch(layer_name(kVlm, layer, "input_layernorm.weight")));
-    kernels::add_bf16(u16(d_prefix_in), u16(d_norm), u16(d_prefix), d_prefix.numel());
+    DTensor d_hn = alloc(sd, {B, P, DV}), d_norm = alloc(sd, {B, P, DV});
+    const std::string in_norm_w = layer_name(kVlm, layer, "input_layernorm.weight");
+    if (sd == DType::F32) {  // the three projections' input gradients return to fp32 and are summed there
+      linear_backward_f32_input(c.hn_p, layer_name(kVlm, layer, "self_attn.q_proj"), false, d_q, d_hn, false);
+      linear_backward_f32_input(c.hn_p, layer_name(kVlm, layer, "self_attn.k_proj"), false, d_k, d_hn, true);
+      linear_backward_f32_input(c.hn_p, layer_name(kVlm, layer, "self_attn.v_proj"), false, d_v, d_hn, true);
+      kernels::rms_norm_backward_f32(f32(prefix_in), f32(c.inv_p), static_cast<const float*>(param(in_norm_w)), f32(d_hn), f32(d_norm),
+                                     f32(grad_tensor(in_norm_w)), B * P, DV, touch(in_norm_w));
+      kernels::add_f32(f32(d_prefix_in), f32(d_norm), f32(d_prefix), d_prefix.numel());
+    } else {
+      linear_backward(c.hn_p, layer_name(kVlm, layer, "self_attn.q_proj"), false, d_q, &d_hn, false);
+      linear_backward(c.hn_p, layer_name(kVlm, layer, "self_attn.k_proj"), false, d_k, &d_hn, true);
+      linear_backward(c.hn_p, layer_name(kVlm, layer, "self_attn.v_proj"), false, d_v, &d_hn, true);
+      kernels::rms_norm_backward_bf16(u16(prefix_in), f32(c.inv_p), param_tensor(in_norm_w), u16(d_hn), u16(d_norm), grad_tensor(in_norm_w), B * P, DV,
+                                      touch(in_norm_w));
+      kernels::add_bf16(u16(d_prefix_in), u16(d_norm), u16(d_prefix), d_prefix.numel());
+    }
   }
 
   // ---- expert input branch, per block ----
@@ -909,7 +1041,7 @@ void Step::prepare(const StepInputs& in, StepState& st, bool tables) {
   st.prepared = true;
   for (auto* v : {&st.x, &st.time_embedding, &st.conditions, &st.final_modulation, &st.final_normed, &st.pi}) v->assign(blocks_, DTensor{});
   st.text_ids = alloc(DType::I64, {BT});
-  const DType time_dtype = weights_.get("model.time_mlp_in.weight").dtype;  // the time MLP runs in its weights' dtype
+  const DType time_dtype = compute_dtype("model.time_mlp_in");  // the time MLP runs in its compute dtype (its weights', or bf16 under autocast)
   for (int blk = 0; blk < blocks_; ++blk) st.time_embedding[blk] = alloc(time_dtype, {B, DE});
   if (!in.time.empty()) {
     if (static_cast<int64_t>(in.time.size()) != B) throw std::runtime_error("StepInputs::time must hold one value per sample");
@@ -1030,8 +1162,9 @@ StepOutputs Step::forward(const StepInputs& in, StepState& st, const CaptureFn& 
 
   // prefix: the SigLIP tower over the three cameras as one batch (camera-major rows), then text
   const int64_t BV = kCameras * B;
-  DTensor prefix = alloc(DType::BF16, {B, P, DV});
-  DTensor h = alloc(DType::BF16, {BV, T, VD});
+  const DType sd = f32_stream_ ? DType::F32 : DType::BF16;  // the VLM's residual streams
+  DTensor prefix = alloc(sd, {B, P, DV});
+  DTensor h = alloc(sd, {BV, T, VD});
   {
     NvtxRange embed_range("fwd.siglip.embed");
     // The patch embedding runs in its weights' dtype (pixel_values.to(weight.dtype)), adds the position embedding in
@@ -1040,9 +1173,22 @@ StepOutputs Step::forward(const StepInputs& in, StepState& st, const CaptureFn& 
     const DTensor patch_w = param_tensor(kVision + "embeddings.patch_embedding.weight");
     const DTensor pos = param_tensor(kVision + "embeddings.position_embedding.weight");
     if (pos.dtype != patch_w.dtype) throw std::runtime_error("patch and position embeddings must share a dtype");
+    if (f32_stream_ && pos.dtype != DType::F32) throw std::runtime_error("fp32 streams need an fp32 position embedding");
     for (int cam = 0; cam < kCameras; ++cam) {
       const size_t cam_mark = arena_.mark();
       DTensor h_cam = view(h, cam * B * T * VD, {B, T, VD});
+      if (f32_stream_) {
+        // autocast: the convolution in bf16 from bf16 casts of the pixels and the weights, its bf16 output plus the fp32
+        // position embedding is the tower's fp32 input
+        DTensor patches = alloc(DType::BF16, {B, T, 3 * kPatch * kPatch});
+        kernels::im2col_patches(in.images[cam], patches, B, 3, kImage, kPatch);
+        DTensor embedded = alloc(DType::BF16, {B, T, VD});
+        linear_into(patches, kVision + "embeddings.patch_embedding", true, embedded, 3 * kPatch * kPatch);
+        kernels::add_broadcast_rows_bf16_f32(u16(embedded), f32(pos), f32(h_cam), B, T, VD);
+        arena_.release(cam_mark);
+        if (hooks.after_patch_embedding) hooks.after_patch_embedding(cam, h_cam);
+        continue;
+      }
       DTensor patches = alloc(patch_w.dtype, {B, T, 3 * kPatch * kPatch});
       kernels::im2col_patches(in.images[cam], patches, B, 3, kImage, kPatch);
       DTensor embedded = patch_w.dtype == DType::BF16 ? h_cam : alloc(DType::F32, {B, T, VD});
@@ -1079,21 +1225,31 @@ StepOutputs Step::forward(const StepInputs& in, StepState& st, const CaptureFn& 
     st.siglip_outputs = h;
     const size_t mark = arena_.mark();
     DTensor post = alloc(DType::BF16, {BV, T, VD});
-    kernels::layer_norm_bf16(u16(h), static_cast<uint16_t*>(param(kVision + "post_layernorm.weight")),
-                             static_cast<uint16_t*>(param(kVision + "post_layernorm.bias")), u16(post), kEps, BV * T, VD);
+    if (f32_stream_) {
+      kernels::layer_norm_f32_to_bf16(f32(h), static_cast<const float*>(param(kVision + "post_layernorm.weight")),
+                                      static_cast<const float*>(param(kVision + "post_layernorm.bias")), u16(post), kEps, BV * T, VD);
+    } else {
+      kernels::layer_norm_bf16(u16(h), static_cast<uint16_t*>(param(kVision + "post_layernorm.weight")),
+                               static_cast<uint16_t*>(param(kVision + "post_layernorm.bias")), u16(post), kEps, BV * T, VD);
+    }
     DTensor features = linear(post, kProjector, true, DV);
     for (int cam = 0; cam < kCameras; ++cam) {
       const DTensor features_cam = view(features, cam * B * T * DV, {B, T, DV});
       if (capture) capture("image_features.cam" + std::to_string(cam), features_cam);
-      copy_tokens(prefix, P, cam * T, features_cam, T, 0, T, DV, B);
+      copy_tokens(prefix, P, cam * T, as_dtype(features_cam, sd), T, 0, T, DV, B);  // bf16 features into the fp32 prefix
     }
     arena_.release(mark);
   }
   {
     const size_t mark = arena_.mark();
-    DTensor text = alloc(DType::BF16, {B, st.text_len, DV});
-    kernels::embedding_gather_bf16(static_cast<uint16_t*>(param(kEmbed)), st.text_ids.as<int64_t>(), u16(text), B * st.text_len, DV);
-    kernels::scale_bf16(u16(text), u16(text), static_cast<float>(std::sqrt(double(DV))), text.numel());
+    DTensor text = alloc(sd, {B, st.text_len, DV});
+    if (f32_stream_) {  // the fp32 embedding table, scaled in fp32 (the embedding is not autocast)
+      kernels::embedding_gather_f32(static_cast<const float*>(param(kEmbed)), st.text_ids.as<int64_t>(), f32(text), B * st.text_len, DV);
+      kernels::scale_f32(f32(text), f32(text), static_cast<float>(std::sqrt(double(DV))), text.numel());
+    } else {
+      kernels::embedding_gather_bf16(static_cast<uint16_t*>(param(kEmbed)), st.text_ids.as<int64_t>(), u16(text), B * st.text_len, DV);
+      kernels::scale_bf16(u16(text), u16(text), static_cast<float>(std::sqrt(double(DV))), text.numel());
+    }
     copy_tokens(prefix, P, kCameras * T, text, st.text_len, 0, st.text_len, DV, B);
     arena_.release(mark);
   }
@@ -1102,7 +1258,7 @@ StepOutputs Step::forward(const StepInputs& in, StepState& st, const CaptureFn& 
 
   // suffix blocks and AdaRMS conditions: the action projection and the time MLP run in their weights' dtype; the
   // expert takes the projected actions in bf16 (suffix_embs.to(bf16)) and the conditions as the time MLP leaves them
-  const DType action_dtype = weights_.get("model.action_in_proj.weight").dtype;
+  const DType action_dtype = compute_dtype("model.action_in_proj");
   for (int blk = 0; blk < blocks_; ++blk) {
     st.x[blk] = alloc(action_dtype, {B, S, A});
     objective_.block_input(blk, in, st.time_dev, st.x[blk]);
@@ -1164,7 +1320,7 @@ StepOutputs Step::forward(const StepInputs& in, StepState& st, const CaptureFn& 
   st.suffix_final = suffix;
 
   // final expert norm, action head, loss
-  const DType head_dtype = weights_.get("model.action_out_proj.weight").dtype;
+  const DType head_dtype = compute_dtype("model.action_out_proj");
   for (int blk = 0; blk < blocks_; ++blk) {
     // Persistent tensors first; the scratch (x_c, gate, the head's input cast) sits above them and is released.
     st.final_modulation[blk] = linear(st.conditions[blk], kExpertNorm, true, 3 * DE);
@@ -1211,8 +1367,9 @@ void Step::backward(const StepInputs& in, const StepState& st, DeviceBuffer& gra
   std::vector<DTensor> d_pi(blocks_);
   for (int blk = 0; blk < blocks_; ++blk) d_pi[blk] = alloc(st.pi[blk].dtype, {B, S, A});
   objective_.loss_backward(in, st.pi, d_pi);
+  const DType sd = f32_stream_ ? DType::F32 : DType::BF16;  // the VLM's residual streams
   DTensor d_suffix = zeros(DType::BF16, {B, blocks_ * S, DE});
-  DTensor d_prefix = zeros(DType::BF16, {B, P, DV});
+  DTensor d_prefix = zeros(sd, {B, P, DV});
   std::vector<DTensor> d_cond(blocks_);
   for (int blk = 0; blk < blocks_; ++blk) d_cond[blk] = zeros(st.conditions[blk].dtype, {B, DE});
   for (int blk = 0; blk < blocks_; ++blk) {
@@ -1288,17 +1445,25 @@ void Step::backward(const StepInputs& in, const StepState& st, DeviceBuffer& gra
   // text embeddings (tied with paligemma.lm_head)
   {
     const size_t mark = arena_.mark();
-    DTensor d_text = alloc(DType::BF16, {B, st.text_len, DV});
+    DTensor d_text = alloc(sd, {B, st.text_len, DV});
     copy_tokens(d_text, st.text_len, 0, d_prefix, P, kCameras * T, st.text_len, DV, B);
-    kernels::scale_bf16(u16(d_text), u16(d_text), static_cast<float>(std::sqrt(double(DV))), d_text.numel());
+    const DTensor table_grad = grad_tensor(kEmbed);
+    if (table_grad.dtype != sd) throw std::runtime_error("embedding gradient dtype must match the text stream");
     {  // the scatter writes the rows of the ids in the batch; the rest of the table's gradient is zero
-      const DTensor table_grad = grad_tensor(kEmbed);
       if (touch(kEmbed)) throw std::runtime_error("embedding gradient produced twice");
       kernels::zero_bytes(table_grad.data, static_cast<int64_t>(table_grad.nbytes()));
     }
-    kernels::embedding_backward_accumulate_bf16(u16(d_text), st.embed_unique_ids.as<int64_t>(), st.embed_group_offsets.as<int64_t>(),
-                                                st.embed_group_order.as<int64_t>(), grad(kEmbed), st.embed_unique_count.as<int64_t>(),
-                                                st.embed_unique_ids.numel(), DV);
+    if (sd == DType::F32) {
+      kernels::scale_f32(f32(d_text), f32(d_text), static_cast<float>(std::sqrt(double(DV))), d_text.numel());
+      kernels::embedding_backward_accumulate_f32(f32(d_text), st.embed_unique_ids.as<int64_t>(), st.embed_group_offsets.as<int64_t>(),
+                                                 st.embed_group_order.as<int64_t>(), f32(table_grad), st.embed_unique_count.as<int64_t>(),
+                                                 st.embed_unique_ids.numel(), DV);
+    } else {
+      kernels::scale_bf16(u16(d_text), u16(d_text), static_cast<float>(std::sqrt(double(DV))), d_text.numel());
+      kernels::embedding_backward_accumulate_bf16(u16(d_text), st.embed_unique_ids.as<int64_t>(), st.embed_group_offsets.as<int64_t>(),
+                                                  st.embed_group_order.as<int64_t>(), grad(kEmbed), st.embed_unique_count.as<int64_t>(),
+                                                  st.embed_unique_ids.numel(), DV);
+    }
     arena_.release(mark);
   }
 
@@ -1307,24 +1472,40 @@ void Step::backward(const StepInputs& in, const StepState& st, DeviceBuffer& gra
     NvtxRange tower_range("bwd.siglip");
     const int64_t BV = kCameras * B;
     const size_t mark = arena_.mark();
+    // the image features are bf16 (the projector's output); their gradient leaves the fp32 prefix stream through that cast
     DTensor d_features = alloc(DType::BF16, {BV, T, DV});
+    const DTensor d_prefix_b = as_dtype(d_prefix, DType::BF16);
     for (int cam = 0; cam < kCameras; ++cam) {
       DTensor d_cam = view(d_features, cam * B * T * DV, {B, T, DV});
-      copy_tokens(d_cam, T, 0, d_prefix, P, cam * T, T, DV, B);
+      copy_tokens(d_cam, T, 0, d_prefix_b, P, cam * T, T, DV, B);
       if (capture) capture("grad.image_features.cam" + std::to_string(cam), d_cam);
     }
     const DTensor& tower_out = st.siglip_outputs;
+    if (tower_out.dtype != sd) throw std::runtime_error("vision tower output dtype must match the stream");
     DTensor mean = alloc(DType::F32, {BV * T}), inv = alloc(DType::F32, {BV * T});
-    kernels::row_mean_inv_std(u16(tower_out), f32(mean), f32(inv), kEps, BV * T, VD);
     DTensor post = alloc(DType::BF16, {BV, T, VD});
-    kernels::layer_norm_bf16(u16(tower_out), static_cast<uint16_t*>(param(kVision + "post_layernorm.weight")),
-                             static_cast<uint16_t*>(param(kVision + "post_layernorm.bias")), u16(post), kEps, BV * T, VD);
-    DTensor d_post = alloc(DType::BF16, {BV, T, VD});
-    linear_backward(post, kProjector, true, d_features, &d_post, false);
-    DTensor d_h = alloc(DType::BF16, {BV, T, VD});
-    kernels::layer_norm_backward_bf16(u16(tower_out), f32(mean), f32(inv), static_cast<uint16_t*>(param(kVision + "post_layernorm.weight")),
-                                      u16(d_post), u16(d_h), grad(kVision + "post_layernorm.weight"), grad(kVision + "post_layernorm.bias"),
-                                      BV * T, VD, ln_touch(kVision + "post_layernorm.weight", kVision + "post_layernorm.bias"));
+    const std::string post_ln_w = kVision + "post_layernorm.weight", post_ln_b = kVision + "post_layernorm.bias";
+    if (sd == DType::F32) {
+      kernels::row_mean_inv_std_f32(f32(tower_out), f32(mean), f32(inv), kEps, BV * T, VD);
+      kernels::layer_norm_from_stats_f32_to_bf16(f32(tower_out), f32(mean), f32(inv), static_cast<const float*>(param(post_ln_w)),
+                                                 static_cast<const float*>(param(post_ln_b)), u16(post), BV * T, VD);
+    } else {
+      kernels::row_mean_inv_std(u16(tower_out), f32(mean), f32(inv), kEps, BV * T, VD);
+      kernels::layer_norm_bf16(u16(tower_out), static_cast<uint16_t*>(param(post_ln_w)), static_cast<uint16_t*>(param(post_ln_b)), u16(post), kEps,
+                               BV * T, VD);
+    }
+    DTensor d_h = alloc(sd, {BV, T, VD});
+    if (sd == DType::F32) {
+      DTensor d_post = alloc(DType::F32, {BV, T, VD});
+      linear_backward_f32_input(post, kProjector, true, d_features, d_post, false);
+      kernels::layer_norm_backward_f32(f32(tower_out), f32(mean), f32(inv), static_cast<const float*>(param(post_ln_w)), f32(d_post), f32(d_h),
+                                       f32(grad_tensor(post_ln_w)), f32(grad_tensor(post_ln_b)), BV * T, VD, ln_touch(post_ln_w, post_ln_b));
+    } else {
+      DTensor d_post = alloc(DType::BF16, {BV, T, VD});
+      linear_backward(post, kProjector, true, d_features, &d_post, false);
+      kernels::layer_norm_backward_bf16(u16(tower_out), f32(mean), f32(inv), static_cast<uint16_t*>(param(post_ln_w)), u16(d_post), u16(d_h),
+                                        grad(post_ln_w), grad(post_ln_b), BV * T, VD, ln_touch(post_ln_w, post_ln_b));
+    }
     for (int64_t layer = kVisionLayers - 1; layer >= 0; --layer) {
       const size_t lmark = arena_.mark();
       SiglipCache recomputed;
@@ -1334,23 +1515,25 @@ void Step::backward(const StepInputs& in, const StepState& st, DeviceBuffer& gra
         siglip_layer(st.siglip_inputs[layer], h_out, BV, layer, recomputed, false);
         cache = &recomputed;
       }
-      DTensor d_in = alloc(DType::BF16, {BV, T, VD});
+      DTensor d_in = alloc(sd, {BV, T, VD});
       siglip_layer_backward(st.siglip_inputs[layer], *cache, BV, layer, d_h, d_in);
       copy_device_to_device(d_h.data, d_in.data, d_in.nbytes());
       arena_.release(lmark);
     }
-    // the gradient of the embedding's cast to bf16 returns to the embedding's dtype
-    const DTensor patch_w = param_tensor(kVision + "embeddings.patch_embedding.weight");
-    const DTensor d_embedded = as_dtype(d_h, patch_w.dtype);
+    // the gradient of the embedding's cast to the stream dtype returns to the convolution's compute dtype
+    const std::string patch_embedding = kVision + "embeddings.patch_embedding";
+    const DType patch_dtype = compute_dtype(patch_embedding);
+    const DTensor d_embedded = as_dtype(d_h, patch_dtype);
     for (int cam = 0; cam < kCameras; ++cam) {
       const size_t cam_mark = arena_.mark();
-      DTensor patches = alloc(patch_w.dtype, {B, T, 3 * kPatch * kPatch});
+      DTensor patches = alloc(patch_dtype, {B, T, 3 * kPatch * kPatch});
       kernels::im2col_patches(in.images[cam], patches, B, 3, kImage, kPatch);
-      linear_backward(patches, kVision + "embeddings.patch_embedding", true, view(d_embedded, cam * B * T * VD, {B, T, VD}), nullptr, false,
-                      3 * kPatch * kPatch);
+      linear_backward(patches, patch_embedding, true, view(d_embedded, cam * B * T * VD, {B, T, VD}), nullptr, false, 3 * kPatch * kPatch);
       arena_.release(cam_mark);
     }
-    kernels::sum_rows_accumulate(d_embedded, grad_tensor(kVision + "embeddings.position_embedding.weight"), BV, T * VD,
+    // the position embedding is added in the stream's dtype: its gradient is the stream gradient summed over the batch
+    const DTensor pos_grad = grad_tensor(kVision + "embeddings.position_embedding.weight");
+    kernels::sum_rows_accumulate(pos_grad.dtype == d_h.dtype ? d_h : as_dtype(d_h, pos_grad.dtype), pos_grad, BV, T * VD,
                                  touch(kVision + "embeddings.position_embedding.weight"));
     arena_.release(mark);
   }

@@ -81,12 +81,12 @@ int main(int argc, char** argv) {
   if (cuda_graph) graph = std::make_unique<StepGraph>();  // its stream becomes the compute stream for everything below
   const HostForm form0 = HostForm::from_env();
   const Config model_config = form0.config;
-  auto weights = ModelWeights::load(argv[1], out_of_graph, param_dtype_fn(model_config.profile));
-
-  // synthetic inputs, same distribution and seed as bench_step
   const HostForm form = HostForm::from_env();
   const auto objective_ptr = form.make_objective();
   const Objective& objective = *objective_ptr;
+  auto weights = ModelWeights::load(argv[1], HostForm::out_of_graph_fn(objective), param_dtype_fn(model_config.profile), 64, shadow_fn(model_config.profile));
+
+  // synthetic inputs, same distribution and seed as bench_step
   const int64_t S = model_config.suffix_len, A = weights.get("model.action_out_proj.weight").shape[0], T = model_config.text_tokens;
   std::mt19937 rng(1234);
   StepInputs in;

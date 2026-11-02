@@ -47,12 +47,12 @@ int main(int argc, char** argv) {
   const int64_t text_valid = argc > 3 ? std::atoll(argv[3]) : 0;
   const HostForm form0 = HostForm::from_env();
   const Config config = form0.config;
-  auto weights = ModelWeights::load(argv[1], out_of_graph, param_dtype_fn(config.profile));
-
-  // synthetic inputs, same distribution as bench_step
   const HostForm form = HostForm::from_env();
   const auto objective_ptr = form.make_objective();
   const Objective& objective = *objective_ptr;
+  auto weights = ModelWeights::load(argv[1], HostForm::out_of_graph_fn(objective), param_dtype_fn(config.profile), 64, shadow_fn(config.profile));
+
+  // synthetic inputs, same distribution as bench_step
   const int64_t S = config.suffix_len, A = weights.get("model.action_out_proj.weight").shape[0], T = config.text_tokens;
   const int64_t IMG = arch::kCameras * arch::kVisionTokens, DV = arch::kVlmDim, DE = arch::kExpertDim;
   std::mt19937 rng(1234);
