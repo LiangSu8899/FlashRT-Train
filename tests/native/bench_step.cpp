@@ -139,8 +139,7 @@ int main(int argc, char** argv) {
   Blas blas;
   DeviceBuffer grads(weights.grad_total_bytes());
   kernels::zero_bytes(grads.data(), static_cast<int64_t>(grads.nbytes()));  // once: the backward writes every gradient, padding stays zero
-  AdamWConfig config;
-  config.impl = form0.adamw;
+  AdamWConfig config = form0.adamw_config();
   std::unique_ptr<FlatAdamW> optimizer;
   if (use_optimizer) optimizer = std::make_unique<FlatAdamW>(weights, config);
   const size_t free_bytes = cuda_free_bytes();

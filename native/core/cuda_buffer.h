@@ -14,6 +14,8 @@ void* compute_stream();
 void copy_host_to_device(void* dst, const void* src, size_t nbytes);
 void copy_device_to_host(void* dst, const void* src, size_t nbytes);
 void copy_device_to_device(void* dst, const void* src, size_t nbytes);
+// `rows` runs of `width` bytes, `src_pitch` / `dst_pitch` bytes apart (one call for a strided slice of every sample).
+void copy_device_to_device_2d(void* dst, size_t dst_pitch, const void* src, size_t src_pitch, size_t width, size_t rows);
 // Queued host-to-device copy from page-locked memory (PinnedBuffer): the host does not wait for the device, so `src`
 // must stay valid and unmodified until the device has executed the copy.
 void copy_host_to_device_async(void* dst, const void* src, size_t nbytes);

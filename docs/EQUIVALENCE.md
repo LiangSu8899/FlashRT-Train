@@ -87,6 +87,20 @@ The engine implements three profiles of the pi05 step, selected by
 | `all_bf16` | every parameter bf16 | bf16 | bf16 | bf16; clip in bf16 |
 | `f32_autocast` | every parameter fp32 (an fp32 master trained under bf16 autocast) | bf16, from bf16 copies of the weights (shadows the optimizer refreshes after each step) and bf16 casts of the inputs | fp32 where the host's are (the vision tower and the language model: their embeddings are fp32 and norms and residual adds are not autocast); bf16 for the action expert (explicit casts) | fp32; a linear's weight gradient is the bf16 gradient of its copy, widened; clip and AdamW in fp32 |
 
+The optimizer is declared separately (`AdamWConfig::impl`, `FRT_TRAIN_ADAMW`),
+because a host can pair any of the above with a different update arithmetic:
+
+| implementation | host | parameters and states |
+|---|---|---|
+| `foreach` | `torch.optim.AdamW` default (foreach) | in the parameter's dtype, every list op rounding to it |
+| `fused_bf16` | `torch.optim.AdamW(fused=True)` on bf16 parameters | bf16 parameters and moments, one fp32 pass per element |
+| `fused_fp32_master` | DeepSpeed ZeRO (stages 1 and 2) over a bf16 module with `fused=True` AdamW | bf16 parameters, fp32 master copies and fp32 moments; the bf16 gradient is widened, the fused fp32 math runs on the master, the parameter is the master rounded to bf16 |
+
+Clipping belongs to the host too: `max_grad_norm <= 0` declares a host that
+does not clip (DeepSpeed clips only when its config says so; a host that calls
+Accelerate's `clip_grad_norm_` under DeepSpeed gets a no-op), and the total norm
+is still computed and reported.
+
 Under `f32_autocast` an input gradient that reaches a cast returns through it:
 the bf16 input gradient of a linear whose input was cast from an fp32 stream is
 widened and summed in fp32, as autograd does, and the fp32 stream's norm

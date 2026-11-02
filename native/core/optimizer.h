@@ -14,8 +14,10 @@ namespace flashrt_train {
 
 // Which torch.optim.AdamW implementation the host runs; the two round differently and are reproduced separately.
 enum class AdamWImpl {
-  kForeach,    // the default (foreach=True on CUDA): every list op rounds to the parameter dtype; bf16 or f32 parameters
-  kFusedBf16,  // fused=True on bf16 parameters: one fp32 pass per element
+  kForeach,          // the default (foreach=True on CUDA): every list op rounds to the parameter dtype; bf16 or f32 parameters
+  kFusedBf16,        // fused=True on bf16 parameters: one fp32 pass per element
+  kFusedFp32Master,  // DeepSpeed ZeRO over a bf16 model: fp32 master copies and fp32 moments updated by fused=True AdamW,
+                     // the bf16 gradients widened, the parameters rewritten as the rounded masters
 };
 
 struct AdamWConfig {
@@ -27,7 +29,7 @@ struct AdamWConfig {
   int64_t warmup_steps = 1000;
   int64_t decay_steps = 30000;
   double decay_lr = 2.5e-6;
-  double max_grad_norm = 1.0;
+  double max_grad_norm = 1.0;  // <= 0: no clipping (the norm is still computed and reported)
   AdamWImpl impl = AdamWImpl::kForeach;
 };
 
@@ -54,12 +56,25 @@ class FlatAdamW {
   // One optimizer step with the given learning rate (applying and then clearing any pending clip coefficient);
   // increments the step count first (torch semantics).
   void step(DeviceBuffer& grads, double lr);
+  // The same step in pieces, so a host can update a parameter range as soon as its gradient is final (overlapping the
+  // update with the rest of the backward): step_begin (the count and the learning rate), update_bytes for gradient
+  // byte ranges [begin, end) of the layout (each once), step_finish for whatever was not updated. The clip coefficient
+  // is applied by every piece, so with clipping the host must call clip() before the first piece.
+  void step_begin(double lr);
+  void update_bytes(DeviceBuffer& grads, size_t begin, size_t end);
+  void step_finish(DeviceBuffer& grads);
 
   int64_t steps() const { return step_; }
   // Optimizer states in the gradient layout (ParamView::grad_offset, ModelWeights::grad_total_bytes), each parameter's
-  // state in the parameter's dtype.
+  // state in state_dtype(): the parameter's dtype, or fp32 for every parameter under kFusedFp32Master (then the byte
+  // offset of a parameter's state is grad_offset * 2).
   const DeviceBuffer& exp_avg() const { return exp_avg_; }
   const DeviceBuffer& exp_avg_sq() const { return exp_avg_sq_; }
+  DType state_dtype(DType param_dtype) const { return config_.impl == AdamWImpl::kFusedFp32Master ? DType::F32 : param_dtype; }
+  size_t state_offset(const ParamView& p) const { return config_.impl == AdamWImpl::kFusedFp32Master ? p.grad_offset * 2 : p.grad_offset; }
+  // The fp32 master copies (kFusedFp32Master only; same layout as the states), empty otherwise.
+  const DeviceBuffer& master() const { return master_; }
+  bool has_master() const { return master_.nbytes() > 0; }
 
  private:
   // A maximal run of consecutive in-graph parameters of one dtype: one AdamW launch. Spacing inside the run is the same
@@ -84,8 +99,12 @@ class FlatAdamW {
   ModelWeights& weights_;
   AdamWConfig config_;
   DeviceBuffer exp_avg_, exp_avg_sq_;
+  DeviceBuffer master_;  // kFusedFp32Master
   int64_t step_ = 0;
   float pending_grad_scale_ = 1.0f;
+  double lr_ = 0.0, bias_correction1_ = 1.0, bias_correction2_sqrt_ = 1.0;  // of the step in progress
+  std::vector<std::pair<size_t, size_t>> updated_;  // gradient byte ranges already updated this step
+  void update_range(DeviceBuffer& grads, size_t param_offset, size_t grad_offset, size_t nbytes, DType dtype);
   char* param_base_ = nullptr;
   std::vector<UpdateRange> update_ranges_;
   std::array<NormPlan, 2> norm_plans_;  // bf16, f32

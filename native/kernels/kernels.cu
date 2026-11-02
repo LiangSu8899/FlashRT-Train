@@ -224,6 +224,14 @@ __global__ void k_add_broadcast_rows(const T* x, const T* table, T* out, int64_t
   if (i < n) out[i] = store_as<T>(load_f32(x[i]) + load_f32(table[i % row_elems]));
 }
 // fp32 stream + bf16 term (the host's residual add of a bf16 linear output to an fp32 residual: promoted to fp32).
+// out[r, :width] = a[r, :width] + b[r, :width] for rows with their own strides (bf16, fp32 add, one rounding)
+__global__ void k_add_bf16_rows(const uint16_t* a, const uint16_t* b, uint16_t* out, int64_t width, int64_t a_stride, int64_t b_stride,
+                                int64_t out_stride, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t r = i / width, d = i % width;
+  out[r * out_stride + d] = bf16_store(bf16_load(a[r * a_stride + d]) + bf16_load(b[r * b_stride + d]));
+}
 __global__ void k_add_f32(const float* a, const float* b, float* out, int64_t n) {
   const int64_t i = FRT_INDEX();
   if (i < n) out[i] = a[i] + b[i];
@@ -1536,9 +1544,10 @@ struct FusedAdamW {
   bool decay;
   double lr_weight_decay, beta1, one_minus_beta1, beta2, one_minus_beta2, eps;
   float step_size, bias_correction2_sqrt;
+  bool scale_in_f32 = false;  // the scaled gradient stays fp32 (an fp32 gradient copy), else it is a bf16 tensor
   // p, m, v: the element's current values (fp32 of the bf16 codes), updated in place; g_raw the unscaled gradient.
   __device__ __forceinline__ void operator()(float& p, float g_raw, float& m, float& v) const {
-    const float g = bf16_load(bf16_store(g_raw * grad_scale));
+    const float g = scale_in_f32 ? g_raw * grad_scale : bf16_load(bf16_store(g_raw * grad_scale));
     if (decay) {
       p -= lr_weight_decay * p;
     } else {
@@ -1550,6 +1559,46 @@ struct FusedAdamW {
     p -= step_size * m / denom;
   }
 };
+
+// A bf16 parameter with an fp32 master copy and fp32 moments (a ZeRO-style optimizer over a bf16 model): the gradient
+// is the bf16 one widened, the fused fp32 math runs on the master, and the parameter is the master rounded to bf16.
+// One 16-byte vector of the bf16 gradient / parameter (8 elements) and two of each fp32 buffer per thread.
+template <typename Update>
+__global__ void k_adamw_master_vec(uint16_t* param, const uint16_t* grad, float* master, float* exp_avg, float* exp_avg_sq, Update update,
+                                   int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  const int64_t o = j * 8;
+  float p[8], g[8], m[8], v[8];
+  Vec16<uint16_t>::load(grad + o, g);
+  Vec16<float>::load(master + o, p);
+  Vec16<float>::load(master + o + 4, p + 4);
+  Vec16<float>::load(exp_avg + o, m);
+  Vec16<float>::load(exp_avg + o + 4, m + 4);
+  Vec16<float>::load(exp_avg_sq + o, v);
+  Vec16<float>::load(exp_avg_sq + o + 4, v + 4);
+  for (int i = 0; i < 8; ++i) update(p[i], g[i], m[i], v[i]);
+  Vec16<float>::store(master + o, p);
+  Vec16<float>::store(master + o + 4, p + 4);
+  Vec16<float>::store(exp_avg + o, m);
+  Vec16<float>::store(exp_avg + o + 4, m + 4);
+  Vec16<float>::store(exp_avg_sq + o, v);
+  Vec16<float>::store(exp_avg_sq + o + 4, v + 4);
+  Vec16<uint16_t>::store(param + o, p);
+}
+
+template <typename Update>
+__global__ void k_adamw_master_elem(uint16_t* param, const uint16_t* grad, float* master, float* exp_avg, float* exp_avg_sq, Update update,
+                                    int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  float p = master[i], m = exp_avg[i], v = exp_avg_sq[i];
+  update(p, bf16_load(grad[i]), m, v);
+  master[i] = p;
+  exp_avg[i] = m;
+  exp_avg_sq[i] = v;
+  param[i] = bf16_store(p);
+}
 
 // Element-wise update of a flat run: one 16-byte vector of each of param / grad / exp_avg / exp_avg_sq per thread, the
 // per-element math in `Update` (FusedAdamW or ForeachAdamW<T>); results round to T on the store.
@@ -1675,6 +1724,23 @@ void adamw_step_bf16(uint16_t* param, const uint16_t* grad, uint16_t* exp_avg, u
   const bool decay = !(std::fabs(lr_weight_decay) < 0x1p-27);
   const FusedAdamW update{grad_scale, decay, lr_weight_decay, beta1, 1 - beta1, beta2, 1 - beta2, eps, step_size, bc2_sqrt};
   adamw_run(param, grad, exp_avg, exp_avg_sq, n, update);
+}
+
+void adamw_step_fused_master(uint16_t* param, const uint16_t* grad, float* master, float* exp_avg, float* exp_avg_sq, int64_t n, float grad_scale,
+                             double lr, double beta1, double beta2, double eps, double weight_decay, double bias_correction1,
+                             double bias_correction2_sqrt) {
+  const float bc1 = static_cast<float>(bias_correction1), bc2_sqrt = static_cast<float>(bias_correction2_sqrt);
+  const float step_size = static_cast<float>(lr / bc1);
+  const double lr_weight_decay = lr * weight_decay;
+  const bool decay = !(std::fabs(lr_weight_decay) < 0x1p-27);
+  FusedAdamW update{grad_scale, decay, lr_weight_decay, beta1, 1 - beta1, beta2, 1 - beta2, eps, step_size, bc2_sqrt};
+  update.scale_in_f32 = true;
+  const bool aligned = (reinterpret_cast<uintptr_t>(param) | reinterpret_cast<uintptr_t>(grad) | reinterpret_cast<uintptr_t>(master) |
+                        reinterpret_cast<uintptr_t>(exp_avg) | reinterpret_cast<uintptr_t>(exp_avg_sq)) % 16 == 0;
+  const int64_t vectors = aligned ? n / 8 : 0;
+  FRT_LAUNCH((k_adamw_master_vec<FusedAdamW>), vectors, param, grad, master, exp_avg, exp_avg_sq, update);
+  const int64_t done = vectors * 8;
+  FRT_LAUNCH((k_adamw_master_elem<FusedAdamW>), n - done, param + done, grad + done, master + done, exp_avg + done, exp_avg_sq + done, update);
 }
 
 void gelu_tanh_backward_bf16(const uint16_t* x, const uint16_t* grad_out, uint16_t* grad_in, int64_t n) {
@@ -2007,6 +2073,10 @@ void add_broadcast_rows_bf16_f32(const uint16_t* x, const float* table, float* o
   FRT_LAUNCH(k_add_broadcast_rows_bf16_f32, rows * row_len * dim, x, table, out, row_len * dim);
 }
 void add_f32_bf16(const float* a, const uint16_t* b, float* out, int64_t n) { FRT_LAUNCH(k_add_f32_bf16, n, a, b, out); }
+void add_bf16_rows(const uint16_t* a, const uint16_t* b, uint16_t* out, int64_t rows, int64_t width, int64_t a_stride, int64_t b_stride,
+                   int64_t out_stride) {
+  FRT_LAUNCH(k_add_bf16_rows, rows * width, a, b, out, width, a_stride, b_stride, out_stride);
+}
 void add_f32(const float* a, const float* b, float* out, int64_t n) { FRT_LAUNCH(k_add_f32, n, a, b, out); }
 void add_bf16_into_f32(const uint16_t* src, float* dst, int64_t n, bool accumulate) { FRT_LAUNCH(k_add_bf16_into_f32, n, src, dst, accumulate); }
 void scale_f32(const float* in, float* out, float scale, int64_t n) { FRT_LAUNCH(k_scale_f32, n, in, out, scale); }

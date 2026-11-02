@@ -163,8 +163,7 @@ int main(int argc, char** argv) {
   Blas blas;
   Arena arena(static_cast<size_t>(in.batch > 1 ? 5 : 2) << 30);
   Step trainer(weights, blas, arena, model_config, objective);
-  AdamWConfig config;
-  config.impl = form0.adamw;
+  AdamWConfig config = form0.adamw_config();
   FlatAdamW optimizer(weights, config);
   DeviceBuffer grads(weights.grad_total_bytes());
   zero_device(grads.data(), grads.nbytes());
@@ -251,8 +250,12 @@ int main(int argc, char** argv) {
               clip.total_norm, clip.total_norm_fp64, ref_norm_torch, ref_norm_fp64, clip.coefficient, norm_self);
   std::printf("  total norm: eager rel %.3e, self rel %.3e (gate: eager <= 2 x self + 1e-3)\n", norm_eager_rel, norm_self_rel);
   expect(norm_eager_rel <= 2.0 * norm_self_rel + 1e-3, "total grad norm within the network's own sensitivity of eager");
-  expect(std::fabs(clip.total_norm - ref_norm_torch) <= std::max(0.0625, 2.0 * norm_self_rel * ref_norm_torch) + 1e-9,
-         "torch-reported total norm within one bf16 step or the network's own sensitivity of eager");
+  if (config.max_grad_norm > 0.0) {
+    expect(std::fabs(clip.total_norm - ref_norm_torch) <= std::max(0.0625, 2.0 * norm_self_rel * ref_norm_torch) + 1e-9,
+           "torch-reported total norm within one bf16 step or the network's own sensitivity of eager");
+  } else {
+    std::printf("  no clipping in this form (coefficient %.3f); the host's reported norm %.6f is informational\n", clip.coefficient, ref_norm_torch);
+  }
 
   const double lr0 = lr_at(config, 0);
   const double ref_lr0 = json_number(meta, "lr_step0");
@@ -270,20 +273,25 @@ int main(int argc, char** argv) {
   std::map<std::string, std::unique_ptr<SafetensorsFile>> grad_shards;
   optimizer.step(grads, lr0);
   SafetensorsFile adam(ref_dir + "/adam_state_step1.safetensors");
-  std::vector<uint8_t> m_host(weights.grad_total_bytes()), v_host(weights.grad_total_bytes());
-  copy_device_to_host(m_host.data(), optimizer.exp_avg().data(), weights.grad_total_bytes());
-  copy_device_to_host(v_host.data(), optimizer.exp_avg_sq().data(), weights.grad_total_bytes());
+  std::vector<uint8_t> m_host(optimizer.exp_avg().nbytes()), v_host(optimizer.exp_avg_sq().nbytes());
+  copy_device_to_host(m_host.data(), optimizer.exp_avg().data(), m_host.size());
+  copy_device_to_host(v_host.data(), optimizer.exp_avg_sq().data(), v_host.size());
   for (const auto& e : adam.entries()) {
     const bool is_sq = e.name.size() > 11 && e.name.compare(e.name.size() - 11, 11, ".exp_avg_sq") == 0;
     const std::string param_name = e.name.substr(0, e.name.rfind(is_sq ? ".exp_avg_sq" : ".exp_avg"));
     const auto& p = weights.get(param_name);
-    if (e.dtype != p.dtype) {
-      std::printf("[FAIL] %s state dtype %s vs parameter %s\n", e.name.c_str(), dtype_name(e.dtype), dtype_name(p.dtype));
+    if (!p.in_graph) {  // the host keeps a (zero) state for a parameter it never trains; the engine has none
+      std::printf("       %-11s skipped: %s is outside the engine's training graph\n", is_sq ? "exp_avg_sq" : "exp_avg", param_name.c_str());
+      continue;
+    }
+    const DType state_dtype = optimizer.state_dtype(p.dtype);
+    if (e.dtype != state_dtype) {
+      std::printf("[FAIL] %s state dtype %s vs the engine's %s\n", e.name.c_str(), dtype_name(e.dtype), dtype_name(state_dtype));
       ++failures;
       continue;
     }
     const size_t n = numel(p.shape);
-    const auto m = compare_values(to_double((is_sq ? v_host : m_host).data() + p.grad_offset, p.dtype, n), to_double(adam.data(e), e.dtype, n));
+    const auto m = compare_values(to_double((is_sq ? v_host : m_host).data() + optimizer.state_offset(p), state_dtype, n), to_double(adam.data(e), e.dtype, n));
     // the gradient's own alignment (squared for the second moment)
     double grad_cosine = 1.0;
     if (grad_index.count(param_name)) {
@@ -354,6 +362,33 @@ int main(int argc, char** argv) {
   }
   std::printf("params after step: %zu elements, identical to eager %zu (%.6f%%), beyond one code %zu (%.3e); changed by eager %zu, by cpp %zu, both %zu\n",
               total, identical, 100.0 * identical / total, beyond_one_code, double(beyond_one_code) / total, changed_eager, changed_cpp, changed_both);
+  // fp32 master copies (hosts that keep them: DeepSpeed ZeRO over a bf16 model), when the reference dumped them
+  if (optimizer.has_master() && std::ifstream(ref_dir + "/master_step1.safetensors").good()) {
+    SafetensorsFile master_ref(ref_dir + "/master_step1.safetensors");
+    std::vector<uint8_t> master_host(optimizer.master().nbytes());
+    copy_device_to_host(master_host.data(), optimizer.master().data(), master_host.size());
+    size_t m_total = 0, m_identical = 0, m_beyond = 0;
+    for (const auto& e : master_ref.entries()) {
+      if (!weights.contains(e.name) || e.dtype != DType::F32) continue;
+      const auto& p = weights.get(e.name);
+      if (!p.in_graph) continue;
+      const size_t n = numel(p.shape);
+      const float* mine = reinterpret_cast<const float*>(master_host.data() + optimizer.state_offset(p));
+      const float* ref = reinterpret_cast<const float*>(master_ref.data(e));
+      for (size_t i = 0; i < n; ++i) {
+        ++m_total;
+        if (mine[i] == ref[i]) {
+          ++m_identical;
+        } else if (!(mine[i] == std::nextafter(ref[i], mine[i]))) {
+          ++m_beyond;
+        }
+      }
+    }
+    if (m_total) {
+      std::printf("fp32 masters after step: %zu elements of %zu dumped tensors, identical %.6f%%, beyond one ulp %zu (%.3e)\n", m_total, master_ref.entries().size(),
+                  100.0 * m_identical / m_total, m_beyond, double(m_beyond) / m_total);
+    }
+  }
 
   // The update itself, per parameter. At step 1 Adam's update is lr / bc1 * (1 - beta1) g / (|g| + eps'), a sign-like
   // function of the clipped gradient: where the gradient is noise around zero its sign, and so the update, differs
@@ -370,7 +405,8 @@ int main(int argc, char** argv) {
       host_index = read_index(host_noise_dir + "/grads.index.json");
       std::printf("host noise yardstick: %s (%zu gradients)\n", host_noise_dir.c_str(), host_index.size());
     }
-    const double coef_cpp = clip.coefficient, coef_eager = std::min(1.0, config.max_grad_norm / (ref_norm_torch + 1e-6));
+    const double coef_cpp = clip.coefficient;
+    const double coef_eager = config.max_grad_norm > 0.0 ? std::min(1.0, config.max_grad_norm / (ref_norm_torch + 1e-6)) : 1.0;  // no clipping: 1
     const auto update = [&](const std::vector<double>& g, double coef) {
       std::vector<double> u(g.size());
       for (size_t i = 0; i < g.size(); ++i) {

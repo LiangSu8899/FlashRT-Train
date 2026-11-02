@@ -40,6 +40,12 @@ void copy_device_to_device(void* dst, const void* src, size_t nbytes) {
   if (nbytes) check_cuda(cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyDeviceToDevice, g_compute_stream), "cudaMemcpyAsync D2D");
 }
 
+void copy_device_to_device_2d(void* dst, size_t dst_pitch, const void* src, size_t src_pitch, size_t width, size_t rows) {
+  if (width && rows) {
+    check_cuda(cudaMemcpy2DAsync(dst, dst_pitch, src, src_pitch, width, rows, cudaMemcpyDeviceToDevice, g_compute_stream), "cudaMemcpy2DAsync D2D");
+  }
+}
+
 void copy_host_to_device_async(void* dst, const void* src, size_t nbytes) {
   if (nbytes) check_cuda(cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyHostToDevice, g_compute_stream), "cudaMemcpyAsync H2D");
 }

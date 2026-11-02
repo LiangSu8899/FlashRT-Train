@@ -35,6 +35,9 @@ void add_broadcast_rows_f32(const float* x, const float* table, float* out, int6
 // linears read bf16 casts of them and write bf16, norms read fp32 and hand the next linear bf16) ----
 void add_broadcast_rows_bf16_f32(const uint16_t* x, const float* table, float* out, int64_t rows, int64_t row_len, int64_t dim);
 void add_f32(const float* a, const float* b, float* out, int64_t n);          // out may alias a or b
+// rows x width bf16 slices with their own row strides (elements); out may alias a or b
+void add_bf16_rows(const uint16_t* a, const uint16_t* b, uint16_t* out, int64_t rows, int64_t width, int64_t a_stride, int64_t b_stride,
+                   int64_t out_stride);
 void add_f32_bf16(const float* a, const uint16_t* b, float* out, int64_t n);  // out may alias a
 void scale_f32(const float* in, float* out, float scale, int64_t n);           // out may alias in
 void add_bf16_into_f32(const uint16_t* src, float* dst, int64_t n, bool accumulate);  // dst = [dst +] widen(src)
@@ -227,5 +230,10 @@ void adamw_step_bf16(uint16_t* param, const uint16_t* grad, uint16_t* exp_avg, u
 // with the python-float hyperparameters entering each op as fp32. `step` is the step count after the increment.
 void adamw_step_foreach(DType dtype, void* param, const void* grad, void* exp_avg, void* exp_avg_sq, int64_t n, float grad_scale, double lr,
                         double beta1, double beta2, double eps, double weight_decay, int64_t step);
+// A bf16 parameter run with an fp32 master copy and fp32 moments (DeepSpeed ZeRO over a bf16 model with torch's fused
+// AdamW on the master): g = fp32(grad) * grad_scale, fused fp32 math on the master, param = bf16(master).
+void adamw_step_fused_master(uint16_t* param, const uint16_t* grad, float* master, float* exp_avg, float* exp_avg_sq, int64_t n, float grad_scale,
+                             double lr, double beta1, double beta2, double eps, double weight_decay, double bias_correction1,
+                             double bias_correction2_sqrt);
 
 }  // namespace flashrt_train::kernels

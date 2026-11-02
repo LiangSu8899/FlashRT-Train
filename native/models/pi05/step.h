@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_set>
@@ -87,9 +88,10 @@ class Step {
   }
   int64_t prefix_len() const { return arch::kCameras * arch::kVisionTokens + text_len_; }
   int64_t joint_len() const { return prefix_len() + blocks_ * config_.suffix_len; }
-  // Row pitch of the attention logits / probabilities / mask over the K_A = prefix + suffix keys. The kernels and the
-  // GEMMs accept a padded pitch (rows 16-byte aligned); packed rows are kept because padding 1018 keys to 1024 measured
-  // no gain at batch 1 or 4 on an A100 and a slower forward at batch 8 (a power-of-two row stride).
+  // Row pitch of the attention logits / probabilities / masks over the K_A = prefix + suffix keys. The kernels and the
+  // GEMMs accept a padded pitch (both blocks); packed rows are kept: padding 1018 keys to 1024 measured a slower forward
+  // at batch 8 on an A100 (a power-of-two row stride), and padding 1202 to 1208 measured no gain (-0.4% at batch 8)
+  // while changing the GEMM algorithms cuBLASLt picks (another accumulation order).
   int64_t key_pitch() const { return prefix_len() + config_.suffix_len; }
 
   // Host part of a step: resets `state`, reads the token ids (synchronizes) and fills the inputs derived on the host (time
@@ -113,12 +115,16 @@ class Step {
   // In-graph parameters the last backward found no producer for: their gradient was zeroed (a tied head stored as its
   // own tensor, for instance). Empty for the pi05 checkpoints the engine is validated on.
   const std::vector<std::string>& unproduced_gradients() const { return grads_unproduced_; }
+  // Called by backward() as soon as every gradient of the parameters whose names start with `prefix` is final (each
+  // joint layer's VLM and expert halves, each vision layer): a host overlaps their reduction with the rest of the
+  // backward. Gradients outside these prefixes are final when backward() returns.
+  using GradientsReadyFn = std::function<void(const std::string& prefix)>;
+  void set_gradients_ready_hook(GradientsReadyFn hook) { gradients_ready_ = std::move(hook); }
 
  private:
   struct SiglipCache;
   struct ExpertBlockCache;
   struct JointCache;
-  struct AttentionScratch;
   struct SavedActivations;
 
   const ModelWeights& weights_;
@@ -131,6 +137,7 @@ class Step {
   uint16_t* grads_ = nullptr;
   std::unordered_set<std::string> grads_written_;  // stored names of the parameters whose gradient this backward has written
   std::vector<std::string> grads_unproduced_;      // in-graph parameters no producer wrote this step (their gradient is zeroed)
+  GradientsReadyFn gradients_ready_;
   // Marks a parameter's gradient as written (by its stored name, so aliases and the "model." prefix resolve to one
   // entry) and tells whether it already was: then the producer accumulates.
   bool touch(const std::string& name) { return !grads_written_.insert(weights_.get(name).name).second; }
@@ -186,10 +193,8 @@ class Step {
                     bool lean = false);
   void siglip_layer_backward(const DTensor& h_in, const SiglipCache& cache, int64_t batch, int64_t layer, const DTensor& d_out,
                              DTensor& d_in);
-  AttentionScratch attention_scratch();
-  void gather_block_b_kv(const JointCache& cache, int64_t sample, AttentionScratch& scratch);
-  void attention_probs(const JointCache& cache, const StepState& state, int64_t sample, AttentionScratch& scratch,
-                       float* probs_a = nullptr, float* probs_b = nullptr);
+  // Block B's keys and values for every sample ([B, K_A, HD] each): the prefix rows, then the block's own rows.
+  void gather_block_b_kv(const JointCache& cache, const DTensor& k_b, const DTensor& v_b);
   void joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTensor& prefix_out, DTensor& suffix_out, int64_t layer,
                    const StepState& state, JointCache& cache, bool outputs = true, bool save = false, bool save_mlp = false);
   void joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_in, const JointCache& cache, int64_t layer,

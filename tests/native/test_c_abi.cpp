@@ -142,8 +142,7 @@ int main(int argc, char** argv) {
     Blas blas;
     DeviceBuffer grads(weights.grad_total_bytes());
     kernels::zero_bytes(grads.data(), static_cast<int64_t>(grads.nbytes()));
-    AdamWConfig adamw;
-    adamw.impl = form.adamw;
+    AdamWConfig adamw = form.adamw_config();
     FlatAdamW optimizer(weights, adamw);
     Arena arena(cuda_free_bytes() - (static_cast<size_t>(1) << 30));
     Step trainer(weights, blas, arena, model_config, objective);
@@ -164,12 +163,13 @@ int main(int argc, char** argv) {
   frt_trainer_config_default(&config);
   config.model_path = argv[1];
   const std::string profile = model_config.profile == Profile::kAllBf16 ? "all_bf16" : model_config.profile == Profile::kF32MasterAutocast ? "f32_autocast" : "openpi_bf16";
-  const std::string adamw_name = form.adamw == AdamWImpl::kFusedBf16 ? "fused_bf16" : "foreach";
+  const std::string adamw_name = form.adamw == AdamWImpl::kFusedBf16 ? "fused_bf16" : form.adamw == AdamWImpl::kFusedFp32Master ? "fused_fp32_master" : "foreach";
   config.profile = profile.c_str();
   config.objective = form.objective.c_str();
   config.adamw = adamw_name.c_str();
   config.text_tokens = model_config.text_tokens;
   config.suffix_len = model_config.suffix_len;
+  config.max_grad_norm = form.max_grad_norm;
   frt_trainer* trainer = nullptr;
   if (frt_trainer_create(&config, &trainer) != 0) {
     std::printf("[FAIL] frt_trainer_create: %s\n", frt_last_error());

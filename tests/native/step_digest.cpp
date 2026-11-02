@@ -139,8 +139,7 @@ int main(int argc, char** argv) {
   Blas blas;
   DeviceBuffer grads(weights.grad_total_bytes());
   kernels::zero_bytes(grads.data(), static_cast<int64_t>(grads.nbytes()));  // once: the backward writes every gradient, padding stays zero
-  AdamWConfig config;
-  config.impl = form0.adamw;
+  AdamWConfig config = form0.adamw_config();
   FlatAdamW optimizer(weights, config);
   Arena arena(cuda_free_bytes() - arena_margin);
   Step trainer(weights, blas, arena, model_config, objective);
