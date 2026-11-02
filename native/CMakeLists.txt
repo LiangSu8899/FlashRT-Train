@@ -49,6 +49,12 @@ target_link_libraries(flashrt_train_native PUBLIC CUDA::cudart ${FRT_TRAIN_CUBLA
 target_compile_options(flashrt_train_native PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
 set_target_properties(flashrt_train_native PROPERTIES CUDA_SEPARABLE_COMPILATION ON POSITION_INDEPENDENT_CODE ON)
 
+# The C ABI (native/api/flashrt_train.h) as one shared library for the host bindings (flashrt_train/native.py).
+add_library(flashrt_train SHARED api/flashrt_train.cpp)
+target_link_libraries(flashrt_train PRIVATE flashrt_train_native)
+target_include_directories(flashrt_train PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+set_target_properties(flashrt_train PROPERTIES OUTPUT_NAME flashrt_train)
+
 option(FRT_TRAIN_BUILD_TESTS "Build the native tests and benchmarks" ON)
 if(FRT_TRAIN_BUILD_TESTS)
   add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../tests/native ${CMAKE_CURRENT_BINARY_DIR}/tests)

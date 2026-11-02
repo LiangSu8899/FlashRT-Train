@@ -1,0 +1,110 @@
+// FlashRT-Train C ABI: one training step of a model from a host that owns the data pipeline and the tensors.
+//
+// The host loads a checkpoint into a trainer, then feeds every step's inputs as device pointers (its own framework's
+// tensors) and host-side masks and times, and gets the loss and the clip statistics back. Parameters, gradients and
+// optimizer states live in the trainer's device buffers; the host reads or writes them by parameter (checkpointing).
+//
+// Every function returns 0 on success or a nonzero code; frt_last_error() describes the last failure on this thread.
+// Device work runs on the trainer's compute stream; a step synchronizes the device before it returns unless a stream
+// was given with frt_trainer_set_stream (then the host synchronizes or orders its own work on that stream).
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define FRT_TRAIN_ABI_VERSION 1
+
+typedef struct frt_trainer frt_trainer;
+
+/* Element dtypes of the pointers the host hands over. */
+enum frt_dtype { FRT_BF16 = 0, FRT_F32 = 1, FRT_I64 = 2 };
+
+typedef struct frt_trainer_config {
+  const char* model_path;      /* safetensors checkpoint */
+  const char* profile;         /* precision profile: "openpi_bf16" | "all_bf16" | "f32_autocast" */
+  const char* objective;       /* registered objective name ("flow_matching", or one a private build registers) */
+  const char* adamw;           /* "foreach" | "fused_bf16": the host optimizer's implementation (its rounding) */
+  int64_t text_tokens;         /* tokenized prompt length the host pads to */
+  int64_t suffix_len;          /* action horizon: tokens per suffix block */
+  double beta1, beta2, eps, weight_decay, max_grad_norm;
+  size_t arena_bytes;          /* activation arena; 0 = free device memory minus arena_margin_bytes */
+  size_t arena_margin_bytes;   /* with arena_bytes 0: memory left to the host (default 1 GiB when 0) */
+  size_t activation_budget;    /* bytes of activations kept for the backward; (size_t)-1 keeps everything, 0 recomputes all */
+  int dynamic_text;            /* 1: cut the text columns no sample uses (another accumulation order; see Step) */
+  int64_t text_bucket;         /* with dynamic_text: round the kept length up to a multiple */
+  int optimizer;               /* 1: allocate AdamW states and let frt_trainer_step update; 0: forward + backward only */
+} frt_trainer_config;
+
+/* Fills every field with its default (no checkpoint, flow_matching, openpi_bf16, foreach, openpi hyper-parameters). */
+void frt_trainer_config_default(frt_trainer_config* config);
+
+typedef struct frt_step_inputs {
+  int64_t batch;
+  const void* images[3];      /* device bf16 [B, 3, 224, 224], mapped to [-1, 1] */
+  const int64_t* lang_tokens; /* device [B, text_tokens] */
+  const uint8_t* lang_masks;  /* HOST [B, text_tokens], 1 = valid token */
+  const void* actions;        /* device [B, suffix_len, A] in actions_dtype (what the host feeds its forward) */
+  int actions_dtype;          /* FRT_BF16 or FRT_F32 */
+  const float* noise;         /* device f32 [B, suffix_len, A] */
+  const float* time;          /* HOST f32 [B] flow-matching times, or NULL for objectives that fix their times */
+} frt_step_inputs;
+
+typedef struct frt_step_result {
+  double loss_mean;
+  float grad_total_norm;   /* as the host's clip reports it (only with the optimizer) */
+  float clip_coefficient;  /* min(max_grad_norm / (total + 1e-6), 1) (only with the optimizer) */
+  int64_t optimizer_steps; /* steps taken so far */
+} frt_step_result;
+
+typedef struct frt_param_info {
+  const char* name;      /* owned by the trainer */
+  int dtype;             /* frt_dtype of the device values */
+  int ndim;
+  int64_t shape[8];
+  int64_t numel;
+  void* data;            /* device pointer to the parameter */
+  void* grad;            /* device pointer to its gradient (same dtype), NULL for a parameter outside the training graph */
+  void* exp_avg;         /* AdamW first moment (NULL without the optimizer or outside the graph) */
+  void* exp_avg_sq;      /* AdamW second moment */
+} frt_param_info;
+
+int frt_trainer_create(const frt_trainer_config* config, frt_trainer** out);
+void frt_trainer_destroy(frt_trainer* trainer);
+const char* frt_last_error(void);
+int frt_abi_version(void);
+
+/* Device work on this CUDA stream (cudaStream_t) instead of the trainer's own; NULL restores the default. The host owns
+   the ordering: the inputs must be ready on that stream and the outputs are ready on it when the step returns. */
+int frt_trainer_set_stream(frt_trainer* trainer, void* cuda_stream);
+
+/* Forward, backward and (with the optimizer) clip and AdamW at learning rate `lr`. Gradients of the step are left in
+   the gradient buffers (frt_param_info::grad). */
+int frt_trainer_step(frt_trainer* trainer, const frt_step_inputs* inputs, double lr, frt_step_result* result);
+
+/* Forward and backward only (gradients left in the buffers), whatever the optimizer setting. */
+int frt_trainer_forward_backward(frt_trainer* trainer, const frt_step_inputs* inputs, frt_step_result* result);
+
+/* Clip and AdamW on the gradients of the last forward_backward (requires the optimizer). */
+int frt_trainer_optimizer_step(frt_trainer* trainer, double lr, frt_step_result* result);
+
+/* In-graph parameters whose gradient the last backward found no producer for (zeroed), newline-separated; "" if none. */
+const char* frt_trainer_unproduced_gradients(frt_trainer* trainer);
+
+int64_t frt_trainer_param_count(const frt_trainer* trainer);
+int frt_trainer_param_info(const frt_trainer* trainer, int64_t index, frt_param_info* out);
+/* Index of a parameter by name (checkpoint aliases and the "model." prefix resolve), -1 if absent. */
+int64_t frt_trainer_param_index(const frt_trainer* trainer, const char* name);
+/* Device-to-device copies of a parameter's values (checkpointing); `nbytes` must equal the parameter's size. After
+   writing parameters of a profile with bf16 shadows, the shadows are refreshed. */
+int frt_trainer_read_param(const frt_trainer* trainer, int64_t index, void* dst_device, size_t nbytes);
+int frt_trainer_write_param(frt_trainer* trainer, int64_t index, const void* src_device, size_t nbytes);
+
+int64_t frt_trainer_prefix_len(const frt_trainer* trainer);  /* 3 * 256 + text length of the last prepared step */
+int frt_trainer_synchronize(frt_trainer* trainer);
+
+#ifdef __cplusplus
+}  /* extern "C" */
+#endif

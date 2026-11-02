@@ -23,8 +23,9 @@ same-window, interleaved A/B runs.
 Pre-alpha. The native π0.5 training step (`native/`) runs on sm80 and is gated
 against the openpi PyTorch host (`tools/dump_reference_openpi.py` produces the
 reference; `tests/native/` holds the kernel, forward, backward and step gates).
-Two precision profiles are implemented: the openpi profile (bf16 backbone with
-the host's fp32 parameters) and an all-bf16 profile. Nothing here is released
+Three precision profiles are implemented: the openpi profile (bf16 backbone
+with the host's fp32 parameters), an all-bf16 profile, and an fp32-master
+profile trained under bf16 autocast. Nothing here is released
 yet; see [docs/ROADMAP.md](docs/ROADMAP.md) for the order of work and
 [CONTRIBUTING.md](CONTRIBUTING.md) for the rules every change follows.
 
@@ -36,6 +37,26 @@ yet; see [docs/ROADMAP.md](docs/ROADMAP.md) for the order of work and
 | Bound to PyTorch (first) and JAX (second) through a C ABI | A replacement for the host's data pipeline, logging or checkpointing |
 | Proven by equivalence gates on every target | "Faster" without a numerical contract |
 | Built for the training hardware people actually use: NVIDIA A/H-class GPUs, Hygon DCUs, then others | A single-vendor library |
+
+## Using the engine from a host
+
+The engine is one shared library behind a C ABI
+([native/api/flashrt_train.h](native/api/flashrt_train.h)): a trainer loads a
+checkpoint under a precision profile and an objective, every step takes the
+host's device tensors (images, token ids, actions, noise) plus host-side masks
+and times, and returns the loss and the clip statistics; parameters, gradients
+and optimizer states stay in the trainer and are read or written per parameter.
+[flashrt_train/native.py](flashrt_train/native.py) wraps it with ctypes for
+PyTorch tensors (`data_ptr()`) or anything with a CUDA array interface:
+
+```python
+from flashrt_train.native import Trainer  # FRT_TRAIN_LIB=/path/to/libflashrt_train.so
+trainer = Trainer("pi05.safetensors", profile="openpi_bf16", objective="flow_matching", text_tokens=200)
+result = trainer.step(images, lang_tokens, lang_masks, actions, noise, lr=lr, time=times)
+```
+
+`tests/native/test_c_abi` checks that a step through the library and the same
+step through the engine's C++ interface are bit for bit the same.
 
 ## Layout
 

@@ -29,7 +29,7 @@ host framework      PyTorch · JAX                            model definition, 
 ───────────────────────────────────────────────────────────────────────────────────────────────────
 frontends           flashrt_train/frontends/<framework>/     loss = step(batch); weights in / out
 ───────────────────────────────────────────────────────────────────────────────────────────────────
-C ABI               native/include/flashrt_train/*.h         open · prepare · step · export · gates
+C ABI               native/api/flashrt_train.h               create · step · parameters in / out
 ───────────────────────────────────────────────────────────────────────────────────────────────────
 semantic contract   native/models/<model>/contract           operation sequence, values, aliasing,
                                                              saved-tensor plan, objective interface

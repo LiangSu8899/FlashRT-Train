@@ -1,0 +1,310 @@
+"""ctypes binding of the native trainer (native/api/flashrt_train.h).
+
+The shared library is found through ``FRT_TRAIN_LIB`` (a path to libflashrt_train.so) or next to this package. Inputs
+are framework tensors on the device: anything with ``data_ptr()`` (PyTorch) or ``__cuda_array_interface__`` (CuPy,
+JAX via dlpack) works; masks and times are host arrays. The trainer synchronizes the device after every step unless a
+stream is given, so the host's tensors may be reused as soon as the call returns.
+"""
+from __future__ import annotations
+
+import ctypes
+import os
+import pathlib
+from dataclasses import dataclass
+from typing import Any, Sequence
+
+import numpy as np
+
+ABI_VERSION = 1
+BF16, F32, I64 = 0, 1, 2
+_DTYPE_NAMES = {BF16: "bf16", F32: "f32", I64: "i64"}
+
+
+class _Config(ctypes.Structure):
+    _fields_ = [
+        ("model_path", ctypes.c_char_p),
+        ("profile", ctypes.c_char_p),
+        ("objective", ctypes.c_char_p),
+        ("adamw", ctypes.c_char_p),
+        ("text_tokens", ctypes.c_int64),
+        ("suffix_len", ctypes.c_int64),
+        ("beta1", ctypes.c_double),
+        ("beta2", ctypes.c_double),
+        ("eps", ctypes.c_double),
+        ("weight_decay", ctypes.c_double),
+        ("max_grad_norm", ctypes.c_double),
+        ("arena_bytes", ctypes.c_size_t),
+        ("arena_margin_bytes", ctypes.c_size_t),
+        ("activation_budget", ctypes.c_size_t),
+        ("dynamic_text", ctypes.c_int),
+        ("text_bucket", ctypes.c_int64),
+        ("optimizer", ctypes.c_int),
+    ]
+
+
+class _Inputs(ctypes.Structure):
+    _fields_ = [
+        ("batch", ctypes.c_int64),
+        ("images", ctypes.c_void_p * 3),
+        ("lang_tokens", ctypes.c_void_p),
+        ("lang_masks", ctypes.c_void_p),
+        ("actions", ctypes.c_void_p),
+        ("actions_dtype", ctypes.c_int),
+        ("noise", ctypes.c_void_p),
+        ("time", ctypes.c_void_p),
+    ]
+
+
+class _Result(ctypes.Structure):
+    _fields_ = [
+        ("loss_mean", ctypes.c_double),
+        ("grad_total_norm", ctypes.c_float),
+        ("clip_coefficient", ctypes.c_float),
+        ("optimizer_steps", ctypes.c_int64),
+    ]
+
+
+class _ParamInfo(ctypes.Structure):
+    _fields_ = [
+        ("name", ctypes.c_char_p),
+        ("dtype", ctypes.c_int),
+        ("ndim", ctypes.c_int),
+        ("shape", ctypes.c_int64 * 8),
+        ("numel", ctypes.c_int64),
+        ("data", ctypes.c_void_p),
+        ("grad", ctypes.c_void_p),
+        ("exp_avg", ctypes.c_void_p),
+        ("exp_avg_sq", ctypes.c_void_p),
+    ]
+
+
+def _find_library() -> str:
+    env = os.environ.get("FRT_TRAIN_LIB")
+    candidates = [env] if env else []
+    here = pathlib.Path(__file__).resolve().parent
+    candidates += [str(here / "libflashrt_train.so"), str(here.parent / "build" / "libflashrt_train.so")]
+    for c in candidates:
+        if c and os.path.exists(c):
+            return c
+    raise FileNotFoundError("libflashrt_train.so not found: set FRT_TRAIN_LIB to the built library")
+
+
+_lib = None
+
+
+def _load():
+    global _lib
+    if _lib is not None:
+        return _lib
+    lib = ctypes.CDLL(_find_library())
+    lib.frt_abi_version.restype = ctypes.c_int
+    lib.frt_last_error.restype = ctypes.c_char_p
+    lib.frt_trainer_config_default.argtypes = [ctypes.POINTER(_Config)]
+    lib.frt_trainer_create.argtypes = [ctypes.POINTER(_Config), ctypes.POINTER(ctypes.c_void_p)]
+    lib.frt_trainer_destroy.argtypes = [ctypes.c_void_p]
+    lib.frt_trainer_set_stream.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.frt_trainer_step.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Inputs), ctypes.c_double, ctypes.POINTER(_Result)]
+    lib.frt_trainer_forward_backward.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Inputs), ctypes.POINTER(_Result)]
+    lib.frt_trainer_optimizer_step.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.POINTER(_Result)]
+    lib.frt_trainer_unproduced_gradients.argtypes = [ctypes.c_void_p]
+    lib.frt_trainer_unproduced_gradients.restype = ctypes.c_char_p
+    lib.frt_trainer_param_count.argtypes = [ctypes.c_void_p]
+    lib.frt_trainer_param_count.restype = ctypes.c_int64
+    lib.frt_trainer_param_info.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.POINTER(_ParamInfo)]
+    lib.frt_trainer_param_index.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    lib.frt_trainer_param_index.restype = ctypes.c_int64
+    lib.frt_trainer_read_param.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p, ctypes.c_size_t]
+    lib.frt_trainer_write_param.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p, ctypes.c_size_t]
+    lib.frt_trainer_prefix_len.argtypes = [ctypes.c_void_p]
+    lib.frt_trainer_prefix_len.restype = ctypes.c_int64
+    lib.frt_trainer_synchronize.argtypes = [ctypes.c_void_p]
+    if lib.frt_abi_version() != ABI_VERSION:
+        raise RuntimeError(f"libflashrt_train ABI {lib.frt_abi_version()} does not match the binding's {ABI_VERSION}")
+    _lib = lib
+    return lib
+
+
+def _device_ptr(t: Any) -> int:
+    """Device address of a framework tensor (PyTorch data_ptr, or the CUDA array interface)."""
+    if hasattr(t, "data_ptr"):
+        if hasattr(t, "is_contiguous") and not t.is_contiguous():
+            raise ValueError("tensors must be contiguous")
+        if hasattr(t, "is_cuda") and not t.is_cuda:
+            raise ValueError("tensors must live on the device")
+        return int(t.data_ptr())
+    iface = getattr(t, "__cuda_array_interface__", None)
+    if iface is not None:
+        return int(iface["data"][0])
+    raise TypeError(f"not a device tensor: {type(t)}")
+
+
+def _host_array(a: Any, dtype) -> np.ndarray:
+    if hasattr(a, "detach"):
+        a = a.detach().cpu().numpy()
+    return np.ascontiguousarray(np.asarray(a, dtype=dtype))
+
+
+@dataclass
+class ParamInfo:
+    index: int
+    name: str
+    dtype: str
+    shape: tuple
+    data: int
+    grad: int | None
+    exp_avg: int | None
+    exp_avg_sq: int | None
+
+    @property
+    def nbytes(self) -> int:
+        n = int(np.prod(self.shape)) if self.shape else 1
+        return n * {"bf16": 2, "f32": 4, "i64": 8}[self.dtype]
+
+
+@dataclass
+class StepResult:
+    loss_mean: float
+    grad_total_norm: float
+    clip_coefficient: float
+    optimizer_steps: int
+
+
+class Trainer:
+    """One native training step of a model: forward, backward, clip and AdamW on the trainer's own parameters."""
+
+    def __init__(self, model_path: str, *, profile: str = "openpi_bf16", objective: str = "flow_matching", adamw: str = "foreach",
+                 text_tokens: int | None = None, suffix_len: int | None = None, beta1: float | None = None, beta2: float | None = None,
+                 eps: float | None = None, weight_decay: float | None = None, max_grad_norm: float | None = None,
+                 arena_bytes: int = 0, arena_margin_bytes: int = 0, activation_budget: int | None = None, dynamic_text: bool = False,
+                 text_bucket: int = 1, optimizer: bool = True):
+        lib = _load()
+        c = _Config()
+        lib.frt_trainer_config_default(ctypes.byref(c))
+        self._strings = [s.encode() for s in (model_path, profile, objective, adamw)]  # keep the bytes alive
+        c.model_path, c.profile, c.objective, c.adamw = self._strings
+        if text_tokens is not None:
+            c.text_tokens = text_tokens
+        if suffix_len is not None:
+            c.suffix_len = suffix_len
+        for field, value in (("beta1", beta1), ("beta2", beta2), ("eps", eps), ("weight_decay", weight_decay), ("max_grad_norm", max_grad_norm)):
+            if value is not None:
+                setattr(c, field, value)
+        c.arena_bytes = arena_bytes
+        c.arena_margin_bytes = arena_margin_bytes
+        if activation_budget is not None:
+            c.activation_budget = ctypes.c_size_t(activation_budget if activation_budget >= 0 else -1).value
+        c.dynamic_text = int(dynamic_text)
+        c.text_bucket = text_bucket
+        c.optimizer = int(optimizer)
+        handle = ctypes.c_void_p()
+        self._check(lib.frt_trainer_create(ctypes.byref(c), ctypes.byref(handle)))
+        self._lib = lib
+        self._h = handle
+        self.text_tokens = int(c.text_tokens)
+        self.suffix_len = int(c.suffix_len)
+        self.has_optimizer = bool(optimizer)
+
+    def _check(self, code: int) -> None:
+        if code != 0:
+            raise RuntimeError(_load().frt_last_error().decode(errors="replace"))
+
+    def close(self) -> None:
+        if getattr(self, "_h", None):
+            self._lib.frt_trainer_destroy(self._h)
+            self._h = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def set_stream(self, cuda_stream: int | None) -> None:
+        """Run on this CUDA stream (e.g. torch.cuda.current_stream().cuda_stream); None restores the trainer's own."""
+        self._check(self._lib.frt_trainer_set_stream(self._h, ctypes.c_void_p(cuda_stream) if cuda_stream else None))
+
+    def _inputs(self, images: Sequence[Any], lang_tokens: Any, lang_masks: Any, actions: Any, actions_dtype: str, noise: Any,
+                time: Any | None):
+        if len(images) != 3:
+            raise ValueError("three camera images are required")
+        batch = int(getattr(images[0], "shape")[0])
+        inp = _Inputs()
+        inp.batch = batch
+        for i in range(3):
+            inp.images[i] = _device_ptr(images[i])
+        inp.lang_tokens = _device_ptr(lang_tokens)
+        masks = _host_array(lang_masks, np.uint8)
+        if masks.shape != (batch, self.text_tokens):
+            raise ValueError(f"lang_masks must be [batch, {self.text_tokens}], got {masks.shape}")
+        inp.lang_masks = masks.ctypes.data
+        inp.actions = _device_ptr(actions)
+        if actions_dtype not in ("bf16", "f32"):
+            raise ValueError("actions_dtype must be 'bf16' or 'f32'")
+        inp.actions_dtype = BF16 if actions_dtype == "bf16" else F32
+        inp.noise = _device_ptr(noise)
+        times = None
+        if time is not None:
+            times = _host_array(time, np.float32)
+            if times.shape != (batch,):
+                raise ValueError("time must be [batch]")
+            inp.time = times.ctypes.data
+        return inp, (masks, times)  # the arrays must outlive the call
+
+    def step(self, images: Sequence[Any], lang_tokens: Any, lang_masks: Any, actions: Any, noise: Any, *, lr: float,
+             actions_dtype: str = "bf16", time: Any | None = None) -> StepResult:
+        """Forward, backward, clip and AdamW at `lr`. Gradients stay in the trainer (ParamInfo.grad)."""
+        inp, keep = self._inputs(images, lang_tokens, lang_masks, actions, actions_dtype, noise, time)
+        r = _Result()
+        self._check(self._lib.frt_trainer_step(self._h, ctypes.byref(inp), float(lr), ctypes.byref(r)))
+        del keep
+        return StepResult(r.loss_mean, r.grad_total_norm, r.clip_coefficient, r.optimizer_steps)
+
+    def forward_backward(self, images: Sequence[Any], lang_tokens: Any, lang_masks: Any, actions: Any, noise: Any, *,
+                         actions_dtype: str = "bf16", time: Any | None = None) -> StepResult:
+        inp, keep = self._inputs(images, lang_tokens, lang_masks, actions, actions_dtype, noise, time)
+        r = _Result()
+        self._check(self._lib.frt_trainer_forward_backward(self._h, ctypes.byref(inp), ctypes.byref(r)))
+        del keep
+        return StepResult(r.loss_mean, r.grad_total_norm, r.clip_coefficient, r.optimizer_steps)
+
+    def optimizer_step(self, lr: float) -> StepResult:
+        r = _Result()
+        self._check(self._lib.frt_trainer_optimizer_step(self._h, float(lr), ctypes.byref(r)))
+        return StepResult(r.loss_mean, r.grad_total_norm, r.clip_coefficient, r.optimizer_steps)
+
+    def unproduced_gradients(self) -> list[str]:
+        s = self._lib.frt_trainer_unproduced_gradients(self._h).decode()
+        return [x for x in s.split("\n") if x]
+
+    def prefix_len(self) -> int:
+        return int(self._lib.frt_trainer_prefix_len(self._h))
+
+    def synchronize(self) -> None:
+        self._check(self._lib.frt_trainer_synchronize(self._h))
+
+    def params(self) -> list[ParamInfo]:
+        out = []
+        for i in range(int(self._lib.frt_trainer_param_count(self._h))):
+            info = _ParamInfo()
+            self._check(self._lib.frt_trainer_param_info(self._h, i, ctypes.byref(info)))
+            out.append(ParamInfo(i, info.name.decode(), _DTYPE_NAMES[info.dtype], tuple(info.shape[: info.ndim]), info.data or 0,
+                                 info.grad or None, info.exp_avg or None, info.exp_avg_sq or None))
+        return out
+
+    def param_index(self, name: str) -> int:
+        return int(self._lib.frt_trainer_param_index(self._h, name.encode()))
+
+    def read_param(self, index: int, dst: Any) -> None:
+        """Copies a parameter's device values into `dst` (a device tensor of the same size in bytes)."""
+        nbytes = int(dst.numel() * dst.element_size()) if hasattr(dst, "element_size") else int(dst.nbytes)
+        self._check(self._lib.frt_trainer_read_param(self._h, index, ctypes.c_void_p(_device_ptr(dst)), nbytes))
+
+    def write_param(self, index: int, src: Any) -> None:
+        nbytes = int(src.numel() * src.element_size()) if hasattr(src, "element_size") else int(src.nbytes)
+        self._check(self._lib.frt_trainer_write_param(self._h, index, ctypes.c_void_p(_device_ptr(src)), nbytes))
