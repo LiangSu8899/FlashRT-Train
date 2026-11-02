@@ -8,9 +8,10 @@
 // and rounds to bf16 once at the output, matching PyTorch's opmath semantics.
 namespace flashrt_train::kernels {
 
-// Row reductions (norm statistics, softmax sums, backward dot products) accumulate in fp32 over consecutive chunks of
-// this many elements, then sum the chunk results in order. The chunks run in parallel on the device; host references
-// must use the same order.
+// Row reductions (norm statistics, backward dot products) accumulate in fp32 over consecutive chunks of this many
+// elements, then sum the chunk results in order. The chunks run in parallel on the device; host references must use
+// the same order. Softmax rows use their own fixed partition: 32 interleaved key sets, set c holding the 8-key runs
+// 256 j + 8 c .. +7 (one 16-byte bf16 run per 256-key segment), summed in key order and combined in set order.
 constexpr int64_t kReduceChunk = 32;
 
 // ---- dtype / elementwise ---------------------------------------------------------------------------

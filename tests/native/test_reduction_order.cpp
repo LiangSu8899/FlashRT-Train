@@ -81,6 +81,36 @@ float chunked_sum(int64_t dim, F term) {
   return total;
 }
 
+// Softmax row sums in the kernels' order: 32 key sets, set c = the 8-key runs 256 j + 8 c .. +7, each summed in key
+// order, the set partials summed in set order.
+template <typename F>
+float softmax_sum(int64_t k_len, F term) {
+  float total = 0.0f;
+  for (int64_t c = 0; c < 32; ++c) {
+    float acc = 0.0f;
+    for (int64_t begin = c * 8; begin < k_len; begin += 256)
+      for (int64_t k = begin; k < std::min(k_len, begin + 8); ++k) acc += term(k);
+    total += acc;
+  }
+  return total;
+}
+
+template <typename F>
+float softmax_fma_sum(int64_t k_len, F product) {
+  float total = 0.0f;
+  for (int64_t c = 0; c < 32; ++c) {
+    float acc = 0.0f;
+    for (int64_t begin = c * 8; begin < k_len; begin += 256)
+      for (int64_t k = begin; k < std::min(k_len, begin + 8); ++k) {
+        float a, b;
+        product(k, a, b);
+        acc = std::fma(a, b, acc);
+      }
+    total += acc;
+  }
+  return total;
+}
+
 template <typename F>
 float chunked_fma_sum(int64_t dim, F product) {  // product(d, a, b): acc = fma(a, b, acc)
   const int64_t chunks = (dim + kernels::kReduceChunk - 1) / kernels::kReduceChunk;
@@ -141,7 +171,7 @@ void test_softmax(int64_t rows, int64_t k_len, bool masked) {
     const uint16_t* row = logits.data() + t * k_len;
     const uint8_t* mask = masked ? allowed.data() + (t / heads) * k_len : nullptr;
     const auto z = [&](int64_t k) { return L(f32_to_bf16(L(row[k]) * scale)); };
-    // chunked max / count, then chunked exp sum, as the kernels order them
+    // max / count (exact in any order), then the exp sum in the softmax order
     const int64_t chunks = (k_len + kernels::kReduceChunk - 1) / kernels::kReduceChunk;
     float max_z = -3.4028235e38f, count = 0.0f;
     for (int64_t c = 0; c < chunks; ++c) {
@@ -160,7 +190,7 @@ void test_softmax(int64_t rows, int64_t k_len, bool masked) {
       max_z = cm > max_z ? cm : max_z;
       count += cc;
     }
-    const float sum = chunked_sum(k_len, [&](int64_t k) { const float e = std::exp(z(k) - max_z); return masked ? (mask[k] != 0 ? e : 0.0f) : e; });
+    const float sum = softmax_sum(k_len, [&](int64_t k) { const float e = std::exp(z(k) - max_z); return masked ? (mask[k] != 0 ? e : 0.0f) : e; });
     for (int64_t k = 0; k < k_len; ++k) {
       const bool on = masked ? mask[k] != 0 : true;
       const uint16_t p = f32_to_bf16(std::exp(z(k) - max_z) / sum);
@@ -296,11 +326,11 @@ void test_softmax_backward(int64_t rows, int64_t k_len, bool masked) {
       max_z = cm > max_z ? cm : max_z;
       count += cc;
     }
-    const float sum = chunked_sum(k_len, [&](int64_t k) { const float e = std::exp(z(k) - max_z); return masked ? (mask[k] != 0 ? e : 0.0f) : e; });
+    const float sum = softmax_sum(k_len, [&](int64_t k) { const float e = std::exp(z(k) - max_z); return masked ? (mask[k] != 0 ? e : 0.0f) : e; });
     const bool empty = count == 0.0f;
     const auto prob = [&](int64_t k) { return empty ? 1.0f / static_cast<float>(k_len) : std::exp(z(k) - max_z) / sum; };
     const auto on = [&](int64_t k) { return empty || !masked || mask[k] != 0; };
-    const float dot = chunked_fma_sum(k_len, [&](int64_t k, float& a, float& b) { a = on(k) ? prob(k) : 0.0f; b = on(k) ? L(dp[t * k_len + k]) : 0.0f; });
+    const float dot = softmax_fma_sum(k_len, [&](int64_t k, float& a, float& b) { a = on(k) ? prob(k) : 0.0f; b = on(k) ? L(dp[t * k_len + k]) : 0.0f; });
     for (int64_t k = 0; k < k_len; ++k) {
       const uint16_t g = f32_to_bf16(L(f32_to_bf16(prob(k) * (L(dp[t * k_len + k]) - dot))) * scale);
       ref[t * k_len + k] = on(k) ? g : static_cast<uint16_t>(0);
@@ -321,6 +351,8 @@ int main() {
   test_softmax(64, 256, false);
   test_softmax(64, 1018, true);
   test_softmax(16, 1018, false);
+  test_softmax(16, 1017, true);
+  test_softmax(8, 2100, true);
   test_column_sums(1024, 1152);
   test_column_sums(3872, 2048);
   test_column_sums(4, 1152 * 256);
@@ -329,6 +361,9 @@ int main() {
   test_rms_norm_backward(968, 2048);
   test_softmax_backward(64, 256, false);
   test_softmax_backward(64, 1018, true);
+  test_softmax_backward(64, 256, true);
+  test_softmax_backward(16, 1017, true);
+  test_softmax_backward(8, 2100, false);
   std::printf("reduction order %s (%d failures)\n", failures == 0 ? "OK" : "FAILED", failures);
   return failures == 0 ? 0 : 1;
 }

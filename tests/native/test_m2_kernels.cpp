@@ -57,6 +57,20 @@ float chunked_sum(int64_t n, F term) {
   return total;
 }
 
+// Softmax row sums in the kernels' order: 32 key sets, set c = the 8-key runs 256 j + 8 c .. +7, each summed in key
+// order, the set partials summed in set order.
+template <typename F>
+float softmax_sum(int64_t k_len, F term) {
+  float total = 0.0f;
+  for (int64_t c = 0; c < 32; ++c) {
+    float acc = 0.0f;
+    for (int64_t begin = c * 8; begin < k_len; begin += 256)
+      for (int64_t k = begin; k < std::min(k_len, begin + 8); ++k) acc += term(k);
+    total += acc;
+  }
+  return total;
+}
+
 int code_distance(uint16_t a, uint16_t b) {
   if (a == b) return 0;
   if ((a >> 15) != (b >> 15)) return (a & 0x7fff) == 0 && (b & 0x7fff) == 0 ? 0 : 1 << 15;
@@ -284,12 +298,12 @@ void test_attention() {
         mx = std::max(mx, L(S(L(logits[t * k_len + k]) * scale)));
         ++count;
       }
-    const float sum = chunked_sum(k_len, [&](int64_t k) { return m[k] ? std::exp(L(S(L(logits[t * k_len + k]) * scale)) - mx) : 0.0f; });
+    const float sum = softmax_sum(k_len, [&](int64_t k) { return m[k] ? std::exp(L(S(L(logits[t * k_len + k]) * scale)) - mx) : 0.0f; });
     auto prob = [&](int64_t k) -> float {
       if (count == 0) return 1.0f / float(k_len);
       return std::exp(L(S(L(logits[t * k_len + k]) * scale)) - mx) / sum;
     };
-    const float d = chunked_sum(k_len, [&](int64_t k) { return (count == 0 || m[k]) ? prob(k) * L(dp[t * k_len + k]) : 0.0f; });
+    const float d = softmax_sum(k_len, [&](int64_t k) { return (count == 0 || m[k]) ? prob(k) * L(dp[t * k_len + k]) : 0.0f; });
     for (int64_t k = 0; k < k_len; ++k)
       sref[t * k_len + k] = (count == 0 || m[k]) ? S(L(S(prob(k) * (L(dp[t * k_len + k]) - d))) * scale) : 0;
   }

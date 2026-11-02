@@ -9,6 +9,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <initializer_list>
+#include <type_traits>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -101,10 +103,56 @@ inline __host__ __device__ uint16_t store_as<uint16_t>(float value) { return bf1
 template <>
 inline __host__ __device__ float store_as<float>(float value) { return value; }
 
+// 16-byte vectors of the flat buffers: 8 bf16 or 4 f32 per thread, so the memory-bound kernels run at bandwidth.
+template <typename T>
+struct Vec16;
+template <>
+struct Vec16<uint16_t> {
+  static constexpr int kN = 8;
+  __device__ static void load(const uint16_t* p, float* out) {
+    const uint4 v = *reinterpret_cast<const uint4*>(p);
+    const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+    for (int i = 0; i < 4; ++i) {
+      out[2 * i] = bf16_load(static_cast<uint16_t>(w[i] & 0xffffu));
+      out[2 * i + 1] = bf16_load(static_cast<uint16_t>(w[i] >> 16));
+    }
+  }
+  __device__ static void store(uint16_t* p, const float* in) {
+    uint32_t w[4];
+    for (int i = 0; i < 4; ++i) w[i] = static_cast<uint32_t>(bf16_store(in[2 * i])) | (static_cast<uint32_t>(bf16_store(in[2 * i + 1])) << 16);
+    *reinterpret_cast<uint4*>(p) = make_uint4(w[0], w[1], w[2], w[3]);
+  }
+};
+template <>
+struct Vec16<float> {
+  static constexpr int kN = 4;
+  __device__ static void load(const float* p, float* out) {
+    const float4 v = *reinterpret_cast<const float4*>(p);
+    out[0] = v.x;
+    out[1] = v.y;
+    out[2] = v.z;
+    out[3] = v.w;
+  }
+  __device__ static void store(float* p, const float* in) { *reinterpret_cast<float4*>(p) = make_float4(in[0], in[1], in[2], in[3]); }
+};
+
+
+// 16-byte alignment of every pointer and a multiple of the vector width: the condition for the vector kernels.
+template <typename T, typename... Ptrs>
+bool vectorizable(int64_t n, Ptrs... ptrs) {
+  const uintptr_t bits = (0 | ... | reinterpret_cast<uintptr_t>(ptrs));
+  return n % Vec16<T>::kN == 0 && bits % 16 == 0;
+}
+
 // ---- elementwise ---------------------------------------------------------------------------------
 __global__ void k_zero_words(uint32_t* dst, int64_t n) {
   const int64_t i = FRT_INDEX();
   if (i < n) dst[i] = 0;
+}
+
+__global__ void k_zero_vec(uint4* dst, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i < n) dst[i] = make_uint4(0, 0, 0, 0);
 }
 
 __global__ void k_zero_bytes(uint8_t* dst, int64_t n) {
@@ -125,6 +173,16 @@ __global__ void k_cast_f32_bf16(const float* in, uint16_t* out, int64_t n) {
 __global__ void k_add(const uint16_t* a, const uint16_t* b, uint16_t* out, int64_t n) {
   const int64_t i = FRT_INDEX();
   if (i < n) out[i] = bf16_store(bf16_load(a[i]) + bf16_load(b[i]));
+}
+
+__global__ void k_add_vec(const uint16_t* a, const uint16_t* b, uint16_t* out, int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  float x[8], y[8];
+  Vec16<uint16_t>::load(a + j * 8, x);
+  Vec16<uint16_t>::load(b + j * 8, y);
+  for (int i = 0; i < 8; ++i) x[i] = bf16_load(bf16_store(x[i] + y[i]));
+  Vec16<uint16_t>::store(out + j * 8, x);
 }
 
 __global__ void k_mul(const uint16_t* a, const uint16_t* b, uint16_t* out, int64_t n) {
@@ -325,9 +383,47 @@ struct RowLnSums {
   }
 };
 
-// Column reductions over `rows` rows (one column per block, chunks of rows): accum[d] += sum over rows.
+// Column reductions over `rows` rows, in two launches: k_col_partials computes every (column, chunk of rows) partial with
+// 32 adjacent columns per warp (a row read is coalesced) and a 2-D grid over column groups and chunk groups, into a
+// [kOut, chunks, cols] buffer (adjacent lanes write adjacent columns); k_col_combine then adds each column's partials
+// in chunk order (the arithmetic of ordered_sum; adjacent threads read adjacent columns) and finishes.
+// Fn::chunk(d, c, out) as above; Fn::finish(d, totals).
+constexpr int kColLanes = 32, kColGroups = 8, kColBatch = 32;
+
+template <typename Fn>
+__global__ void k_col_partials(Fn fn, int64_t cols, float* parts) {
+  const int lane = threadIdx.x & 31, g = threadIdx.x >> 5;
+  const int64_t d = static_cast<int64_t>(blockIdx.x) * kColLanes + lane;
+  const int64_t c = static_cast<int64_t>(blockIdx.y) * kColGroups + g;
+  if (d >= cols || c >= fn.chunks) return;
+  float out[Fn::kOut];
+  fn.chunk(d, c, out);
+  for (int o = 0; o < Fn::kOut; ++o) parts[(o * fn.chunks + c) * cols + d] = out[o];
+}
+
+template <typename Fn>
+__global__ void k_col_combine(Fn fn, const float* parts, int64_t cols) {
+  const int64_t d = FRT_INDEX();
+  if (d >= cols) return;
+  float totals[Fn::kOut];
+  for (int o = 0; o < Fn::kOut; ++o) {
+    float acc = 0.0f;
+    const float* p = parts + o * fn.chunks * cols + d;
+    for (int64_t c0 = 0; c0 < fn.chunks; c0 += kColBatch) {  // kColBatch independent loads in flight, then the adds in order
+      float v[kColBatch];
+#pragma unroll
+      for (int i = 0; i < kColBatch; ++i) v[i] = c0 + i < fn.chunks ? p[(c0 + i) * cols] : 0.0f;
+#pragma unroll
+      for (int i = 0; i < kColBatch; ++i)
+        if (c0 + i < fn.chunks) acc += v[i];
+    }
+    totals[o] = acc;
+  }
+  fn.finish(d, totals);
+}
+
 template <typename T>
-struct ColSumAccumulate {
+struct ColSumAccumulate {  // accum[d] += sum over rows of grad[r, d]
   static constexpr int kOut = 1;
   int64_t chunks, rows, cols;
   const T* grad;
@@ -338,7 +434,7 @@ struct ColSumAccumulate {
     for (int64_t r = s.begin; r < s.end; ++r) acc += load_f32(grad[r * cols + d]);
     out[0] = acc;
   }
-  __device__ void finish(int64_t d, const float* parts) const { accum[d] = store_as<T>(load_f32(accum[d]) + ordered_sum(*this, parts, 0)); }
+  __device__ void finish(int64_t d, const float* totals) const { accum[d] = store_as<T>(load_f32(accum[d]) + totals[0]); }
 };
 
 // dw[d] += sum over rows of dy * x * inv (Gemma RMSNorm weight gradient, accumulated in the weight's dtype).
@@ -356,7 +452,7 @@ struct RmsDwAccumulate {
     for (int64_t r = s.begin; r < s.end; ++r) acc = std::fma(bf16_load(grad_out[r * dim + d]), bf16_load(x[r * dim + d]) * inv[r], acc);
     out[0] = acc;
   }
-  __device__ void finish(int64_t d, const float* parts) const { grad_weight[d] = store_as<G>(load_f32(grad_weight[d]) + ordered_sum(*this, parts, 0)); }
+  __device__ void finish(int64_t d, const float* totals) const { grad_weight[d] = store_as<G>(load_f32(grad_weight[d]) + totals[0]); }
 };
 
 // LayerNorm weight and bias gradients: dw[d] += sum dy * x_hat, db[d] += sum dy.
@@ -380,9 +476,9 @@ struct LnWbAccumulate {
     out[0] = dw;
     out[1] = db;
   }
-  __device__ void finish(int64_t d, const float* parts) const {
-    grad_weight[d] = bf16_store(bf16_load(grad_weight[d]) + ordered_sum(*this, parts, 0));
-    grad_bias[d] = bf16_store(bf16_load(grad_bias[d]) + ordered_sum(*this, parts, 1));
+  __device__ void finish(int64_t d, const float* totals) const {
+    grad_weight[d] = bf16_store(bf16_load(grad_weight[d]) + totals[0]);
+    grad_bias[d] = bf16_store(bf16_load(grad_bias[d]) + totals[1]);
   }
 };
 
@@ -452,6 +548,23 @@ inline __host__ __device__ const uint8_t* mask_row(const uint8_t* allowed, int64
   return allowed + ((t / per_batch) * q_len + (t % per_batch) / heads) * k_len;
 }
 
+// Softmax rows reduce over a fixed partition of the keys into kSoftmaxChunks sets: set c holds the keys
+// kSegmentKeys * j + kLaneKeys * c + i (i < kLaneKeys), one 16-byte run of bf16 per 256-key segment, taken in key
+// order; the set partials are combined in set order. The warp kernels give set c to lane c (a warp-wide load then
+// covers 512 contiguous bytes); the long-row kernels below give it to a thread.
+constexpr int64_t kSoftmaxChunks = 32;
+constexpr int64_t kLaneKeys = 8;
+constexpr int64_t kSegmentKeys = kSoftmaxChunks * kLaneKeys;  // 256
+
+// Visits the keys of set c of a row of k_len keys in key order.
+template <typename F>
+__host__ __device__ __forceinline__ void for_softmax_set(int64_t c, int64_t k_len, F&& f) {
+  for (int64_t begin = c * kLaneKeys; begin < k_len; begin += kSegmentKeys) {
+    const int64_t end = begin + kLaneKeys < k_len ? begin + kLaneKeys : k_len;
+    for (int64_t k = begin; k < end; ++k) f(k);
+  }
+}
+
 // Row max and count of allowed keys of z = bf16(logit * scale).
 struct SoftmaxMaxCount {
   static constexpr int kOut = 2;
@@ -462,24 +575,15 @@ struct SoftmaxMaxCount {
   float* row_max;
   float* row_count;
   __device__ void chunk(int64_t t, int64_t c, float* out) const {
-    const ChunkSpan s = chunk_of(t, c, k_len);
     const uint16_t* row = logits + t * k_len;
+    const uint8_t* mask = allowed ? mask_row(allowed, t, q_len, heads, k_len) : nullptr;
     float max_z = kLowestFloat, count = 0.0f;
-    if (allowed) {
-      const uint8_t* mask = mask_row(allowed, t, q_len, heads, k_len);
-      for (int64_t k = s.begin; k < s.end; ++k) {
-        const bool on = mask[k] != 0;
-        const float z = scaled_logit(row[k], scale);
-        max_z = (on && z > max_z) ? z : max_z;
-        count += on ? 1.0f : 0.0f;
-      }
-    } else {
-      for (int64_t k = s.begin; k < s.end; ++k) {
-        const float z = scaled_logit(row[k], scale);
-        max_z = z > max_z ? z : max_z;
-      }
-      count = static_cast<float>(s.end - s.begin);
-    }
+    for_softmax_set(c, k_len, [&](int64_t k) {
+      const bool on = mask == nullptr || mask[k] != 0;
+      const float z = scaled_logit(row[k], scale);
+      max_z = (on && z > max_z) ? z : max_z;
+      count += on ? 1.0f : 0.0f;
+    });
     out[0] = max_z;
     out[1] = count;
   }
@@ -505,19 +609,14 @@ struct SoftmaxExpSum {
   float scale;
   float* row_sum;
   __device__ void chunk(int64_t t, int64_t c, float* out) const {
-    const ChunkSpan s = chunk_of(t, c, k_len);
     const uint16_t* row = logits + t * k_len;
+    const uint8_t* mask = allowed ? mask_row(allowed, t, q_len, heads, k_len) : nullptr;
     const float max_z = row_max[t];
     float acc = 0.0f;
-    if (allowed) {
-      const uint8_t* mask = mask_row(allowed, t, q_len, heads, k_len);
-      for (int64_t k = s.begin; k < s.end; ++k) {
-        const float e = std::exp(scaled_logit(row[k], scale) - max_z);
-        acc += mask[k] != 0 ? e : 0.0f;
-      }
-    } else {
-      for (int64_t k = s.begin; k < s.end; ++k) acc += std::exp(scaled_logit(row[k], scale) - max_z);
-    }
+    for_softmax_set(c, k_len, [&](int64_t k) {
+      const float e = std::exp(scaled_logit(row[k], scale) - max_z);
+      acc += (mask == nullptr || mask[k] != 0) ? e : 0.0f;
+    });
     out[0] = acc;
   }
   __device__ void finish(int64_t t, const float* parts) const { row_sum[t] = ordered_sum(*this, parts, 0); }
@@ -554,15 +653,14 @@ struct SoftmaxDot {
   float scale;
   float* dot;
   __device__ void chunk(int64_t t, int64_t c, float* out) const {
-    const ChunkSpan s = chunk_of(t, c, k_len);
     const bool empty = row_count[t] == 0.0f;
     const uint8_t* mask = allowed ? mask_row(allowed, t, q_len, heads, k_len) : nullptr;
     float acc = 0.0f;
-    for (int64_t k = s.begin; k < s.end; ++k) {
+    for_softmax_set(c, k_len, [&](int64_t k) {
       const bool on = empty || mask == nullptr || mask[k] != 0;
       const float p = softmax_prob(logits[t * k_len + k], scale, row_max[t], row_count[t], row_sum[t], k_len);
       acc = on ? std::fma(p, bf16_load(grad_probs[t * k_len + k]), acc) : acc;
-    }
+    });
     out[0] = acc;
   }
   __device__ void finish(int64_t t, const float* parts) const { dot[t] = ordered_sum(*this, parts, 0); }
@@ -577,14 +675,13 @@ struct ProbsDot {
   const uint16_t* grad_probs;
   float* dot;
   __device__ void chunk(int64_t t, int64_t c, float* out) const {
-    const ChunkSpan s = chunk_of(t, c, k_len);
     const uint8_t* mask = allowed ? mask_row(allowed, t, q_len, heads, k_len) : nullptr;
     float acc = 0.0f;
-    for (int64_t k = s.begin; k < s.end; ++k) {
+    for_softmax_set(c, k_len, [&](int64_t k) {
       const float p = probs[t * k_len + k];
       const bool on = mask == nullptr || mask[k] != 0 || p != 0.0f;
       acc = on ? std::fma(p, bf16_load(grad_probs[t * k_len + k]), acc) : acc;
-    }
+    });
     out[0] = acc;
   }
   __device__ void finish(int64_t t, const float* parts) const { dot[t] = ordered_sum(*this, parts, 0); }
@@ -630,134 +727,288 @@ __global__ void k_softmax_bwd_from_probs(const float* probs, const uint8_t* allo
   grad_logits[i] = on ? g : static_cast<uint16_t>(0);
 }
 
-// One warp per row, the whole masked softmax in one launch. Lane l owns chunks l, l + 32, ... (at most kWarpChunks per
-// lane) and computes their partials exactly as the chunk reductions do; the partials are then combined in chunk order
-// by every lane in lockstep through shuffles (the arithmetic of the row kernels), and the outputs are written as
-// k_softmax_out / k_softmax_out_probs / k_softmax_bwd_out / k_softmax_bwd_from_probs write them. The row (2 KB at
-// 1018 keys) stays in L1 between the passes.
-constexpr int kSoftmaxWarps = 8;                    // rows per block
-constexpr int kWarpChunks = 2;                      // k_len <= 2048
+// ---- warp softmax ---------------------------------------------------------------------------------
+// Rows of at most kWarpSoftmaxMaxKeys keys: one warp per row, the whole masked softmax in one launch. Lane l owns key
+// set l (for_softmax_set), keeps its scaled logits, mask bits and gradients in registers across the passes, forms its
+// set partials in key order, and the row totals are combined in set order by every lane in lockstep through shuffles:
+// the arithmetic of the long-row kernels. Rows are accessed by 16-byte runs where k_len and the bases allow
+// (Align::k16: k_len % 8 == 0), by 4-byte pieces when k_len is even (Align::k4), else element by element; the key
+// ownership is the same in every case.
+constexpr int kSoftmaxWarps = 8;                            // rows per block
+constexpr int64_t kWarpSoftmaxMaxKeys = 8 * kSegmentKeys;  // 2048
+constexpr int kRun = static_cast<int>(kLaneKeys);
+
+enum class Align { k16, k4, k2 };
+
+// Keys of a lane's run that exist, given the run's first key.
+__device__ __forceinline__ int run_keys(int64_t begin, int64_t k_len) {
+  const int64_t n = k_len - begin;
+  return n <= 0 ? 0 : (n < kLaneKeys ? static_cast<int>(n) : kRun);
+}
+
+template <Align A>
+__device__ __forceinline__ void load_run_bf16(const uint16_t* p, int n, float* out) {
+  if constexpr (A == Align::k16) {
+    if (n == kRun) {
+      Vec16<uint16_t>::load(p, out);
+      return;
+    }
+  } else if constexpr (A == Align::k4) {
+#pragma unroll
+    for (int v = 0; v < kRun / 2; ++v) {
+      if (2 * v < n) {
+        const uint32_t w = *reinterpret_cast<const uint32_t*>(p + 2 * v);
+        out[2 * v] = bf16_load(static_cast<uint16_t>(w & 0xffffu));
+        out[2 * v + 1] = bf16_load(static_cast<uint16_t>(w >> 16));
+      } else {
+        out[2 * v] = out[2 * v + 1] = 0.0f;
+      }
+    }
+    return;
+  }
+#pragma unroll
+  for (int i = 0; i < kRun; ++i) out[i] = i < n ? bf16_load(p[i]) : 0.0f;
+}
+
+template <Align A>
+__device__ __forceinline__ void store_run_bf16(uint16_t* p, int n, const float* v) {
+  if constexpr (A == Align::k16) {
+    if (n == kRun) {
+      Vec16<uint16_t>::store(p, v);
+      return;
+    }
+  } else if constexpr (A == Align::k4) {
+#pragma unroll
+    for (int w = 0; w < kRun / 2; ++w)
+      if (2 * w < n)
+        *reinterpret_cast<uint32_t*>(p + 2 * w) =
+            static_cast<uint32_t>(bf16_store(v[2 * w])) | (static_cast<uint32_t>(bf16_store(v[2 * w + 1])) << 16);
+    return;
+  }
+#pragma unroll
+  for (int i = 0; i < kRun; ++i)
+    if (i < n) p[i] = bf16_store(v[i]);
+}
+
+template <Align A>
+__device__ __forceinline__ void load_run_f32(const float* p, int n, float* out) {
+  if constexpr (A == Align::k16) {
+    if (n == kRun) {
+      const float4 a = *reinterpret_cast<const float4*>(p), b = *reinterpret_cast<const float4*>(p + 4);
+      out[0] = a.x;
+      out[1] = a.y;
+      out[2] = a.z;
+      out[3] = a.w;
+      out[4] = b.x;
+      out[5] = b.y;
+      out[6] = b.z;
+      out[7] = b.w;
+      return;
+    }
+  } else if constexpr (A == Align::k4) {
+#pragma unroll
+    for (int v = 0; v < kRun / 2; ++v) {
+      if (2 * v < n) {
+        const float2 w = *reinterpret_cast<const float2*>(p + 2 * v);
+        out[2 * v] = w.x;
+        out[2 * v + 1] = w.y;
+      } else {
+        out[2 * v] = out[2 * v + 1] = 0.0f;
+      }
+    }
+    return;
+  }
+#pragma unroll
+  for (int i = 0; i < kRun; ++i) out[i] = i < n ? p[i] : 0.0f;
+}
+
+template <Align A>
+__device__ __forceinline__ void store_run_f32(float* p, int n, const float* v) {
+  if constexpr (A == Align::k16) {
+    if (n == kRun) {
+      *reinterpret_cast<float4*>(p) = make_float4(v[0], v[1], v[2], v[3]);
+      *reinterpret_cast<float4*>(p + 4) = make_float4(v[4], v[5], v[6], v[7]);
+      return;
+    }
+  } else if constexpr (A == Align::k4) {
+#pragma unroll
+    for (int w = 0; w < kRun / 2; ++w)
+      if (2 * w < n) *reinterpret_cast<float2*>(p + 2 * w) = make_float2(v[2 * w], v[2 * w + 1]);
+    return;
+  }
+#pragma unroll
+  for (int i = 0; i < kRun; ++i)
+    if (i < n) p[i] = v[i];
+}
+
+// Bit i set iff key i of the run exists and is allowed; a null mask allows every key.
+template <Align A>
+__device__ __forceinline__ uint32_t load_run_mask(const uint8_t* m, int n) {
+  if (m == nullptr) return n >= kRun ? 0xffu : ((1u << n) - 1u);
+  uint32_t bits = 0;
+  if constexpr (A == Align::k16) {
+    if (n == kRun) {
+      const uint2 w = *reinterpret_cast<const uint2*>(m);
+      const uint32_t h[2] = {w.x, w.y};
+#pragma unroll
+      for (int i = 0; i < kRun; ++i) bits |= (((h[i / 4] >> (8 * (i % 4))) & 0xffu) != 0u ? 1u : 0u) << i;
+      return bits;
+    }
+  } else if constexpr (A == Align::k4) {
+#pragma unroll
+    for (int v = 0; v < kRun / 2; ++v)
+      if (2 * v < n) {
+        const uint32_t w = *reinterpret_cast<const uint16_t*>(m + 2 * v);
+        bits |= ((w & 0xffu) != 0u ? 1u : 0u) << (2 * v);
+        bits |= ((w >> 8) != 0u ? 1u : 0u) << (2 * v + 1);
+      }
+    return bits;
+  }
+#pragma unroll
+  for (int i = 0; i < kRun; ++i) bits |= (i < n && m[i] != 0 ? 1u : 0u) << i;
+  return bits;
+}
 
 struct WarpRowStats {
   float max_z, count, sum;
 };
 
-__device__ __forceinline__ float ordered_combine_sum(const float* part, int64_t chunks) {
+// Every lane returns the 32 lane partials added in lane order.
+__device__ __forceinline__ float lane_ordered_sum(float part) {
   float acc = 0.0f;
-  for (int64_t c = 0; c < chunks; ++c) acc += __shfl_sync(0xffffffffu, part[c / 32], static_cast<int>(c % 32));
+#pragma unroll
+  for (int l = 0; l < 32; ++l) acc += __shfl_sync(0xffffffffu, part, l);
   return acc;
 }
 
-// max / count / sum(exp) of row t of z = bf16(logit * scale) over the allowed keys; every lane returns the same stats.
-__device__ __forceinline__ WarpRowStats warp_softmax_stats(const uint16_t* row, const uint8_t* mask, float scale, int64_t k_len, int lane) {
-  const int64_t chunks = reduce_chunks(k_len);
-  float pmax[kWarpChunks], pcount[kWarpChunks];
-  for (int i = 0; i < kWarpChunks; ++i) {
-    const int64_t c = lane + 32 * i;
-    float max_z = kLowestFloat, count = 0.0f;
-    if (c < chunks) {
-      const ChunkSpan sp = chunk_of(0, c, k_len);
-      if (mask) {
-        for (int64_t k = sp.begin; k < sp.end; ++k) {
-          const bool on = mask[k] != 0;
-          const float z = scaled_logit(row[k], scale);
-          max_z = (on && z > max_z) ? z : max_z;
-          count += on ? 1.0f : 0.0f;
-        }
-      } else {
-        for (int64_t k = sp.begin; k < sp.end; ++k) {
-          const float z = scaled_logit(row[k], scale);
-          max_z = z > max_z ? z : max_z;
-        }
-        count = static_cast<float>(sp.end - sp.begin);
-      }
+// Loads the lane's share of a row (z = bf16(logit * scale) per key, mask bits and key count per run) and returns the
+// row's max and count of allowed keys (exact in any order) and its sum of exp(z - max) over the allowed keys in the
+// stated order.
+template <int kSeg, Align A>
+__device__ __forceinline__ WarpRowStats warp_softmax_load(const uint16_t* row, const uint8_t* mask, float scale, int64_t k_len, int lane,
+                                                          float (&z)[kSeg][kRun], uint32_t (&on)[kSeg], int (&n)[kSeg]) {
+  float max_z = kLowestFloat, count = 0.0f;
+#pragma unroll
+  for (int j = 0; j < kSeg; ++j) {
+    const int64_t begin = static_cast<int64_t>(j) * kSegmentKeys + lane * kLaneKeys;
+    n[j] = run_keys(begin, k_len);
+    const int64_t off = n[j] > 0 ? begin : 0;
+    load_run_bf16<A>(row + off, n[j], z[j]);
+    on[j] = load_run_mask<A>(mask ? mask + off : nullptr, n[j]);
+#pragma unroll
+    for (int i = 0; i < kRun; ++i) {
+      z[j][i] = bf16_load(bf16_store(z[j][i] * scale));
+      const bool o = (on[j] >> i) & 1u;
+      max_z = (o && z[j][i] > max_z) ? z[j][i] : max_z;
+      count += o ? 1.0f : 0.0f;
     }
-    pmax[i] = max_z;
-    pcount[i] = count;
   }
-  WarpRowStats st{kLowestFloat, 0.0f, 0.0f};
-  for (int64_t c = 0; c < chunks; ++c) {
-    const float m = __shfl_sync(0xffffffffu, pmax[c / 32], static_cast<int>(c % 32));
-    st.max_z = m > st.max_z ? m : st.max_z;
-    st.count += __shfl_sync(0xffffffffu, pcount[c / 32], static_cast<int>(c % 32));
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    const float m = __shfl_xor_sync(0xffffffffu, max_z, o);
+    max_z = m > max_z ? m : max_z;
+    count += __shfl_xor_sync(0xffffffffu, count, o);
   }
-  float psum[kWarpChunks];
-  for (int i = 0; i < kWarpChunks; ++i) {
-    const int64_t c = lane + 32 * i;
-    float acc = 0.0f;
-    if (c < chunks) {
-      const ChunkSpan sp = chunk_of(0, c, k_len);
-      if (mask) {
-        for (int64_t k = sp.begin; k < sp.end; ++k) {
-          const float e = std::exp(scaled_logit(row[k], scale) - st.max_z);
-          acc += mask[k] != 0 ? e : 0.0f;
-        }
-      } else {
-        for (int64_t k = sp.begin; k < sp.end; ++k) acc += std::exp(scaled_logit(row[k], scale) - st.max_z);
-      }
+  float part = 0.0f;
+#pragma unroll
+  for (int j = 0; j < kSeg; ++j)
+#pragma unroll
+    for (int i = 0; i < kRun; ++i) {
+      const float e = std::exp(z[j][i] - max_z);
+      part += ((on[j] >> i) & 1u) ? e : 0.0f;
     }
-    psum[i] = acc;
-  }
-  st.sum = ordered_combine_sum(psum, chunks);
-  return st;
+  return WarpRowStats{max_z, count, lane_ordered_sum(part)};
 }
 
-template <bool kProbs>
+template <int kSeg, Align A, bool kProbs>
 __global__ void k_softmax_warp(const uint16_t* logits, const uint8_t* allowed, uint16_t* out, float* probs, float scale, int64_t q_len,
                                int64_t heads, int64_t k_len, int64_t rows) {
   const int lane = threadIdx.x & 31;
   const int64_t t = static_cast<int64_t>(blockIdx.x) * kSoftmaxWarps + threadIdx.x / 32;
   if (t >= rows) return;
-  const uint16_t* row = logits + t * k_len;
   const uint8_t* mask = allowed ? mask_row(allowed, t, q_len, heads, k_len) : nullptr;
-  const WarpRowStats st = warp_softmax_stats(row, mask, scale, k_len, lane);
+  float z[kSeg][kRun];
+  uint32_t on[kSeg];
+  int n[kSeg];
+  const WarpRowStats st = warp_softmax_load<kSeg, A>(logits + t * k_len, mask, scale, k_len, lane, z, on, n);
   const bool empty = st.count == 0.0f;
   const float uniform = 1.0f / static_cast<float>(k_len);
-  for (int64_t k = lane; k < k_len; k += 32) {
-    const bool on = mask ? mask[k] != 0 : true;
-    const float p = std::exp(scaled_logit(row[k], scale) - st.max_z) / st.sum;
-    if constexpr (kProbs) probs[t * k_len + k] = empty ? uniform : (on ? p : 0.0f);
-    out[t * k_len + k] = empty ? bf16_store(uniform) : (on ? bf16_store(p) : static_cast<uint16_t>(0));
+#pragma unroll
+  for (int j = 0; j < kSeg; ++j) {
+    if (n[j] == 0) continue;
+    const int64_t at = t * k_len + static_cast<int64_t>(j) * kSegmentKeys + lane * kLaneKeys;
+    float p[kRun];
+#pragma unroll
+    for (int i = 0; i < kRun; ++i) {
+      const float e = std::exp(z[j][i] - st.max_z) / st.sum;
+      p[i] = empty ? uniform : (((on[j] >> i) & 1u) ? e : 0.0f);
+    }
+    if constexpr (kProbs) store_run_f32<A>(probs + at, n[j], p);
+    store_run_bf16<A>(out + at, n[j], p);
   }
 }
 
-template <bool kFromProbs>
+// p: the lane's probabilities (recomputed from the logits, or the kept fp32 ones); on: whether the key takes part
+// (k_softmax_bwd_out / k_softmax_bwd_from_probs's rule). dot = sum of p * dp over those keys in the stated order.
+template <int kSeg, Align A, bool kFromProbs>
 __global__ void k_softmax_bwd_warp(const uint16_t* logits, const float* probs_in, const uint8_t* allowed, const uint16_t* grad_probs,
                                    uint16_t* grad_logits, float scale, int64_t q_len, int64_t heads, int64_t k_len, int64_t rows) {
   const int lane = threadIdx.x & 31;
   const int64_t t = static_cast<int64_t>(blockIdx.x) * kSoftmaxWarps + threadIdx.x / 32;
   if (t >= rows) return;
   const uint8_t* mask = allowed ? mask_row(allowed, t, q_len, heads, k_len) : nullptr;
-  WarpRowStats st{0.0f, 1.0f, 1.0f};
-  if constexpr (!kFromProbs) st = warp_softmax_stats(logits + t * k_len, mask, scale, k_len, lane);
-  const bool empty = !kFromProbs && st.count == 0.0f;
-  const auto prob = [&](int64_t k) {
-    if constexpr (kFromProbs) return probs_in[t * k_len + k];
-    return empty ? 1.0f / static_cast<float>(k_len) : std::exp(scaled_logit(logits[t * k_len + k], scale) - st.max_z) / st.sum;
-  };
-  const auto on_key = [&](int64_t k) {
-    if constexpr (kFromProbs) return mask == nullptr || mask[k] != 0 || probs_in[t * k_len + k] != 0.0f;
-    return empty || mask == nullptr || mask[k] != 0;
-  };
-  const int64_t chunks = reduce_chunks(k_len);
-  float pdot[kWarpChunks];
-  for (int i = 0; i < kWarpChunks; ++i) {
-    const int64_t c = lane + 32 * i;
-    float acc = 0.0f;
-    if (c < chunks) {
-      const ChunkSpan sp = chunk_of(0, c, k_len);
-      for (int64_t k = sp.begin; k < sp.end; ++k) acc = on_key(k) ? std::fma(prob(k), bf16_load(grad_probs[t * k_len + k]), acc) : acc;
+  float p[kSeg][kRun];
+  uint32_t on[kSeg];
+  int n[kSeg];
+  if constexpr (!kFromProbs) {
+    const WarpRowStats st = warp_softmax_load<kSeg, A>(logits + t * k_len, mask, scale, k_len, lane, p, on, n);
+    const bool empty = st.count == 0.0f;
+#pragma unroll
+    for (int j = 0; j < kSeg; ++j) {
+      if (empty || mask == nullptr) on[j] = load_run_mask<A>(nullptr, n[j]);
+#pragma unroll
+      for (int i = 0; i < kRun; ++i) p[j][i] = empty ? 1.0f / static_cast<float>(k_len) : std::exp(p[j][i] - st.max_z) / st.sum;
     }
-    pdot[i] = acc;
+  } else {
+    const float* prow = probs_in + t * k_len;
+#pragma unroll
+    for (int j = 0; j < kSeg; ++j) {
+      const int64_t begin = static_cast<int64_t>(j) * kSegmentKeys + lane * kLaneKeys;
+      n[j] = run_keys(begin, k_len);
+      const int64_t off = n[j] > 0 ? begin : 0;
+      load_run_f32<A>(prow + off, n[j], p[j]);
+      on[j] = load_run_mask<A>(mask ? mask + off : nullptr, n[j]);
+#pragma unroll
+      for (int i = 0; i < kRun; ++i) on[j] |= (i < n[j] && p[j][i] != 0.0f ? 1u : 0u) << i;
+    }
   }
-  const float dot = ordered_combine_sum(pdot, chunks);
-  for (int64_t k = lane; k < k_len; k += 32) {
-    const uint16_t g = bf16_store(bf16_load(bf16_store(prob(k) * (bf16_load(grad_probs[t * k_len + k]) - dot))) * scale);
-    grad_logits[t * k_len + k] = on_key(k) ? g : static_cast<uint16_t>(0);
+  const uint16_t* drow = grad_probs + t * k_len;
+  float dp[kSeg][kRun];
+#pragma unroll
+  for (int j = 0; j < kSeg; ++j) {
+    const int64_t begin = static_cast<int64_t>(j) * kSegmentKeys + lane * kLaneKeys;
+    load_run_bf16<A>(drow + (n[j] > 0 ? begin : 0), n[j], dp[j]);
+  }
+  float part = 0.0f;
+#pragma unroll
+  for (int j = 0; j < kSeg; ++j)
+#pragma unroll
+    for (int i = 0; i < kRun; ++i) part = ((on[j] >> i) & 1u) ? std::fma(p[j][i], dp[j][i], part) : part;
+  const float dot = lane_ordered_sum(part);
+#pragma unroll
+  for (int j = 0; j < kSeg; ++j) {
+    if (n[j] == 0) continue;
+    const int64_t at = t * k_len + static_cast<int64_t>(j) * kSegmentKeys + lane * kLaneKeys;
+    float g[kRun];
+#pragma unroll
+    for (int i = 0; i < kRun; ++i) {
+      const float v = bf16_load(bf16_store(bf16_load(bf16_store(p[j][i] * (dp[j][i] - dot))) * scale));
+      g[i] = ((on[j] >> i) & 1u) ? v : 0.0f;
+    }
+    store_run_bf16<A>(grad_logits + at, n[j], g);
   }
 }
 
-// Warp-per-row launch over `rows` rows (k_len up to 32 * kWarpChunks chunks).
 template <typename K, typename... Args>
 void launch_softmax_warp(const char* name, int64_t rows, int64_t k_len, K kernel, Args... args) {
   if (rows <= 0) return;
@@ -766,7 +1017,39 @@ void launch_softmax_warp(const char* name, int64_t rows, int64_t k_len, K kernel
   kernel<<<static_cast<unsigned>(blocks), 32 * kSoftmaxWarps, 0, static_cast<cudaStream_t>(::flashrt_train::compute_stream())>>>(args..., rows);
   check_launch(name);
 }
-bool warp_softmax_fits(int64_t k_len) { return reduce_chunks(k_len) <= 32 * kWarpChunks; }
+bool warp_softmax_fits(int64_t k_len) { return k_len <= kWarpSoftmaxMaxKeys; }
+
+bool aligned_to(const void* p, size_t a) { return p == nullptr || reinterpret_cast<uintptr_t>(p) % a == 0; }
+
+// Access width of softmax rows that stride k_len keys: the bf16 rows, the fp32 rows and the mask.
+Align softmax_align(int64_t k_len, std::initializer_list<const void*> bf16_rows, std::initializer_list<const void*> f32_rows,
+                    const void* mask) {
+  const auto all = [](std::initializer_list<const void*> ps, size_t a) {
+    for (const void* p : ps)
+      if (!aligned_to(p, a)) return false;
+    return true;
+  };
+  if (k_len % 8 == 0 && all(bf16_rows, 16) && all(f32_rows, 16) && aligned_to(mask, 8)) return Align::k16;
+  if (k_len % 2 == 0 && all(bf16_rows, 4) && all(f32_rows, 8) && aligned_to(mask, 2)) return Align::k4;
+  return Align::k2;
+}
+
+// Calls f(segments, align) with std::integral_constant arguments: the row's 256-key segment count rounded up to 1, 4
+// or 8, and its Align.
+template <typename F>
+void softmax_dispatch(int64_t k_len, Align a, F&& f) {
+  const auto with_align = [&](auto seg) {
+    switch (a) {
+      case Align::k16: f(seg, std::integral_constant<Align, Align::k16>{}); break;
+      case Align::k4: f(seg, std::integral_constant<Align, Align::k4>{}); break;
+      case Align::k2: f(seg, std::integral_constant<Align, Align::k2>{}); break;
+    }
+  };
+  const int64_t segments = (k_len + kSegmentKeys - 1) / kSegmentKeys;
+  if (segments <= 1) with_align(std::integral_constant<int, 1>{});
+  else if (segments <= 4) with_align(std::integral_constant<int, 4>{});
+  else with_align(std::integral_constant<int, 8>{});
+}
 
 __global__ void k_permute_blhd_bhld(const uint16_t* in, uint16_t* out, int64_t len, int64_t heads, int64_t head_dim,
                                     int64_t n) {
@@ -856,13 +1139,39 @@ __global__ void k_gelu_tanh_bwd(const uint16_t* x, const uint16_t* grad_out, uin
 // GeGLU product gelu_tanh(gate) * up and its backward in one pass each, with exactly the per-element arithmetic and
 // bf16 rounding points of gelu_tanh_bf16 -> mul_bf16 (forward) and mul_bf16, mul_bf16 -> gelu_tanh_backward_bf16
 // (backward), so no gelu output tensor is kept.
+__device__ __forceinline__ float geglu_elem(float x, float u) {
+  const float inner = 0.7978845608028654f * (x + 0.044715f * (x * x * x));
+  const uint16_t act = bf16_store(0.5f * x * (1.0f + std::tanh(inner)));
+  return bf16_load(act) * u;
+}
+
 __global__ void k_geglu(const uint16_t* gate, const uint16_t* up, uint16_t* out, int64_t n) {
   const int64_t i = FRT_INDEX();
   if (i >= n) return;
-  const float x = bf16_load(gate[i]);
+  out[i] = bf16_store(geglu_elem(bf16_load(gate[i]), bf16_load(up[i])));
+}
+
+__global__ void k_geglu_vec(const uint16_t* gate, const uint16_t* up, uint16_t* out, int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  float x[8], u[8];
+  Vec16<uint16_t>::load(gate + j * 8, x);
+  Vec16<uint16_t>::load(up + j * 8, u);
+  for (int i = 0; i < 8; ++i) x[i] = bf16_load(bf16_store(geglu_elem(x[i], u[i])));
+  Vec16<uint16_t>::store(out + j * 8, x);
+}
+
+// grad_up = d * gelu(x) and grad_gate = gelu'(x) * (d * u), with the forward's rounding points.
+__device__ __forceinline__ void geglu_bwd_elem(float x, float u, float d, float& g_up, float& g_gate) {
   const float inner = 0.7978845608028654f * (x + 0.044715f * (x * x * x));
   const uint16_t act = bf16_store(0.5f * x * (1.0f + std::tanh(inner)));
-  out[i] = bf16_store(bf16_load(act) * bf16_load(up[i]));
+  g_up = d * bf16_load(act);
+  const uint16_t d_act = bf16_store(d * u);
+  const float x_sq = x * x;
+  const float t = std::tanh(kGeluBeta * (x + kGeluKappa * x_sq * x));
+  const float left_derivative = 0.5f * (1.0f + t);
+  const float right_derivative = 0.5f * x * (1.0f - t * t) * kGeluBeta * (1.0f + 3.0f * kGeluKappa * x_sq);
+  g_gate = bf16_load(d_act) * (left_derivative + right_derivative);
 }
 
 __global__ void k_geglu_bwd(const uint16_t* gate, const uint16_t* up, const uint16_t* grad_out, uint16_t* grad_up, uint16_t* grad_gate,
@@ -870,18 +1179,23 @@ __global__ void k_geglu_bwd(const uint16_t* gate, const uint16_t* up, const uint
   const int64_t i = FRT_INDEX();
   if (i >= n) return;
   // All inputs are read before any output is written, so grad_up may alias up and grad_gate may alias gate or grad_out.
-  const float d = bf16_load(grad_out[i]);
-  const float x = bf16_load(gate[i]);
-  const float u = bf16_load(up[i]);
-  const float inner = 0.7978845608028654f * (x + 0.044715f * (x * x * x));
-  const uint16_t act = bf16_store(0.5f * x * (1.0f + std::tanh(inner)));
-  grad_up[i] = bf16_store(d * bf16_load(act));
-  const uint16_t d_act = bf16_store(d * u);
-  const float x_sq = x * x;
-  const float t = std::tanh(kGeluBeta * (x + kGeluKappa * x_sq * x));
-  const float left_derivative = 0.5f * (1.0f + t);
-  const float right_derivative = 0.5f * x * (1.0f - t * t) * kGeluBeta * (1.0f + 3.0f * kGeluKappa * x_sq);
-  grad_gate[i] = bf16_store(bf16_load(d_act) * (left_derivative + right_derivative));
+  float g_up, g_gate;
+  geglu_bwd_elem(bf16_load(gate[i]), bf16_load(up[i]), bf16_load(grad_out[i]), g_up, g_gate);
+  grad_up[i] = bf16_store(g_up);
+  grad_gate[i] = bf16_store(g_gate);
+}
+
+__global__ void k_geglu_bwd_vec(const uint16_t* gate, const uint16_t* up, const uint16_t* grad_out, uint16_t* grad_up, uint16_t* grad_gate,
+                                int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  float x[8], u[8], d[8], g_up[8], g_gate[8];
+  Vec16<uint16_t>::load(gate + j * 8, x);
+  Vec16<uint16_t>::load(up + j * 8, u);
+  Vec16<uint16_t>::load(grad_out + j * 8, d);
+  for (int i = 0; i < 8; ++i) geglu_bwd_elem(x[i], u[i], d[i], g_up[i], g_gate[i]);
+  Vec16<uint16_t>::store(grad_up + j * 8, g_up);
+  Vec16<uint16_t>::store(grad_gate + j * 8, g_gate);
 }
 
 template <typename T>
@@ -1002,39 +1316,6 @@ __global__ void k_squared_error_bwd(const P* pi, const A* actions, const float* 
 }
 
 // ---- optimizer -----------------------------------------------------------------------------------------
-// 16-byte vectors of the flat buffers: 8 bf16 or 4 f32 per thread, so the memory-bound optimizer kernels run at bandwidth.
-template <typename T>
-struct Vec16;
-template <>
-struct Vec16<uint16_t> {
-  static constexpr int kN = 8;
-  __device__ static void load(const uint16_t* p, float* out) {
-    const uint4 v = *reinterpret_cast<const uint4*>(p);
-    const uint32_t w[4] = {v.x, v.y, v.z, v.w};
-    for (int i = 0; i < 4; ++i) {
-      out[2 * i] = bf16_load(static_cast<uint16_t>(w[i] & 0xffffu));
-      out[2 * i + 1] = bf16_load(static_cast<uint16_t>(w[i] >> 16));
-    }
-  }
-  __device__ static void store(uint16_t* p, const float* in) {
-    uint32_t w[4];
-    for (int i = 0; i < 4; ++i) w[i] = static_cast<uint32_t>(bf16_store(in[2 * i])) | (static_cast<uint32_t>(bf16_store(in[2 * i + 1])) << 16);
-    *reinterpret_cast<uint4*>(p) = make_uint4(w[0], w[1], w[2], w[3]);
-  }
-};
-template <>
-struct Vec16<float> {
-  static constexpr int kN = 4;
-  __device__ static void load(const float* p, float* out) {
-    const float4 v = *reinterpret_cast<const float4*>(p);
-    out[0] = v.x;
-    out[1] = v.y;
-    out[2] = v.z;
-    out[3] = v.w;
-  }
-  __device__ static void store(float* p, const float* in) { *reinterpret_cast<float4*>(p) = make_float4(in[0], in[1], in[2], in[3]); }
-};
-
 constexpr int kReduceBlock = 256;
 
 // Sum of squares over [begin[t], end[t]) by one block per task: threads stride over the range in 16-byte vectors
@@ -1233,11 +1514,21 @@ void gelu_tanh_backward_bf16(const uint16_t* x, const uint16_t* grad_out, uint16
   FRT_LAUNCH(k_gelu_tanh_bwd, n, x, grad_out, grad_in);
 }
 
-void geglu_bf16(const uint16_t* gate, const uint16_t* up, uint16_t* out, int64_t n) { FRT_LAUNCH(k_geglu, n, gate, up, out); }
+void geglu_bf16(const uint16_t* gate, const uint16_t* up, uint16_t* out, int64_t n) {
+  if (vectorizable<uint16_t>(n, gate, up, out)) {
+    FRT_LAUNCH(k_geglu_vec, n / 8, gate, up, out);
+  } else {
+    FRT_LAUNCH(k_geglu, n, gate, up, out);
+  }
+}
 
 void geglu_backward_bf16(const uint16_t* gate, const uint16_t* up, const uint16_t* grad_out, uint16_t* grad_up, uint16_t* grad_gate,
                          int64_t n) {
-  FRT_LAUNCH(k_geglu_bwd, n, gate, up, grad_out, grad_up, grad_gate);
+  if (vectorizable<uint16_t>(n, gate, up, grad_out, grad_up, grad_gate)) {
+    FRT_LAUNCH(k_geglu_bwd_vec, n / 8, gate, up, grad_out, grad_up, grad_gate);
+  } else {
+    FRT_LAUNCH(k_geglu_bwd, n, gate, up, grad_out, grad_up, grad_gate);
+  }
 }
 
 void silu_backward_bf16(const uint16_t* x, const uint16_t* grad_out, uint16_t* grad_in, int64_t n) {
@@ -1252,7 +1543,7 @@ namespace {
 
 // Grow-only device scratch for reduction intermediates. Leaked on purpose so static destruction never races CUDA
 // runtime teardown; growth frees through cudaFree, which synchronizes, so queued kernels never see a freed buffer.
-enum ScratchSlot { kRowA, kRowB, kRowC, kRowD, kStatsA, kStatsB, kScratchSlots };
+enum ScratchSlot { kRowA, kRowB, kRowC, kRowD, kStatsA, kStatsB, kColParts, kScratchSlots };
 
 float* scratch(ScratchSlot slot, int64_t count) {
   static DeviceBuffer* buffers = new DeviceBuffer[kScratchSlots];
@@ -1267,6 +1558,20 @@ struct SoftmaxStats {
   float* count;
   float* sum;
 };
+
+// Column reduction over `cols` columns: partials into scratch, combined in chunk order.
+template <typename Fn>
+void col_reduce(const char* name, int64_t cols, const Fn& fn) {
+  if (cols <= 0 || fn.chunks <= 0) return;
+  float* parts = scratch(kColParts, static_cast<int64_t>(Fn::kOut) * cols * fn.chunks);
+  {
+    const ::flashrt_train::profile::Scope scope("op:", name, cols * fn.chunks);
+    const dim3 grid(static_cast<unsigned>((cols + kColLanes - 1) / kColLanes), static_cast<unsigned>((fn.chunks + kColGroups - 1) / kColGroups));
+    k_col_partials<Fn><<<grid, kColLanes * kColGroups, 0, static_cast<cudaStream_t>(::flashrt_train::compute_stream())>>>(fn, cols, parts);
+    check_launch(name);
+  }
+  FRT_LAUNCH((k_col_combine<Fn>), cols, fn, parts);
+}
 
 // Launches k_row_reduce<Fn> over `rows` rows with fn.chunks partials of Fn::kOut values each.
 template <typename Fn>
@@ -1291,7 +1596,7 @@ void row_reduce(const char* name, int64_t rows, const Fn& fn) {
 
 SoftmaxStats softmax_stats(const uint16_t* logits, const uint8_t* allowed, float scale, int64_t rows, int64_t q_len, int64_t heads,
                            int64_t k_len) {
-  const int64_t chunks = reduce_chunks(k_len);
+  const int64_t chunks = kSoftmaxChunks;
   const SoftmaxStats s{scratch(kRowA, rows), scratch(kRowB, rows), scratch(kRowC, rows)};
   row_reduce("softmax.max_count", rows, SoftmaxMaxCount{chunks, k_len, q_len, heads, logits, allowed, scale, s.max_z, s.count});
   row_reduce("softmax.expsum", rows, SoftmaxExpSum{chunks, k_len, q_len, heads, logits, allowed, s.max_z, scale, s.sum});
@@ -1314,7 +1619,7 @@ const char* require_param_dtype(const DTensor& t, const char* what) {
 template <typename W, typename G>
 void rms_norm_backward_impl(const uint16_t* x, const float* inv, const W* weight, const uint16_t* grad_out, uint16_t* grad_x, G* grad_weight,
                             int64_t rows, int64_t dim) {
-  row_reduce("rms_norm.dw", dim, RmsDwAccumulate<G>{reduce_chunks(rows), rows, dim, x, inv, grad_out, grad_weight});
+  col_reduce("rms_norm.dw", dim, RmsDwAccumulate<G>{reduce_chunks(rows), rows, dim, x, inv, grad_out, grad_weight});
   float* sum_gx = scratch(kRowA, rows);
   row_reduce("rms_norm.gx", rows, RowRmsGx<W>{reduce_chunks(dim), dim, 0, x, weight, grad_out, sum_gx});
   FRT_LAUNCH(k_rms_bwd_dx<W>, rows * dim, x, inv, weight, grad_out, sum_gx, grad_x, int64_t{0}, dim);
@@ -1376,7 +1681,7 @@ void row_mean_inv_std(const uint16_t* x, float* mean, float* inv, float eps, int
 void layer_norm_backward_bf16(const uint16_t* x, const float* mean, const float* inv, const uint16_t* weight,
                               const uint16_t* grad_out, uint16_t* grad_x, uint16_t* grad_weight, uint16_t* grad_bias,
                               int64_t rows, int64_t dim) {
-  row_reduce("layer_norm.dw_db", dim, LnWbAccumulate{reduce_chunks(rows), rows, dim, x, mean, inv, grad_out, grad_weight, grad_bias});
+  col_reduce("layer_norm.dw_db", dim, LnWbAccumulate{reduce_chunks(rows), rows, dim, x, mean, inv, grad_out, grad_weight, grad_bias});
   float* sum_g = scratch(kRowA, rows);
   float* sum_gx = scratch(kRowB, rows);
   row_reduce("layer_norm.sums", rows, RowLnSums{reduce_chunks(dim), dim, x, mean, inv, weight, grad_out, sum_g, sum_gx});
@@ -1391,10 +1696,12 @@ void rope_backward_bf16(const uint16_t* grad_out, const uint16_t* cos, const uin
 void masked_softmax_backward_bf16(const uint16_t* logits, const uint8_t* allowed, const uint16_t* grad_probs,
                                   uint16_t* grad_logits, float scale, int64_t batch, int64_t q_len, int64_t heads,
                                   int64_t k_len) {
-  const int64_t rows = batch * q_len * heads, chunks = reduce_chunks(k_len);
+  const int64_t rows = batch * q_len * heads, chunks = kSoftmaxChunks;
   if (warp_softmax_fits(k_len)) {
-    launch_softmax_warp("softmax_bwd_warp", rows, k_len, k_softmax_bwd_warp<false>, logits, static_cast<const float*>(nullptr), allowed, grad_probs,
-                        grad_logits, scale, q_len, heads, k_len);
+    softmax_dispatch(k_len, softmax_align(k_len, {logits, grad_probs, grad_logits}, {}, allowed), [&](auto seg, auto al) {
+      launch_softmax_warp("softmax_bwd_warp", rows, k_len, k_softmax_bwd_warp<decltype(seg)::value, decltype(al)::value, false>, logits,
+                          static_cast<const float*>(nullptr), allowed, grad_probs, grad_logits, scale, q_len, heads, k_len);
+    });
     return;
   }
   const SoftmaxStats s = softmax_stats(logits, allowed, scale, rows, q_len, heads, k_len);
@@ -1406,10 +1713,12 @@ void masked_softmax_backward_bf16(const uint16_t* logits, const uint8_t* allowed
 
 void masked_softmax_backward_from_probs_bf16(const float* probs, const uint8_t* allowed, const uint16_t* grad_probs, uint16_t* grad_logits,
                                              float scale, int64_t batch, int64_t q_len, int64_t heads, int64_t k_len) {
-  const int64_t rows = batch * q_len * heads, chunks = reduce_chunks(k_len);
+  const int64_t rows = batch * q_len * heads, chunks = kSoftmaxChunks;
   if (warp_softmax_fits(k_len)) {
-    launch_softmax_warp("softmax_bwd_warp_probs", rows, k_len, k_softmax_bwd_warp<true>, static_cast<const uint16_t*>(nullptr), probs, allowed,
-                        grad_probs, grad_logits, scale, q_len, heads, k_len);
+    softmax_dispatch(k_len, softmax_align(k_len, {grad_probs, grad_logits}, {probs}, allowed), [&](auto seg, auto al) {
+      launch_softmax_warp("softmax_bwd_warp_probs", rows, k_len, k_softmax_bwd_warp<decltype(seg)::value, decltype(al)::value, true>,
+                          static_cast<const uint16_t*>(nullptr), probs, allowed, grad_probs, grad_logits, scale, q_len, heads, k_len);
+    });
     return;
   }
   float* dot = scratch(kRowD, rows);
@@ -1427,7 +1736,7 @@ void gated_residual_backward_bf16(const uint16_t* grad_out, const uint16_t* y, c
 namespace {
 template <typename T>
 void sum_rows_accumulate_impl(const T* grad, T* accum, int64_t rows, int64_t cols) {
-  row_reduce("sum_rows_accumulate", cols, ColSumAccumulate<T>{reduce_chunks(rows), rows, cols, grad, accum});
+  col_reduce("sum_rows_accumulate", cols, ColSumAccumulate<T>{reduce_chunks(rows), rows, cols, grad, accum});
 }
 }  // namespace
 
@@ -1452,14 +1761,23 @@ void embedding_backward_accumulate_bf16(const uint16_t* grad, const int64_t* uni
 }
 
 void zero_bytes(void* dst, int64_t nbytes) {
-  const int64_t words = nbytes / 4;
-  FRT_LAUNCH(k_zero_words, words, static_cast<uint32_t*>(dst));
-  FRT_LAUNCH(k_zero_bytes, nbytes - words * 4, static_cast<uint8_t*>(dst) + words * 4);
+  const int64_t vectors = reinterpret_cast<uintptr_t>(dst) % 16 == 0 ? nbytes / 16 : 0;
+  FRT_LAUNCH(k_zero_vec, vectors, static_cast<uint4*>(dst));
+  const int64_t rest = nbytes - vectors * 16, words = rest / 4;
+  auto* tail = static_cast<uint8_t*>(dst) + vectors * 16;
+  FRT_LAUNCH(k_zero_words, words, reinterpret_cast<uint32_t*>(tail));
+  FRT_LAUNCH(k_zero_bytes, rest - words * 4, tail + words * 4);
 }
 
 void cast_bf16_to_f32(const uint16_t* in, float* out, int64_t n) { FRT_LAUNCH(k_cast_bf16_f32, n, in, out); }
 void cast_f32_to_bf16(const float* in, uint16_t* out, int64_t n) { FRT_LAUNCH(k_cast_f32_bf16, n, in, out); }
-void add_bf16(const uint16_t* a, const uint16_t* b, uint16_t* out, int64_t n) { FRT_LAUNCH(k_add, n, a, b, out); }
+void add_bf16(const uint16_t* a, const uint16_t* b, uint16_t* out, int64_t n) {
+  if (vectorizable<uint16_t>(n, a, b, out)) {
+    FRT_LAUNCH(k_add_vec, n / 8, a, b, out);
+  } else {
+    FRT_LAUNCH(k_add, n, a, b, out);
+  }
+}
 void mul_bf16(const uint16_t* a, const uint16_t* b, uint16_t* out, int64_t n) { FRT_LAUNCH(k_mul, n, a, b, out); }
 void scale_bf16(const uint16_t* in, uint16_t* out, float scale, int64_t n) { FRT_LAUNCH(k_scale, n, in, out, scale); }
 void gelu_tanh_bf16(const uint16_t* in, uint16_t* out, int64_t n) { FRT_LAUNCH(k_gelu_tanh, n, in, out); }
@@ -1560,8 +1878,10 @@ void masked_softmax_bf16(const uint16_t* logits, const uint8_t* allowed, uint16_
                          int64_t q_len, int64_t heads, int64_t k_len) {
   const int64_t rows = batch * q_len * heads;
   if (warp_softmax_fits(k_len)) {
-    launch_softmax_warp("softmax_warp", rows, k_len, k_softmax_warp<false>, logits, allowed, out, static_cast<float*>(nullptr), scale, q_len, heads,
-                        k_len);
+    softmax_dispatch(k_len, softmax_align(k_len, {logits, out}, {}, allowed), [&](auto seg, auto al) {
+      launch_softmax_warp("softmax_warp", rows, k_len, k_softmax_warp<decltype(seg)::value, decltype(al)::value, false>, logits, allowed, out,
+                          static_cast<float*>(nullptr), scale, q_len, heads, k_len);
+    });
     return;
   }
   const SoftmaxStats s = softmax_stats(logits, allowed, scale, rows, q_len, heads, k_len);
@@ -1572,7 +1892,10 @@ void masked_softmax_with_probs_bf16(const uint16_t* logits, const uint8_t* allow
                                     int64_t q_len, int64_t heads, int64_t k_len) {
   const int64_t rows = batch * q_len * heads;
   if (warp_softmax_fits(k_len)) {
-    launch_softmax_warp("softmax_warp_probs", rows, k_len, k_softmax_warp<true>, logits, allowed, out, probs, scale, q_len, heads, k_len);
+    softmax_dispatch(k_len, softmax_align(k_len, {logits, out}, {probs}, allowed), [&](auto seg, auto al) {
+      launch_softmax_warp("softmax_warp_probs", rows, k_len, k_softmax_warp<decltype(seg)::value, decltype(al)::value, true>, logits, allowed, out,
+                          probs, scale, q_len, heads, k_len);
+    });
     return;
   }
   const SoftmaxStats s = softmax_stats(logits, allowed, scale, rows, q_len, heads, k_len);
