@@ -1062,6 +1062,27 @@ __global__ void k_permute_blhd_bhld(const uint16_t* in, uint16_t* out, int64_t l
   out[i] = in[((b * len + l) * heads + h) * head_dim + d];
 }
 
+// The same permutations by 16-byte pieces of the contiguous head_dim runs (head_dim % 8 == 0, 16-byte aligned bases).
+__global__ void k_permute_blhd_bhld_vec(const uint4* in, uint4* out, int64_t len, int64_t heads, int64_t pieces, int64_t n) {
+  const int64_t i = FRT_INDEX();  // piece index in the [b, h, l, p] output
+  if (i >= n) return;
+  const int64_t p = i % pieces;
+  const int64_t l = (i / pieces) % len;
+  const int64_t h = (i / (pieces * len)) % heads;
+  const int64_t b = i / (pieces * len * heads);
+  out[i] = in[((b * len + l) * heads + h) * pieces + p];
+}
+
+__global__ void k_permute_bhld_blhd_vec(const uint4* in, uint4* out, int64_t len, int64_t heads, int64_t pieces, int64_t n) {
+  const int64_t i = FRT_INDEX();  // piece index in the [b, l, h, p] output
+  if (i >= n) return;
+  const int64_t p = i % pieces;
+  const int64_t h = (i / pieces) % heads;
+  const int64_t l = (i / (pieces * heads)) % len;
+  const int64_t b = i / (pieces * heads * len);
+  out[i] = in[((b * heads + h) * len + l) * pieces + p];
+}
+
 __global__ void k_permute_bhld_blhd(const uint16_t* in, uint16_t* out, int64_t len, int64_t heads, int64_t head_dim,
                                     int64_t n) {
   const int64_t i = FRT_INDEX();  // index in the [b, l, h, d] output
@@ -1904,11 +1925,23 @@ void masked_softmax_with_probs_bf16(const uint16_t* logits, const uint8_t* allow
 
 void permute_blhd_to_bhld_bf16(const uint16_t* in, uint16_t* out, int64_t batch, int64_t len, int64_t heads,
                                int64_t head_dim) {
+  if (head_dim % 8 == 0 && aligned_to(in, 16) && aligned_to(out, 16)) {
+    const int64_t pieces = head_dim / 8;
+    FRT_LAUNCH(k_permute_blhd_bhld_vec, batch * len * heads * pieces, reinterpret_cast<const uint4*>(in), reinterpret_cast<uint4*>(out), len,
+               heads, pieces);
+    return;
+  }
   FRT_LAUNCH(k_permute_blhd_bhld, batch * len * heads * head_dim, in, out, len, heads, head_dim);
 }
 
 void permute_bhld_to_blhd_bf16(const uint16_t* in, uint16_t* out, int64_t batch, int64_t len, int64_t heads,
                                int64_t head_dim) {
+  if (head_dim % 8 == 0 && aligned_to(in, 16) && aligned_to(out, 16)) {
+    const int64_t pieces = head_dim / 8;
+    FRT_LAUNCH(k_permute_bhld_blhd_vec, batch * len * heads * pieces, reinterpret_cast<const uint4*>(in), reinterpret_cast<uint4*>(out), len,
+               heads, pieces);
+    return;
+  }
   FRT_LAUNCH(k_permute_bhld_blhd, batch * len * heads * head_dim, in, out, len, heads, head_dim);
 }
 

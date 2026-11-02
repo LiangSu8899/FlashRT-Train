@@ -152,8 +152,9 @@ class Step {
 
   // outputs = false (the backward's recompute) fills only the cache and skips work whose sole consumer is the layer
   // output (SigLIP fc2, the whole VLM MLP, the final residuals); the output tensors are not touched. The joint layer's
-  // attention probabilities and VLM MLP activations are never cached: the backward recomputes them per sample / per
-  // MLP chunk with the same calls as the forward, keeping activation memory per layer small.
+  // attention probabilities and VLM MLP activations are never cached: the backward recomputes them with the same calls
+  // as the forward (attention over all samples at once with one suffix block, else per sample; the MLP per chunk of
+  // samples), keeping activation memory per layer small.
   // lean (forward only): the kept cache leaves out what the backward rebuilds elementwise (softmax probabilities from
   // the logits, the GELU output from its input).
   void siglip_layer(const DTensor& h_in, DTensor& h_out, int64_t batch, int64_t layer, SiglipCache& cache, bool outputs = true,

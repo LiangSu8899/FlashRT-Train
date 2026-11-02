@@ -544,7 +544,7 @@ void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTens
     // sample's attention buffers.
     const size_t probs_bytes = static_cast<size_t>(B * (probs_a_len + probs_b_len)) * sizeof(float);
     const size_t headroom = static_cast<size_t>(B * J * DV) * 2 * 8 + static_cast<size_t>(std::min(B, kMlpChunkSamples) * P * kVlmMlp) * 2 * 3 +
-                            static_cast<size_t>(probs_a_len) * 2 * 4 + (size_t{256} << 20);
+                            static_cast<size_t>((blocks_ == 1 ? B : 1) * probs_a_len) * 2 * 4 + (size_t{256} << 20);
     if (arena_.capacity() - arena_.used() >= probs_bytes + headroom) {
       c.p32_a = alloc(DType::F32, {B, K_A * H, K_A});
       if (blocks_ == 2) c.p32_b = alloc(DType::F32, {B, S * H, K_A});
@@ -554,7 +554,22 @@ void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTens
     c.logits_a = alloc(DType::BF16, {B, K_A * H, K_A});
     if (blocks_ == 2) c.logits_b = alloc(DType::BF16, {B, S * H, K_A});
   }
-  {
+  if (blocks_ == 1) {
+    // One suffix block: every sample's attention is the same GEMM over the same strides (J == K_A), so the B samples run
+    // as one strided batch: logits, softmax and the value product for all samples in one call each.
+    const size_t mark = arena_.mark();
+    const float att_scale = 1.0f / std::sqrt(static_cast<float>(HD));
+    DTensor logits = save ? c.logits_a : alloc(DType::BF16, {B, K_A * H, K_A});
+    DTensor probs = alloc(DType::BF16, {B, K_A * H, K_A});
+    blas_.matmul_bf16(false, c.q_rot.data, K_A * H, HD, true, c.k_rot.data, K_A, HD, logits.data, B);
+    if (c.p32_a.data) {
+      kernels::masked_softmax_with_probs_bf16(u16(logits), st.mask_a.as<uint8_t>(), u16(probs), f32(c.p32_a), att_scale, B, K_A, H, K_A);
+    } else {
+      kernels::masked_softmax_bf16(u16(logits), st.mask_a.as<uint8_t>(), u16(probs), att_scale, B, K_A, H, K_A);
+    }
+    blas_.matmul_bf16(false, probs.data, K_A * H, K_A, false, c.v_all.data, K_A, HD, c.att.data, B);
+    arena_.release(mark);
+  } else {
     const size_t mark = arena_.mark();
     AttentionScratch s = attention_scratch();
     for (int64_t b = 0; b < B; ++b) {
@@ -727,7 +742,34 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
   DTensor d_q_rot = alloc(DType::BF16, {B, J, H, HD});  // every row is written by exactly one block
   DTensor d_k_rot = zeros(DType::BF16, {B, J, 1, HD});
   DTensor d_v_all = zeros(DType::BF16, {B, J, 1, HD});
-  {
+  if (blocks_ == 1) {
+    // all samples as one strided batch (J == K_A), the probabilities recomputed with the forward's calls
+    const size_t mark = arena_.mark();
+    const float att_scale = 1.0f / std::sqrt(static_cast<float>(HD));
+    const uint8_t* mask = st.mask_a.as<uint8_t>();
+    const bool cached = c.p32_a.data != nullptr;
+    DTensor probs = alloc(DType::BF16, {B, K_A * H, K_A}), d_probs = alloc(DType::BF16, {B, K_A * H, K_A}), logits;
+    if (cached) {  // bf16 probabilities are exactly the rounded fp32 ones
+      kernels::cast_f32_to_bf16(f32(c.p32_a), u16(probs), probs.numel());
+    } else {
+      logits = c.logits_a;
+      if (!logits.data) {
+        logits = alloc(DType::BF16, {B, K_A * H, K_A});
+        blas_.matmul_bf16(false, c.q_rot.data, K_A * H, HD, true, c.k_rot.data, K_A, HD, logits.data, B);
+      }
+      kernels::masked_softmax_bf16(u16(logits), mask, u16(probs), att_scale, B, K_A, H, K_A);
+    }
+    blas_.matmul_bf16(false, d_att.data, K_A * H, HD, true, c.v_all.data, K_A, HD, d_probs.data, B);
+    blas_.matmul_bf16(true, probs.data, K_A * H, K_A, false, d_att.data, K_A * H, HD, d_v_all.data, B);
+    if (cached) {
+      kernels::masked_softmax_backward_from_probs_bf16(f32(c.p32_a), mask, u16(d_probs), u16(d_probs), att_scale, B, K_A, H, K_A);
+    } else {
+      kernels::masked_softmax_backward_bf16(u16(logits), mask, u16(d_probs), u16(d_probs), att_scale, B, K_A, H, K_A);
+    }
+    blas_.matmul_bf16(false, d_probs.data, K_A * H, K_A, false, c.k_rot.data, K_A, HD, d_q_rot.data, B);
+    blas_.matmul_bf16(true, d_probs.data, K_A * H, K_A, false, c.q_rot.data, K_A * H, HD, d_k_rot.data, B);
+    arena_.release(mark);
+  } else {
     const size_t mark = arena_.mark();
     AttentionScratch s = attention_scratch();
     DTensor d_probs_a = alloc(DType::BF16, s.logits_a.shape), d_probs_b, d_k_b, d_v_b;
