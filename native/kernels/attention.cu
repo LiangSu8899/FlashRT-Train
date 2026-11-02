@@ -25,8 +25,9 @@
 // 0.81 ms against 0.50 ms for GEMM + softmax + GEMM; pass 1 0.21; the probabilities of pass 2 (expf and the division
 // per element, latency-bound at 247 registers) 0.24; the tile loop with every product and probability removed 0.20,
 // i.e. each 64-row block streaming the sample's whole K and V through L2 (192 MB per sample); the products
-// themselves 0.13. The next steps are 128 rows per block (half the K/V traffic, two warps per scheduler) and a
-// cheaper exponential (exp2 with the scale folded in, one reciprocal per row).
+// themselves 0.13. With 128-row blocks (half the K/V traffic, two warps per scheduler) and exp2 with one reciprocal
+// per row the kernel reaches 0.78x (two samples) and 0.91x (four samples) of the GEMM path, 0.53x at one sample where
+// only 64-row blocks fill the device; the step keeps the GEMM path.
 #include "kernels/kernels.h"
 
 #include <cuda_bf16.h>
@@ -44,18 +45,22 @@ namespace kernels {
 namespace {
 
 constexpr int kHeadDim = 256;
-constexpr int kRowsPerBlock = 64;     // query rows per block (4 warps x 16)
 constexpr int kKeysPerTile = 32;      // keys per inner tile
 constexpr int kStages = 2;            // cp.async double buffering of the K / V tiles
-constexpr int kWarps = 4;
-constexpr int kThreads = kWarps * 32;
 constexpr int kSmemStride = kHeadDim + 8;  // bf16 elements per smem row: 528 bytes, rows start in distinct bank groups
-constexpr int kQElems = kRowsPerBlock * kSmemStride;
 constexpr int kTileElems = kKeysPerTile * kSmemStride;
-constexpr int kMaskBytes = 8 * kKeysPerTile;  // 8 token rows x 32 keys per tile
-constexpr size_t kSmemBytes = static_cast<size_t>(kQElems + 2 * kStages * kTileElems) * 2 + kStages * kMaskBytes;
+constexpr int kMaxTokens = 16;        // token rows per block at most (128 rows / 8 heads)
+constexpr int kMaskBytes = kMaxTokens * kKeysPerTile;
 constexpr int kNTiles = kKeysPerTile / 8;   // n8-tiles of S per warp per tile
 constexpr int kKSteps = kKeysPerTile / 16;  // k-steps of P V per tile
+constexpr float kLog2e = 1.4426950408889634f;
+
+// Block shape: kRows query rows (16 per warp); 64 rows for small grids, 128 when the grid still fills the device.
+template <int kRows>
+struct Shape {
+  static constexpr int kWarps = kRows / 16, kThreads = kWarps * 32, kQElems = kRows * kSmemStride;
+  static constexpr size_t kSmemBytes = static_cast<size_t>(kQElems + 2 * kStages * kTileElems) * 2 + kStages * kMaskBytes;
+};
 
 __device__ __forceinline__ uint32_t smem_addr(const void* p) { return static_cast<uint32_t>(__cvta_generic_to_shared(p)); }
 
@@ -92,7 +97,7 @@ __device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
 }
 
 // Queues a [kTileRows x kHeadDim] bf16 tile (rows `row0`.. of a [rows, head_dim] matrix, zero beyond `rows`) into smem.
-template <int kTileRows>
+template <int kTileRows, int kThreads>
 __device__ __forceinline__ void load_tile_async(uint16_t* smem, const uint16_t* gmem, int64_t row0, int64_t rows) {
   constexpr int kChunksPerRow = kHeadDim / 8;  // 16-byte chunks
 #pragma unroll
@@ -138,18 +143,19 @@ struct RowStats {
   float m, l, count;
 };
 
-template <bool kWriteStats>
-__global__ void __launch_bounds__(kThreads, 1)
+template <int kRows, bool kWriteStats>
+__global__ void __launch_bounds__(Shape<kRows>::kThreads, 1)
     k_attention_fwd(const uint16_t* __restrict__ q, const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
                     const uint8_t* __restrict__ mask, uint16_t* __restrict__ out, float* __restrict__ row_max, float* __restrict__ row_sum,
                     float* __restrict__ row_count, float scale, int64_t q_tokens, int64_t heads, int64_t k_len, int probe) {
   // probe bits (timing experiments only; FRT_ATTN_PROBE): 1 skip pass 1, 2 constant probabilities, 4 no mask loads,
   // 8 no P V products, 16 no Q K^T in pass 2
+  constexpr int kThreads = Shape<kRows>::kThreads, kQElems = Shape<kRows>::kQElems, kRowsPerBlock = kRows;
   extern __shared__ __align__(128) uint8_t smem_raw[];
   uint16_t* q_smem = reinterpret_cast<uint16_t*>(smem_raw);
   uint16_t* k_stage = q_smem + kQElems;                // [kStages][kTileElems]
   uint16_t* v_stage = k_stage + kStages * kTileElems;  // [kStages][kTileElems]
-  uint8_t* mask_stage = reinterpret_cast<uint8_t*>(v_stage + kStages * kTileElems);  // [kStages][8][32]
+  uint8_t* mask_stage = reinterpret_cast<uint8_t*>(v_stage + kStages * kTileElems);  // [kStages][kMaxTokens][32]
 
   const int64_t rows = q_tokens * heads;
   const int64_t b = blockIdx.y, row0 = static_cast<int64_t>(blockIdx.x) * kRowsPerBlock;
@@ -160,14 +166,17 @@ __global__ void __launch_bounds__(kThreads, 1)
   const uint8_t* mb = mask ? mask + b * q_tokens * k_len : nullptr;
   const int64_t tiles = (k_len + kKeysPerTile - 1) / kKeysPerTile;
   const int64_t token0 = row0 / heads;
+  const int tokens_per_block = static_cast<int>(kRowsPerBlock / heads);
   // the lane's two rows: warp*16 + g and + g + 8; their tokens index the mask tile
   const int r_lo = warp * 16 + g, r_hi = r_lo + 8;
   const int tok_lo = static_cast<int>((row0 + r_lo) / heads - token0), tok_hi = static_cast<int>((row0 + r_hi) / heads - token0);
 
-  // mask bytes of a tile into a stage: 8 token rows x 32 keys; keys beyond k_len (or tokens beyond q_tokens) read as 0
+  // mask bytes of a tile into a stage: the block's token rows x 32 keys, two bytes per thread; keys beyond k_len (or
+  // tokens beyond q_tokens) read as 0
   const auto load_mask = [&](int64_t key0, int stage) {
-    const int i = threadIdx.x;  // 128 threads x 2 bytes = 256 bytes
+    const int i = threadIdx.x;
     const int tok = i >> 4, key = (i & 15) * 2;
+    if (tok >= tokens_per_block) return;
     const int64_t token = token0 + tok;
     uint8_t m0 = 0, m1 = 0;
     if (token < q_tokens) {
@@ -190,8 +199,8 @@ __global__ void __launch_bounds__(kThreads, 1)
     return bits;
   };
 
-  load_tile_async<kRowsPerBlock>(q_smem, qb, row0, rows);
-  load_tile_async<kKeysPerTile>(k_stage, kb, 0, k_len);
+  load_tile_async<kRowsPerBlock, kThreads>(q_smem, qb, row0, rows);
+  load_tile_async<kKeysPerTile, kThreads>(k_stage, kb, 0, k_len);
   cp_async_commit();
   if (!skip_mask) load_mask(0, 0);
 
@@ -203,7 +212,7 @@ __global__ void __launch_bounds__(kThreads, 1)
     cp_async_wait_all();
     __syncthreads();  // tile j visible to every warp; every warp is done with tile j - 1 (the other stage)
     if (j + 1 < tiles) {
-      load_tile_async<kKeysPerTile>(k_stage + (stage ^ 1) * kTileElems, kb, (j + 1) * kKeysPerTile, k_len);
+      load_tile_async<kKeysPerTile, kThreads>(k_stage + (stage ^ 1) * kTileElems, kb, (j + 1) * kKeysPerTile, k_len);
       cp_async_commit();
       if (!skip_mask) load_mask((j + 1) * kKeysPerTile, stage ^ 1);
     }
@@ -272,9 +281,12 @@ __global__ void __launch_bounds__(kThreads, 1)
 #pragma unroll
     for (int i = 0; i < 4; ++i) o[n][i] = 0.0f;
   const float uniform = 1.0f / static_cast<float>(k_len);
+  // p = exp(z - m) / l evaluated as exp2((z - m) * log2 e) * (1 / l): the same fp32 quantity up to a few ulps (a
+  // GEMM-accumulation-order-sized difference before the bf16 rounding of p), at a tenth of the instructions
+  const float inv_l[2] = {st[0].count > 0.0f ? 1.0f / st[0].l : 0.0f, st[1].count > 0.0f ? 1.0f / st[1].l : 0.0f};
   __syncthreads();  // pass 1's last tile is done everywhere before stage 0 is refilled
-  load_tile_async<kKeysPerTile>(k_stage, kb, 0, k_len);
-  load_tile_async<kKeysPerTile>(v_stage, vb, 0, k_len);
+  load_tile_async<kKeysPerTile, kThreads>(k_stage, kb, 0, k_len);
+  load_tile_async<kKeysPerTile, kThreads>(v_stage, vb, 0, k_len);
   cp_async_commit();
   if (!skip_mask) load_mask(0, 0);
   const int v_row0 = (lane & 7) + ((lane >> 3) & 1) * 8, v_col0 = (lane >> 4) * 8;
@@ -284,8 +296,8 @@ __global__ void __launch_bounds__(kThreads, 1)
     cp_async_wait_all();
     __syncthreads();
     if (j + 1 < tiles) {
-      load_tile_async<kKeysPerTile>(k_stage + (stage ^ 1) * kTileElems, kb, key0 + kKeysPerTile, k_len);
-      load_tile_async<kKeysPerTile>(v_stage + (stage ^ 1) * kTileElems, vb, key0 + kKeysPerTile, k_len);
+      load_tile_async<kKeysPerTile, kThreads>(k_stage + (stage ^ 1) * kTileElems, kb, key0 + kKeysPerTile, k_len);
+      load_tile_async<kKeysPerTile, kThreads>(v_stage + (stage ^ 1) * kTileElems, vb, key0 + kKeysPerTile, k_len);
       cp_async_commit();
       if (!skip_mask) load_mask(key0 + kKeysPerTile, stage ^ 1);
     }
@@ -311,7 +323,7 @@ __global__ void __launch_bounds__(kThreads, 1)
           } else if (st[h].count == 0.0f) {
             prob = in_range ? uniform : 0.0f;
           } else {
-            prob = on ? expf(z - st[h].m) / st[h].l : 0.0f;
+            prob = on ? exp2f((z - st[h].m) * kLog2e) * inv_l[h] : 0.0f;
           }
           pv[x][i] = prob;
         }
@@ -349,25 +361,43 @@ __global__ void __launch_bounds__(kThreads, 1)
   }
 }
 
-template <bool kWriteStats>
+template <int kRows, bool kWriteStats>
 void launch(const uint16_t* q, const uint16_t* k, const uint16_t* v, const uint8_t* mask, uint16_t* out, float* row_max, float* row_sum,
             float* row_count, float scale, int64_t batch, int64_t q_tokens, int64_t heads, int64_t k_len) {
+  constexpr size_t kSmemBytes = Shape<kRows>::kSmemBytes;
   static bool attribute_set = false;
   if (!attribute_set) {
-    if (cudaFuncSetAttribute(k_attention_fwd<kWriteStats>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmemBytes)) !=
+    if (cudaFuncSetAttribute(k_attention_fwd<kRows, kWriteStats>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmemBytes)) !=
         cudaSuccess) {
       throw std::runtime_error("fused attention: cannot reserve " + std::to_string(kSmemBytes) + " bytes of shared memory");
     }
     attribute_set = true;
   }
   const int64_t rows = q_tokens * heads;
-  const dim3 grid(static_cast<unsigned>((rows + kRowsPerBlock - 1) / kRowsPerBlock), static_cast<unsigned>(batch));
+  const dim3 grid(static_cast<unsigned>((rows + kRows - 1) / kRows), static_cast<unsigned>(batch));
   const ::flashrt_train::profile::Scope scope("op:", kWriteStats ? "attention_fwd_stats" : "attention_fwd", batch * rows * k_len);
   static const int probe = std::getenv("FRT_ATTN_PROBE") ? std::atoi(std::getenv("FRT_ATTN_PROBE")) : 0;
-  k_attention_fwd<kWriteStats><<<grid, kThreads, kSmemBytes, static_cast<cudaStream_t>(::flashrt_train::compute_stream())>>>(
+  k_attention_fwd<kRows, kWriteStats><<<grid, Shape<kRows>::kThreads, kSmemBytes, static_cast<cudaStream_t>(::flashrt_train::compute_stream())>>>(
       q, k, v, mask, out, row_max, row_sum, row_count, scale, q_tokens, heads, k_len, probe);
   const cudaError err = cudaGetLastError();
   if (err != cudaSuccess) throw std::runtime_error(std::string("fused attention launch failed: ") + cudaGetErrorString(err));
+}
+
+// 128-row blocks halve the K/V streaming and give every scheduler two warps; 64-row blocks when 128-row ones would not
+// fill the device (one block per SM either way).
+template <bool kWriteStats>
+void launch_shape(const uint16_t* q, const uint16_t* k, const uint16_t* v, const uint8_t* mask, uint16_t* out, float* row_max, float* row_sum,
+                  float* row_count, float scale, int64_t batch, int64_t q_tokens, int64_t heads, int64_t k_len) {
+  static int sms = 0;
+  if (!sms) cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0);
+  const int64_t rows = q_tokens * heads, blocks128 = (rows + 127) / 128 * batch;
+  static const int force = std::getenv("FRT_ATTN_ROWS") ? std::atoi(std::getenv("FRT_ATTN_ROWS")) : 0;
+  const bool wide = force ? force == 128 : (blocks128 >= sms && 128 % heads == 0 && 128 / heads <= kMaxTokens);
+  if (wide) {
+    launch<128, kWriteStats>(q, k, v, mask, out, row_max, row_sum, row_count, scale, batch, q_tokens, heads, k_len);
+  } else {
+    launch<64, kWriteStats>(q, k, v, mask, out, row_max, row_sum, row_count, scale, batch, q_tokens, heads, k_len);
+  }
 }
 
 }  // namespace
@@ -376,14 +406,14 @@ void fused_attention_forward_bf16(const uint16_t* q, const uint16_t* k, const ui
                                   float* row_sum, float* row_count, float scale, int64_t batch, int64_t q_tokens, int64_t heads, int64_t k_len,
                                   int64_t head_dim) {
   if (head_dim != kHeadDim) throw std::runtime_error("fused attention: head_dim must be 256");
-  if (heads <= 0 || kRowsPerBlock % heads != 0 || kRowsPerBlock / heads > 8) {
-    throw std::runtime_error("fused attention: heads must divide 64 with at most 8 tokens per block");
+  if (heads <= 0 || 64 % heads != 0 || 64 / heads > kMaxTokens) {
+    throw std::runtime_error("fused attention: heads must divide 64 with at most 16 tokens per block");
   }
   if (batch <= 0 || q_tokens <= 0 || k_len <= 0) return;
   if (row_max) {
-    launch<true>(q, k, v, mask, out, row_max, row_sum, row_count, scale, batch, q_tokens, heads, k_len);
+    launch_shape<true>(q, k, v, mask, out, row_max, row_sum, row_count, scale, batch, q_tokens, heads, k_len);
   } else {
-    launch<false>(q, k, v, mask, out, nullptr, nullptr, nullptr, scale, batch, q_tokens, heads, k_len);
+    launch_shape<false>(q, k, v, mask, out, nullptr, nullptr, nullptr, scale, batch, q_tokens, heads, k_len);
   }
 }
 
