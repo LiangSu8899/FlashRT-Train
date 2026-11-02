@@ -234,6 +234,12 @@ DTensor Step::param_tensor(const std::string& name) const {
   return {weights_.device_ptr(p), p.shape, p.dtype};
 }
 
+// LayerNorm weight and bias gradients are written together: accumulate iff either was written before.
+bool Step::ln_touch(const std::string& weight, const std::string& bias) {
+  const bool w = touch(weight), b = touch(bias);
+  return w || b;
+}
+
 DTensor Step::grad_tensor(const std::string& name) const {
   const ParamView& p = weights_.get(name);
   return {static_cast<void*>(grad(name)), p.shape, p.dtype};
@@ -294,9 +300,11 @@ void Step::linear_backward(const DTensor& x, const std::string& prefix, bool has
     throw std::runtime_error("linear_backward dtype mismatch at " + prefix + ": weight " + dtype_name(w.dtype) + " input " +
                              dtype_name(x.dtype) + " grad " + dtype_name(dy.dtype));
   }
-  // dW[out, in] += dY^T X
-  blas_.matmul(w.dtype, true, dy.data, rows, out_features, false, x.data, rows, in_features, grad(prefix + ".weight"), 1, 1.0f, 1.0f);
-  if (has_bias) kernels::sum_rows_accumulate(dy, grad_tensor(prefix + ".bias"), rows, out_features);
+  // dW[out, in] (+)= dY^T X: the first producer of a gradient writes it, the others accumulate
+  const bool accumulate_w = touch(prefix + ".weight");
+  blas_.matmul(w.dtype, true, dy.data, rows, out_features, false, x.data, rows, in_features, grad(prefix + ".weight"), 1, 1.0f,
+               accumulate_w ? 1.0f : 0.0f);
+  if (has_bias) kernels::sum_rows_accumulate(dy, grad_tensor(prefix + ".bias"), rows, out_features, touch(prefix + ".bias"));
   if (dx) {
     blas_.matmul(w.dtype, false, dy.data, rows, out_features, false, weights_.device_ptr(w), out_features, in_features, dx->data, 1, 1.0f,
                  accumulate_dx ? 1.0f : 0.0f);
@@ -406,7 +414,7 @@ void Step::siglip_layer_backward(const DTensor& h_in, const SiglipCache& c, int6
   linear_backward(c.ln2, base + "mlp.fc1", true, d_fc1, &d_ln2, false);
   DTensor d_norm2 = alloc(DType::BF16, {B, T, D});
   kernels::layer_norm_backward_bf16(u16(c.h_mid), f32(c.ln2_mean), f32(c.ln2_inv), static_cast<uint16_t*>(param(base + "layer_norm2.weight")),
-                                    u16(d_ln2), u16(d_norm2), grad(base + "layer_norm2.weight"), grad(base + "layer_norm2.bias"), B * T, D);
+                                    u16(d_ln2), u16(d_norm2), grad(base + "layer_norm2.weight"), grad(base + "layer_norm2.bias"), B * T, D, ln_touch(base + "layer_norm2.weight", base + "layer_norm2.bias"));
   kernels::add_bf16(u16(d_h_mid), u16(d_norm2), u16(d_h_mid), d_h_mid.numel());
 
   // h_mid = h_in + out_proj(attention(ln1(h_in)))
@@ -432,7 +440,7 @@ void Step::siglip_layer_backward(const DTensor& h_in, const SiglipCache& c, int6
   linear_backward(c.ln1, base + "self_attn.v_proj", true, d_v, &d_ln1, true);
   DTensor d_norm1 = alloc(DType::BF16, {B, T, D});
   kernels::layer_norm_backward_bf16(u16(h_in), f32(c.ln1_mean), f32(c.ln1_inv), static_cast<uint16_t*>(param(base + "layer_norm1.weight")),
-                                    u16(d_ln1), u16(d_norm1), grad(base + "layer_norm1.weight"), grad(base + "layer_norm1.bias"), B * T, D);
+                                    u16(d_ln1), u16(d_norm1), grad(base + "layer_norm1.weight"), grad(base + "layer_norm1.bias"), B * T, D, ln_touch(base + "layer_norm1.weight", base + "layer_norm1.bias"));
   kernels::add_bf16(u16(d_h_mid), u16(d_norm1), u16(d_in), d_in.numel());
 }
 
@@ -731,7 +739,7 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
     DTensor d_r1_norm = alloc(DType::BF16, {B, P, DV});
     kernels::rms_norm_backward_bf16(u16(c.r1_p), f32(c.inv2_p), param_tensor(layer_name(kVlm, layer, "post_attention_layernorm.weight")),
                                     u16(d_hn2), u16(d_r1_norm), grad_tensor(layer_name(kVlm, layer, "post_attention_layernorm.weight")), B * P,
-                                    DV);
+                                    DV, touch(layer_name(kVlm, layer, "post_attention_layernorm.weight")));
     kernels::add_bf16(u16(d_r1), u16(d_r1_norm), u16(d_r1), d_r1.numel());
     DTensor d_att_p = alloc(DType::BF16, {B, P, DV});
     linear_backward(c.att_p, layer_name(kVlm, layer, "self_attn.o_proj"), false, d_r1, &d_att_p, false);
@@ -853,7 +861,7 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
     linear_backward(c.hn_p, layer_name(kVlm, layer, "self_attn.v_proj"), false, d_v, &d_hn, true);
     DTensor d_norm = alloc(DType::BF16, {B, P, DV});
     kernels::rms_norm_backward_bf16(u16(prefix_in), f32(c.inv_p), param_tensor(layer_name(kVlm, layer, "input_layernorm.weight")), u16(d_hn),
-                                    u16(d_norm), grad_tensor(layer_name(kVlm, layer, "input_layernorm.weight")), B * P, DV);
+                                    u16(d_norm), grad_tensor(layer_name(kVlm, layer, "input_layernorm.weight")), B * P, DV, touch(layer_name(kVlm, layer, "input_layernorm.weight")));
     kernels::add_bf16(u16(d_prefix_in), u16(d_norm), u16(d_prefix), d_prefix.numel());
   }
 
@@ -1194,6 +1202,7 @@ void Step::backward(const StepInputs& in, const StepState& st, DeviceBuffer& gra
     throw std::runtime_error("grad buffer must match the gradient layout (ModelWeights::grad_total_bytes)");
   }
   grads_ = static_cast<uint16_t*>(grads.data());
+  grads_written_.clear();
   const SavedActivations* saved = static_cast<SavedActivations*>(st.saved.get());
   const size_t backward_mark = arena_.mark();
   NvtxRange backward_range("backward");
@@ -1282,6 +1291,11 @@ void Step::backward(const StepInputs& in, const StepState& st, DeviceBuffer& gra
     DTensor d_text = alloc(DType::BF16, {B, st.text_len, DV});
     copy_tokens(d_text, st.text_len, 0, d_prefix, P, kCameras * T, st.text_len, DV, B);
     kernels::scale_bf16(u16(d_text), u16(d_text), static_cast<float>(std::sqrt(double(DV))), d_text.numel());
+    {  // the scatter writes the rows of the ids in the batch; the rest of the table's gradient is zero
+      const DTensor table_grad = grad_tensor(kEmbed);
+      if (touch(kEmbed)) throw std::runtime_error("embedding gradient produced twice");
+      kernels::zero_bytes(table_grad.data, static_cast<int64_t>(table_grad.nbytes()));
+    }
     kernels::embedding_backward_accumulate_bf16(u16(d_text), st.embed_unique_ids.as<int64_t>(), st.embed_group_offsets.as<int64_t>(),
                                                 st.embed_group_order.as<int64_t>(), grad(kEmbed), st.embed_unique_count.as<int64_t>(),
                                                 st.embed_unique_ids.numel(), DV);
@@ -1310,7 +1324,7 @@ void Step::backward(const StepInputs& in, const StepState& st, DeviceBuffer& gra
     DTensor d_h = alloc(DType::BF16, {BV, T, VD});
     kernels::layer_norm_backward_bf16(u16(tower_out), f32(mean), f32(inv), static_cast<uint16_t*>(param(kVision + "post_layernorm.weight")),
                                       u16(d_post), u16(d_h), grad(kVision + "post_layernorm.weight"), grad(kVision + "post_layernorm.bias"),
-                                      BV * T, VD);
+                                      BV * T, VD, ln_touch(kVision + "post_layernorm.weight", kVision + "post_layernorm.bias"));
     for (int64_t layer = kVisionLayers - 1; layer >= 0; --layer) {
       const size_t lmark = arena_.mark();
       SiglipCache recomputed;
@@ -1336,8 +1350,16 @@ void Step::backward(const StepInputs& in, const StepState& st, DeviceBuffer& gra
                       3 * kPatch * kPatch);
       arena_.release(cam_mark);
     }
-    kernels::sum_rows_accumulate(d_embedded, grad_tensor(kVision + "embeddings.position_embedding.weight"), BV, T * VD);
+    kernels::sum_rows_accumulate(d_embedded, grad_tensor(kVision + "embeddings.position_embedding.weight"), BV, T * VD,
+                                 touch(kVision + "embeddings.position_embedding.weight"));
     arena_.release(mark);
+  }
+  // Gradients no producer wrote are zero (the buffer is not zeroed between steps).
+  grads_unproduced_.clear();
+  for (const auto& p : weights_.params()) {
+    if (!p.in_graph || grads_written_.count(p.name)) continue;
+    grads_unproduced_.push_back(p.name);
+    kernels::zero_bytes(grads_ + p.grad_offset / sizeof(uint16_t), static_cast<int64_t>(p.nbytes));
   }
   arena_.release(backward_mark);
 }

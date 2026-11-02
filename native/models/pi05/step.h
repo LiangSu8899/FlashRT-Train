@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "core/arena.h"
@@ -105,11 +106,16 @@ class Step {
   // Training forward; prepares `state` itself unless prepare() already ran (and then fills the masks and RoPE tables while
   // the towers run). Saved tensors live in the arena until the caller releases it.
   StepOutputs forward(const StepInputs& in, StepState& state, const CaptureFn& capture = {}, const ForwardHooks& hooks = {});
-  // Accumulates d(mean loss)/d(param) into `grads` (each parameter's dtype, in the weights' gradient layout).
+  // Writes d(mean loss)/d(param) into `grads` (each parameter's dtype, in the weights' gradient layout): every in-graph
+  // gradient is written by its first producer and accumulated by the others, so `grads` needs no zeroing between
+  // steps (only its alignment padding, never written, must start zero: zero the buffer once after allocation).
   // `capture` receives activation gradients at the reference dump's boundaries:
   // grad.action_out_in.<b>, grad.joint.<l>.{prefix,suffix}_out, grad.prefix_embs, grad.suffix_embs.<b>,
   // grad.adarms_cond.<b>, grad.adarms_mod.<l>.{input,post}.<b>, grad.adarms_mod.final.<b>, grad.image_features.cam<c>.
   void backward(const StepInputs& in, const StepState& state, DeviceBuffer& grads, const CaptureFn& capture = {});
+  // In-graph parameters the last backward found no producer for: their gradient was zeroed (a tied head stored as its
+  // own tensor, for instance). Empty for the pi05 checkpoints the engine is validated on.
+  const std::vector<std::string>& unproduced_gradients() const { return grads_unproduced_; }
 
  private:
   struct SiglipCache;
@@ -125,6 +131,12 @@ class Step {
   const Objective& objective_;
   int blocks_ = 1;
   uint16_t* grads_ = nullptr;
+  std::unordered_set<std::string> grads_written_;  // stored names of the parameters whose gradient this backward has written
+  std::vector<std::string> grads_unproduced_;      // in-graph parameters no producer wrote this step (their gradient is zeroed)
+  // Marks a parameter's gradient as written (by its stored name, so aliases and the "model." prefix resolve to one
+  // entry) and tells whether it already was: then the producer accumulates.
+  bool touch(const std::string& name) { return !grads_written_.insert(weights_.get(name).name).second; }
+  bool ln_touch(const std::string& weight, const std::string& bias);
   size_t activation_budget_ = 0;
   bool dynamic_text_ = false;
   int64_t text_bucket_ = 1;

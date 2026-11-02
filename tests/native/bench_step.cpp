@@ -134,6 +134,7 @@ int main(int argc, char** argv) {
 
   Blas blas;
   DeviceBuffer grads(weights.grad_total_bytes());
+  kernels::zero_bytes(grads.data(), static_cast<int64_t>(grads.nbytes()));  // once: the backward writes every gradient, padding stays zero
   AdamWConfig config;
   std::unique_ptr<FlatAdamW> optimizer;
   if (use_optimizer) optimizer = std::make_unique<FlatAdamW>(weights, config);
@@ -151,7 +152,6 @@ int main(int argc, char** argv) {
   StepState captured;  // graph mode: the captured step's state (the addresses every replay uses)
   for (int step = 0; step < steps; ++step) {
     const bool replay = graph && step >= warmup;
-    if (!replay) kernels::zero_bytes(grads.data(), static_cast<int64_t>(grads.nbytes()));
     cuda_synchronize();
     const auto t0 = Clock::now();
     const size_t mark = arena.mark();
@@ -162,6 +162,11 @@ int main(int argc, char** argv) {
       t_fwd = ms_since(t0);
       const auto t1 = Clock::now();
       trainer.backward(in, state, grads);
+      if (step == 0 && !trainer.unproduced_gradients().empty()) {
+        std::printf("gradients without a producer (zeroed):");
+        for (const auto& name : trainer.unproduced_gradients()) std::printf(" %s", name.c_str());
+        std::printf("\n");
+      }
       t_bwd = ms_since(t1);
     } else {
       StepState state;
@@ -169,7 +174,6 @@ int main(int argc, char** argv) {
       if (!graph->captured()) {
         state.defer_loss_read = true;
         graph->capture([&] {
-          kernels::zero_bytes(grads.data(), static_cast<int64_t>(grads.nbytes()));
           trainer.forward(in, state);
           trainer.backward(in, state, grads);
         });

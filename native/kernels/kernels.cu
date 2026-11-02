@@ -526,13 +526,16 @@ struct ColSumAccumulate {  // accum[d] += sum over rows of grad[r, d]
   int64_t chunks, rows, cols;
   const T* grad;
   T* accum;
+  bool accumulate;
   __device__ void chunk(int64_t d, int64_t c, float* out) const {
     const ChunkSpan s = chunk_of(d, c, rows);
     float acc = 0.0f;
     for (int64_t r = s.begin; r < s.end; ++r) acc += load_f32(grad[r * cols + d]);
     out[0] = acc;
   }
-  __device__ void finish(int64_t d, const float* totals) const { accum[d] = store_as<T>(load_f32(accum[d]) + totals[0]); }
+  __device__ void finish(int64_t d, const float* totals) const {
+    accum[d] = accumulate ? store_as<T>(load_f32(accum[d]) + totals[0]) : store_as<T>(totals[0]);
+  }
 };
 
 // dw[d] += sum over rows of dy * x * inv (Gemma RMSNorm weight gradient, accumulated in the weight's dtype).
@@ -544,13 +547,16 @@ struct RmsDwAccumulate {
   const float* inv;
   const uint16_t* grad_out;
   G* grad_weight;
+  bool accumulate;
   __device__ void chunk(int64_t d, int64_t c, float* out) const {
     const ChunkSpan s = chunk_of(d, c, rows);
     float acc = 0.0f;
     for (int64_t r = s.begin; r < s.end; ++r) acc = std::fma(bf16_load(grad_out[r * dim + d]), bf16_load(x[r * dim + d]) * inv[r], acc);
     out[0] = acc;
   }
-  __device__ void finish(int64_t d, const float* totals) const { grad_weight[d] = store_as<G>(load_f32(grad_weight[d]) + totals[0]); }
+  __device__ void finish(int64_t d, const float* totals) const {
+    grad_weight[d] = accumulate ? store_as<G>(load_f32(grad_weight[d]) + totals[0]) : store_as<G>(totals[0]);
+  }
 };
 
 // LayerNorm weight and bias gradients: dw[d] += sum dy * x_hat, db[d] += sum dy.
@@ -563,6 +569,7 @@ struct LnWbAccumulate {
   const uint16_t* grad_out;
   uint16_t* grad_weight;
   uint16_t* grad_bias;
+  bool accumulate;
   __device__ void chunk(int64_t d, int64_t c, float* out) const {
     const ChunkSpan s = chunk_of(d, c, rows);
     float dw = 0.0f, db = 0.0f;
@@ -575,8 +582,8 @@ struct LnWbAccumulate {
     out[1] = db;
   }
   __device__ void finish(int64_t d, const float* totals) const {
-    grad_weight[d] = bf16_store(bf16_load(grad_weight[d]) + totals[0]);
-    grad_bias[d] = bf16_store(bf16_load(grad_bias[d]) + totals[1]);
+    grad_weight[d] = accumulate ? bf16_store(bf16_load(grad_weight[d]) + totals[0]) : bf16_store(totals[0]);
+    grad_bias[d] = accumulate ? bf16_store(bf16_load(grad_bias[d]) + totals[1]) : bf16_store(totals[1]);
   }
 };
 
@@ -1753,8 +1760,8 @@ const char* require_param_dtype(const DTensor& t, const char* what) {
 
 template <typename W, typename G>
 void rms_norm_backward_impl(const uint16_t* x, const float* inv, const W* weight, const uint16_t* grad_out, uint16_t* grad_x, G* grad_weight,
-                            int64_t rows, int64_t dim) {
-  col_reduce("rms_norm.dw", dim, RmsDwAccumulate<G>{reduce_chunks(rows), rows, dim, x, inv, grad_out, grad_weight});
+                            int64_t rows, int64_t dim, bool accumulate) {
+  col_reduce("rms_norm.dw", dim, RmsDwAccumulate<G>{reduce_chunks(rows), rows, dim, x, inv, grad_out, grad_weight, accumulate});
   float* sum_gx = scratch(kRowA, rows);
   row_reduce("rms_norm.gx", rows, RowRmsGx<W>{reduce_chunks(dim), dim, 0, x, weight, grad_out, sum_gx});
   FRT_LAUNCH(k_rms_bwd_dx<W>, rows * dim, x, inv, weight, grad_out, sum_gx, grad_x, int64_t{0}, dim);
@@ -1773,18 +1780,18 @@ void ada_rms_norm_backward_impl(const uint16_t* x, const float* inv, const M* mo
 }  // namespace
 
 void rms_norm_backward_bf16(const uint16_t* x, const float* inv, const uint16_t* weight, const uint16_t* grad_out,
-                            uint16_t* grad_x, uint16_t* grad_weight, int64_t rows, int64_t dim) {
-  rms_norm_backward_impl(x, inv, weight, grad_out, grad_x, grad_weight, rows, dim);
+                            uint16_t* grad_x, uint16_t* grad_weight, int64_t rows, int64_t dim, bool accumulate) {
+  rms_norm_backward_impl(x, inv, weight, grad_out, grad_x, grad_weight, rows, dim, accumulate);
 }
 
 void rms_norm_backward_bf16(const uint16_t* x, const float* inv, const DTensor& weight, const uint16_t* grad_out, uint16_t* grad_x,
-                            const DTensor& grad_weight, int64_t rows, int64_t dim) {
+                            const DTensor& grad_weight, int64_t rows, int64_t dim, bool accumulate) {
   require_param_dtype(weight, "rms_norm weight");
   if (grad_weight.dtype != weight.dtype) throw std::runtime_error("rms_norm_backward: grad_weight dtype must match the weight");
   if (weight.dtype == DType::F32) {
-    rms_norm_backward_impl(x, inv, weight.as<float>(), grad_out, grad_x, grad_weight.as<float>(), rows, dim);
+    rms_norm_backward_impl(x, inv, weight.as<float>(), grad_out, grad_x, grad_weight.as<float>(), rows, dim, accumulate);
   } else {
-    rms_norm_backward_impl(x, inv, weight.as<uint16_t>(), grad_out, grad_x, grad_weight.as<uint16_t>(), rows, dim);
+    rms_norm_backward_impl(x, inv, weight.as<uint16_t>(), grad_out, grad_x, grad_weight.as<uint16_t>(), rows, dim, accumulate);
   }
 }
 
@@ -1815,8 +1822,8 @@ void row_mean_inv_std(const uint16_t* x, float* mean, float* inv, float eps, int
 
 void layer_norm_backward_bf16(const uint16_t* x, const float* mean, const float* inv, const uint16_t* weight,
                               const uint16_t* grad_out, uint16_t* grad_x, uint16_t* grad_weight, uint16_t* grad_bias,
-                              int64_t rows, int64_t dim) {
-  col_reduce("layer_norm.dw_db", dim, LnWbAccumulate{reduce_chunks(rows), rows, dim, x, mean, inv, grad_out, grad_weight, grad_bias});
+                              int64_t rows, int64_t dim, bool accumulate) {
+  col_reduce("layer_norm.dw_db", dim, LnWbAccumulate{reduce_chunks(rows), rows, dim, x, mean, inv, grad_out, grad_weight, grad_bias, accumulate});
   float* sum_g = scratch(kRowA, rows);
   float* sum_gx = scratch(kRowB, rows);
   row_reduce("layer_norm.sums", rows, RowLnSums{reduce_chunks(dim), dim, x, mean, inv, weight, grad_out, sum_g, sum_gx});
@@ -1871,22 +1878,22 @@ void gated_residual_backward_bf16(const uint16_t* grad_out, const uint16_t* y, c
 
 namespace {
 template <typename T>
-void sum_rows_accumulate_impl(const T* grad, T* accum, int64_t rows, int64_t cols) {
-  col_reduce("sum_rows_accumulate", cols, ColSumAccumulate<T>{reduce_chunks(rows), rows, cols, grad, accum});
+void sum_rows_accumulate_impl(const T* grad, T* accum, int64_t rows, int64_t cols, bool accumulate) {
+  col_reduce("sum_rows_accumulate", cols, ColSumAccumulate<T>{reduce_chunks(rows), rows, cols, grad, accum, accumulate});
 }
 }  // namespace
 
-void sum_rows_accumulate_bf16(const uint16_t* grad, uint16_t* accum, int64_t rows, int64_t cols) {
-  sum_rows_accumulate_impl(grad, accum, rows, cols);
+void sum_rows_accumulate_bf16(const uint16_t* grad, uint16_t* accum, int64_t rows, int64_t cols, bool accumulate) {
+  sum_rows_accumulate_impl(grad, accum, rows, cols, accumulate);
 }
 
-void sum_rows_accumulate(const DTensor& grad, const DTensor& accum, int64_t rows, int64_t cols) {
+void sum_rows_accumulate(const DTensor& grad, const DTensor& accum, int64_t rows, int64_t cols, bool accumulate) {
   require_param_dtype(grad, "sum_rows_accumulate grad");
   if (accum.dtype != grad.dtype) throw std::runtime_error("sum_rows_accumulate: accum dtype must match grad");
   if (grad.dtype == DType::F32) {
-    sum_rows_accumulate_impl(grad.as<float>(), accum.as<float>(), rows, cols);
+    sum_rows_accumulate_impl(grad.as<float>(), accum.as<float>(), rows, cols, accumulate);
   } else {
-    sum_rows_accumulate_impl(grad.as<uint16_t>(), accum.as<uint16_t>(), rows, cols);
+    sum_rows_accumulate_impl(grad.as<uint16_t>(), accum.as<uint16_t>(), rows, cols, accumulate);
   }
 }
 

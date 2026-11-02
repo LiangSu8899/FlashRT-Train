@@ -130,9 +130,9 @@ void geglu_backward_bf16(const uint16_t* gate, const uint16_t* up, const uint16_
 void row_inv_rms(const uint16_t* x, float* inv, float eps, int64_t rows, int64_t dim);
 // Gemma RMSNorm(1 + w): grad_x overwritten, grad_weight accumulated (in the weight's dtype for the DTensor overload).
 void rms_norm_backward_bf16(const uint16_t* x, const float* inv, const uint16_t* weight, const uint16_t* grad_out,
-                            uint16_t* grad_x, uint16_t* grad_weight, int64_t rows, int64_t dim);
+                            uint16_t* grad_x, uint16_t* grad_weight, int64_t rows, int64_t dim, bool accumulate = true);
 void rms_norm_backward_bf16(const uint16_t* x, const float* inv, const DTensor& weight, const uint16_t* grad_out, uint16_t* grad_x,
-                            const DTensor& grad_weight, int64_t rows, int64_t dim);
+                            const DTensor& grad_weight, int64_t rows, int64_t dim, bool accumulate = true);
 // AdaRMS: grad_gate [batch, dim] is the gradient of the returned gate summed over len; grad_modulation
 // [batch, 3*dim] = (d scale, d shift, d gate) is overwritten (in the modulation's dtype); grad_x overwritten.
 void ada_rms_norm_backward_bf16(const uint16_t* x, const float* inv, const uint16_t* modulation, const uint16_t* grad_out,
@@ -145,7 +145,7 @@ void ada_rms_norm_backward_bf16(const uint16_t* x, const float* inv, const DTens
 void row_mean_inv_std(const uint16_t* x, float* mean, float* inv, float eps, int64_t rows, int64_t dim);
 void layer_norm_backward_bf16(const uint16_t* x, const float* mean, const float* inv, const uint16_t* weight,
                               const uint16_t* grad_out, uint16_t* grad_x, uint16_t* grad_weight, uint16_t* grad_bias,
-                              int64_t rows, int64_t dim);
+                              int64_t rows, int64_t dim, bool accumulate = true);
 
 // RoPE backward; grad_in must not alias grad_out.
 void rope_backward_bf16(const uint16_t* grad_out, const uint16_t* cos, const uint16_t* sin, uint16_t* grad_in, int64_t batch,
@@ -165,8 +165,9 @@ void gated_residual_backward_bf16(const uint16_t* grad_out, const uint16_t* y, c
                                   uint16_t* grad_gate, int64_t batch, int64_t len, int64_t dim);
 
 // accum[c] += sum over rows of grad[r, c] (bias grads, position-embedding table grads); grad and accum bf16, or both f32.
-void sum_rows_accumulate_bf16(const uint16_t* grad, uint16_t* accum, int64_t rows, int64_t cols);
-void sum_rows_accumulate(const DTensor& grad, const DTensor& accum, int64_t rows, int64_t cols);
+// accumulate = false writes the sums (resp. gradients) instead of adding them to the current values.
+void sum_rows_accumulate_bf16(const uint16_t* grad, uint16_t* accum, int64_t rows, int64_t cols, bool accumulate = true);
+void sum_rows_accumulate(const DTensor& grad, const DTensor& accum, int64_t rows, int64_t cols, bool accumulate = true);
 // table_grad[unique_ids[u]] += sum of grad rows order[offsets[u] .. offsets[u+1]) for u < unique_count[0], a device
 // value, so the launch (max_unique ids) does not depend on the batch's tokens; unique_ids must be distinct.
 void embedding_backward_accumulate_bf16(const uint16_t* grad, const int64_t* unique_ids, const int64_t* offsets,

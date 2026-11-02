@@ -134,6 +134,7 @@ int main(int argc, char** argv) {
 
   Blas blas;
   DeviceBuffer grads(weights.grad_total_bytes());
+  kernels::zero_bytes(grads.data(), static_cast<int64_t>(grads.nbytes()));  // once: the backward writes every gradient, padding stays zero
   AdamWConfig config;
   FlatAdamW optimizer(weights, config);
   Arena arena(cuda_free_bytes() - arena_margin);
@@ -149,7 +150,6 @@ int main(int argc, char** argv) {
     const size_t mark = arena.mark();
     double loss = 0.0;
     if (!graph || step == 0) {
-      kernels::zero_bytes(grads.data(), static_cast<int64_t>(grads.nbytes()));
       StepState state;
       loss = trainer.forward(in, state).loss_mean;
       trainer.backward(in, state, grads);
@@ -159,7 +159,6 @@ int main(int argc, char** argv) {
       if (!graph->captured()) {
         state.defer_loss_read = true;
         graph->capture([&] {
-          kernels::zero_bytes(grads.data(), static_cast<int64_t>(grads.nbytes()));
           trainer.forward(in, state);
           trainer.backward(in, state, grads);
         });
