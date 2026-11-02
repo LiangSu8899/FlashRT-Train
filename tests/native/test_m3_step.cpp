@@ -1,7 +1,9 @@
 // M3: gradient clipping + AdamW (the host's implementation) vs the eager reference, then a second forward with the
 // updated weights. Noise-sensitive quantities (the total gradient norm, hence the clip coefficient, and the step-2 loss)
 // are gated against the network's own sensitivity to a one-bf16-code perturbation of the joint-layer inputs and outputs
-// (see test_m2_backward / test_m1_forward); the updated parameters must agree with eager's within one code of their dtype.
+// (see test_m2_backward / test_m1_forward), and the step-1 update shape per parameter also against the host's own noise
+// when the doubled-batch dump is given (third argument, as for test_m2_backward); the updated parameters must agree with
+// eager's within one code of their dtype.
 // Checks: bf16 total grad norm as torch reports it, step-0 learning rate, AdamW states for the dumped subset,
 // parameters after one step, and the step-2 loss.
 #include <algorithm>
@@ -141,10 +143,11 @@ StepInputs load_inputs(const std::string& path, std::vector<DeviceBuffer>& keep)
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   if (argc < 3) {
-    std::fprintf(stderr, "usage: %s model.safetensors reference_dir\n", argv[0]);
+    std::fprintf(stderr, "usage: %s model.safetensors reference_dir [host_noise_dir]\n", argv[0]);
     return 2;
   }
   const std::string ref_dir = argv[2];
+  const std::string host_noise_dir = argc > 3 ? argv[3] : "";  // the same batch doubled: the host's own noise
   const std::string meta = read_text(ref_dir + "/meta.json");
 
   const Config model_config;
@@ -350,9 +353,18 @@ int main(int argc, char** argv) {
   // The update itself, per parameter. At step 1 Adam's update is lr / bc1 * (1 - beta1) g / (|g| + eps'), a sign-like
   // function of the clipped gradient: where the gradient is noise around zero its sign, and so the update, differs
   // between any two implementations (and between the engine and its own perturbed run). The update computed from the
-  // engine's gradients is judged against eager's with the perturbed run's as the yardstick (the same rule as the
-  // gradient gate), parameter by parameter; noise-dominated parameters (self >= 0.5) are listed, not gated.
+  // engine's gradients is judged against eager's with the larger of the perturbed run's and the host's own noise (the
+  // doubled-batch dump, when given) as the yardstick, the rule of the gradient gate, parameter by parameter;
+  // noise-dominated parameters (yardstick >= 0.5) are listed, not gated. Biases of late SigLIP layers need the host
+  // yardstick: most of their gradient elements are noise around zero, and the sign flips between any two
+  // accumulation orders exceed what the one-code perturbation moves.
   {
+    std::map<std::string, std::string> host_index;
+    std::map<std::string, std::unique_ptr<SafetensorsFile>> host_shards;
+    if (!host_noise_dir.empty()) {
+      host_index = read_index(host_noise_dir + "/grads.index.json");
+      std::printf("host noise yardstick: %s (%zu gradients)\n", host_noise_dir.c_str(), host_index.size());
+    }
     const double coef_cpp = clip.coefficient, coef_eager = std::min(1.0, config.max_grad_norm / (ref_norm_torch + 1e-6));
     const auto update = [&](const std::vector<double>& g, double coef) {
       std::vector<double> u(g.size());
@@ -375,23 +387,33 @@ int main(int argc, char** argv) {
       const auto u_eager = update(to_double(grad_shards[shard]->data(*ge), ge->dtype, n), coef_eager);
       const auto u_self = update(to_double(self_host.data() + p.grad_offset, p.dtype, n), coef_cpp);
       const double eager_rel = compare_values(u_cpp, u_eager).rel_l2, self_rel = compare_values(u_self, u_cpp).rel_l2;
-      if (self_rel >= 0.5) {
+      double host_rel = 0.0;
+      if (host_index.count(name)) {
+        const std::string& hs = host_index.at(name);
+        if (!host_shards.count(hs)) host_shards[hs] = std::make_unique<SafetensorsFile>(host_noise_dir + "/" + hs);
+        if (const auto* gh = host_shards[hs]->find(name); gh && gh->dtype == ge->dtype) {
+          const auto u_host = update(to_double(host_shards[hs]->data(*gh), gh->dtype, n), coef_eager);
+          host_rel = compare_values(u_eager, u_host).rel_l2;
+        }
+      }
+      const double sigma = std::max(self_rel, host_rel);
+      if (sigma >= 0.5) {
         ++noisy;
         continue;
       }
       ++gated;
-      const bool ok = eager_rel <= 2.0 * self_rel + 1e-2;
+      const bool ok = eager_rel <= 2.0 * sigma + 1e-2;
       if (!ok) {
         ++failed;
-        std::printf("  [FAIL] update eager rel_l2=%.3e self rel_l2=%.3e  %s\n", eager_rel, self_rel, name.c_str());
+        std::printf("  [FAIL] update eager rel_l2=%.3e self rel_l2=%.3e host rel_l2=%.3e  %s\n", eager_rel, self_rel, host_rel, name.c_str());
       }
-      if (eager_rel / std::max(self_rel, 1e-12) > worst_ratio) {
-        worst_ratio = eager_rel / std::max(self_rel, 1e-12);
+      if (eager_rel / std::max(sigma, 1e-12) > worst_ratio) {
+        worst_ratio = eager_rel / std::max(sigma, 1e-12);
         worst_name = name;
       }
     }
-    std::printf("step-1 updates: %zu parameters gated (%zu noise-dominated listed only), %zu fail; worst eager/self ratio %.2f at %s\n", gated, noisy,
-                failed, worst_ratio, worst_name.c_str());
+    std::printf("step-1 updates: %zu parameters gated (%zu noise-dominated listed only), %zu fail; worst eager/yardstick ratio %.2f at %s\n", gated,
+                noisy, failed, worst_ratio, worst_name.c_str());
     expect(failed == 0, "step-1 update of every well-conditioned parameter within the network's own sensitivity of eager");
   }
 

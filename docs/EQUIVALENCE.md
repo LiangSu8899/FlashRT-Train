@@ -49,6 +49,13 @@ on the same batch:
   times its own size) amplify a per-term difference of a tenth of a percent
   into a percent, and only another implementation of the same arithmetic shows
   that the host does the same.
+  The step gate uses the same yardstick for the step-1 update shape
+  g / (|g| + eps) when `test_step_reference` is given the doubled-batch dump
+  as its third argument. Biases of the late SigLIP layers need it: most of
+  their gradient elements are noise around zero, and the sign flips between
+  the two host runs (update rel-L2 0.32 for layer 24's fc1 bias) exceed what
+  the one-code perturbation moves (0.13); the engine's difference from the
+  host (0.29) sits inside the host's own.
 - **Acceptance.** Gradient rel-L2 between the engine and the reference
   ≤ 1 sigma on every batch tested. More than one batch is required; a single
   batch is never a verdict.
