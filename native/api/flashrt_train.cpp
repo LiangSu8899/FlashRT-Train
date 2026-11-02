@@ -4,14 +4,17 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstring>
 #include <exception>
+#include <unordered_map>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "core/arena.h"
 #include "core/blas.h"
+#include "core/comm.h"
 #include "core/cuda_buffer.h"
 #include "core/optimizer.h"
 #include "core/weights.h"
@@ -42,7 +45,8 @@ Profile parse_profile(const std::string& name) {
 AdamWImpl parse_adamw(const std::string& name) {
   if (name == "foreach") return AdamWImpl::kForeach;
   if (name == "fused_bf16") return AdamWImpl::kFusedBf16;
-  throw std::runtime_error("unknown adamw implementation '" + name + "' (foreach | fused_bf16)");
+  if (name == "fused_fp32_master") return AdamWImpl::kFusedFp32Master;
+  throw std::runtime_error("unknown adamw implementation '" + name + "' (foreach | fused_bf16 | fused_fp32_master)");
 }
 
 int to_frt_dtype(DType dtype) {
@@ -65,6 +69,18 @@ struct frt_trainer {
   std::unique_ptr<Step> step;
   std::unique_ptr<DeviceBuffer> grads;
   std::unique_ptr<FlatAdamW> optimizer;
+  std::unique_ptr<Comm> comm;
+  // Overlapped gradient reduction: a layer's gradient range is scaled and summed on the reduction stream as soon as the
+  // backward has finished it; the compute stream joins before the optimizer.
+  struct GradRange {
+    size_t begin = 0, end = 0;  // bytes in the gradient layout
+    DType dtype = DType::BF16;
+    size_t reduced_flag_first = 0, reduced_flag_last = 0;  // the parameter indices this run covers
+  };
+  std::unordered_map<std::string, std::vector<GradRange>> ranges_by_prefix;  // layer prefix -> dtype runs
+  std::vector<bool> reduced;  // per in-graph parameter index in params(): reduced this step
+  cudaStream_t reduce_stream = nullptr;
+  cudaEvent_t ready_event = nullptr, done_event = nullptr;
   AdamWConfig adamw_config;
   void* stream = nullptr;
   int device = 0;
@@ -93,6 +109,11 @@ struct frt_trainer {
     return s;
   }
 
+  // Per-layer optimizer updates overlapped with the backward: allowed when nothing has to wait for every gradient (no
+  // clipping) and no parameter has bf16 shadows to refresh (a profile-wide refresh). Set per step by frt_trainer_step.
+  bool early_updates = false;
+  double step_lr = 0.0;
+
   void forward_backward(const frt_step_inputs& in, frt_step_result& result) {
     const StepInputs s = inputs(in);
     const size_t mark = arena->mark();
@@ -107,6 +128,136 @@ struct frt_trainer {
     arena->release(mark);
     unproduced.clear();
     for (const auto& name : step->unproduced_gradients()) unproduced += (unproduced.empty() ? "" : "\n") + name;
+    if ((comm && comm->world() > 1) || early_updates) finish_reduction();
+  }
+
+  bool overlap_enabled() const { return (comm && comm->world() > 1) || early_updates; }
+
+  // After a range's gradient is final (and reduced): update its parameters on the reduction stream.
+  void update_on_reduce_stream(size_t begin, size_t end) {
+    if (!early_updates || !optimizer) return;
+    void* saved = compute_stream();
+    set_compute_stream(reduce_stream);  // the optimizer kernels launch on the compute stream
+    optimizer->update_bytes(*grads, begin, end);
+    set_compute_stream(saved);
+  }
+
+  // DeepSpeed's reduce: each rank divides its gradients by the world size in their dtype, then the ranks sum them.
+  void scale_and_reduce(size_t begin, size_t end, DType dt, cudaStream_t stream) {
+    const float inv = 1.0f / static_cast<float>(comm->world());
+    void* g = static_cast<char*>(grads->data()) + begin;
+    const int64_t n = static_cast<int64_t>((end - begin) / dtype_size(dt));
+    if (dt == DType::BF16) {
+      kernels::scale_bf16(static_cast<uint16_t*>(g), static_cast<uint16_t*>(g), inv, n);
+    } else {
+      kernels::scale_f32(static_cast<float*>(g), static_cast<float*>(g), inv, n);
+    }
+    if (stream == static_cast<cudaStream_t>(compute_stream())) {
+      comm->all_reduce_sum(g, static_cast<size_t>(n), dt);
+    } else {  // the scale ran on the compute stream: the reduction stream waits for it
+      check_cuda(cudaEventRecord(ready_event, static_cast<cudaStream_t>(compute_stream())), "cudaEventRecord");
+      check_cuda(cudaStreamWaitEvent(stream, ready_event, 0), "cudaStreamWaitEvent");
+      comm->all_reduce_sum(g, static_cast<size_t>(n), dt, stream);
+    }
+  }
+
+  // Step::backward reports a layer whose gradients are final: reduce its runs on the reduction stream while the
+  // backward continues.
+  void on_gradients_ready(const std::string& prefix) {
+    if (!overlap_enabled()) return;
+    auto it = ranges_by_prefix.find(prefix);
+    if (it == ranges_by_prefix.end()) return;
+    for (const GradRange& r : it->second) {
+      if (r.reduced_flag_first != r.reduced_flag_last && reduced[r.reduced_flag_first]) continue;  // already handled under another key
+      if (comm && comm->world() > 1) {
+        scale_and_reduce(r.begin, r.end, r.dtype, reduce_stream);
+      } else {  // the gradient is final on the compute stream: the reduction stream waits for it
+        check_cuda(cudaEventRecord(ready_event, static_cast<cudaStream_t>(compute_stream())), "cudaEventRecord");
+        check_cuda(cudaStreamWaitEvent(reduce_stream, ready_event, 0), "cudaStreamWaitEvent");
+      }
+      update_on_reduce_stream(r.begin, r.end);
+      for (size_t i = r.reduced_flag_first; i < r.reduced_flag_last; ++i) reduced[i] = true;
+    }
+  }
+
+  // After the backward: the runs no layer hook covered, on the compute stream; then join the reduction stream.
+  void finish_reduction() {
+    const auto& params = weights->params();
+    size_t i = 0;
+    while (i < params.size()) {
+      if (!params[i].in_graph || reduced[i]) {
+        ++i;
+        continue;
+      }
+      const DType dt = params[i].dtype;
+      size_t j = i;
+      while (j + 1 < params.size() && params[j + 1].in_graph && !reduced[j + 1] && params[j + 1].dtype == dt) ++j;
+      if (comm && comm->world() > 1) {
+        scale_and_reduce(params[i].grad_offset, params[j].grad_offset + params[j].nbytes, dt, static_cast<cudaStream_t>(compute_stream()));
+      }
+      i = j + 1;
+    }
+    check_cuda(cudaEventRecord(done_event, reduce_stream), "cudaEventRecord");
+    check_cuda(cudaStreamWaitEvent(static_cast<cudaStream_t>(compute_stream()), done_event, 0), "cudaStreamWaitEvent");
+    std::fill(reduced.begin(), reduced.end(), false);
+  }
+
+  void ensure_streams() {
+    if (reduce_stream) return;
+    // highest priority: the reductions and updates issued behind the backward's kernels should not queue behind them
+    int least = 0, greatest = 0;
+    check_cuda(cudaDeviceGetStreamPriorityRange(&least, &greatest), "cudaDeviceGetStreamPriorityRange");
+    check_cuda(cudaStreamCreateWithPriority(&reduce_stream, cudaStreamNonBlocking, greatest), "cudaStreamCreateWithPriority");
+    check_cuda(cudaEventCreateWithFlags(&ready_event, cudaEventDisableTiming), "cudaEventCreate");
+    check_cuda(cudaEventCreateWithFlags(&done_event, cudaEventDisableTiming), "cudaEventCreate");
+    build_reduction_plan();
+    frt_trainer* self = this;
+    step->set_gradients_ready_hook([self](const std::string& prefix) { self->on_gradients_ready(prefix); });
+  }
+
+  // Layer prefixes -> contiguous gradient runs (the checkpoint stores a layer's tensors together; a prefix whose
+  // in-graph parameters are not one contiguous run is left to finish_reduction).
+  void build_reduction_plan() {
+    ranges_by_prefix.clear();
+    const auto& params = weights->params();
+    reduced.assign(params.size(), false);
+    std::unordered_map<std::string, std::vector<size_t>> members;
+    for (size_t i = 0; i < params.size(); ++i) {
+      if (!params[i].in_graph) continue;
+      const std::string& n = params[i].name;
+      members[n].push_back(i);  // the parameter itself
+      const size_t at = n.find(".layers.");
+      if (at != std::string::npos) {
+        const size_t dot = n.find('.', at + 8);
+        if (dot != std::string::npos) members[n.substr(0, dot + 1)].push_back(i);  // its layer
+      }
+      const size_t last = n.rfind('.');
+      if (last != std::string::npos) members[n.substr(0, last + 1)].push_back(i);  // its module ("model.time_mlp_in.")
+    }
+    for (auto& [prefix, idx] : members) {
+      std::sort(idx.begin(), idx.end());
+      bool contiguous = true;
+      for (size_t k = 0; k + 1 < idx.size(); ++k) {
+        for (size_t m = idx[k] + 1; m < idx[k + 1]; ++m) contiguous = contiguous && !params[m].in_graph;
+      }
+      if (!contiguous) continue;
+      std::vector<GradRange> runs;
+      for (size_t i : idx) {
+        if (!runs.empty() && runs.back().dtype == params[i].dtype) {  // alignment padding inside a run: zero, never read
+          runs.back().end = params[i].grad_offset + params[i].nbytes;
+          runs.back().reduced_flag_last = i + 1;
+        } else {
+          runs.push_back({params[i].grad_offset, params[i].grad_offset + params[i].nbytes, params[i].dtype, i, i + 1});
+        }
+      }
+      ranges_by_prefix[prefix] = std::move(runs);
+    }
+  }
+
+  ~frt_trainer() {
+    if (reduce_stream) cudaStreamDestroy(reduce_stream);
+    if (ready_event) cudaEventDestroy(ready_event);
+    if (done_event) cudaEventDestroy(done_event);
   }
 
   void optimizer_step(double lr, frt_step_result& result) {
@@ -226,8 +377,24 @@ int frt_trainer_step(frt_trainer* trainer, const frt_step_inputs* inputs, double
   try {
     trainer->make_current();
     std::memset(result, 0, sizeof(*result));
+    trainer->early_updates = trainer->optimizer && trainer->adamw_config.max_grad_norm <= 0.0 && !trainer->weights->has_shadows();
+    if (trainer->early_updates) {
+      trainer->ensure_streams();
+      trainer->optimizer->step_begin(lr);  // the layer hooks update as the backward finishes each layer
+    }
     trainer->forward_backward(*inputs, *result);
-    if (trainer->optimizer) trainer->optimizer_step(lr, *result);
+    if (trainer->optimizer) {
+      if (trainer->early_updates) {
+        const auto clip = trainer->optimizer->clip(*trainer->grads);  // the norm, reported; no clipping in this form
+        trainer->optimizer->step_finish(*trainer->grads);
+        result->grad_total_norm = clip.total_norm;
+        result->clip_coefficient = clip.coefficient;
+        result->optimizer_steps = trainer->optimizer->steps();
+      } else {
+        trainer->optimizer_step(lr, *result);
+      }
+    }
+    trainer->early_updates = false;
     trainer->finish();
     return 0;
   } catch (const std::exception& e) {
@@ -282,8 +449,11 @@ int frt_trainer_param_info(const frt_trainer* trainer, int64_t index, frt_param_
     if (p.in_graph) {
       out->grad = static_cast<char*>(trainer->grads->data()) + p.grad_offset;
       if (trainer->optimizer) {
-        out->exp_avg = static_cast<char*>(trainer->optimizer->exp_avg().data()) + p.grad_offset;
-        out->exp_avg_sq = static_cast<char*>(trainer->optimizer->exp_avg_sq().data()) + p.grad_offset;
+        const size_t so = trainer->optimizer->state_offset(p);
+        out->state_dtype = to_frt_dtype(trainer->optimizer->state_dtype(p.dtype));
+        out->exp_avg = static_cast<char*>(trainer->optimizer->exp_avg().data()) + so;
+        out->exp_avg_sq = static_cast<char*>(trainer->optimizer->exp_avg_sq().data()) + so;
+        if (trainer->optimizer->has_master()) out->master = static_cast<char*>(trainer->optimizer->master().data()) + so;
       }
     }
     return 0;
@@ -333,6 +503,33 @@ int frt_trainer_write_param(frt_trainer* trainer, int64_t index, const void* src
     return fail(e.what());
   }
 }
+
+size_t frt_comm_unique_id_size(void) { return Comm::available() ? Comm::unique_id_bytes() : 0; }
+
+int frt_comm_unique_id(void* out) {
+  if (!out) return fail("out is required");
+  try {
+    const std::vector<uint8_t> id = Comm::unique_id();
+    std::memcpy(out, id.data(), id.size());
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+int frt_trainer_set_comm(frt_trainer* trainer, int world, int rank, const void* unique_id) {
+  if (!trainer || !unique_id) return fail("trainer and unique_id are required");
+  try {
+    trainer->make_current();
+    trainer->comm = std::make_unique<Comm>(world, rank, unique_id);
+    trainer->ensure_streams();
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+int frt_trainer_comm_world(const frt_trainer* trainer) { return trainer && trainer->comm ? trainer->comm->world() : 1; }
 
 int64_t frt_trainer_prefix_len(const frt_trainer* trainer) { return trainer ? trainer->step->prefix_len() : 0; }
 

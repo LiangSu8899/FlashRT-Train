@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define FRT_TRAIN_ABI_VERSION 1
+#define FRT_TRAIN_ABI_VERSION 2
 
 typedef struct frt_trainer frt_trainer;
 
@@ -27,10 +27,10 @@ typedef struct frt_trainer_config {
   const char* model_path;      /* safetensors checkpoint */
   const char* profile;         /* precision profile: "openpi_bf16" | "all_bf16" | "f32_autocast" */
   const char* objective;       /* registered objective name ("flow_matching", or one a private build registers) */
-  const char* adamw;           /* "foreach" | "fused_bf16": the host optimizer's implementation (its rounding) */
+  const char* adamw;           /* "foreach" | "fused_bf16" | "fused_fp32_master": the host optimizer's implementation (its rounding) */
   int64_t text_tokens;         /* tokenized prompt length the host pads to */
   int64_t suffix_len;          /* action horizon: tokens per suffix block */
-  double beta1, beta2, eps, weight_decay, max_grad_norm;
+  double beta1, beta2, eps, weight_decay, max_grad_norm; /* max_grad_norm <= 0: no clipping */
   size_t arena_bytes;          /* activation arena; 0 = free device memory minus arena_margin_bytes */
   size_t arena_margin_bytes;   /* with arena_bytes 0: memory left to the host (default 1 GiB when 0) */
   size_t activation_budget;    /* bytes of activations kept for the backward; (size_t)-1 keeps everything, 0 recomputes all */
@@ -71,6 +71,8 @@ typedef struct frt_param_info {
   void* grad;            /* device pointer to its gradient (same dtype), NULL for a parameter outside the training graph */
   void* exp_avg;         /* AdamW first moment (NULL without the optimizer or outside the graph) */
   void* exp_avg_sq;      /* AdamW second moment */
+  int state_dtype;       /* frt_dtype of the moments: the parameter's, or FRT_F32 under "fused_fp32_master" */
+  void* master;          /* fp32 master copy of the parameter ("fused_fp32_master" only), else NULL */
 } frt_param_info;
 
 int frt_trainer_create(const frt_trainer_config* config, frt_trainer** out);
@@ -103,6 +105,15 @@ int64_t frt_trainer_param_index(const frt_trainer* trainer, const char* name);
    writing parameters of a profile with bf16 shadows, the shadows are refreshed. */
 int frt_trainer_read_param(const frt_trainer* trainer, int64_t index, void* dst_device, size_t nbytes);
 int frt_trainer_write_param(frt_trainer* trainer, int64_t index, const void* src_device, size_t nbytes);
+
+/* Data parallelism: every rank holds the whole model and its own optimizer; after each backward the ranks' gradients
+   are averaged the way DeepSpeed does it (each rank's bf16 gradient divided by the world size, then summed in bf16),
+   so every rank takes the same step. Rank 0 makes the communicator id (frt_comm_unique_id_size bytes) and the host
+   delivers it to every rank before frt_trainer_set_comm. 0 bytes: this build has no NCCL. */
+size_t frt_comm_unique_id_size(void);
+int frt_comm_unique_id(void* out);
+int frt_trainer_set_comm(frt_trainer* trainer, int world, int rank, const void* unique_id);
+int frt_trainer_comm_world(const frt_trainer* trainer);  /* 1 without a communicator */
 
 int64_t frt_trainer_prefix_len(const frt_trainer* trainer);  /* 3 * 256 + text length of the last prepared step */
 int frt_trainer_synchronize(frt_trainer* trainer);

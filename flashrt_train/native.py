@@ -15,7 +15,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
-ABI_VERSION = 1
+ABI_VERSION = 2
 BF16, F32, I64 = 0, 1, 2
 _DTYPE_NAMES = {BF16: "bf16", F32: "f32", I64: "i64"}
 
@@ -76,6 +76,8 @@ class _ParamInfo(ctypes.Structure):
         ("grad", ctypes.c_void_p),
         ("exp_avg", ctypes.c_void_p),
         ("exp_avg_sq", ctypes.c_void_p),
+        ("state_dtype", ctypes.c_int),
+        ("master", ctypes.c_void_p),
     ]
 
 
@@ -119,6 +121,11 @@ def _load():
     lib.frt_trainer_prefix_len.argtypes = [ctypes.c_void_p]
     lib.frt_trainer_prefix_len.restype = ctypes.c_int64
     lib.frt_trainer_synchronize.argtypes = [ctypes.c_void_p]
+    lib.frt_comm_unique_id_size.restype = ctypes.c_size_t
+    lib.frt_comm_unique_id.argtypes = [ctypes.c_void_p]
+    lib.frt_trainer_set_comm.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+    lib.frt_trainer_comm_world.argtypes = [ctypes.c_void_p]
+    lib.frt_trainer_comm_world.restype = ctypes.c_int
     if lib.frt_abi_version() != ABI_VERSION:
         raise RuntimeError(f"libflashrt_train ABI {lib.frt_abi_version()} does not match the binding's {ABI_VERSION}")
     _lib = lib
@@ -145,6 +152,18 @@ def _host_array(a: Any, dtype) -> np.ndarray:
     return np.ascontiguousarray(np.asarray(a, dtype=dtype))
 
 
+def comm_unique_id() -> bytes:
+    """A new communicator id for a data-parallel group (rank 0 makes it and hands it to every rank)."""
+    lib = _load()
+    n = int(lib.frt_comm_unique_id_size())
+    if n == 0:
+        raise RuntimeError("this libflashrt_train has no NCCL")
+    buf = ctypes.create_string_buffer(n)
+    if lib.frt_comm_unique_id(buf) != 0:
+        raise RuntimeError(lib.frt_last_error().decode(errors="replace"))
+    return buf.raw
+
+
 @dataclass
 class ParamInfo:
     index: int
@@ -155,6 +174,8 @@ class ParamInfo:
     grad: int | None
     exp_avg: int | None
     exp_avg_sq: int | None
+    state_dtype: str = "bf16"
+    master: int | None = None
 
     @property
     def nbytes(self) -> int:
@@ -283,6 +304,14 @@ class Trainer:
         self._check(self._lib.frt_trainer_optimizer_step(self._h, float(lr), ctypes.byref(r)))
         return StepResult(r.loss_mean, r.grad_total_norm, r.clip_coefficient, r.optimizer_steps)
 
+    def set_comm(self, world: int, rank: int, unique_id: bytes) -> None:
+        """Join a data-parallel group: after every backward the ranks' gradients are averaged (DeepSpeed's order)."""
+        buf = ctypes.create_string_buffer(unique_id, len(unique_id))
+        self._check(self._lib.frt_trainer_set_comm(self._h, int(world), int(rank), buf))
+
+    def comm_world(self) -> int:
+        return int(self._lib.frt_trainer_comm_world(self._h))
+
     def unproduced_gradients(self) -> list[str]:
         s = self._lib.frt_trainer_unproduced_gradients(self._h).decode()
         return [x for x in s.split("\n") if x]
@@ -299,7 +328,8 @@ class Trainer:
             info = _ParamInfo()
             self._check(self._lib.frt_trainer_param_info(self._h, i, ctypes.byref(info)))
             out.append(ParamInfo(i, info.name.decode(), _DTYPE_NAMES[info.dtype], tuple(info.shape[: info.ndim]), info.data or 0,
-                                 info.grad or None, info.exp_avg or None, info.exp_avg_sq or None))
+                                 info.grad or None, info.exp_avg or None, info.exp_avg_sq or None,
+                                 _DTYPE_NAMES.get(info.state_dtype, "bf16"), info.master or None))
         return out
 
     def param_index(self, name: str) -> int:

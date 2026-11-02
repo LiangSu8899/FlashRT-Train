@@ -1,0 +1,82 @@
+#include "core/comm.h"
+
+#include <cuda_runtime.h>
+
+#include <cstring>
+#include <stdexcept>
+#include <string>
+
+#include "core/cuda_buffer.h"
+
+#ifdef FRT_TRAIN_HAS_NCCL
+#include <nccl.h>
+#endif
+
+namespace flashrt_train {
+
+#ifdef FRT_TRAIN_HAS_NCCL
+namespace {
+void check_nccl(ncclResult_t r, const char* what) {
+  if (r != ncclSuccess) throw std::runtime_error(std::string(what) + ": " + ncclGetErrorString(r));
+}
+}  // namespace
+
+bool Comm::available() { return true; }
+size_t Comm::unique_id_bytes() { return sizeof(ncclUniqueId); }
+
+std::vector<uint8_t> Comm::unique_id() {
+  ncclUniqueId id;
+  check_nccl(ncclGetUniqueId(&id), "ncclGetUniqueId");
+  std::vector<uint8_t> bytes(sizeof(id));
+  std::memcpy(bytes.data(), &id, sizeof(id));
+  return bytes;
+}
+
+Comm::Comm(int world, int rank, const void* unique_id) : world_(world), rank_(rank) {
+  if (world < 1 || rank < 0 || rank >= world) throw std::runtime_error("Comm: rank out of range");
+  ncclUniqueId id;
+  std::memcpy(&id, unique_id, sizeof(id));
+  ncclComm_t comm = nullptr;
+  check_nccl(ncclCommInitRank(&comm, world, id, rank), "ncclCommInitRank");
+  comm_ = comm;
+  check_cuda(cudaMalloc(&flag_, 16), "cudaMalloc comm flag");
+}
+
+Comm::~Comm() {
+  if (comm_) ncclCommDestroy(static_cast<ncclComm_t>(comm_));
+  if (flag_) cudaFree(flag_);
+}
+
+void Comm::all_reduce_sum(void* data, size_t count, DType dtype) { all_reduce_sum(data, count, dtype, compute_stream()); }
+
+void Comm::all_reduce_sum(void* data, size_t count, DType dtype, void* cuda_stream) {
+  if (world_ == 1 || count == 0) return;
+  ncclDataType_t t;
+  if (dtype == DType::BF16) {
+    t = ncclBfloat16;
+  } else if (dtype == DType::F32) {
+    t = ncclFloat32;
+  } else {
+    throw std::runtime_error("Comm::all_reduce_sum: bf16 or f32 only");
+  }
+  check_nccl(ncclAllReduce(data, data, count, t, ncclSum, static_cast<ncclComm_t>(comm_), static_cast<cudaStream_t>(cuda_stream)), "ncclAllReduce");
+}
+
+void Comm::barrier() {
+  if (world_ == 1) return;
+  check_nccl(ncclAllReduce(flag_, flag_, 1, ncclFloat32, ncclSum, static_cast<ncclComm_t>(comm_), static_cast<cudaStream_t>(compute_stream())),
+             "ncclAllReduce barrier");
+  cuda_synchronize();
+}
+#else
+bool Comm::available() { return false; }
+size_t Comm::unique_id_bytes() { return 0; }
+std::vector<uint8_t> Comm::unique_id() { throw std::runtime_error("this build has no NCCL"); }
+Comm::Comm(int, int, const void*) { throw std::runtime_error("this build has no NCCL"); }
+Comm::~Comm() = default;
+void Comm::all_reduce_sum(void*, size_t, DType) { throw std::runtime_error("this build has no NCCL"); }
+void Comm::all_reduce_sum(void*, size_t, DType, void*) { throw std::runtime_error("this build has no NCCL"); }
+void Comm::barrier() {}
+#endif
+
+}  // namespace flashrt_train

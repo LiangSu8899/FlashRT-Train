@@ -58,6 +58,13 @@ result = trainer.step(images, lang_tokens, lang_masks, actions, noise, lr=lr, ti
 `tests/native/test_c_abi` checks that a step through the library and the same
 step through the engine's C++ interface are bit for bit the same.
 
+Several GPUs run data-parallel: one process per GPU, each with the whole model
+and its own optimizer; rank 0 makes a communicator id (`comm_unique_id()`), the
+host hands it to every rank (`Trainer.set_comm`), and after every backward the
+ranks' gradients are averaged the way DeepSpeed averages them (each divided by
+the world size, then summed in bf16), layer by layer as the backward finishes
+them, so the reduction overlaps the rest of the backward.
+
 ## Layout
 
 ```

@@ -27,6 +27,17 @@ else()
   set(FRT_TRAIN_CUBLAS_INCLUDE ${CUDAToolkit_INCLUDE_DIRS})
 endif()
 
+# NCCL for data-parallel gradient reduction: used when found (system or a wheel at FRT_TRAIN_NCCL_ROOT); the engine
+# builds without it and reports a missing communicator at run time.
+set(FRT_TRAIN_NCCL_ROOT "" CACHE PATH "Directory with include/nccl.h and lib/libnccl.so.2")
+if(FRT_TRAIN_NCCL_ROOT)
+  find_path(FRT_TRAIN_NCCL_INCLUDE nccl.h PATHS ${FRT_TRAIN_NCCL_ROOT}/include NO_DEFAULT_PATH)
+  find_library(FRT_TRAIN_NCCL_LIB NAMES nccl libnccl.so.2 PATHS ${FRT_TRAIN_NCCL_ROOT}/lib NO_DEFAULT_PATH)
+else()
+  find_path(FRT_TRAIN_NCCL_INCLUDE nccl.h PATHS ${CUDAToolkit_INCLUDE_DIRS} /usr/include /usr/local/cuda/include)
+  find_library(FRT_TRAIN_NCCL_LIB NAMES nccl PATHS /usr/lib/x86_64-linux-gnu /usr/local/cuda/lib64)
+endif()
+
 # Model-agnostic core plus every model's step: one static library the tests, the C ABI and host bindings link.
 add_library(flashrt_train_native STATIC
   core/tensor.cpp
@@ -37,6 +48,7 @@ add_library(flashrt_train_native STATIC
   core/blas.cpp
   core/optimizer.cpp
   core/step_graph.cpp
+  core/comm.cpp
   kernels/kernels.cu
   kernels/attention.cu
   models/pi05/inputs.cpp
@@ -47,6 +59,14 @@ add_library(flashrt_train_native STATIC
 target_include_directories(flashrt_train_native PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${FRT_TRAIN_CUBLAS_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 target_link_libraries(flashrt_train_native PUBLIC CUDA::cudart ${FRT_TRAIN_CUBLASLT_LIB} ${FRT_TRAIN_CUBLAS_LIB})
 target_compile_options(flashrt_train_native PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
+if(FRT_TRAIN_NCCL_INCLUDE AND FRT_TRAIN_NCCL_LIB)
+  message(STATUS "NCCL: ${FRT_TRAIN_NCCL_LIB}")
+  target_include_directories(flashrt_train_native PRIVATE ${FRT_TRAIN_NCCL_INCLUDE})
+  target_compile_definitions(flashrt_train_native PRIVATE FRT_TRAIN_HAS_NCCL=1)
+  target_link_libraries(flashrt_train_native PUBLIC ${FRT_TRAIN_NCCL_LIB})
+else()
+  message(STATUS "NCCL not found: the engine builds without a communicator")
+endif()
 set_target_properties(flashrt_train_native PROPERTIES CUDA_SEPARABLE_COMPILATION ON POSITION_INDEPENDENT_CODE ON)
 
 # The C ABI (native/api/flashrt_train.h) as one shared library for the host bindings (flashrt_train/native.py).
