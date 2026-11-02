@@ -87,13 +87,10 @@ class Step {
   }
   int64_t prefix_len() const { return arch::kCameras * arch::kVisionTokens + text_len_; }
   int64_t joint_len() const { return prefix_len() + blocks_ * config_.suffix_len; }
-  // Row pitch of the attention logits / probabilities / mask over the K_A = prefix + suffix keys: with one suffix block
-  // the rows are padded to a multiple of 8 keys so every row is 16-byte aligned (cuBLASLt's aligned kernels, 16-byte
-  // softmax rows); two blocks keep packed rows.
-  int64_t key_pitch() const {
-    const int64_t keys = prefix_len() + config_.suffix_len;
-    return blocks_ == 1 ? (keys + 7) / 8 * 8 : keys;
-  }
+  // Row pitch of the attention logits / probabilities / mask over the K_A = prefix + suffix keys. The kernels and the
+  // GEMMs accept a padded pitch (rows 16-byte aligned); packed rows are kept because padding 1018 keys to 1024 measured
+  // no gain at batch 1 or 4 on an A100 and a slower forward at batch 8 (a power-of-two row stride).
+  int64_t key_pitch() const { return prefix_len() + config_.suffix_len; }
 
   // Host part of a step: resets `state`, reads the token ids (synchronizes) and fills the inputs derived on the host (time
   // embeddings, text-embedding backward indices and, with `tables`, attention masks and RoPE tables) through queued
