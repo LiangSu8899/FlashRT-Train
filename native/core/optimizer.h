@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <functional>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -34,6 +35,9 @@ struct AdamWConfig {
   // ZeRO-style sharding: this optimizer holds the states of, and updates, the `shard`-th of `shards` equal slices of the
   // gradient layout (the host gathers the other ranks' updated parameters). 1 / 0: everything.
   int shards = 1, shard = 0;
+  // Explicit ownership instead: sorted, disjoint gradient-layout byte ranges this optimizer holds and updates (a host
+  // that reduce-scatters each layer's gradient owns one slice of every layer). Empty: the shards/shard rule.
+  std::vector<std::pair<size_t, size_t>> owned;
 };
 
 // Cosine decay with linear warmup (LambdaLR factor times the peak lr) for a 0-based step; the schedule the tests use. In
@@ -75,12 +79,16 @@ class FlatAdamW {
   const DeviceBuffer& exp_avg_sq() const { return exp_avg_sq_; }
   DType state_dtype(DType param_dtype) const { return config_.impl == AdamWImpl::kFusedFp32Master ? DType::F32 : param_dtype; }
   // Byte offset of a parameter's state in exp_avg() / exp_avg_sq() / master(); only for parameters this shard owns.
-  size_t state_offset(const ParamView& p) const { return (p.grad_offset - shard_begin_) * state_factor(); }
+  size_t state_offset(const ParamView& p) const { return state_at(p.grad_offset) * state_factor(); }
   // Whether this shard holds the whole parameter (a parameter crossing a shard boundary is owned by no single shard).
-  bool owns(const ParamView& p) const { return p.in_graph && p.grad_offset >= shard_begin_ && p.grad_offset + p.nbytes <= shard_end_; }
-  // The gradient-layout byte range this shard updates.
-  size_t shard_begin() const { return shard_begin_; }
-  size_t shard_end() const { return shard_end_; }
+  bool owns(const ParamView& p) const;
+  // The gradient-layout byte ranges this optimizer holds and updates (one, with the shards/shard rule).
+  const std::vector<std::pair<size_t, size_t>>& owned() const { return owned_; }
+  size_t shard_begin() const { return owned_.front().first; }
+  size_t shard_end() const { return owned_.back().second; }
+  // clip() sums the gradient squares of the owned bytes only; a sharded host sets this to sum the per-parameter sums
+  // over the ranks (in place, one double per in-graph parameter) before the norms are formed.
+  void set_norm_reducer(std::function<void(std::vector<double>&)> reducer) { norm_reducer_ = std::move(reducer); }
   // The fp32 master copies (kFusedFp32Master only; same layout as the states), empty otherwise.
   const DeviceBuffer& master() const { return master_; }
   bool has_master() const { return master_.nbytes() > 0; }
@@ -109,7 +117,11 @@ class FlatAdamW {
   AdamWConfig config_;
   DeviceBuffer exp_avg_, exp_avg_sq_;
   DeviceBuffer master_;  // kFusedFp32Master
-  size_t shard_begin_ = 0, shard_end_ = 0;  // gradient-layout bytes this optimizer owns
+  std::vector<std::pair<size_t, size_t>> owned_;  // gradient-layout bytes this optimizer owns, sorted and disjoint
+  std::vector<size_t> owned_state_lo_;            // each owned range's first byte in the state layout (in gradient bytes)
+  // Offset in the state layout (gradient bytes, before state_factor()) of a gradient byte this optimizer owns.
+  size_t state_at(size_t grad_offset) const;
+  std::function<void(std::vector<double>&)> norm_reducer_;
   size_t state_factor() const { return config_.impl == AdamWImpl::kFusedFp32Master ? 2 : 1; }
   int64_t step_ = 0;
   float pending_grad_scale_ = 1.0f;

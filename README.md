@@ -64,12 +64,16 @@ times the ranked candidates on each shape's first call and keeps the fastest:
 another fp32 accumulation order, judged by the sigma gates
 ([docs/EQUIVALENCE.md](docs/EQUIVALENCE.md)), a few percent faster.
 
-Several GPUs run data-parallel: one process per GPU, each with the whole model
-and its own optimizer; rank 0 makes a communicator id (`comm_unique_id()`), the
-host hands it to every rank (`Trainer.set_comm`), and after every backward the
-ranks' gradients are averaged the way DeepSpeed averages them (each divided by
-the world size, then summed in bf16), layer by layer as the backward finishes
-them, so the reduction overlaps the rest of the backward.
+Several GPUs run data-parallel: one process per GPU, each with the whole model;
+rank 0 makes a communicator id (`comm_unique_id()`), the host hands it to every
+rank (`Trainer.set_comm`), and the ranks' gradients are averaged the way
+DeepSpeed averages them (each divided by the world size, then summed in bf16),
+layer by layer as the backward finishes them, so the reduction overlaps the
+rest of the backward. By default the optimizer is sharded like ZeRO: every rank
+owns one slice of every layer, the layer's gradient is reduce-scattered, each
+rank updates its slice (fp32 master and moments for its slice only) and the
+updated parameters are all-gathered; `shard_optimizer=False` keeps every rank
+updating everything after an all-reduce.
 
 ## Layout
 

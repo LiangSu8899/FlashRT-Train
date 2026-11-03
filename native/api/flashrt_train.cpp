@@ -76,8 +76,15 @@ struct frt_trainer {
     size_t begin = 0, end = 0;  // bytes in the gradient layout
     DType dtype = DType::BF16;
     size_t reduced_flag_first = 0, reduced_flag_last = 0;  // the parameter indices this run covers
+    char* params = nullptr;  // the same bytes in the parameter buffer (a run's two layouts share their spacing)
   };
   std::unordered_map<std::string, std::vector<GradRange>> ranges_by_prefix;  // layer prefix -> dtype runs
+  // The reduction units: a partition of the in-graph gradient layout into runs (a layer's parameters of one dtype, or a
+  // module's outside the layers). With a sharded optimizer every rank owns one slice of every unit: the unit is
+  // reduce-scattered, each rank updates its slice, the updated parameters are all-gathered.
+  std::vector<GradRange> units;
+  bool sharded = false;  // the optimizer owns slices of the units (set_comm with shard_optimizer)
+  DeviceBuffer norm_scratch;  // the per-parameter gradient squares summed over the ranks
   std::vector<bool> reduced;  // per in-graph parameter index in params(): reduced this step
   cudaStream_t reduce_stream = nullptr;
   cudaEvent_t ready_event = nullptr, done_event = nullptr;
@@ -115,25 +122,51 @@ struct frt_trainer {
   double step_lr = 0.0;
   bool shard_optimizer = true;
   size_t auto_arena_margin = 0;  // nonzero: the arena was sized from the free memory with this margin (it may grow later)
-  std::vector<std::pair<size_t, size_t>> shard_bounds;  // per rank, gradient-layout bytes (from each rank's FlatAdamW rule)
 
-  // Parameter pieces of the gradient byte range [begin, end) updated by other ranks: broadcast from their owners.
-  void broadcast_params(size_t begin, size_t end, cudaStream_t stream) {
-    if (!comm || comm->world() <= 1 || !optimizer || shard_bounds.empty()) return;
-    const auto& params = weights->params();
-    comm->group_begin();
-    for (int r = 0; r < comm->world(); ++r) {
-      const size_t lo = std::max(begin, shard_bounds[r].first), hi = std::min(end, shard_bounds[r].second);
-      if (lo >= hi) continue;
-      // walk the in-graph parameters covering [lo, hi): contiguous runs share spacing between the two layouts
-      for (size_t i = 0; i < params.size(); ++i) {
-        const ParamView& p = params[i];
-        if (!p.in_graph) continue;
-        const size_t plo = std::max(lo, p.grad_offset), phi = std::min(hi, p.grad_offset + p.nbytes);
-        if (plo >= phi) continue;
-        char* dst = static_cast<char*>(weights->device_ptr(p)) + (plo - p.grad_offset);
-        comm->broadcast(dst, (phi - plo) / dtype_size(p.dtype), p.dtype, r, stream);
-      }
+  // A unit's equal slices: `world` slices of a 64-byte multiple; the last rank's slice also takes the remainder (under
+  // world * 64 bytes), which is all-reduced and broadcast rather than scattered and gathered.
+  size_t piece_bytes(const GradRange& u) const { return (u.end - u.begin) / static_cast<size_t>(comm->world()) / 64 * 64; }
+  std::pair<size_t, size_t> piece_of(const GradRange& u, int rank) const {
+    const size_t piece = piece_bytes(u), lo = u.begin + piece * static_cast<size_t>(rank);
+    return {lo, rank == comm->world() - 1 ? u.end : lo + piece};
+  }
+  bool is_unit(const GradRange& r) const {
+    auto it = std::lower_bound(units.begin(), units.end(), r.begin, [](const GradRange& u, size_t b) { return u.begin < b; });
+    return it != units.end() && it->begin == r.begin && it->end == r.end;
+  }
+
+  // Sharded reduction of one unit on `stream`: scale, reduce-scatter (this rank's slice summed), the slice's optimizer
+  // update, all-gather of the updated parameters; the remainder all-reduced and broadcast by the last rank.
+  void reduce_scatter_unit(const GradRange& u, cudaStream_t stream) {
+    const size_t elem = dtype_size(u.dtype), len = u.end - u.begin, piece = piece_bytes(u), body = piece * static_cast<size_t>(comm->world());
+    const float inv = 1.0f / static_cast<float>(comm->world());
+    void* g = static_cast<char*>(grads->data()) + u.begin;
+    const int64_t n = static_cast<int64_t>(len / elem);
+    if (u.dtype == DType::BF16) {
+      kernels::scale_bf16(static_cast<uint16_t*>(g), static_cast<uint16_t*>(g), inv, n);
+    } else {
+      kernels::scale_f32(static_cast<float*>(g), static_cast<float*>(g), inv, n);
+    }
+    if (stream != static_cast<cudaStream_t>(compute_stream())) {  // the scale ran on the compute stream
+      check_cuda(cudaEventRecord(ready_event, static_cast<cudaStream_t>(compute_stream())), "cudaEventRecord");
+      check_cuda(cudaStreamWaitEvent(stream, ready_event, 0), "cudaStreamWaitEvent");
+    }
+    if (piece) comm->reduce_scatter_sum(g, piece / elem, u.dtype, stream);
+    if (body < len) comm->all_reduce_sum(static_cast<char*>(g) + body, (len - body) / elem, u.dtype, stream);
+    const auto [lo, hi] = piece_of(u, comm->rank());
+    update_on_stream(lo, hi, stream);
+    if (piece) comm->all_gather(u.params, piece / elem, u.dtype, stream);
+    if (body < len) comm->broadcast(u.params + body, (len - body) / elem, u.dtype, comm->world() - 1, stream);
+  }
+
+  // After the optimizer's own step (no early updates): every unit's updated parameters from their owners.
+  void gather_all_units() {
+    if (!sharded) return;
+    cudaStream_t stream = static_cast<cudaStream_t>(compute_stream());
+    for (const GradRange& u : units) {
+      const size_t elem = dtype_size(u.dtype), len = u.end - u.begin, piece = piece_bytes(u), body = piece * static_cast<size_t>(comm->world());
+      if (piece) comm->all_gather(u.params, piece / elem, u.dtype, stream);
+      if (body < len) comm->broadcast(u.params + body, (len - body) / elem, u.dtype, comm->world() - 1, stream);
     }
     comm->group_end();
   }
@@ -157,11 +190,11 @@ struct frt_trainer {
 
   bool overlap_enabled() const { return (comm && comm->world() > 1) || early_updates; }
 
-  // After a range's gradient is final (and reduced): update its parameters on the reduction stream.
-  void update_on_reduce_stream(size_t begin, size_t end) {
+  // After a range's gradient is final (and reduced): update its parameters on `stream`.
+  void update_on_stream(size_t begin, size_t end, cudaStream_t stream) {
     if (!early_updates || !optimizer) return;
     void* saved = compute_stream();
-    set_compute_stream(reduce_stream);  // the optimizer kernels launch on the compute stream
+    set_compute_stream(stream);  // the optimizer kernels launch on the compute stream
     optimizer->update_bytes(*grads, begin, end);
     set_compute_stream(saved);
   }
@@ -194,40 +227,49 @@ struct frt_trainer {
     for (const GradRange& r : it->second) {
       if (r.reduced_flag_first != r.reduced_flag_last && reduced[r.reduced_flag_first]) continue;  // already handled under another key
       if (comm && comm->world() > 1) {
+        if (sharded && early_updates) {
+          if (!is_unit(r)) continue;  // a sub-range of a unit: left to finish_reduction, which goes by units
+          reduce_scatter_unit(r, reduce_stream);
+          for (size_t i = r.reduced_flag_first; i < r.reduced_flag_last; ++i) reduced[i] = true;
+          continue;
+        }
         scale_and_reduce(r.begin, r.end, r.dtype, reduce_stream);
       } else {  // the gradient is final on the compute stream: the reduction stream waits for it
         check_cuda(cudaEventRecord(ready_event, static_cast<cudaStream_t>(compute_stream())), "cudaEventRecord");
         check_cuda(cudaStreamWaitEvent(reduce_stream, ready_event, 0), "cudaStreamWaitEvent");
       }
-      update_on_reduce_stream(r.begin, r.end);
-      if (early_updates) broadcast_params(r.begin, r.end, reduce_stream);
+      update_on_stream(r.begin, r.end, reduce_stream);
       for (size_t i = r.reduced_flag_first; i < r.reduced_flag_last; ++i) reduced[i] = true;
     }
-  }
-
-  std::vector<std::pair<size_t, size_t>> broadcast_pending;  // ranges finish_reduction found unreduced (not updated early)
-  void broadcast_remaining() {
-    for (const auto& [b, e] : broadcast_pending) broadcast_params(b, e, static_cast<cudaStream_t>(compute_stream()));
-    broadcast_pending.clear();
   }
 
   // After the backward: the runs no layer hook covered, on the compute stream; then join the reduction stream.
   void finish_reduction() {
     const auto& params = weights->params();
-    size_t i = 0;
-    while (i < params.size()) {
-      if (!params[i].in_graph || reduced[i]) {
-        ++i;
-        continue;
+    cudaStream_t stream = static_cast<cudaStream_t>(compute_stream());
+    if (sharded) {
+      for (const GradRange& u : units) {
+        if (reduced[u.reduced_flag_first]) continue;
+        if (early_updates) {
+          reduce_scatter_unit(u, stream);
+        } else {
+          scale_and_reduce(u.begin, u.end, u.dtype, stream);
+        }
+        for (size_t i = u.reduced_flag_first; i < u.reduced_flag_last; ++i) reduced[i] = true;
       }
-      const DType dt = params[i].dtype;
-      size_t j = i;
-      while (j + 1 < params.size() && params[j + 1].in_graph && !reduced[j + 1] && params[j + 1].dtype == dt) ++j;
-      if (comm && comm->world() > 1) {
-        scale_and_reduce(params[i].grad_offset, params[j].grad_offset + params[j].nbytes, dt, static_cast<cudaStream_t>(compute_stream()));
+    } else {
+      size_t i = 0;
+      while (i < params.size()) {
+        if (!params[i].in_graph || reduced[i]) {
+          ++i;
+          continue;
+        }
+        const DType dt = params[i].dtype;
+        size_t j = i;
+        while (j + 1 < params.size() && params[j + 1].in_graph && !reduced[j + 1] && params[j + 1].dtype == dt) ++j;
+        if (comm && comm->world() > 1) scale_and_reduce(params[i].grad_offset, params[j].grad_offset + params[j].nbytes, dt, stream);
+        i = j + 1;
       }
-      broadcast_pending.emplace_back(params[i].grad_offset, params[j].grad_offset + params[j].nbytes);
-      i = j + 1;
     }
     check_cuda(cudaEventRecord(done_event, reduce_stream), "cudaEventRecord");
     check_cuda(cudaStreamWaitEvent(static_cast<cudaStream_t>(compute_stream()), done_event, 0), "cudaStreamWaitEvent");
@@ -279,11 +321,44 @@ struct frt_trainer {
           runs.back().end = params[i].grad_offset + params[i].nbytes;
           runs.back().reduced_flag_last = i + 1;
         } else {
-          runs.push_back({params[i].grad_offset, params[i].grad_offset + params[i].nbytes, params[i].dtype, i, i + 1});
+          runs.push_back({params[i].grad_offset, params[i].grad_offset + params[i].nbytes, params[i].dtype, i, i + 1, static_cast<char*>(weights->device_ptr(params[i]))});
         }
       }
       ranges_by_prefix[prefix] = std::move(runs);
     }
+    // The units: every in-graph parameter under its layer (".layers.N.") or else its module; a unit is a run of
+    // consecutive in-graph parameters of one dtype (consecutive in both layouts, so the all-gather can go in place).
+    units.clear();
+    std::unordered_map<std::string, std::vector<size_t>> unit_members;
+    std::vector<std::string> unit_order;
+    for (size_t i = 0; i < params.size(); ++i) {
+      if (!params[i].in_graph) continue;
+      const std::string& n = params[i].name;
+      std::string key;
+      const size_t at = n.find(".layers.");
+      const size_t dot = at != std::string::npos ? n.find('.', at + 8) : std::string::npos;
+      if (dot != std::string::npos) {
+        key = n.substr(0, dot + 1);
+      } else {
+        const size_t last = n.rfind('.');
+        key = last != std::string::npos ? n.substr(0, last + 1) : n;
+      }
+      if (unit_members.find(key) == unit_members.end()) unit_order.push_back(key);
+      unit_members[key].push_back(i);
+    }
+    for (const std::string& key : unit_order) {
+      const std::vector<size_t>& idx = unit_members[key];
+      for (size_t k = 0; k < idx.size(); ++k) {
+        const size_t i = idx[k];
+        if (!units.empty() && units.back().reduced_flag_last == i && units.back().dtype == params[i].dtype && k > 0) {
+          units.back().end = params[i].grad_offset + params[i].nbytes;
+          units.back().reduced_flag_last = i + 1;
+        } else {
+          units.push_back({params[i].grad_offset, params[i].grad_offset + params[i].nbytes, params[i].dtype, i, i + 1, static_cast<char*>(weights->device_ptr(params[i]))});
+        }
+      }
+    }
+    std::sort(units.begin(), units.end(), [](const GradRange& a, const GradRange& b) { return a.begin < b.begin; });
   }
 
   ~frt_trainer() {
@@ -419,16 +494,15 @@ int frt_trainer_step(frt_trainer* trainer, const frt_step_inputs* inputs, double
     }
     trainer->forward_backward(*inputs, *result);
     if (trainer->optimizer) {
-      if (trainer->early_updates) {
+      if (trainer->early_updates) {  // every unit was reduced, updated and gathered behind the backward
         const auto clip = trainer->optimizer->clip(*trainer->grads);  // the norm, reported; no clipping in this form
         trainer->optimizer->step_finish(*trainer->grads);
-        trainer->broadcast_remaining();
         result->grad_total_norm = clip.total_norm;
         result->clip_coefficient = clip.coefficient;
         result->optimizer_steps = trainer->optimizer->steps();
       } else {
         trainer->optimizer_step(lr, *result);
-        trainer->broadcast_params(0, trainer->grads->nbytes(), static_cast<cudaStream_t>(compute_stream()));
+        trainer->gather_all_units();
       }
     }
     trainer->early_updates = false;
@@ -563,20 +637,21 @@ int frt_trainer_set_comm(frt_trainer* trainer, int world, int rank, const void* 
     if (trainer->optimizer && trainer->shard_optimizer && world > 1) {
       if (trainer->optimizer->steps() != 0) return fail("set the communicator before the first step");
       AdamWConfig c = trainer->adamw_config;
-      c.shards = world;
-      c.shard = rank;
+      for (const auto& u : trainer->units) {  // this rank's slice of every unit (the same rule on every rank)
+        const auto [lo, hi] = trainer->piece_of(u, rank);
+        if (lo < hi) c.owned.emplace_back(lo, hi);
+      }
       trainer->optimizer.reset();  // frees the replicated states first
       trainer->optimizer = std::make_unique<FlatAdamW>(*trainer->weights, c);
-      trainer->shard_bounds.clear();
-      for (int r = 0; r < world; ++r) {
-        AdamWConfig probe = c;
-        probe.shard = r;
-        // the same rule every rank applies (FlatAdamW::shard_begin/end), without building another optimizer
-        const size_t total = trainer->weights->grad_total_bytes();
-        const size_t unit = (total + static_cast<size_t>(world) - 1) / static_cast<size_t>(world), aligned = (unit + 63) / 64 * 64;
-        trainer->shard_bounds.emplace_back(std::min(total, aligned * static_cast<size_t>(r)), std::min(total, aligned * static_cast<size_t>(r + 1)));
-      }
-      if (trainer->shard_bounds[rank] != std::make_pair(trainer->optimizer->shard_begin(), trainer->optimizer->shard_end())) return fail("shard bounds disagree");
+      trainer->sharded = true;
+      frt_trainer* self = trainer;
+      trainer->optimizer->set_norm_reducer([self](std::vector<double>& sq) {  // every rank's part of every parameter
+        const size_t bytes = sq.size() * sizeof(double);
+        if (self->norm_scratch.nbytes() < bytes) self->norm_scratch = DeviceBuffer(bytes);
+        copy_host_to_device(self->norm_scratch.data(), sq.data(), bytes);
+        self->comm->all_reduce_sum(self->norm_scratch.data(), sq.size(), DType::F64, compute_stream());
+        copy_device_to_host(sq.data(), self->norm_scratch.data(), bytes);
+      });
       // The replicated states were allocated before the arena took the rest of the memory: the arena grows into what the
       // sharded states hand back.
       if (trainer->auto_arena_margin && trainer->arena->used() == 0) {

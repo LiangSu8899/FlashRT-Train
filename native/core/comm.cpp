@@ -49,17 +49,37 @@ Comm::~Comm() {
 
 void Comm::all_reduce_sum(void* data, size_t count, DType dtype) { all_reduce_sum(data, count, dtype, compute_stream()); }
 
+namespace {
+ncclDataType_t nccl_type(DType dtype, const char* what) {
+  switch (dtype) {
+    case DType::BF16: return ncclBfloat16;
+    case DType::F32: return ncclFloat32;
+    case DType::F64: return ncclFloat64;
+    default: throw std::runtime_error(std::string(what) + ": bf16, f32 or f64 only");
+  }
+}
+}  // namespace
+
 void Comm::all_reduce_sum(void* data, size_t count, DType dtype, void* cuda_stream) {
   if (world_ == 1 || count == 0) return;
-  ncclDataType_t t;
-  if (dtype == DType::BF16) {
-    t = ncclBfloat16;
-  } else if (dtype == DType::F32) {
-    t = ncclFloat32;
-  } else {
-    throw std::runtime_error("Comm::all_reduce_sum: bf16 or f32 only");
-  }
-  check_nccl(ncclAllReduce(data, data, count, t, ncclSum, static_cast<ncclComm_t>(comm_), static_cast<cudaStream_t>(cuda_stream)), "ncclAllReduce");
+  check_nccl(ncclAllReduce(data, data, count, nccl_type(dtype, "Comm::all_reduce_sum"), ncclSum, static_cast<ncclComm_t>(comm_),
+                           static_cast<cudaStream_t>(cuda_stream)),
+             "ncclAllReduce");
+}
+
+void Comm::reduce_scatter_sum(void* data, size_t count, DType dtype, void* cuda_stream) {
+  if (world_ == 1 || count == 0) return;
+  char* recv = static_cast<char*>(data) + static_cast<size_t>(rank_) * count * dtype_size(dtype);
+  check_nccl(ncclReduceScatter(data, recv, count, nccl_type(dtype, "Comm::reduce_scatter_sum"), ncclSum, static_cast<ncclComm_t>(comm_),
+                               static_cast<cudaStream_t>(cuda_stream)),
+             "ncclReduceScatter");
+}
+
+void Comm::all_gather(void* data, size_t count, DType dtype, void* cuda_stream) {
+  if (world_ == 1 || count == 0) return;
+  const char* send = static_cast<const char*>(data) + static_cast<size_t>(rank_) * count * dtype_size(dtype);
+  check_nccl(ncclAllGather(send, data, count, nccl_type(dtype, "Comm::all_gather"), static_cast<ncclComm_t>(comm_), static_cast<cudaStream_t>(cuda_stream)),
+             "ncclAllGather");
 }
 
 void Comm::broadcast(void* data, size_t count, DType dtype, int root, void* cuda_stream) {
@@ -93,6 +113,8 @@ Comm::Comm(int, int, const void*) { throw std::runtime_error("this build has no 
 Comm::~Comm() = default;
 void Comm::all_reduce_sum(void*, size_t, DType) { throw std::runtime_error("this build has no NCCL"); }
 void Comm::all_reduce_sum(void*, size_t, DType, void*) { throw std::runtime_error("this build has no NCCL"); }
+void Comm::reduce_scatter_sum(void*, size_t, DType, void*) { throw std::runtime_error("this build has no NCCL"); }
+void Comm::all_gather(void*, size_t, DType, void*) { throw std::runtime_error("this build has no NCCL"); }
 void Comm::broadcast(void*, size_t, DType, int, void*) { throw std::runtime_error("this build has no NCCL"); }
 void Comm::group_begin() {}
 void Comm::group_end() {}

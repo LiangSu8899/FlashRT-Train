@@ -25,6 +25,11 @@ class Comm {
   // tensors rounds to bf16 as NCCL reduces them, the host's own accumulation-order noise.
   void all_reduce_sum(void* data, size_t count, DType dtype);
   void all_reduce_sum(void* data, size_t count, DType dtype, void* cuda_stream);  // on another stream (overlap)
+  // In place over `world * count` elements at data: afterwards this rank's slice [rank * count, (rank + 1) * count) holds
+  // the sum over all ranks (the other slices are undefined). Half the traffic of all_reduce_sum per rank.
+  void reduce_scatter_sum(void* data, size_t count, DType dtype, void* cuda_stream);
+  // In place over `world * count` elements at data: this rank's slice [rank * count, (rank + 1) * count) to every rank.
+  void all_gather(void* data, size_t count, DType dtype, void* cuda_stream);
   // `root`'s `count` elements of `dtype` to every rank, in place, on `cuda_stream` (nullptr: the compute stream).
   void broadcast(void* data, size_t count, DType dtype, int root, void* cuda_stream = nullptr);
   // Several collectives issued as one (NCCL group).
