@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -32,6 +34,10 @@ struct Blas::Plan {
   cublasLtMatrixLayoutOpaque_t* second = nullptr;
   cublasLtMatrixLayoutOpaque_t* out = nullptr;
   cublasLtMatmulAlgo_t algo{};
+  std::vector<cublasLtMatmulAlgo_t> candidates;  // the heuristic's ranked algorithms (autotune)
+  bool tuned = false;
+  size_t out_bytes = 0;  // the output layout's extent
+  char label[96] = "";
   ~Plan() {
     if (desc) cublasLtMatmulDescDestroy(desc);
     if (first) cublasLtMatrixLayoutDestroy(first);
@@ -68,6 +74,14 @@ cublasLtMatrixLayoutOpaque_t* make_layout(DType dtype, int64_t rows, int64_t col
 
 Blas::Blas(size_t workspace_bytes) : workspace_(workspace_bytes) {
   check_cublas(cublasLtCreate(&handle_), "cublasLtCreate");
+  if (const char* mode = std::getenv("FRT_TRAIN_GEMM_ALGO")) {
+    if (std::strcmp(mode, "autotune") == 0) {
+      autotune_ = true;
+    } else if (std::strcmp(mode, "heuristic") != 0) {
+      throw std::runtime_error("FRT_TRAIN_GEMM_ALGO must be heuristic or autotune");
+    }
+  }
+  if (const char* log = std::getenv("FRT_TRAIN_GEMM_ALGO_LOG")) autotune_log_ = std::atoi(log) != 0;
 }
 
 Blas::~Blas() {
@@ -106,7 +120,9 @@ Blas::Plan& Blas::plan(const PlanKey& key) {
   check_cublas(cublasLtMatmulPreferenceSetAttribute(preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace_bytes,
                                                     sizeof(workspace_bytes)),
                "set max workspace");
-  const int requested = algo_rank_ + 1;
+  constexpr int kAutotuneCandidates = 8;
+  const bool tune = autotune_ && algo_rank_ == 0;
+  const int requested = tune ? kAutotuneCandidates : algo_rank_ + 1;
   std::vector<cublasLtMatmulHeuristicResult_t> heuristics(requested);
   int found = 0;
   const cublasStatus_t status = cublasLtMatmulAlgoGetHeuristic(handle_, plan->desc, plan->first, plan->second, plan->out, plan->out,
@@ -115,6 +131,16 @@ Blas::Plan& Blas::plan(const PlanKey& key) {
   check_cublas(status, "cublasLtMatmulAlgoGetHeuristic");
   if (found == 0) throw std::runtime_error(std::string("no cublasLt algorithm for ") + dtype_name(dtype) + " matmul");
   plan->algo = heuristics[std::min(algo_rank_, found - 1)].algo;
+  if (tune) {
+    for (int i = 0; i < found; ++i) plan->candidates.push_back(heuristics[i].algo);
+    const size_t elem = dtype_size(dtype);
+    plan->out_bytes = static_cast<size_t>(std::max<int64_t>(out_ld * out_cols, batch > 1 ? out_stride * batch : 0)) * elem;
+    std::snprintf(plan->label, sizeof(plan->label), "%s %c%c %lldx%lldx%lld batch %lld%s", dtype_name(dtype), transpose_first ? 'T' : 'N',
+                  transpose_second ? 'T' : 'N', static_cast<long long>(out_rows), static_cast<long long>(out_cols),
+                  static_cast<long long>(transpose_first ? first_rows : first_cols), static_cast<long long>(batch), has_bias ? " bias" : "");
+  } else {
+    plan->tuned = true;
+  }
   auto& ref = *plan;
   plans_.emplace(key, std::move(plan));
   return ref;
@@ -124,6 +150,63 @@ void Blas::set_algo_rank(int rank) {
   if (rank == algo_rank_) return;
   algo_rank_ = rank;
   plans_.clear();
+}
+
+// Times every candidate on the call's own operands (three launches each, device events) and keeps the fastest. A call
+// that accumulates into its output (beta != 0) is timed into scratch so the output is untouched; when no scratch can
+// be had, such a shape keeps the heuristic's first choice.
+Blas::Plan& Blas::tuned(Plan& p, const void* first, const void* second, void* out, const float* alpha, const float* beta) {
+  if (p.tuned) return p;
+  p.tuned = true;
+  if (p.candidates.size() <= 1) return p;
+  void* target = out;
+  if (*beta != 0.0f) {
+    if (tune_out_.nbytes() < p.out_bytes) {
+      try {
+        tune_out_ = DeviceBuffer(p.out_bytes);
+      } catch (const std::exception&) {
+        if (autotune_log_) std::fprintf(stderr, "frt gemm autotune: %s: no scratch for an accumulating call, heuristic kept\n", p.label);
+        return p;
+      }
+    }
+    target = tune_out_.data();
+  }
+  cudaStream_t stream = static_cast<cudaStream_t>(compute_stream());
+  cudaEvent_t begin = nullptr, end = nullptr;
+  cudaEventCreate(&begin);
+  cudaEventCreate(&end);
+  constexpr int kReps = 3;
+  int best = -1;
+  float best_ms = 0.0f, first_ms = 0.0f;
+  for (size_t i = 0; i < p.candidates.size(); ++i) {
+    const cublasLtMatmulAlgo_t& algo = p.candidates[i];
+    if (cublasLtMatmul(handle_, p.desc, alpha, first, p.first, second, p.second, beta, target, p.out, target, p.out, &algo, workspace_.data(),
+                       workspace_.nbytes(), stream) != CUBLAS_STATUS_SUCCESS) {
+      continue;  // a candidate the heuristic ranked but this call cannot run
+    }
+    cudaEventRecord(begin, stream);
+    for (int r = 0; r < kReps; ++r) {
+      cublasLtMatmul(handle_, p.desc, alpha, first, p.first, second, p.second, beta, target, p.out, target, p.out, &algo, workspace_.data(),
+                     workspace_.nbytes(), stream);
+    }
+    cudaEventRecord(end, stream);
+    if (cudaEventSynchronize(end) != cudaSuccess) break;
+    float ms = 0.0f;
+    cudaEventElapsedTime(&ms, begin, end);
+    ms /= kReps;
+    if (i == 0) first_ms = ms;
+    if (best < 0 || ms < best_ms) {
+      best = static_cast<int>(i);
+      best_ms = ms;
+    }
+  }
+  cudaEventDestroy(begin);
+  cudaEventDestroy(end);
+  if (best >= 0) p.algo = p.candidates[best];
+  if (autotune_log_) {
+    std::fprintf(stderr, "frt gemm autotune: %-40s rank %d  %.3f ms (rank 0: %.3f ms)\n", p.label, best, best_ms, first_ms);
+  }
+  return p;
 }
 
 void Blas::linear(DType dtype, const void* x, const void* weight, const void* bias, void* y, int64_t n, int64_t in_features,
@@ -141,6 +224,7 @@ void Blas::linear(DType dtype, const void* x, const void* weight, const void* bi
     check_cublas(cublasLtMatmulDescSetAttribute(p.desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)), "bias pointer");
   }
   const float alpha = 1.0f, beta = 0.0f;
+  tuned(p, weight, x, y, &alpha, &beta);
   check_cublas(cublasLtMatmul(handle_, p.desc, &alpha, weight, p.first, x, p.second, &beta, y, p.out, y, p.out, &p.algo,
                               workspace_.data(), workspace_.nbytes(), static_cast<cudaStream_t>(compute_stream())),
                "cublasLtMatmul");
@@ -174,6 +258,7 @@ void Blas::matmul(DType dtype, bool transpose_a, const void* a, int64_t a_rows, 
   // matrix's row pitch is its column-major view's leading dimension.
   Plan& p = plan({1, static_cast<int>(dtype), transpose_b, transpose_a, b_cols, b_rows, a_cols, a_rows, n, m, batch, false, b_pitch, a_pitch,
                   c_pitch, b_stride, a_stride, c_stride});
+  tuned(p, b, a, c, &alpha, &beta);
   check_cublas(cublasLtMatmul(handle_, p.desc, &alpha, b, p.first, a, p.second, &beta, c, p.out, c, p.out, &p.algo,
                               workspace_.data(), workspace_.nbytes(), static_cast<cudaStream_t>(compute_stream())),
                "cublasLtMatmul");

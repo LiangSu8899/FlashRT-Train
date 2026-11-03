@@ -52,6 +52,12 @@ class Blas {
   // with a different fp32 accumulation order; tests use this to measure that source of rounding noise.
   void set_algo_rank(int rank);
   int algo_rank() const { return algo_rank_; }
+  // Autotune: the first call of each shape times the heuristic's candidate algorithms and keeps the fastest (a different
+  // fp32 accumulation order than the heuristic's first choice, the same way an algo-rank swap is; the choice can differ
+  // between processes). Off by default; FRT_TRAIN_GEMM_ALGO=autotune turns it on at construction,
+  // FRT_TRAIN_GEMM_ALGO_LOG=1 prints every choice.
+  void set_autotune(bool on) { autotune_ = on; }
+  bool autotune() const { return autotune_; }
 
  private:
   struct Plan;
@@ -62,10 +68,14 @@ class Blas {
                              int64_t, int64_t, int64_t>;
 
   Plan& plan(const PlanKey& key);
+  // The plan after its first-call autotune (a no-op unless autotune is on): times the candidates with these operands.
+  Plan& tuned(Plan& p, const void* first, const void* second, void* out, const float* alpha, const float* beta);
 
   cublasLtContext* handle_ = nullptr;
   int algo_rank_ = 0;
+  bool autotune_ = false, autotune_log_ = false;
   DeviceBuffer workspace_;
+  DeviceBuffer tune_out_;  // autotune: scratch output when the call accumulates into its output
   std::map<PlanKey, std::unique_ptr<Plan>> plans_;
 };
 

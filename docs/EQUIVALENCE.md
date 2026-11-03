@@ -101,6 +101,23 @@ does not clip (DeepSpeed clips only when its config says so; a host that calls
 Accelerate's `clip_grad_norm_` under DeepSpeed gets a no-op), and the total norm
 is still computed and reported.
 
+The GEMM algorithm is a switch of the same kind. By default every GEMM runs the
+first algorithm cuBLASLt's heuristic ranks for its shape, which is what fixes
+the engine's bitwise anchors. `FRT_TRAIN_GEMM_ALGO=autotune` (`Blas::set_autotune`)
+makes the first call of each shape time the heuristic's ranked candidates (up
+to eight, three launches each, on the call's own operands) and keep the
+fastest. Different algorithms compute the same product with another fp32
+accumulation order, exactly the perturbation the sigma yardstick's
+algorithm-swap arm measures, so the result is Tier 2: the digests change, the
+gates hold (production form, DeepSpeed dump: the backward gate 0 failures of
+804, well-conditioned engine/noise ratio median 0.58, p90 0.74, against 0.52
+and 0.80 with the heuristic; the step gate's bf16 parameters identical to the
+host's in 99.9985% of elements against 99.9989%). The choice is fixed for the
+process once made (the same shape
+always runs the same algorithm) but can differ between processes, since it
+rests on timing. On an A800 at batch 8 the production-form step is 1.5–2%
+faster with it; `FRT_TRAIN_GEMM_ALGO_LOG=1` prints every choice.
+
 Under `f32_autocast` an input gradient that reaches a cast returns through it:
 the bf16 input gradient of a linear whose input was cast from an fp32 stream is
 widened and summed in fp32, as autograd does, and the fp32 stream's norm

@@ -58,6 +58,12 @@ result = trainer.step(images, lang_tokens, lang_masks, actions, noise, lr=lr, ti
 `tests/native/test_c_abi` checks that a step through the library and the same
 step through the engine's C++ interface are bit for bit the same.
 
+By default every GEMM runs the algorithm cuBLASLt's heuristic ranks first for
+its shape, which keeps steps reproducible bit for bit. `FRT_TRAIN_GEMM_ALGO=autotune`
+times the ranked candidates on each shape's first call and keeps the fastest:
+another fp32 accumulation order, judged by the sigma gates
+([docs/EQUIVALENCE.md](docs/EQUIVALENCE.md)), a few percent faster.
+
 Several GPUs run data-parallel: one process per GPU, each with the whole model
 and its own optimizer; rank 0 makes a communicator id (`comm_unique_id()`), the
 host hands it to every rank (`Trainer.set_comm`), and after every backward the
