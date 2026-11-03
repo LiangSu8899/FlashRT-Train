@@ -49,13 +49,17 @@ float* f32(const DTensor& t) { return t.as<float>(); }
 void* at(const DTensor& t, int64_t offset) { return static_cast<char*>(t.data) + offset * static_cast<int64_t>(dtype_size(t.dtype)); }
 DTensor view(const DTensor& t, int64_t offset, std::vector<int64_t> shape) { return {at(t, offset), std::move(shape), t.dtype}; }
 
+// Row pitch of the kept fp32 attention probabilities: the bf16 logits and probabilities keep the packed key pitch the
+// GEMMs read, the fp32 copy (read by the softmax backward alone) a multiple of 8 so its rows take 16-byte stores.
+int64_t probs_pitch(int64_t key_pitch) { return (key_pitch + 7) / 8 * 8; }
+
 // dst[b, dst_pos .. dst_pos + count) = src[b, src_pos .. src_pos + count), `width` elements per token.
-// One strided copy: the samples are the rows, a sample's token range the row width.
+// One strided copy kernel: the samples are the rows, a sample's token range the row width.
 void copy_tokens(const DTensor& dst, int64_t dst_len, int64_t dst_pos, const DTensor& src, int64_t src_len, int64_t src_pos,
                  int64_t count, int64_t width, int64_t batch) {
-  const size_t eb = dtype_size(dst.dtype);
-  copy_device_to_device_2d(static_cast<char*>(dst.data) + dst_pos * width * eb, dst_len * width * eb, static_cast<const char*>(src.data) + src_pos * width * eb,
-                           src_len * width * eb, count * width * eb, batch);
+  const int64_t eb = static_cast<int64_t>(dtype_size(dst.dtype));
+  kernels::copy_rows(static_cast<char*>(dst.data) + dst_pos * width * eb, dst_len * width * eb, static_cast<const char*>(src.data) + src_pos * width * eb,
+                     src_len * width * eb, count * width * eb, batch);
 }
 
 // Sinusoidal time embedding (min period 4e-3, max period 4), computed in float64 like the reference and rounded to fp32,
@@ -201,7 +205,7 @@ DTensor Step::zeros(DType dtype, std::vector<int64_t> shape) {
 
 DTensor Step::copy_of(const DTensor& src) {
   DTensor t = alloc(src.dtype, src.shape);
-  copy_device_to_device(t.data, src.data, src.nbytes());
+  kernels::copy_rows(t.data, 0, src.data, 0, static_cast<int64_t>(src.nbytes()), 1);
   return t;
 }
 
@@ -532,8 +536,8 @@ void Step::siglip_layer_backward(const DTensor& h_in, const SiglipCache& c, int6
 void Step::gather_block_b_kv(const JointCache& c, const DTensor& k_b, const DTensor& v_b) {
   const int64_t B = c.k_rot.shape[0], P = prefix_len(), S = config_.suffix_len, J = joint_len(), HD = kHeadDim, K_A = P + S;
   for (const auto& [gathered, source] : {std::pair<const DTensor*, const DTensor*>{&k_b, &c.k_rot}, {&v_b, &c.v_all}}) {
-    copy_device_to_device_2d(gathered->data, K_A * HD * 2, source->data, J * HD * 2, P * HD * 2, B);
-    copy_device_to_device_2d(at(*gathered, P * HD), K_A * HD * 2, at(*source, K_A * HD), J * HD * 2, S * HD * 2, B);
+    kernels::copy_rows(gathered->data, K_A * HD * 2, source->data, J * HD * 2, P * HD * 2, B);
+    kernels::copy_rows(at(*gathered, P * HD), K_A * HD * 2, at(*source, K_A * HD), J * HD * 2, S * HD * 2, B);
   }
 }
 
@@ -596,17 +600,17 @@ void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTens
 
   // attention: outputs land directly in att's rows (a token's heads are contiguous)
   c.att = alloc(DType::BF16, {B, J, DV});
-  const int64_t K_P = key_pitch(), probs_a_len = K_A * H * K_P, probs_b_len = blocks_ == 2 ? S * H * K_P : 0;
+  const int64_t K_P = key_pitch(), K_P32 = probs_pitch(K_P), probs_a_len = K_A * H * K_P, probs_b_len = blocks_ == 2 ? S * H * K_P : 0;
   if (!outputs) {
     // The recompute keeps the fp32 probabilities for the backward if they fit next to the rest of this layer's
     // backward peak: ~8 joint-state-sized grads per sample, one MLP chunk's three 16384-wide activations and one
     // sample's attention buffers.
-    const size_t probs_bytes = static_cast<size_t>(B * (probs_a_len + probs_b_len)) * sizeof(float);
+    const size_t probs_bytes = static_cast<size_t>(B * (K_A + (blocks_ == 2 ? S : 0)) * H * K_P32) * sizeof(float);
     const size_t headroom = static_cast<size_t>(B * J * DV) * 2 * 8 + static_cast<size_t>(std::min(B, kMlpChunkSamples) * P * kVlmMlp) * 2 * 3 +
                             static_cast<size_t>(B * (probs_a_len + probs_b_len)) * 2 * 4 + (size_t{256} << 20);
     if (arena_.capacity() - arena_.used() >= probs_bytes + headroom) {
-      c.p32_a = alloc(DType::F32, {B, K_A * H, K_P});
-      if (blocks_ == 2) c.p32_b = alloc(DType::F32, {B, S * H, K_P});
+      c.p32_a = alloc(DType::F32, {B, K_A * H, K_P32});
+      if (blocks_ == 2) c.p32_b = alloc(DType::F32, {B, S * H, K_P32});
     }
   }
   if (save) {  // the logits are computed straight into the kept tensors
@@ -625,7 +629,7 @@ void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTens
     DTensor probs = alloc(DType::BF16, {B, K_A * H, K_P});
     blas_.matmul(DType::BF16, false, c.q_rot.data, K_A * H, HD, HD, q_stride, true, c.k_rot.data, K_A, HD, HD, kv_stride, logits.data, K_P, probs_a_len, B);
     if (c.p32_a.data) {
-      kernels::masked_softmax_with_probs_bf16(u16(logits), st.mask_a.as<uint8_t>(), u16(probs), f32(c.p32_a), att_scale, B, K_A, H, K_A, K_P);
+      kernels::masked_softmax_with_probs_bf16(u16(logits), st.mask_a.as<uint8_t>(), u16(probs), f32(c.p32_a), att_scale, B, K_A, H, K_A, K_P, K_P32);
     } else {
       kernels::masked_softmax_bf16(u16(logits), st.mask_a.as<uint8_t>(), u16(probs), att_scale, B, K_A, H, K_A, K_P);
     }
@@ -638,7 +642,8 @@ void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTens
       blas_.matmul(DType::BF16, false, at(c.q_rot, K_A * H * HD), S * H, HD, HD, q_stride, true, k_b.data, K_A, HD, HD, K_A * HD, logits_b.data, K_P,
                    probs_b_len, B);
       if (c.p32_b.data) {
-        kernels::masked_softmax_with_probs_bf16(u16(logits_b), st.mask_b.as<uint8_t>(), u16(probs_b), f32(c.p32_b), att_scale, B, S, H, K_A, K_P);
+        kernels::masked_softmax_with_probs_bf16(u16(logits_b), st.mask_b.as<uint8_t>(), u16(probs_b), f32(c.p32_b), att_scale, B, S, H, K_A, K_P,
+                                                K_P32);
       } else {
         kernels::masked_softmax_bf16(u16(logits_b), st.mask_b.as<uint8_t>(), u16(probs_b), att_scale, B, S, H, K_A, K_P);
       }
@@ -821,7 +826,7 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
     DTensor d_att_p = alloc(DType::BF16, {B, P, DV});
     linear_backward(c.att_p, layer_name(kVlm, layer, "self_attn.o_proj"), false, as_dtype(d_r1, DType::BF16), &d_att_p, false);
     copy_tokens(d_att, J, 0, d_att_p, P, 0, P, DV, B);
-    copy_device_to_device(d_prefix_in.data, d_r1.data, d_r1.nbytes());
+    kernels::copy_rows(d_prefix_in.data, 0, d_r1.data, 0, static_cast<int64_t>(d_r1.nbytes()), 1);
   }
 
   // ---- attention, all samples as one strided batch per block, the probabilities recomputed with the forward's calls ----
@@ -832,14 +837,14 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
   DTensor d_v_all = alloc(DType::BF16, {B, J, 1, HD});
   {
     const size_t mark = arena_.mark();
-    const int64_t K_P = key_pitch(), probs_a_len = K_A * H * K_P, probs_b_len = S * H * K_P;
+    const int64_t K_P = key_pitch(), K_P32 = probs_pitch(K_P), probs_a_len = K_A * H * K_P, probs_b_len = S * H * K_P;
     const int64_t q_stride = J * H * HD, kv_stride = J * HD;
     const uint8_t* mask_a = st.mask_a.as<uint8_t>();
     const bool cached = c.p32_a.data != nullptr;
     // block A
     DTensor probs = alloc(DType::BF16, {B, K_A * H, K_P}), d_probs = alloc(DType::BF16, {B, K_A * H, K_P}), logits;
     if (cached) {  // bf16 probabilities are exactly the rounded fp32 ones
-      kernels::cast_f32_to_bf16(f32(c.p32_a), u16(probs), probs.numel());
+      kernels::cast_f32_to_bf16_rows(f32(c.p32_a), K_P32, u16(probs), K_P, B * K_A * H, K_P);
     } else {
       logits = c.logits_a;
       if (!logits.data) {
@@ -852,7 +857,7 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
     blas_.matmul(DType::BF16, false, d_att.data, K_A * H, HD, HD, q_stride, true, c.v_all.data, K_A, HD, HD, kv_stride, d_probs.data, K_P, probs_a_len, B);
     blas_.matmul(DType::BF16, true, probs.data, K_A * H, K_A, K_P, probs_a_len, false, d_att.data, K_A * H, HD, HD, q_stride, d_v_all.data, HD, kv_stride, B);
     if (cached) {
-      kernels::masked_softmax_backward_from_probs_bf16(f32(c.p32_a), mask_a, u16(d_probs), u16(d_probs), attn_scale, B, K_A, H, K_A, K_P);
+      kernels::masked_softmax_backward_from_probs_bf16(f32(c.p32_a), mask_a, u16(d_probs), u16(d_probs), attn_scale, B, K_A, H, K_A, K_P, K_P32);
     } else {
       kernels::masked_softmax_backward_bf16(u16(logits), mask_a, u16(d_probs), u16(d_probs), attn_scale, B, K_A, H, K_A, K_P);
     }
@@ -866,7 +871,7 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
       const void* q_b = at(c.q_rot, K_A * H * HD);
       const void* d_out_b = at(d_att, K_A * H * HD);
       if (cached) {
-        kernels::cast_f32_to_bf16(f32(c.p32_b), u16(probs_b), probs_b.numel());
+        kernels::cast_f32_to_bf16_rows(f32(c.p32_b), K_P32, u16(probs_b), K_P, B * S * H, K_P);
       } else {
         logits_b = c.logits_b;
         if (!logits_b.data) {
@@ -879,7 +884,7 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
       blas_.matmul(DType::BF16, false, d_out_b, S * H, HD, HD, q_stride, true, v_b.data, K_A, HD, HD, K_A * HD, d_probs_b.data, K_P, probs_b_len, B);
       blas_.matmul(DType::BF16, true, probs_b.data, S * H, K_A, K_P, probs_b_len, false, d_out_b, S * H, HD, HD, q_stride, d_v_b.data, HD, K_A * HD, B);
       if (cached) {
-        kernels::masked_softmax_backward_from_probs_bf16(f32(c.p32_b), mask_b, u16(d_probs_b), u16(d_probs_b), attn_scale, B, S, H, K_A, K_P);
+        kernels::masked_softmax_backward_from_probs_bf16(f32(c.p32_b), mask_b, u16(d_probs_b), u16(d_probs_b), attn_scale, B, S, H, K_A, K_P, K_P32);
       } else {
         kernels::masked_softmax_backward_bf16(u16(logits_b), mask_b, u16(d_probs_b), u16(d_probs_b), attn_scale, B, S, H, K_A, K_P);
       }
@@ -889,7 +894,7 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
       // the gathered grads return: added to the prefix rows, written to the block's own rows
       for (const auto& [grad_all, grad_b] : {std::pair<const DTensor*, const DTensor*>{&d_k_rot, &d_k_b}, {&d_v_all, &d_v_b}}) {
         kernels::add_bf16_rows(u16(*grad_all), u16(*grad_b), u16(*grad_all), B, P * HD, kv_stride, K_A * HD, kv_stride);
-        copy_device_to_device_2d(at(*grad_all, K_A * HD), kv_stride * 2, at(*grad_b, P * HD), K_A * HD * 2, S * HD * 2, B);
+        kernels::copy_rows(at(*grad_all, K_A * HD), kv_stride * 2, at(*grad_b, P * HD), K_A * HD * 2, S * HD * 2, B);
       }
     }
     arena_.release(mark);

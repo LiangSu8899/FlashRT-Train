@@ -17,8 +17,14 @@ constexpr int64_t kReduceChunk = 32;
 // ---- dtype / elementwise ---------------------------------------------------------------------------
 // Zeroes nbytes of device memory with a kernel on the compute stream (cudaMemset runs on the legacy stream).
 void zero_bytes(void* dst, int64_t nbytes);
+// dst[r, :width] = src[r, :width] bytes for `rows` rows with their own pitches (bytes): a device-to-device copy by the
+// SMs (16-byte vectors when every pitch, width and base allows), where a copy-engine memcpy of the same shape runs at
+// a fraction of the memory bandwidth.
+void copy_rows(void* dst, int64_t dst_pitch, const void* src, int64_t src_pitch, int64_t width, int64_t rows);
 void cast_bf16_to_f32(const uint16_t* in, float* out, int64_t n);
 void cast_f32_to_bf16(const float* in, uint16_t* out, int64_t n);
+// out[r, :width] = bf16(in[r, :width]) for rows with their own pitches (elements).
+void cast_f32_to_bf16_rows(const float* in, int64_t in_pitch, uint16_t* out, int64_t out_pitch, int64_t rows, int64_t width);
 void add_bf16(const uint16_t* a, const uint16_t* b, uint16_t* out, int64_t n);           // out may alias a or b
 void mul_bf16(const uint16_t* a, const uint16_t* b, uint16_t* out, int64_t n);           // out may alias a or b
 void scale_bf16(const uint16_t* in, uint16_t* out, float scale, int64_t n);               // out may alias in
@@ -92,9 +98,10 @@ void rope_bf16(const uint16_t* x, const uint16_t* cos, const uint16_t* sin, uint
 void masked_softmax_bf16(const uint16_t* logits, const uint8_t* allowed, uint16_t* out, float scale, int64_t batch,
                          int64_t q_len, int64_t heads, int64_t k_len, int64_t k_pitch = 0);
 // Same, also writing the fp32 probabilities that were rounded (0 for masked keys, uniform for rows with no allowed key)
-// for masked_softmax_backward_from_probs_bf16.
+// for masked_softmax_backward_from_probs_bf16. probs has its own row pitch (0: k_pitch); a multiple of 8 keeps its rows
+// 32-byte aligned for vector stores whatever the bf16 pitch is.
 void masked_softmax_with_probs_bf16(const uint16_t* logits, const uint8_t* allowed, uint16_t* out, float* probs, float scale, int64_t batch,
-                                    int64_t q_len, int64_t heads, int64_t k_len, int64_t k_pitch = 0);
+                                    int64_t q_len, int64_t heads, int64_t k_len, int64_t k_pitch = 0, int64_t probs_pitch = 0);
 // Fused masked attention forward (attention.cu): out = softmax(bf16(bf16(q k^T) * scale), masked) v with the eager
 // rounding points, without materializing logits or probabilities. q/out [batch, q_tokens * heads, head_dim] (token-major
 // rows; a token's heads share its mask row), k/v [batch, k_len, head_dim], allowed [batch, q_tokens, k_len] or null.
@@ -188,9 +195,10 @@ void masked_softmax_backward_bf16(const uint16_t* logits, const uint8_t* allowed
                                   uint16_t* grad_logits, float scale, int64_t batch, int64_t q_len, int64_t heads,
                                   int64_t k_len, int64_t k_pitch = 0);
 // The same backward from masked_softmax_with_probs_bf16's fp32 probabilities (identical result, no recomputation).
-// grad_logits may alias grad_probs.
+// grad_logits may alias grad_probs. probs_pitch as in masked_softmax_with_probs_bf16.
 void masked_softmax_backward_from_probs_bf16(const float* probs, const uint8_t* allowed, const uint16_t* grad_probs, uint16_t* grad_logits,
-                                             float scale, int64_t batch, int64_t q_len, int64_t heads, int64_t k_len, int64_t k_pitch = 0);
+                                             float scale, int64_t batch, int64_t q_len, int64_t heads, int64_t k_len, int64_t k_pitch = 0,
+                                             int64_t probs_pitch = 0);
 // out = x + bf16(y * gate): grad_y = bf16(grad_out * gate) [batch, len, dim]; grad_gate [batch, dim] = sum over len of
 // bf16(grad_out * y) (each product rounded as the host's product tensor is). Both overwritten; grad_y may alias grad_out.
 void gated_residual_backward_bf16(const uint16_t* grad_out, const uint16_t* y, const uint16_t* gate, uint16_t* grad_y,

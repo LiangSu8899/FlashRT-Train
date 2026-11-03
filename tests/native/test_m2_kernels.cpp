@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <map>
 #include <random>
 #include <string>
@@ -320,6 +321,24 @@ void test_attention() {
   const auto from_logits = dg.download();
   check_codes("softmax backward from probs", dfrom.download(), from_logits, 0);
   check_codes("softmax backward from probs inplace", dfrom_inplace.download(), from_logits, 0);
+
+  // fp32 probabilities on their own (aligned) pitch: the same bf16 output and backward, the same fp32 values.
+  const int64_t rows = batch * q_len * heads, pp = (k_len + 7) / 8 * 8 + 8;
+  Dev<uint16_t> dprobs16p(logits.size()), dfromp(logits.size()), dcast(logits.size());
+  Dev<float> dp32p(rows * pp);
+  kernels::masked_softmax_with_probs_bf16(dl.ptr(), da.ptr(), dprobs16p.ptr(), dp32p.ptr(), scale, batch, q_len, heads, k_len, k_len, pp);
+  kernels::masked_softmax_backward_from_probs_bf16(dp32p.ptr(), da.ptr(), ddp.ptr(), dfromp.ptr(), scale, batch, q_len, heads, k_len, k_len, pp);
+  kernels::cast_f32_to_bf16_rows(dp32p.ptr(), pp, dcast.ptr(), k_len, rows, k_len);
+  check_codes("softmax probs with own pitch", dprobs16p.download(), dprobs16.download(), 0);
+  check_codes("softmax backward from pitched probs", dfromp.download(), from_logits, 0);
+  check_codes("pitched probs cast to bf16", dcast.download(), dprobs16.download(), 0);
+  const auto p32 = dp32.download(), p32p = dp32p.download();
+  size_t p32_diff = 0;
+  for (int64_t t = 0; t < rows; ++t)
+    for (int64_t k = 0; k < k_len; ++k) p32_diff += std::memcmp(&p32[t * k_len + k], &p32p[t * pp + k], sizeof(float)) != 0;
+  std::printf("[%s] %-30s %zu of %lld fp32 values differ\n", p32_diff == 0 ? "PASS" : "FAIL", "fp32 probs on own pitch", p32_diff,
+              static_cast<long long>(rows * k_len));
+  failures += p32_diff == 0 ? 0 : 1;
 }
 
 void test_residual_sums_embedding_loss() {
