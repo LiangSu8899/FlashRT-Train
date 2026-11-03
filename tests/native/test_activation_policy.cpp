@@ -40,10 +40,15 @@ int main(int argc, char** argv) {
   std::mt19937 rng(1234);
   StepInputs in;
   in.batch = batch;
+  if (config.soft_prompt_tokens > 0) {  // soft prompt: one dataset id per sample, cycling through the prompt table
+    const int64_t rows = weights.get("model.soft_prompt_embeddings").shape[0];
+    in.dataset_id.resize(batch);
+    for (int64_t b = 0; b < batch; ++b) in.dataset_id[b] = b % rows;
+  }
   std::vector<DeviceBuffer> keep;
   for (int cam = 0; cam < 3; ++cam) {
     std::uniform_int_distribution<int> pixel(0, 255);
-    const int64_t frames = 1;  // image history: frames per camera
+    const int64_t frames = config.image_frames;  // image history: frames per camera
     std::vector<uint16_t> host(batch * frames * 3 * arch::kImage * arch::kImage);
     for (auto& v : host) v = f32_to_bf16(static_cast<float>(pixel(rng)) / 255.0f * 2.0f - 1.0f);
     keep.emplace_back(host.size() * 2);
