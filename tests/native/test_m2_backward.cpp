@@ -526,6 +526,14 @@ int main(int argc, char** argv) {
   }
   bool header = false;
   for (const Row& r : rows) {
+    if (!(r.noise && perturb && r.eager.rel_l2 > 2.0 * std::max({r.self.rel_l2, r.algo.rel_l2, r.host.rel_l2}) + 1e-2)) continue;
+    if (!header) std::printf("noise-dominated params beyond 2 sigma + 1e-2 (listed, not gated):\n");
+    header = true;
+    std::printf("  cos=%.8f rel_l2=%.3e self_rel_l2=%.3e algo=%.3e host=%.3e |cpp|/|eager|=%.5f  %s\n", r.eager.cosine, r.eager.rel_l2, r.self.rel_l2,
+                r.algo.rel_l2, r.host.rel_l2, r.eager.ref_norm > 0 ? r.eager.got_norm / r.eager.ref_norm : 0.0, r.name.c_str());
+  }
+  header = false;
+  for (const Row& r : rows) {
     if (r.ok) continue;
     if (!header) std::printf("failing params (all):\n");
     header = true;
