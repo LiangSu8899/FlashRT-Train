@@ -318,8 +318,9 @@ int main(int argc, char** argv) {
         for (double x : v) s += x * x;
         return std::sqrt(s);
       };
-      std::printf("  %-32s cos=%.8f rel_l2=%.3e |cpp|/|eager|=%.5f | self rel_l2=%.3e ratio=%.2f\n", name.c_str(), cos, rel,
-                  norm(act_clean[name]) / std::max(norm(ref), 1e-300), self_rel, rel / std::max(self_rel, 1e-12));
+      const double self_norm = act_perturbed.count(name) ? norm(act_perturbed[name]) / std::max(norm(act_clean[name]), 1e-300) : 1.0;
+      std::printf("  %-32s cos=%.8f rel_l2=%.3e |cpp|/|eager|=%.5f | self rel_l2=%.3e |self|/|cpp|=%.4f ratio=%.2f\n", name.c_str(), cos, rel,
+                  norm(act_clean[name]) / std::max(norm(ref), 1e-300), self_rel, self_norm, rel / std::max(self_rel, 1e-12));
       if (name.rfind("grad.adarms_mod.", 0) == 0 && ref.size() % 3 == 0) {  // (d scale, d shift, d gate) chunks
         const size_t third = ref.size() / 3;
         for (int c = 0; c < 3; ++c) {
@@ -463,9 +464,10 @@ int main(int argc, char** argv) {
     std::printf("largest |cpp|^2 - |eager|^2 contributions (total cpp %.5f eager %.5f):\n", total_sq, ref_total_sq);
     for (size_t i = 0; i < std::min<size_t>(12, by_delta.size()); ++i) {
       const Row& r = *by_delta[i];
-      std::printf("  %+.5f  |cpp|=%.5f |eager|=%.5f eager_rel=%.3e self=%.3e algo=%.3e  %s\n",
+      std::printf("  %+.5f  |cpp|=%.5f |eager|=%.5f eager_rel=%.3e self=%.3e algo=%.3e |self|/|cpp|=%.4f |algo|/|cpp|=%.4f  %s\n",
                   r.eager.got_norm * r.eager.got_norm - r.eager.ref_norm * r.eager.ref_norm, r.eager.got_norm, r.eager.ref_norm, r.eager.rel_l2,
-                  r.self.rel_l2, r.algo.rel_l2, r.name.c_str());
+                  r.self.rel_l2, r.algo.rel_l2, r.self.got_norm / std::max(r.self.ref_norm, 1e-30), r.algo.got_norm / std::max(r.algo.ref_norm, 1e-30),
+                  r.name.c_str());
     }
   }
 
@@ -529,8 +531,10 @@ int main(int argc, char** argv) {
     if (!(r.noise && perturb && r.eager.rel_l2 > 2.0 * std::max({r.self.rel_l2, r.algo.rel_l2, r.host.rel_l2}) + 1e-2)) continue;
     if (!header) std::printf("noise-dominated params beyond 2 sigma + 1e-2 (listed, not gated):\n");
     header = true;
-    std::printf("  cos=%.8f rel_l2=%.3e self_rel_l2=%.3e algo=%.3e host=%.3e |cpp|/|eager|=%.5f  %s\n", r.eager.cosine, r.eager.rel_l2, r.self.rel_l2,
-                r.algo.rel_l2, r.host.rel_l2, r.eager.ref_norm > 0 ? r.eager.got_norm / r.eager.ref_norm : 0.0, r.name.c_str());
+    std::printf("  cos=%.8f rel_l2=%.3e self_rel_l2=%.3e algo=%.3e host=%.3e |cpp|/|eager|=%.5f |self|/|cpp|=%.4f |algo|/|cpp|=%.4f  %s\n",
+                r.eager.cosine, r.eager.rel_l2, r.self.rel_l2, r.algo.rel_l2, r.host.rel_l2,
+                r.eager.ref_norm > 0 ? r.eager.got_norm / r.eager.ref_norm : 0.0, r.self.got_norm / std::max(r.self.ref_norm, 1e-30),
+                r.algo.got_norm / std::max(r.algo.ref_norm, 1e-30), r.name.c_str());
   }
   header = false;
   for (const Row& r : rows) {
