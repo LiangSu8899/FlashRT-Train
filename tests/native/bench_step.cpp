@@ -90,6 +90,11 @@ int main(int argc, char** argv) {
   const int64_t S = model_config.suffix_len, A = weights.get("model.action_out_proj.weight").shape[0], T = model_config.text_tokens;
   StepInputs in;
   in.batch = batch;
+  if (model_config.soft_prompt_tokens > 0) {  // soft prompt: one dataset id per sample, cycling through the prompt table
+    const int64_t rows = weights.get("model.soft_prompt_embeddings").shape[0];
+    in.dataset_id.resize(batch);
+    for (int64_t b = 0; b < batch; ++b) in.dataset_id[b] = b % rows;
+  }
   std::vector<DeviceBuffer> keep;
   for (int cam = 0; cam < 3; ++cam) {
     std::uniform_int_distribution<int> pixel(0, 255);
