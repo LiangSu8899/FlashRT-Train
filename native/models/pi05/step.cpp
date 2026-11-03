@@ -42,6 +42,16 @@ const int64_t kMlpChunkSamples = [] {
   return env ? std::max<int64_t>(1, std::atoll(env)) : int64_t{8};
 }();
 
+// The VLM MLP's gate and up projections as one GEMM over their adjacent weights (one [2F, D] matrix in the parameter
+// layout, one [2F, D] gradient): the same forward products; the input gradient is one fp32 accumulation over both
+// instead of two accumulated through bf16 (FRT_TRAIN_MLP_GATE_UP=split restores the two GEMMs).
+const bool kFusedGateUp = [] {
+  const char* env = std::getenv("FRT_TRAIN_MLP_GATE_UP");
+  if (!env || std::strcmp(env, "fused") == 0) return true;
+  if (std::strcmp(env, "split") == 0) return false;
+  throw std::runtime_error("FRT_TRAIN_MLP_GATE_UP must be fused or split");
+}();
+
 uint16_t* u16(const DTensor& t) { return t.as<uint16_t>(); }
 float* f32(const DTensor& t) { return t.as<float>(); }
 
@@ -52,6 +62,13 @@ DTensor view(const DTensor& t, int64_t offset, std::vector<int64_t> shape) { ret
 // Row pitch of the kept fp32 attention probabilities: the bf16 logits and probabilities keep the packed key pitch the
 // GEMMs read, the fp32 copy (read by the softmax backward alone) a multiple of 8 so its rows take 16-byte stores.
 int64_t probs_pitch(int64_t key_pitch) { return (key_pitch + 7) / 8 * 8; }
+
+// Whether gate and up can run as one GEMM: both bf16 weights in the graph, adjacent and unpadded in the parameter and
+// the gradient layouts (one [2F, D] matrix each way).
+bool fused_gate_up(const ParamView& gate, const ParamView& up) {
+  return kFusedGateUp && gate.dtype == DType::BF16 && up.dtype == DType::BF16 && gate.in_graph && up.in_graph &&
+         up.offset == gate.offset + gate.nbytes && up.grad_offset == gate.grad_offset + gate.nbytes;
+}
 
 // dst[b, dst_pos .. dst_pos + count) = src[b, src_pos .. src_pos + count), `width` elements per token.
 // One strided copy kernel: the samples are the rows, a sample's token range the row width.
@@ -124,6 +141,7 @@ struct Step::JointCache {
   DTensor p32_a, p32_b;         // fp32 attention probabilities, kept by the recompute when the arena has room (else empty)
   DTensor logits_a, logits_b;   // bf16 attention logits [B, rows, K_A], kept by a saving forward (else empty)
   DTensor g_pre_p, up_p;        // VLM MLP gate/up outputs [B, P, 16384], kept by a saving forward (else empty)
+  DTensor gu_p;                 // the same as one [B, P, 2 * 16384] tensor (gate | up) when the fused GEMM runs
 };
 
 struct Step::SavedActivations {
@@ -679,23 +697,36 @@ void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTens
       kernels::rms_norm_from_inv_bf16(u16(c.r1_p), f32(c.inv2_p), param_tensor(layer_name(kVlm, layer, "post_attention_layernorm.weight")),
                                       u16(c.hn2_p), B * P, DV);
     }
-    if (outputs && save_mlp) {
-      c.g_pre_p = alloc(DType::BF16, {B, P, kVlmMlp});
-      c.up_p = alloc(DType::BF16, {B, P, kVlmMlp});
-    }
     const ParamView& gate_w = weights_.get(layer_name(kVlm, layer, "mlp.gate_proj.weight"));
     const ParamView& up_w = weights_.get(layer_name(kVlm, layer, "mlp.up_proj.weight"));
+    const bool fused = fused_gate_up(gate_w, up_w) && !f32_stream_;  // the backward's fused path needs a bf16 stream
+    if (outputs && save_mlp) {
+      if (fused) {
+        c.gu_p = alloc(DType::BF16, {B, P, 2 * kVlmMlp});
+      } else {
+        c.g_pre_p = alloc(DType::BF16, {B, P, kVlmMlp});
+        c.up_p = alloc(DType::BF16, {B, P, kVlmMlp});
+      }
+    }
     for (int64_t s0 = 0; outputs && s0 < B; s0 += kMlpChunkSamples) {
       const int64_t n = std::min(kMlpChunkSamples, B - s0);
       const size_t mark = arena_.mark();
       const DTensor x = view(c.hn2_p, s0 * P * DV, {n, P, DV});
       // Same GEMM calls (and chunks) as the backward's recompute, into kept tensors or scratch.
-      DTensor g_pre = save_mlp ? view(c.g_pre_p, s0 * P * kVlmMlp, {n, P, kVlmMlp}) : alloc(DType::BF16, {n, P, kVlmMlp});
-      DTensor up = save_mlp ? view(c.up_p, s0 * P * kVlmMlp, {n, P, kVlmMlp}) : alloc(DType::BF16, {n, P, kVlmMlp});
-      blas_.linear_bf16(x.data, operand_ptr(gate_w.name), nullptr, g_pre.data, n * P, DV, kVlmMlp);
-      blas_.linear_bf16(x.data, operand_ptr(up_w.name), nullptr, up.data, n * P, DV, kVlmMlp);
-      DTensor prod = save_mlp ? alloc(DType::BF16, g_pre.shape) : g_pre;  // without saving, the product goes in place
-      kernels::geglu_bf16(u16(g_pre), u16(up), u16(prod), prod.numel());
+      DTensor prod;
+      if (fused) {
+        DTensor gu = save_mlp ? view(c.gu_p, s0 * P * 2 * kVlmMlp, {n, P, 2 * kVlmMlp}) : alloc(DType::BF16, {n, P, 2 * kVlmMlp});
+        blas_.linear_bf16(x.data, operand_ptr(gate_w.name), nullptr, gu.data, n * P, DV, 2 * kVlmMlp);
+        prod = alloc(DType::BF16, {n, P, kVlmMlp});
+        kernels::geglu_rows_bf16(u16(gu), u16(gu) + kVlmMlp, 2 * kVlmMlp, u16(prod), kVlmMlp, n * P, kVlmMlp);
+      } else {
+        DTensor g_pre = save_mlp ? view(c.g_pre_p, s0 * P * kVlmMlp, {n, P, kVlmMlp}) : alloc(DType::BF16, {n, P, kVlmMlp});
+        DTensor up = save_mlp ? view(c.up_p, s0 * P * kVlmMlp, {n, P, kVlmMlp}) : alloc(DType::BF16, {n, P, kVlmMlp});
+        blas_.linear_bf16(x.data, operand_ptr(gate_w.name), nullptr, g_pre.data, n * P, DV, kVlmMlp);
+        blas_.linear_bf16(x.data, operand_ptr(up_w.name), nullptr, up.data, n * P, DV, kVlmMlp);
+        prod = save_mlp ? alloc(DType::BF16, g_pre.shape) : g_pre;  // without saving, the product goes in place
+        kernels::geglu_bf16(u16(g_pre), u16(up), u16(prod), prod.numel());
+      }
       DTensor down = linear(prod, layer_name(kVlm, layer, "mlp.down_proj"), false, DV);
       if (f32_stream_) {
         kernels::add_f32_bf16(f32(view(c.r1_p, s0 * P * DV, {n, P, DV})), u16(down), f32(view(prefix_out, s0 * P * DV, {n, P, DV})), n * P * DV);
@@ -783,12 +814,40 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
     // the GeGLU grads overwrite up and g_pre.
     DTensor d_hn2 = alloc(sd, {B, P, DV});
     const std::string down_w = layer_name(kVlm, layer, "mlp.down_proj.weight");
+    const ParamView& gate_w = weights_.get(layer_name(kVlm, layer, "mlp.gate_proj.weight"));
+    const ParamView& up_w = weights_.get(layer_name(kVlm, layer, "mlp.up_proj.weight"));
+    const bool fused = fused_gate_up(gate_w, up_w) && sd == DType::BF16;
     for (int64_t s0 = 0; s0 < B; s0 += kMlpChunkSamples) {
       const int64_t n = std::min(kMlpChunkSamples, B - s0);
       const size_t mark = arena_.mark();
       const DTensor x = view(c.hn2_p, s0 * P * DV, {n, P, DV});
       const DTensor dy = as_dtype(view(d_prefix, s0 * P * DV, {n, P, DV}), DType::BF16);  // down_proj's output is bf16
       DTensor d_x = view(d_hn2, s0 * P * DV, {n, P, DV});
+      if (fused) {
+        // gate | up as one [rows, 2F] tensor: its GeGLU gradient overwrites it, then one GEMM each for dW ([2F, D],
+        // the two adjacent gradients) and dX (over K = 2F).
+        const bool kept = c.gu_p.data != nullptr;
+        DTensor gu = kept ? view(c.gu_p, s0 * P * 2 * kVlmMlp, {n, P, 2 * kVlmMlp}) : alloc(DType::BF16, {n, P, 2 * kVlmMlp});
+        if (!kept) blas_.linear_bf16(x.data, operand_ptr(gate_w.name), nullptr, gu.data, n * P, DV, 2 * kVlmMlp);
+        uint16_t* gate = u16(gu);
+        uint16_t* up = gate + kVlmMlp;
+        {
+          const size_t prod_mark = arena_.mark();
+          DTensor prod = alloc(DType::BF16, {n, P, kVlmMlp});
+          kernels::geglu_rows_bf16(gate, up, 2 * kVlmMlp, u16(prod), kVlmMlp, n * P, kVlmMlp);
+          linear_backward(prod, layer_name(kVlm, layer, "mlp.down_proj"), false, dy, nullptr, false);
+          arena_.release(prod_mark);
+        }
+        DTensor d_prod = alloc(DType::BF16, {n, P, kVlmMlp});
+        blas_.matmul_bf16(false, dy.data, n * P, DV, false, operand_ptr(down_w), DV, kVlmMlp, d_prod.data, 1);
+        kernels::geglu_backward_rows_bf16(gate, up, 2 * kVlmMlp, u16(d_prod), kVlmMlp, up, gate, 2 * kVlmMlp, n * P, kVlmMlp);
+        const bool acc_gate = touch(gate_w.name), acc_up = touch(up_w.name);
+        if (acc_gate != acc_up) throw std::runtime_error("fused gate/up gradients produced out of step");
+        blas_.matmul_bf16(true, gu.data, n * P, 2 * kVlmMlp, false, x.data, n * P, DV, grad(gate_w.name), 1, 1.0f, acc_gate ? 1.0f : 0.0f);
+        blas_.matmul_bf16(false, gu.data, n * P, 2 * kVlmMlp, false, operand_ptr(gate_w.name), 2 * kVlmMlp, DV, d_x.data, 1);
+        arena_.release(mark);
+        continue;
+      }
       const bool kept = c.g_pre_p.data != nullptr;
       DTensor g_pre = kept ? view(c.g_pre_p, s0 * P * kVlmMlp, {n, P, kVlmMlp}) : linear(x, layer_name(kVlm, layer, "mlp.gate_proj"), false, kVlmMlp);
       DTensor up = kept ? view(c.up_p, s0 * P * kVlmMlp, {n, P, kVlmMlp}) : linear(x, layer_name(kVlm, layer, "mlp.up_proj"), false, kVlmMlp);

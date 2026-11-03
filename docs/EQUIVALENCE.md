@@ -118,6 +118,19 @@ always runs the same algorithm) but can differ between processes, since it
 rests on timing. On an A800 at batch 8 the production-form step is 1.5–2%
 faster with it; `FRT_TRAIN_GEMM_ALGO_LOG=1` prints every choice.
 
+The language model's MLP runs its gate and up projections as one GEMM
+(`FRT_TRAIN_MLP_GATE_UP=fused`, the default): the two weights are adjacent in
+the parameter and gradient layouts, so they form one [2F, D] matrix. The
+forward products are the same; the weight gradient is one GEMM over both; the
+input gradient is one fp32 accumulation over 2F instead of two GEMMs
+accumulated through a bf16 rounding, which the host's autograd also does its
+own way (two matmuls and a bf16 add). Tier 2 by that last point: the digests
+change, the gates hold (production form: backward gate 0 failures of 804,
+well-conditioned ratio median 0.52, p90 0.79; step gate bf16 parameters
+identical in 99.9989% of elements, the same fraction as with the two GEMMs).
+`FRT_TRAIN_MLP_GATE_UP=split` restores the two GEMMs and the earlier digests.
+On an A800 the step is 1–1.5% faster fused.
+
 Under `f32_autocast` an input gradient that reaches a cast returns through it:
 the bf16 input gradient of a linear whose input was cast from an fp32 stream is
 widened and summed in fp32, as autograd does, and the fp32 stream's norm
