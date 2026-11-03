@@ -92,7 +92,14 @@ class Step {
   // GEMMs accept a padded pitch (both blocks); packed rows are kept: padding 1018 keys to 1024 measured a slower forward
   // at batch 8 on an A100 (a power-of-two row stride), and padding 1202 to 1208 measured no gain (-0.4% at batch 8)
   // while changing the GEMM algorithms cuBLASLt picks (another accumulation order).
-  int64_t key_pitch() const { return prefix_len() + config_.suffix_len; }
+  // Row pitch of the attention logits, probabilities and masks (keys): rounded up to 8 keys so every row is 16-byte
+  // aligned and cuBLASLt uses its aligned kernels for the transposed reads of the backward (the default), or packed
+  // (FRT_TRAIN_KEY_PITCH=packed; another accumulation order, the earlier digests).
+  int64_t key_pitch() const {
+    const int64_t keys = prefix_len() + config_.suffix_len;
+    return aligned_key_pitch() ? (keys + 7) / 8 * 8 : keys;
+  }
+  static bool aligned_key_pitch();
 
   // Host part of a step: resets `state`, reads the token ids (synchronizes) and fills the inputs derived on the host (time
   // embeddings, text-embedding backward indices and, with `tables`, attention masks and RoPE tables) through queued

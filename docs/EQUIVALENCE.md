@@ -131,6 +131,17 @@ identical in 99.9989% of elements, the same fraction as with the two GEMMs).
 `FRT_TRAIN_MLP_GATE_UP=split` restores the two GEMMs and the earlier digests.
 On an A800 the step is 1–1.5% faster fused.
 
+The attention logits, probabilities and masks keep their rows on a pitch
+rounded up to 8 keys (`FRT_TRAIN_KEY_PITCH=aligned`, the default; 1202 keys
+become 1208). Nothing about the arithmetic of a row changes; cuBLASLt picks its
+16-byte-aligned kernels for the backward's transposed reads of the
+probabilities and their gradient (0.42 to 0.26 ms per GEMM at batch 8 on an
+A800, 0.42 to 0.13 at batch 4), another accumulation order, so this too is
+Tier 2: the digests change, the gates hold with the same margins (backward 0
+failures of 804, well-conditioned ratio median 0.52; step parameters identical
+in 99.9989% of elements). `FRT_TRAIN_KEY_PITCH=packed` restores the packed
+rows and their digests. The step is about 2% faster at batch 4 per GPU.
+
 Under `f32_autocast` an input gradient that reaches a cast returns through it:
 the bf16 input gradient of a linear whose input was cast from an fp32 stream is
 widened and summed in fp32, as autograd does, and the fp32 stream's norm

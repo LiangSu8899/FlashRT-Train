@@ -59,6 +59,16 @@ float* f32(const DTensor& t) { return t.as<float>(); }
 void* at(const DTensor& t, int64_t offset) { return static_cast<char*>(t.data) + offset * static_cast<int64_t>(dtype_size(t.dtype)); }
 DTensor view(const DTensor& t, int64_t offset, std::vector<int64_t> shape) { return {at(t, offset), std::move(shape), t.dtype}; }
 
+bool aligned_key_pitch_setting() {
+  static const bool aligned = [] {
+    const char* env = std::getenv("FRT_TRAIN_KEY_PITCH");
+    if (!env || std::strcmp(env, "aligned") == 0) return true;
+    if (std::strcmp(env, "packed") == 0) return false;
+    throw std::runtime_error("FRT_TRAIN_KEY_PITCH must be packed or aligned");
+  }();
+  return aligned;
+}
+
 // Row pitch of the kept fp32 attention probabilities: the bf16 logits and probabilities keep the packed key pitch the
 // GEMMs read, the fp32 copy (read by the softmax backward alone) a multiple of 8 so its rows take 16-byte stores.
 int64_t probs_pitch(int64_t key_pitch) { return (key_pitch + 7) / 8 * 8; }
@@ -209,6 +219,8 @@ Step::ActivationPlan Step::plan_activations(int64_t B) const {
 }
 
 // ---- helpers ---------------------------------------------------------------------------------------------
+bool Step::aligned_key_pitch() { return aligned_key_pitch_setting(); }
+
 DTensor Step::alloc(DType dtype, std::vector<int64_t> shape) {
   DTensor t{nullptr, std::move(shape), dtype};
   t.data = arena_.alloc(t.nbytes());

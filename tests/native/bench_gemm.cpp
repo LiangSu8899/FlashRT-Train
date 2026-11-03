@@ -50,8 +50,9 @@ int main(int argc, char** argv) {
   DeviceBuffer x_d = random_bf16(R * D, 2.0f), x_m = random_bf16(R * M, 2.0f), dy_m = random_bf16(R * M, 1e-3f), dy_d = random_bf16(R * D, 1e-3f);
   DeviceBuffer w_md = random_bf16(M * D, 0.02f), w_dd = random_bf16(D * D, 0.02f);
   DeviceBuffer out_rm(R * M * 2), out_rd(R * D * 2), dw_md(M * D * 2), dw_dm(D * M * 2);
-  DeviceBuffer q = random_bf16(B * QH * HD, 1.0f), kv = random_bf16(B * K * HD, 1.0f), probs = random_bf16(B * QH * K, 1e-3f);
-  DeviceBuffer logits(B * QH * K * 2), mixed(B * QH * HD * 2);
+  DeviceBuffer q = random_bf16(B * QH * HD, 1.0f), kv = random_bf16(B * K * HD, 1.0f), probs = random_bf16(B * QH * 1208, 1e-3f);
+  const int64_t KP = 1208;  // the key pitch rounded up to 8 (16-byte rows)
+  DeviceBuffer logits(B * QH * KP * 2), mixed(B * QH * HD * 2), dkv(B * K * HD * 2);
   DeviceBuffer x_v = random_bf16(V * VD, 2.0f), w_vm = random_bf16(VM * VD, 0.02f), b_vm = random_bf16(VM, 0.02f), out_vm(V * VM * 2);
   // gate and up as one matrix (their rows are adjacent in the parameter layout): one GEMM of twice the width
   DeviceBuffer w_2md = random_bf16(2 * M * D, 0.02f), dy_2m = random_bf16(R * 2 * M, 1e-3f), out_r2m(R * 2 * M * 2), dw_2md(2 * M * D * 2);
@@ -69,6 +70,14 @@ int main(int argc, char** argv) {
       {"vlm q_proj fwd    ", [&](Blas& b) { b.linear_bf16(x_d.data(), w_dd.data(), nullptr, out_rd.data(), R, D, D); }},
       {"attn Q K^T        ", [&](Blas& b) { b.matmul_bf16(false, q.data(), QH, HD, true, kv.data(), K, HD, logits.data(), B); }},
       {"attn P V          ", [&](Blas& b) { b.matmul_bf16(false, probs.data(), QH, K, false, kv.data(), K, HD, mixed.data(), B); }},
+      {"attn Q K^T, pitch 1208", [&](Blas& b) { b.matmul(DType::BF16, false, q.data(), QH, HD, HD, QH * HD, true, kv.data(), K, HD, HD, K * HD, logits.data(), KP, QH * KP, B); }},
+      {"attn P V, pitch 1208  ", [&](Blas& b) { b.matmul(DType::BF16, false, probs.data(), QH, K, KP, QH * KP, false, kv.data(), K, HD, HD, K * HD, mixed.data(), HD, QH * HD, B); }},
+      {"attn dP = dO V^T      ", [&](Blas& b) { b.matmul_bf16(false, mixed.data(), QH, HD, true, kv.data(), K, HD, logits.data(), B); }},
+      {"attn dV = P^T dO      ", [&](Blas& b) { b.matmul_bf16(true, probs.data(), QH, K, false, mixed.data(), QH, HD, dkv.data(), B); }},
+      {"attn dV, pitch 1208   ", [&](Blas& b) { b.matmul(DType::BF16, true, probs.data(), QH, K, KP, QH * KP, false, mixed.data(), QH, HD, HD, QH * HD, dkv.data(), HD, K * HD, B); }},
+      {"attn dQ = dP K        ", [&](Blas& b) { b.matmul_bf16(false, probs.data(), QH, K, false, kv.data(), K, HD, mixed.data(), B); }},
+      {"attn dK = dP^T Q      ", [&](Blas& b) { b.matmul_bf16(true, probs.data(), QH, K, false, q.data(), QH, HD, dkv.data(), B); }},
+      {"attn dK, pitch 1208   ", [&](Blas& b) { b.matmul(DType::BF16, true, probs.data(), QH, K, KP, QH * KP, false, q.data(), QH, HD, HD, QH * HD, dkv.data(), HD, K * HD, B); }},
       {"siglip fc1 fwd    ", [&](Blas& b) { b.linear_bf16(x_v.data(), w_vm.data(), b_vm.data(), out_vm.data(), V, VD, VM); }},
   };
 
