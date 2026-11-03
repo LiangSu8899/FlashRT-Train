@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define FRT_TRAIN_ABI_VERSION 4
+#define FRT_TRAIN_ABI_VERSION 5
 
 typedef struct frt_trainer frt_trainer;
 
@@ -47,6 +47,8 @@ typedef struct frt_trainer_config {
   const char* gemm_algo;       /* "heuristic" | "autotune" */
   const char* mlp_gate_up;     /* "fused" | "split" */
   const char* key_pitch;       /* "aligned" | "packed" */
+  int64_t soft_prompt_tokens;  /* learned prompt tokens appended after the text (model.soft_prompt_embeddings rows of the
+                                  sample's dataset id); 0 (default): none, the parameter stays out of the graph */
 } frt_trainer_config;
 
 /* Fills every field with its default (no checkpoint, flow_matching, openpi_bf16, foreach, openpi hyper-parameters). */
@@ -64,6 +66,7 @@ typedef struct frt_step_inputs {
   const void* loss_mask;      /* device [B, suffix_len, A] per-element loss weights (the host's padding mask) in loss_mask_dtype, or NULL:
                                  with it the loss is sum(loss * w) / max(bf16(sum(w)), 1) as the host forms it from a bf16 mask */
   int loss_mask_dtype;        /* FRT_BF16 or FRT_F32 */
+  const int64_t* dataset_id;  /* HOST [B] dataset id per sample (soft prompt), or NULL without a soft prompt */
 } frt_step_inputs;
 
 typedef struct frt_step_result {

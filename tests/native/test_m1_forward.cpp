@@ -208,6 +208,10 @@ int main(int argc, char** argv) {
     }
   }
   in.batch = in.actions.shape[0];
+  if (const auto* d = inputs.find("dataset_id")) {  // the soft prompt's row selector (host int64 [B])
+    const auto* p = reinterpret_cast<const int64_t*>(inputs.data(*d));
+    in.dataset_id.assign(p, p + numel(d->shape));
+  }
   const auto& mask_entry = *inputs.find("lang_masks");
   in.lang_masks.assign(inputs.data(mask_entry), inputs.data(mask_entry) + numel(mask_entry.shape));
   for (int cam = 0; cam < 3; ++cam) {
@@ -219,13 +223,13 @@ int main(int argc, char** argv) {
               dtype_name(in.actions.dtype));
 
   {
-    const auto allowed = build_attention_allowed(in.lang_masks, in.batch, config, config.text_tokens, objective.blocks());
+    const auto allowed = build_attention_allowed(in.lang_masks, in.batch, config, config.text_tokens, objective.blocks(), config.soft_prompt_tokens);
     const auto ref_allowed = inter.values("attention_allowed");
     size_t mismatches = 0;
     for (size_t i = 0; i < allowed.size(); ++i) mismatches += (allowed[i] != 0) != (ref_allowed[i] != 0);
     std::printf("[%s] attention_allowed exact (%zu mismatches of %zu)\n", mismatches ? "FAIL" : "PASS", mismatches, allowed.size());
     failures += mismatches ? 1 : 0;
-    const auto positions = build_position_ids(in.lang_masks, in.batch, config, config.text_tokens, objective.blocks());
+    const auto positions = build_position_ids(in.lang_masks, in.batch, config, config.text_tokens, objective.blocks(), config.soft_prompt_tokens);
     const auto ref_positions = inter.values("position_ids");
     size_t pos_mismatch = 0;
     for (size_t i = 0; i < positions.size(); ++i) pos_mismatch += static_cast<double>(positions[i]) != ref_positions[i];

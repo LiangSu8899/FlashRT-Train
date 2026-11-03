@@ -26,6 +26,7 @@ struct HostForm {
     HostForm f;
     if (const char* v = std::getenv("FRT_TRAIN_OBJECTIVE")) f.objective = v;
     if (const char* v = std::getenv("FRT_TRAIN_TEXT_TOKENS")) f.config.text_tokens = std::atoll(v);
+    if (const char* v = std::getenv("FRT_TRAIN_SOFT_PROMPT")) f.config.soft_prompt_tokens = std::atoll(v);  // learned prompt tokens (0: none)
     if (const char* v = std::getenv("FRT_TRAIN_PROFILE")) {
       const std::string p = v;
       if (p == "openpi_bf16") f.config.profile = pi05::Profile::kOpenpiBf16;
@@ -43,7 +44,11 @@ struct HostForm {
     if (const char* v = std::getenv("FRT_TRAIN_MAX_GRAD_NORM")) f.max_grad_norm = std::atof(v);
     return f;
   }
-  std::unique_ptr<pi05::Objective> make_objective() const { return pi05::make_objective(objective); }
+  std::unique_ptr<pi05::Objective> make_objective() const {
+    auto o = pi05::make_objective(objective);
+    o->set_soft_prompt(config.soft_prompt_tokens);  // the soft prompt parameter joins the graph only when it is on
+    return o;
+  }
   AdamWConfig adamw_config() const {
     AdamWConfig c;
     c.impl = adamw;

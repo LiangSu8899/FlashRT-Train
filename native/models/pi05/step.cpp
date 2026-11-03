@@ -24,6 +24,7 @@ using namespace arch;
 const std::string kVision = "model.paligemma_with_expert.paligemma.model.vision_tower.vision_model.";
 const std::string kProjector = "model.paligemma_with_expert.paligemma.model.multi_modal_projector.linear";
 const std::string kEmbed = "model.paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight";
+const std::string kSoftPrompt = "model.soft_prompt_embeddings";  // [candidates, tokens, 2048], rows selected by dataset id
 const std::string kVlm = "model.paligemma_with_expert.paligemma.model.language_model.layers.";
 const std::string kExpert = "model.paligemma_with_expert.gemma_expert.model.layers.";
 const std::string kExpertNorm = "model.paligemma_with_expert.gemma_expert.model.norm.dense";
@@ -1062,6 +1063,15 @@ void Step::prepare(const StepInputs& in, StepState& st, bool tables) {
   st.embed_group_offsets = alloc(DType::I64, {BT + 1});
   st.embed_group_order = alloc(DType::I64, {BT});
   st.embed_unique_count = alloc(DType::I64, {1});
+  const int64_t L = soft_len(), BL = B * L;
+  if (L > 0) {
+    if (static_cast<int64_t>(in.dataset_id.size()) != B) throw std::runtime_error("the soft prompt needs StepInputs::dataset_id, one per sample");
+    st.soft_ids = alloc(DType::I64, {BL});
+    st.soft_unique_ids = alloc(DType::I64, {BL});
+    st.soft_group_offsets = alloc(DType::I64, {BL + 1});
+    st.soft_group_order = alloc(DType::I64, {BL});
+    st.soft_unique_count = alloc(DType::I64, {1});
+  }
 
   // Token ids of the kept columns (the read synchronizes), and for the text-embedding backward the unique ids with their
   // positions in order. Cut columns are padding with zero gradient, so leaving them out of the groups is exact.
@@ -1085,6 +1095,29 @@ void Step::prepare(const StepInputs& in, StepState& st, bool tables) {
     copy_host_to_device_async(device.data, staged, nbytes);
   };
   const int64_t unique_count = static_cast<int64_t>(st.embed_unique.size());
+  if (L > 0) {  // the prompt rows of every sample, and their groups (a dataset id shared by several samples sums in order)
+    const ParamView& soft = weights_.get(kSoftPrompt);
+    if (soft.shape.size() != 3 || soft.shape[1] != L) throw std::runtime_error("soft prompt parameter shape does not match Config::soft_prompt_tokens");
+    std::vector<int64_t> ids(BL);
+    for (int64_t b = 0; b < B; ++b) {
+      if (in.dataset_id[b] < 0 || in.dataset_id[b] >= soft.shape[0]) throw std::runtime_error("dataset_id outside the soft prompt table");
+      for (int64_t t = 0; t < L; ++t) ids[b * L + t] = in.dataset_id[b] * L + t;
+    }
+    std::map<int64_t, std::vector<int64_t>> groups;
+    for (int64_t i = 0; i < BL; ++i) groups[ids[i]].push_back(i);
+    st.soft_offsets.assign(1, 0);
+    for (auto& [id, members] : groups) {
+      st.soft_unique.push_back(id);
+      st.soft_order.insert(st.soft_order.end(), members.begin(), members.end());
+      st.soft_offsets.push_back(static_cast<int64_t>(st.soft_order.size()));
+    }
+    const int64_t soft_count = static_cast<int64_t>(st.soft_unique.size());
+    upload(kStageSoftIds, st.soft_ids, ids.data(), ids.size() * sizeof(int64_t));
+    upload(kStageSoftUnique, st.soft_unique_ids, st.soft_unique.data(), st.soft_unique.size() * sizeof(int64_t));
+    upload(kStageSoftOffsets, st.soft_group_offsets, st.soft_offsets.data(), st.soft_offsets.size() * sizeof(int64_t));
+    upload(kStageSoftOrder, st.soft_group_order, st.soft_order.data(), st.soft_order.size() * sizeof(int64_t));
+    upload(kStageSoftCount, st.soft_unique_count, &soft_count, sizeof soft_count);
+  }
   upload(kStageTokens, st.text_ids, kept.data(), kept.size() * sizeof(int64_t));
   upload(kStageUnique, st.embed_unique_ids, st.embed_unique.data(), st.embed_unique.size() * sizeof(int64_t));
   upload(kStageOffsets, st.embed_group_offsets, st.embed_offsets.data(), st.embed_offsets.size() * sizeof(int64_t));
@@ -1108,8 +1141,8 @@ void Step::prepare(const StepInputs& in, StepState& st, bool tables) {
 // Attention masks and RoPE tables into prepare()'s tensors, built on the host and queued as uploads.
 void Step::upload_tables(const StepInputs& in, StepState& st) {
   const int64_t B = st.batch, P = prefix_len(), S = config_.suffix_len, J = joint_len(), HD = kHeadDim, K_A = P + S;
-  const auto allowed = build_attention_allowed(in.lang_masks, B, config_, text_len_, blocks_);
-  const auto positions = build_position_ids(in.lang_masks, B, config_, text_len_, blocks_);
+  const auto allowed = build_attention_allowed(in.lang_masks, B, config_, text_len_, blocks_, soft_len());
+  const auto positions = build_position_ids(in.lang_masks, B, config_, text_len_, blocks_, soft_len());
   auto* const allowed_a = static_cast<uint8_t*>(staging(kStageMaskA, st.mask_a.nbytes()));
   auto* const allowed_b = blocks_ == 2 ? static_cast<uint8_t*>(staging(kStageMaskB, st.mask_b.nbytes())) : nullptr;
   const int64_t K_P = key_pitch();
@@ -1287,6 +1320,16 @@ StepOutputs Step::forward(const StepInputs& in, StepState& st, const CaptureFn& 
       kernels::scale_bf16(u16(text), u16(text), static_cast<float>(std::sqrt(double(DV))), text.numel());
     }
     copy_tokens(prefix, P, kCameras * T, text, st.text_len, 0, st.text_len, DV, B);
+    if (soft_len() > 0) {  // the learned prompt rows of each sample's dataset, after the text (not scaled)
+      const int64_t L = soft_len();
+      DTensor soft = alloc(sd, {B, L, DV});
+      if (sd == DType::F32) {
+        kernels::embedding_gather_f32(static_cast<const float*>(param(kSoftPrompt)), st.soft_ids.as<int64_t>(), f32(soft), B * L, DV);
+      } else {
+        kernels::embedding_gather_bf16(static_cast<uint16_t*>(param(kSoftPrompt)), st.soft_ids.as<int64_t>(), u16(soft), B * L, DV);
+      }
+      copy_tokens(prefix, P, kCameras * T + st.text_len, soft, L, 0, L, DV, B);
+    }
     arena_.release(mark);
   }
   if (capture) capture("prefix_embs", prefix);
@@ -1511,6 +1554,27 @@ void Step::backward(const StepInputs& in, const StepState& st, DeviceBuffer& gra
     }
     arena_.release(mark);
     if (gradients_ready_) gradients_ready_(weights_.get(kEmbed).name);
+  }
+  if (soft_len() > 0) {  // soft prompt rows: the prompt columns' gradient summed per table row, in group order
+    const int64_t L = soft_len();
+    const size_t mark = arena_.mark();
+    DTensor d_soft = alloc(sd, {B, L, DV});
+    copy_tokens(d_soft, L, 0, d_prefix, P, kCameras * T + st.text_len, L, DV, B);
+    const DTensor table_grad = grad_tensor(kSoftPrompt);
+    if (table_grad.dtype != sd) throw std::runtime_error("soft prompt gradient dtype must match the text stream");
+    if (touch(kSoftPrompt)) throw std::runtime_error("soft prompt gradient produced twice");
+    kernels::zero_bytes(table_grad.data, static_cast<int64_t>(table_grad.nbytes()));
+    if (sd == DType::F32) {
+      kernels::embedding_backward_accumulate_f32(f32(d_soft), st.soft_unique_ids.as<int64_t>(), st.soft_group_offsets.as<int64_t>(),
+                                                 st.soft_group_order.as<int64_t>(), f32(table_grad), st.soft_unique_count.as<int64_t>(),
+                                                 st.soft_unique_ids.numel(), DV);
+    } else {
+      kernels::embedding_backward_accumulate_bf16(u16(d_soft), st.soft_unique_ids.as<int64_t>(), st.soft_group_offsets.as<int64_t>(),
+                                                  st.soft_group_order.as<int64_t>(), grad(kSoftPrompt), st.soft_unique_count.as<int64_t>(),
+                                                  st.soft_unique_ids.numel(), DV);
+    }
+    arena_.release(mark);
+    if (gradients_ready_) gradients_ready_(weights_.get(kSoftPrompt).name);
   }
 
   // vision tower: the three cameras as one batch (camera-major rows), the patch embedding per camera

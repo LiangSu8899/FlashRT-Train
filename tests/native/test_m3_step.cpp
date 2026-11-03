@@ -135,6 +135,10 @@ StepInputs load_inputs(const std::string& path, std::vector<DeviceBuffer>& keep)
   }
   if (inputs.find("loss_mask")) keep.push_back(upload_entry(inputs, "loss_mask", in.loss_mask));  // the host's padding mask
   in.batch = in.actions.shape[0];
+  if (const auto* d = inputs.find("dataset_id")) {  // the soft prompt's row selector (host int64 [B])
+    const auto* p = reinterpret_cast<const int64_t*>(inputs.data(*d));
+    in.dataset_id.assign(p, p + numel(d->shape));
+  }
   const auto& mask_entry = *inputs.find("lang_masks");
   in.lang_masks.assign(inputs.data(mask_entry), inputs.data(mask_entry) + numel(mask_entry.shape));
   return in;

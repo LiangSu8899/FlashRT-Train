@@ -46,6 +46,9 @@ struct StepState {
   // Text-embedding backward grouping of the token ids: unique ids, group offsets into the positions ordered by id, and
   // the unique count; host copies and device uploads sized for the batch.
   std::vector<int64_t> embed_unique, embed_offsets, embed_order;
+  // Soft prompt: row ids (dataset_id * tokens + t) of every prompt token, and their groups for the ordered backward scatter.
+  DTensor soft_ids, soft_unique_ids, soft_group_offsets, soft_group_order, soft_unique_count;
+  std::vector<int64_t> soft_unique, soft_offsets, soft_order;
   DTensor embed_unique_ids, embed_group_offsets, embed_group_order, embed_unique_count;
   // Per-layer internals kept by the forward when the activation plan saves them (owned by Step's types; the tensors live
   // in the arena like everything above). The backward consumes them: run it once per forward.
@@ -97,7 +100,8 @@ class Step {
     dynamic_text_ = on;
     text_bucket_ = bucket > 0 ? bucket : 1;
   }
-  int64_t prefix_len() const { return arch::kCameras * arch::kVisionTokens + text_len_; }
+  int64_t soft_len() const { return config_.soft_prompt_tokens; }  // learned prompt tokens after the text (0: none)
+  int64_t prefix_len() const { return arch::kCameras * arch::kVisionTokens + text_len_ + soft_len(); }
   int64_t joint_len() const { return prefix_len() + blocks_ * config_.suffix_len; }
   // Row pitch of the attention logits / probabilities / masks over the K_A = prefix + suffix keys. The kernels and the
   // GEMMs accept a padded pitch (both blocks). Rows sit on a pitch rounded up to 8 keys (see key_pitch): the backward's
@@ -181,6 +185,7 @@ class Step {
   // device gets to them, so each slot is written once per step.
   enum StagingSlot {
     kStageMaskA, kStageMaskB, kStageCos, kStageSin, kStageUnique, kStageOffsets, kStageOrder, kStageCount, kStageTokens, kStageTime,
+    kStageSoftIds, kStageSoftUnique, kStageSoftOffsets, kStageSoftOrder, kStageSoftCount,
     kStageTimeEmbed0, kStageSlots = kStageTimeEmbed0 + 8  // one time-embedding slot per block
   };
   std::array<PinnedBuffer, kStageSlots> staging_;

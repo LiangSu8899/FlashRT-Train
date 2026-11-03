@@ -26,6 +26,8 @@ struct StepInputs {
   // Per-element weights of the loss (the host's padding mask): bf16 or f32 [B, S, A]. Empty: every element weighs 1.
   // With it the loss is sum(loss * w) / max(bf16(sum(w)), 1), as the host forms it from a bf16 mask.
   DTensor loss_mask;
+  // Soft prompt (Config::soft_prompt_tokens > 0): the dataset id of every sample (host [B]) selecting its prompt rows.
+  std::vector<int64_t> dataset_id;
 };
 
 struct StepOutputs {
@@ -52,10 +54,10 @@ struct ForwardHooks {
 // the valid prefix and its own block (bidirectional inside the block, nothing across blocks). lang_masks is laid out with
 // `text_tokens` columns per sample; only its first `text_len` columns are in the prefix.
 std::vector<uint8_t> build_attention_allowed(const std::vector<uint8_t>& lang_masks, int64_t batch, const Config& config,
-                                             int64_t text_len, int blocks);
+                                             int64_t text_len, int blocks, int64_t soft_len = 0);
 // positions[b, t]: prefix tokens count valid tokens from 0; every suffix block continues from the prefix's valid count.
 std::vector<int64_t> build_position_ids(const std::vector<uint8_t>& lang_masks, int64_t batch, const Config& config,
-                                        int64_t text_len, int blocks);
+                                        int64_t text_len, int blocks, int64_t soft_len = 0);
 
 }  // namespace pi05
 }  // namespace flashrt_train

@@ -117,6 +117,8 @@ struct frt_trainer {
       if (in.loss_mask_dtype != FRT_BF16 && in.loss_mask_dtype != FRT_F32) throw std::runtime_error("loss_mask_dtype must be FRT_BF16 or FRT_F32");
       s.loss_mask = {const_cast<void*>(in.loss_mask), {B, S, A}, in.loss_mask_dtype == FRT_BF16 ? DType::BF16 : DType::F32};
     }
+    if (in.dataset_id) s.dataset_id.assign(in.dataset_id, in.dataset_id + B);
+    if (model_config.soft_prompt_tokens > 0 && !in.dataset_id) throw std::runtime_error("the soft prompt needs dataset_id");
     return s;
   }
 
@@ -428,6 +430,9 @@ int frt_trainer_create(const frt_trainer_config* config, frt_trainer** out) {
     t->model_config.suffix_len = config->suffix_len;
     t->model_config.profile = parse_profile(config->profile ? config->profile : "openpi_bf16");
     t->objective = make_objective(config->objective ? config->objective : "flow_matching");
+    if (config->soft_prompt_tokens < 0) throw std::runtime_error("soft_prompt_tokens must be >= 0");
+    t->model_config.soft_prompt_tokens = config->soft_prompt_tokens;
+    t->objective->set_soft_prompt(config->soft_prompt_tokens);
     const Objective& objective = *t->objective;
     t->weights = std::make_unique<ModelWeights>(ModelWeights::load(
         config->model_path, [&objective](const std::string& name) { return out_of_graph(name) || objective.out_of_graph(name); },

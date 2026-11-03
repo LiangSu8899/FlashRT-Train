@@ -48,6 +48,9 @@ class Objective {
     (void)name;
     return false;
   }
+  // Config::soft_prompt_tokens, told before the weights load: an objective whose host leaves the soft prompt untrained
+  // when it is off keeps it out of the graph only then.
+  virtual void set_soft_prompt(int64_t tokens) { (void)tokens; }
 };
 
 }  // namespace pi05
