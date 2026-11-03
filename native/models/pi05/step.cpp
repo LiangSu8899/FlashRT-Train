@@ -636,19 +636,18 @@ void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTens
   // attention: outputs land directly in att's rows (a token's heads are contiguous)
   c.att = alloc(DType::BF16, {B, J, DV});
   const int64_t K_P = key_pitch(), K_P32 = probs_pitch(K_P), probs_a_len = K_A * H * K_P, probs_b_len = blocks_ == 2 ? S * H * K_P : 0;
-  if (!outputs) {
-    // The recompute keeps the fp32 probabilities for the backward if they fit next to the rest of this layer's
-    // backward peak: ~8 joint-state-sized grads per sample, one MLP chunk's three 16384-wide activations and one
-    // sample's attention buffers.
-    const size_t probs_bytes = static_cast<size_t>(B * (K_A + (blocks_ == 2 ? S : 0)) * H * K_P32) * sizeof(float);
+  // A recompute keeps the bf16 logits for the backward (which redoes the softmax from them: the same bits as from kept
+  // fp32 probabilities, at half the bytes and without writing them here) if they fit next to the rest of this layer's
+  // backward peak: ~8 joint-state-sized grads per sample, one MLP chunk's three 16384-wide activations and one sample's
+  // attention buffers. A saving forward keeps them regardless.
+  bool keep_logits = save;
+  if (!outputs && !save) {
+    const size_t logits_bytes = static_cast<size_t>(B * (probs_a_len + probs_b_len)) * 2;
     const size_t headroom = static_cast<size_t>(B * J * DV) * 2 * 8 + static_cast<size_t>(std::min(B, kMlpChunkSamples) * P * kVlmMlp) * 2 * 3 +
                             static_cast<size_t>(B * (probs_a_len + probs_b_len)) * 2 * 4 + (size_t{256} << 20);
-    if (arena_.capacity() - arena_.used() >= probs_bytes + headroom) {
-      c.p32_a = alloc(DType::F32, {B, K_A * H, K_P32});
-      if (blocks_ == 2) c.p32_b = alloc(DType::F32, {B, S * H, K_P32});
-    }
+    keep_logits = arena_.capacity() - arena_.used() >= logits_bytes + headroom;
   }
-  if (save) {  // the logits are computed straight into the kept tensors
+  if (keep_logits) {  // the logits are computed straight into the kept tensors
     c.logits_a = alloc(DType::BF16, {B, K_A * H, K_P});
     if (blocks_ == 2) c.logits_b = alloc(DType::BF16, {B, S * H, K_P});
   }
@@ -660,7 +659,7 @@ void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTens
     const size_t mark = arena_.mark();
     const float att_scale = 1.0f / std::sqrt(static_cast<float>(HD));
     const int64_t q_stride = J * H * HD, kv_stride = J * HD;
-    DTensor logits = save ? c.logits_a : alloc(DType::BF16, {B, K_A * H, K_P});
+    DTensor logits = keep_logits ? c.logits_a : alloc(DType::BF16, {B, K_A * H, K_P});
     DTensor probs = alloc(DType::BF16, {B, K_A * H, K_P});
     blas_.matmul(DType::BF16, false, c.q_rot.data, K_A * H, HD, HD, q_stride, true, c.k_rot.data, K_A, HD, HD, kv_stride, logits.data, K_P, probs_a_len, B);
     if (c.p32_a.data) {
@@ -672,7 +671,7 @@ void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTens
     if (blocks_ == 2) {
       DTensor k_b = alloc(DType::BF16, {B, K_A, HD}), v_b = alloc(DType::BF16, {B, K_A, HD});
       gather_block_b_kv(c, k_b, v_b);
-      DTensor logits_b = save ? c.logits_b : alloc(DType::BF16, {B, S * H, K_P});
+      DTensor logits_b = keep_logits ? c.logits_b : alloc(DType::BF16, {B, S * H, K_P});
       DTensor probs_b = alloc(DType::BF16, {B, S * H, K_P});
       blas_.matmul(DType::BF16, false, at(c.q_rot, K_A * H * HD), S * H, HD, HD, q_stride, true, k_b.data, K_A, HD, HD, K_A * HD, logits_b.data, K_P,
                    probs_b_len, B);
