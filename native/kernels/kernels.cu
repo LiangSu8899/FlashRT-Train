@@ -200,13 +200,24 @@ __global__ void k_scale(const uint16_t* in, uint16_t* out, float scale, int64_t 
   if (i < n) out[i] = bf16_store(bf16_load(in[i]) * scale);
 }
 
+__device__ __forceinline__ float gelu_tanh_elem(float x) {
+  const float inner = 0.7978845608028654f * (x + 0.044715f * (x * x * x));
+  return 0.5f * x * (1.0f + std::tanh(inner));
+}
+
 __global__ void k_gelu_tanh(const uint16_t* in, uint16_t* out, int64_t n) {
   const int64_t i = FRT_INDEX();
-  if (i < n) {
-    const float x = bf16_load(in[i]);
-    const float inner = 0.7978845608028654f * (x + 0.044715f * (x * x * x));
-    out[i] = bf16_store(0.5f * x * (1.0f + std::tanh(inner)));
-  }
+  if (i < n) out[i] = bf16_store(gelu_tanh_elem(bf16_load(in[i])));
+}
+
+// The same by 16-byte vectors (n % 8 == 0, aligned bases).
+__global__ void k_gelu_tanh_vec(const uint16_t* in, uint16_t* out, int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  float x[8];
+  Vec16<uint16_t>::load(in + j * 8, x);
+  for (int i = 0; i < 8; ++i) x[i] = gelu_tanh_elem(x[i]);
+  Vec16<uint16_t>::store(out + j * 8, x);
 }
 
 template <typename T>
@@ -1319,15 +1330,29 @@ __global__ void k_squared_error(const P* pi, const A* actions, const float* nois
 constexpr float kGeluBeta = 0.7978845608028654f;  // sqrt(2 / pi)
 constexpr float kGeluKappa = 0.044715f;
 
-__global__ void k_gelu_tanh_bwd(const uint16_t* x, const uint16_t* grad_out, uint16_t* grad_in, int64_t n) {
-  const int64_t i = FRT_INDEX();
-  if (i >= n) return;
-  const float v = bf16_load(x[i]);
+__device__ __forceinline__ float gelu_tanh_bwd_elem(float v, float grad_out) {
   const float x_sq = v * v;
   const float t = std::tanh(kGeluBeta * (v + kGeluKappa * x_sq * v));
   const float left_derivative = 0.5f * (1.0f + t);
   const float right_derivative = 0.5f * v * (1.0f - t * t) * kGeluBeta * (1.0f + 3.0f * kGeluKappa * x_sq);
-  grad_in[i] = bf16_store(bf16_load(grad_out[i]) * (left_derivative + right_derivative));
+  return grad_out * (left_derivative + right_derivative);
+}
+
+__global__ void k_gelu_tanh_bwd(const uint16_t* x, const uint16_t* grad_out, uint16_t* grad_in, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  grad_in[i] = bf16_store(gelu_tanh_bwd_elem(bf16_load(x[i]), bf16_load(grad_out[i])));
+}
+
+// The same by 16-byte vectors (n % 8 == 0, aligned bases); grad_in may alias grad_out.
+__global__ void k_gelu_tanh_bwd_vec(const uint16_t* x, const uint16_t* grad_out, uint16_t* grad_in, int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  float v[8], d[8];
+  Vec16<uint16_t>::load(x + j * 8, v);
+  Vec16<uint16_t>::load(grad_out + j * 8, d);
+  for (int i = 0; i < 8; ++i) v[i] = gelu_tanh_bwd_elem(v[i], d[i]);
+  Vec16<uint16_t>::store(grad_in + j * 8, v);
 }
 
 // GeGLU product gelu_tanh(gate) * up and its backward in one pass each, with exactly the per-element arithmetic and
@@ -1765,6 +1790,10 @@ void adamw_step_fused_master(uint16_t* param, const uint16_t* grad, float* maste
 }
 
 void gelu_tanh_backward_bf16(const uint16_t* x, const uint16_t* grad_out, uint16_t* grad_in, int64_t n) {
+  if (n % 8 == 0 && aligned_to(x, 16) && aligned_to(grad_out, 16) && aligned_to(grad_in, 16)) {
+    FRT_LAUNCH(k_gelu_tanh_bwd_vec, n / 8, x, grad_out, grad_in);
+    return;
+  }
   FRT_LAUNCH(k_gelu_tanh_bwd, n, x, grad_out, grad_in);
 }
 
@@ -2076,7 +2105,13 @@ void add_bf16(const uint16_t* a, const uint16_t* b, uint16_t* out, int64_t n) {
 }
 void mul_bf16(const uint16_t* a, const uint16_t* b, uint16_t* out, int64_t n) { FRT_LAUNCH(k_mul, n, a, b, out); }
 void scale_bf16(const uint16_t* in, uint16_t* out, float scale, int64_t n) { FRT_LAUNCH(k_scale, n, in, out, scale); }
-void gelu_tanh_bf16(const uint16_t* in, uint16_t* out, int64_t n) { FRT_LAUNCH(k_gelu_tanh, n, in, out); }
+void gelu_tanh_bf16(const uint16_t* in, uint16_t* out, int64_t n) {
+  if (n % 8 == 0 && aligned_to(in, 16) && aligned_to(out, 16)) {
+    FRT_LAUNCH(k_gelu_tanh_vec, n / 8, in, out);
+    return;
+  }
+  FRT_LAUNCH(k_gelu_tanh, n, in, out);
+}
 void silu_bf16(const uint16_t* in, uint16_t* out, int64_t n) { FRT_LAUNCH(k_silu<uint16_t>, n, in, out); }
 void silu_f32(const float* in, float* out, int64_t n) { FRT_LAUNCH(k_silu<float>, n, in, out); }
 

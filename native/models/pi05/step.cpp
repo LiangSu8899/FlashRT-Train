@@ -50,13 +50,12 @@ void* at(const DTensor& t, int64_t offset) { return static_cast<char*>(t.data) +
 DTensor view(const DTensor& t, int64_t offset, std::vector<int64_t> shape) { return {at(t, offset), std::move(shape), t.dtype}; }
 
 // dst[b, dst_pos .. dst_pos + count) = src[b, src_pos .. src_pos + count), `width` elements per token.
+// One strided copy: the samples are the rows, a sample's token range the row width.
 void copy_tokens(const DTensor& dst, int64_t dst_len, int64_t dst_pos, const DTensor& src, int64_t src_len, int64_t src_pos,
                  int64_t count, int64_t width, int64_t batch) {
   const size_t eb = dtype_size(dst.dtype);
-  for (int64_t b = 0; b < batch; ++b) {
-    copy_device_to_device(static_cast<char*>(dst.data) + (b * dst_len + dst_pos) * width * eb,
-                          static_cast<char*>(src.data) + (b * src_len + src_pos) * width * eb, count * width * eb);
-  }
+  copy_device_to_device_2d(static_cast<char*>(dst.data) + dst_pos * width * eb, dst_len * width * eb, static_cast<const char*>(src.data) + src_pos * width * eb,
+                           src_len * width * eb, count * width * eb, batch);
 }
 
 // Sinusoidal time embedding (min period 4e-3, max period 4), computed in float64 like the reference and rounded to fp32,
