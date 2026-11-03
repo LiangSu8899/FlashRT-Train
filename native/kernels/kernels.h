@@ -268,6 +268,15 @@ void time_major_to_frames_bf16(const uint16_t* in, uint16_t* out, int64_t sequen
                                int64_t head_dim);
 // allowed[b, q, k] = (k <= q) for `batch` entries of a len x len mask.
 void causal_mask(uint8_t* allowed, int64_t batch, int64_t len);
+// Fused causal attention over frames (temporal.cu): one warp per (sequence, token, head) entry on the frame-major rows
+// [sequences * frames * tokens, heads * head_dim] of q, k, v and out, with the rounding points of the GEMM + masked softmax
+// + GEMM path over the time-major layout (frames_to_time_major_bf16 + causal_mask). head_dim must be 72, frames <= 8.
+void temporal_attention_forward_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out, float scale, int64_t sequences,
+                                     int64_t frames, int64_t tokens, int64_t heads, int64_t head_dim);
+// Its backward from q, k, v and the output gradient: d_q, d_k, d_v in the same layout (the softmax backward recomputed
+// from q and k, the gradients rounded where the GEMMs rounded).
+void temporal_attention_backward_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v, const uint16_t* d_out, uint16_t* d_q, uint16_t* d_k,
+                                      uint16_t* d_v, float scale, int64_t sequences, int64_t frames, int64_t tokens, int64_t heads, int64_t head_dim);
 
 void adamw_step_fused_master(uint16_t* param, const uint16_t* grad, float* master, float* exp_avg, float* exp_avg_sq, int64_t n, float grad_scale,
                              double lr, double beta1, double beta2, double eps, double weight_decay, double bias_correction1,

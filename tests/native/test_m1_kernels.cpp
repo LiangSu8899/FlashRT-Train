@@ -476,6 +476,71 @@ void test_image_history() {
   check_codes("add_frame_table", dy.download(), aref, 0);
 }
 
+// The fused causal attention over frames against a CPU model of the replaced path's rounding points (fp32 dots in
+// sequential order here, a warp butterfly there: one code of tolerance).
+void test_temporal_attention() {
+  const int64_t S = 2, F = 6, T = 5, H = 3, HD = 72, D = H * HD, R = S * F * T;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
+  auto q = random_bf16(R * D), k = random_bf16(R * D), v = random_bf16(R * D), dout = random_bf16(R * D);
+  Dev<uint16_t> dq(q), dk(k), dv(v), ddout(dout), dres(R * D), gq(R * D), gk(R * D), gv(R * D);
+  kernels::temporal_attention_forward_bf16(dq.ptr(), dk.ptr(), dv.ptr(), dres.ptr(), scale, S, F, T, H, HD);
+  kernels::temporal_attention_backward_bf16(dq.ptr(), dk.ptr(), dv.ptr(), ddout.ptr(), gq.ptr(), gk.ptr(), gv.ptr(), scale, S, F, T, H, HD);
+  const auto rb = [](float x) { return bf16_to_f32(f32_to_bf16(x)); };
+  const auto row = [&](int64_t s, int64_t f, int64_t t, int64_t h) { return ((s * F + f) * T + t) * D + h * HD; };
+  std::vector<uint16_t> out_ref(R * D), dq_ref(R * D), dk_ref(R * D), dv_ref(R * D);
+  for (int64_t s = 0; s < S; ++s)
+    for (int64_t t = 0; t < T; ++t)
+      for (int64_t h = 0; h < H; ++h) {
+        std::vector<float> dk_acc(F * HD, 0.0f), dv_acc(F * HD, 0.0f);
+        for (int64_t i = 0; i < F; ++i) {
+          const uint16_t* qi = &q[row(s, i, t, h)];
+          const uint16_t* di = &dout[row(s, i, t, h)];
+          std::vector<float> z(i + 1), p(i + 1), dp(i + 1);
+          float m = -3.0e38f;
+          for (int64_t j = 0; j <= i; ++j) {
+            float dot = 0.0f;
+            for (int64_t d = 0; d < HD; ++d) dot = std::fma(bf16_to_f32(qi[d]), bf16_to_f32(k[row(s, j, t, h) + d]), dot);
+            z[j] = rb(rb(dot) * scale);
+            m = std::max(m, z[j]);
+          }
+          float l = 0.0f;
+          for (int64_t j = 0; j <= i; ++j) {
+            z[j] = std::exp(z[j] - m);
+            l += z[j];
+          }
+          float sum_pdp = 0.0f;
+          for (int64_t j = 0; j <= i; ++j) {
+            p[j] = z[j] / l;
+            float dot = 0.0f;
+            for (int64_t d = 0; d < HD; ++d) dot = std::fma(bf16_to_f32(di[d]), bf16_to_f32(v[row(s, j, t, h) + d]), dot);
+            dp[j] = rb(dot);
+            sum_pdp = std::fma(p[j], dp[j], sum_pdp);
+          }
+          for (int64_t d = 0; d < HD; ++d) {
+            float o = 0.0f, gq_d = 0.0f;
+            for (int64_t j = 0; j <= i; ++j) {
+              const float pb = rb(p[j]), g = rb(rb(p[j] * (dp[j] - sum_pdp)) * scale);
+              o = std::fma(pb, bf16_to_f32(v[row(s, j, t, h) + d]), o);
+              gq_d = std::fma(g, bf16_to_f32(k[row(s, j, t, h) + d]), gq_d);
+              dk_acc[j * HD + d] = std::fma(g, bf16_to_f32(qi[d]), dk_acc[j * HD + d]);
+              dv_acc[j * HD + d] = std::fma(pb, bf16_to_f32(di[d]), dv_acc[j * HD + d]);
+            }
+            out_ref[row(s, i, t, h) + d] = f32_to_bf16(o);
+            dq_ref[row(s, i, t, h) + d] = f32_to_bf16(gq_d);
+          }
+        }
+        for (int64_t j = 0; j < F; ++j)
+          for (int64_t d = 0; d < HD; ++d) {
+            dk_ref[row(s, j, t, h) + d] = f32_to_bf16(dk_acc[j * HD + d]);
+            dv_ref[row(s, j, t, h) + d] = f32_to_bf16(dv_acc[j * HD + d]);
+          }
+      }
+  check_codes("temporal_attention fwd", dres.download(), out_ref, 1, 1e-3f);
+  check_codes("temporal_attention d_q", gq.download(), dq_ref, 1, 1e-3f);
+  check_codes("temporal_attention d_k", gk.download(), dk_ref, 1, 1e-3f);
+  check_codes("temporal_attention d_v", gv.download(), dv_ref, 1, 1e-3f);
+}
+
 }  // namespace
 
 int main() {
@@ -486,6 +551,7 @@ int main() {
   test_inputs_and_loss();
   test_matmul();
   test_image_history();
+  test_temporal_attention();
   cuda_synchronize();
   std::printf("M1 kernels %s (%d failures)\n", failures == 0 ? "OK" : "FAILED", failures);
   return failures == 0 ? 0 : 1;
