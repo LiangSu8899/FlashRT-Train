@@ -16,6 +16,7 @@ class Arena {
   void release(size_t mark);
   size_t used() const { return top_; }
   size_t peak() const { return peak_; }
+  void reset_peak() { peak_ = top_; }  // start measuring the high-water mark from here
   size_t capacity() const { return buffer_.nbytes(); }
   // A new capacity while nothing is allocated (the old buffer is freed first, so the new one may take its memory).
   void resize(size_t capacity_bytes);

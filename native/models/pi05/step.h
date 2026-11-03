@@ -66,7 +66,16 @@ class Step {
   // recomputes the rest. 0 recomputes everything (like eager with per-layer checkpointing). Gradients are bit-identical
   // for every budget: the recompute repeats the forward's calls exactly.
   static constexpr size_t kSaveEverything = static_cast<size_t>(-1);
+  // Automatic budget: the first step at a batch size recomputes everything and measures the arena's high-water mark;
+  // later steps at that batch size keep activations in whatever the arena has above it (less a margin). Gradients are
+  // the same bits whatever is kept.
+  static constexpr size_t kAutoBudget = static_cast<size_t>(-2);
   void set_activation_budget(size_t bytes) { activation_budget_ = bytes; }
+  // The budget plan_activations uses for a batch size (kAutoBudget resolved; 0 while calibrating).
+  size_t activation_budget_for(int64_t batch) const {
+    if (activation_budget_ != kAutoBudget) return activation_budget_;
+    return batch == auto_budget_batch_ ? auto_budget_bytes_ : 0;
+  }
   bool fused_gate_up(const ParamView& gate, const ParamView& up) const;  // whether these two run as one GEMM
   size_t activation_budget() const { return activation_budget_; }
 
@@ -160,6 +169,9 @@ class Step {
   bool touch(const std::string& name) { return !grads_written_.insert(weights_.get(name).name).second; }
   bool ln_touch(const std::string& weight, const std::string& bias);
   size_t activation_budget_ = 0;
+  size_t auto_budget_bytes_ = 0;    // kAutoBudget: the budget measured for auto_budget_batch_
+  int64_t auto_budget_batch_ = -1;
+  bool calibrating_budget_ = false;  // this step measures the recompute-everything high-water mark
   bool dynamic_text_ = false;
   int64_t text_bucket_ = 1;
   int64_t text_len_ = 0;  // set by prepare()

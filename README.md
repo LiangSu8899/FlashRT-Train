@@ -58,6 +58,14 @@ result = trainer.step(images, lang_tokens, lang_masks, actions, noise, lr=lr, ti
 `tests/native/test_c_abi` checks that a step through the library and the same
 step through the engine's C++ interface are bit for bit the same.
 
+Activation memory is budgeted automatically: the first step at a batch size
+recomputes every layer in the backward and measures the arena's high-water
+mark; later steps keep as many layer activations as the arena has room for
+above it. Gradients are the same bits whatever is kept, so the batch size is
+bounded by the parameters, gradients and optimizer states alone (on an 80 GB
+A800, batch 32 per GPU for π0.5 with the fp32-master optimizer sharded over
+two GPUs; `activation_budget` sets a fixed budget instead).
+
 Three choices change only the accumulation order and are judged by the sigma
 gates ([docs/EQUIVALENCE.md](docs/EQUIVALENCE.md)): the GEMM algorithm
 (`gemm_algo`: the heuristic's first choice, or `autotune`, which times the

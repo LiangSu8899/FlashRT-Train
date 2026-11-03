@@ -180,7 +180,8 @@ Step::ActivationPlan Step::plan_activations(int64_t B) const {
   plan.joint_core.assign(kLayers, false);
   plan.joint_mlp.assign(kLayers, false);
   plan.siglip.assign(kVisionLayers, false);
-  if (activation_budget_ == 0) return plan;
+  const size_t budget = activation_budget_for(B);
+  if (budget == 0) return plan;
   const int64_t BV = kCameras * B;  // the tower's batch
 
   // Bytes of what joint_layer / siglip_layer keep, tensor by tensor (4 bytes for fp32 statistics, 2 for bf16).
@@ -205,7 +206,7 @@ Step::ActivationPlan Step::plan_activations(int64_t B) const {
 
   // Greedy by recompute time saved per byte (B=16 profile: joint cores ~14-21 ms/GB, VLM MLP ~9, SigLIP ~7).
   auto take = [&](size_t bytes) {
-    if (bytes > activation_budget_ - plan.bytes) return false;
+    if (bytes > budget - plan.bytes) return false;
     plan.bytes += bytes;
     return true;
   };
@@ -1156,6 +1157,10 @@ StepOutputs Step::forward(const StepInputs& in, StepState& st, const CaptureFn& 
   const int64_t B = in.batch, P = prefix_len(), S = config_.suffix_len, DV = kVlmDim, DE = kExpertDim;
   const int64_t T = kVisionTokens, VD = kVisionDim, A = in.actions.shape[2];
   if (!st.prepared) prepare(in, st, false);
+  if (activation_budget_ == kAutoBudget && B != auto_budget_batch_) {  // calibrate: recompute everything, measure the peak
+    calibrating_budget_ = true;
+    arena_.reset_peak();
+  }
   const ActivationPlan plan = plan_activations(B);
   std::shared_ptr<SavedActivations> saved;
   if (plan.bytes > 0) {
@@ -1560,6 +1565,12 @@ void Step::backward(const StepInputs& in, const StepState& st, DeviceBuffer& gra
     if (!p.in_graph || grads_written_.count(p.name)) continue;
     grads_unproduced_.push_back(p.name);
     kernels::zero_bytes(grads_ + p.grad_offset / sizeof(uint16_t), static_cast<int64_t>(p.nbytes));
+  }
+  if (calibrating_budget_) {  // what the arena holds above the recompute-everything high-water mark goes to kept activations
+    const size_t margin = static_cast<size_t>(512) << 20;
+    auto_budget_bytes_ = arena_.capacity() > arena_.peak() + margin ? arena_.capacity() - arena_.peak() - margin : 0;
+    auto_budget_batch_ = in.batch;
+    calibrating_budget_ = false;
   }
   arena_.release(backward_mark);
 }

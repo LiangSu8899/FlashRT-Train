@@ -228,7 +228,7 @@ class Trainer:
                 setattr(c, field, value)
         c.arena_bytes = arena_bytes
         c.arena_margin_bytes = arena_margin_bytes
-        if activation_budget is not None:
+        if activation_budget is not None:  # None: automatic; -1: keep everything; 0: recompute all; else bytes
             c.activation_budget = ctypes.c_size_t(activation_budget if activation_budget >= 0 else -1).value
         c.dynamic_text = int(dynamic_text)
         c.text_bucket = text_bucket

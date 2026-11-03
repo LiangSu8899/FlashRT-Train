@@ -402,7 +402,7 @@ void frt_trainer_config_default(frt_trainer_config* c) {
   c->eps = adamw.eps;
   c->weight_decay = adamw.weight_decay;
   c->max_grad_norm = adamw.max_grad_norm;
-  c->activation_budget = static_cast<size_t>(-1);
+  c->activation_budget = static_cast<size_t>(-2);  // automatic
   c->optimizer = 1;
   c->device = -1;
   c->shard_optimizer = 1;

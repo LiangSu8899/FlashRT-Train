@@ -33,7 +33,9 @@ typedef struct frt_trainer_config {
   double beta1, beta2, eps, weight_decay, max_grad_norm; /* max_grad_norm <= 0: no clipping */
   size_t arena_bytes;          /* activation arena; 0 = free device memory minus arena_margin_bytes */
   size_t arena_margin_bytes;   /* with arena_bytes 0: memory left to the host (default 1 GiB when 0) */
-  size_t activation_budget;    /* bytes of activations kept for the backward; (size_t)-1 keeps everything, 0 recomputes all */
+  size_t activation_budget;    /* bytes of activations kept for the backward; (size_t)-2 (default): automatic, the first step
+                                  at a batch size recomputes everything and measures what the arena has to spare;
+                                  (size_t)-1 keeps everything, 0 recomputes all */
   int dynamic_text;            /* 1: cut the text columns no sample uses (another accumulation order; see Step) */
   int64_t text_bucket;         /* with dynamic_text: round the kept length up to a multiple */
   int optimizer;               /* 1: allocate AdamW states and let frt_trainer_step update; 0: forward + backward only */
