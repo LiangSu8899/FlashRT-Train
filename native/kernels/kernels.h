@@ -146,6 +146,14 @@ void squared_error_f32(const DTensor& pi, const DTensor& actions, const float* n
 void squared_error_backward_bf16(const uint16_t* pi, const DTensor& actions, const float* noise, Target target, float scale,
                                  uint16_t* grad, int64_t n);
 void squared_error_backward(const DTensor& pi, const DTensor& actions, const float* noise, Target target, float scale, const DTensor& grad);
+// The same for a weighted loss sum(l * w) / count: grad = 2 * (w / count) * (pi - target), w bf16 or f32 [n], count a device
+// f32 (loss_mask_count).
+void squared_error_backward_bf16(const uint16_t* pi, const DTensor& actions, const float* noise, Target target, const DTensor& weights,
+                                 const float* count, uint16_t* grad, int64_t n);
+void squared_error_backward(const DTensor& pi, const DTensor& actions, const float* noise, Target target, const DTensor& weights, const float* count,
+                            const DTensor& grad);
+// count[0] = max(bf16(sum(w)), 1): the host's `mask.sum().clamp(min=1)` over a bf16 mask (the sum rounds to bf16).
+void loss_mask_count(const DTensor& weights, float* count);
 
 // ---- backward ------------------------------------------------------------------------------------
 // Gradients are bf16 unless noted. "accumulate" adds into an existing bf16 gradient buffer (PyTorch .grad += ...).

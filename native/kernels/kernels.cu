@@ -1674,6 +1674,38 @@ __global__ void k_squared_error_bwd(const P* pi, const A* actions, const float* 
   grad[i] = store_as<P>(scale * (load_f32(pi[i]) - ref));
 }
 
+// Weighted: d (sum(l * w) / count) / d pi = 2 * (w / count) * (pi - target), the host's (1 / mask.sum()) * mask then
+// the squared error's backward.
+template <typename P, typename A, typename W>
+__global__ void k_squared_error_bwd_w(const P* pi, const A* actions, const float* noise, int target, const float* count, const W* w, P* grad,
+                                      int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const float a = load_f32(actions[i]);
+  const float ref = target == 0 ? a : noise[i] - a;
+  const float g = load_f32(w[i]) / count[0];
+  grad[i] = store_as<P>((2.0f * g) * (load_f32(pi[i]) - ref));
+}
+
+// count[0] = max(bf16(sum(w)), 1) by one block: the mask's sum is exact in fp32 for 0/1 weights, then rounds to bf16 as
+// the host's bf16 tensor sum does.
+template <typename W>
+__global__ void k_loss_mask_count(const W* w, int64_t n, float* count) {
+  __shared__ float part[256];
+  float acc = 0.0f;
+  for (int64_t i = threadIdx.x; i < n; i += 256) acc += load_f32(w[i]);
+  part[threadIdx.x] = acc;
+  __syncthreads();
+  for (int stride = 128; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride) part[threadIdx.x] += part[threadIdx.x + stride];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    const float rounded = bf16_load(bf16_store(part[0]));
+    count[0] = rounded < 1.0f ? 1.0f : rounded;
+  }
+}
+
 // ---- optimizer -----------------------------------------------------------------------------------------
 constexpr int kReduceBlock = 256;
 
@@ -2555,6 +2587,29 @@ void squared_error_backward_impl(const P* pi, const DTensor& actions, const floa
   }
 }
 
+template <typename P, typename A>
+void squared_error_backward_w_impl2(const P* pi, const A* actions, const float* noise, int target, const DTensor& weights, const float* count, P* grad,
+                                    int64_t n) {
+  if (weights.numel() != n) throw std::runtime_error("squared_error_backward: weights must match the loss elements");
+  if (weights.dtype == DType::F32) {
+    FRT_LAUNCH((k_squared_error_bwd_w<P, A, float>), n, pi, actions, noise, target, count, weights.as<float>(), grad);
+  } else if (weights.dtype == DType::BF16) {
+    FRT_LAUNCH((k_squared_error_bwd_w<P, A, uint16_t>), n, pi, actions, noise, target, count, weights.as<uint16_t>(), grad);
+  } else {
+    throw std::runtime_error("squared_error_backward: weights must be bf16 or f32");
+  }
+}
+
+template <typename P>
+void squared_error_backward_w_impl(const P* pi, const DTensor& actions, const float* noise, int target, const DTensor& weights, const float* count, P* grad,
+                                   int64_t n) {
+  if (actions.dtype == DType::F32) {
+    squared_error_backward_w_impl2<P, float>(pi, actions.as<float>(), noise, target, weights, count, grad, n);
+  } else {
+    squared_error_backward_w_impl2<P, uint16_t>(pi, actions.as<uint16_t>(), noise, target, weights, count, grad, n);
+  }
+}
+
 }  // namespace
 
 void squared_error_f32(const uint16_t* pi, const DTensor& actions, const float* noise, Target target, bool accumulate, float* out,
@@ -2575,6 +2630,35 @@ void squared_error_f32(const DTensor& pi, const DTensor& actions, const float* n
 void squared_error_backward_bf16(const uint16_t* pi, const DTensor& actions, const float* noise, Target target, float scale,
                                  uint16_t* grad, int64_t n) {
   squared_error_backward_impl(pi, actions, noise, target == Target::kActions ? 0 : 1, scale, grad, n);
+}
+
+void squared_error_backward_bf16(const uint16_t* pi, const DTensor& actions, const float* noise, Target target, const DTensor& weights,
+                                 const float* count, uint16_t* grad, int64_t n) {
+  squared_error_backward_w_impl(pi, actions, noise, target == Target::kActions ? 0 : 1, weights, count, grad, n);
+}
+
+void squared_error_backward(const DTensor& pi, const DTensor& actions, const float* noise, Target target, const DTensor& weights, const float* count,
+                            const DTensor& grad) {
+  require_param_dtype(pi, "squared_error pi");
+  if (grad.dtype != pi.dtype) throw std::runtime_error("squared_error_backward: grad dtype must match pi");
+  const int t = target == Target::kActions ? 0 : 1;
+  if (pi.dtype == DType::F32) {
+    squared_error_backward_w_impl(pi.as<float>(), actions, noise, t, weights, count, grad.as<float>(), pi.numel());
+  } else {
+    squared_error_backward_w_impl(pi.as<uint16_t>(), actions, noise, t, weights, count, grad.as<uint16_t>(), pi.numel());
+  }
+}
+
+void loss_mask_count(const DTensor& weights, float* count) {
+  cudaStream_t stream = static_cast<cudaStream_t>(compute_stream());
+  if (weights.dtype == DType::F32) {
+    k_loss_mask_count<float><<<1, 256, 0, stream>>>(weights.as<float>(), weights.numel(), count);
+  } else if (weights.dtype == DType::BF16) {
+    k_loss_mask_count<uint16_t><<<1, 256, 0, stream>>>(weights.as<uint16_t>(), weights.numel(), count);
+  } else {
+    throw std::runtime_error("loss_mask_count: weights must be bf16 or f32");
+  }
+  check_launch("loss_mask_count");
 }
 
 void squared_error_backward(const DTensor& pi, const DTensor& actions, const float* noise, Target target, float scale, const DTensor& grad) {

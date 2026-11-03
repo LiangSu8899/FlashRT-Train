@@ -36,8 +36,11 @@ class Objective {
   // reports its mean.
   virtual void loss(const StepInputs& in, const std::vector<DTensor>& pi, const DTensor& loss_elements) const = 0;
 
-  // d(mean loss) / d pi[blk] into d_pi[blk] ([B, S, A], the dtype of pi[blk]).
-  virtual void loss_backward(const StepInputs& in, const std::vector<DTensor>& pi, const std::vector<DTensor>& d_pi) const = 0;
+  // d loss / d pi[blk] into d_pi[blk] ([B, S, A], the dtype of pi[blk]). The loss is the mean of the per-element losses,
+  // or, with `loss_mask` (StepInputs::loss_mask, else empty), sum(loss * w) / count where `loss_count` is the step's
+  // device f32 [1] holding max(bf16(sum(w)), 1).
+  virtual void loss_backward(const StepInputs& in, const std::vector<DTensor>& pi, const std::vector<DTensor>& d_pi, const DTensor& loss_mask,
+                             const DTensor& loss_count) const = 0;
 
   // Parameters this objective's host leaves out of the training graph (their gradient is None there) beyond the
   // architecture's own (config.h out_of_graph): the step computes no gradient for them, the optimizer skips them.

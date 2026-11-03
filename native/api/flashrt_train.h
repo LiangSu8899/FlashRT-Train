@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define FRT_TRAIN_ABI_VERSION 3
+#define FRT_TRAIN_ABI_VERSION 4
 
 typedef struct frt_trainer frt_trainer;
 
@@ -61,6 +61,9 @@ typedef struct frt_step_inputs {
   int actions_dtype;          /* FRT_BF16 or FRT_F32 */
   const float* noise;         /* device f32 [B, suffix_len, A] */
   const float* time;          /* HOST f32 [B] flow-matching times, or NULL for objectives that fix their times */
+  const void* loss_mask;      /* device [B, suffix_len, A] per-element loss weights (the host's padding mask) in loss_mask_dtype, or NULL:
+                                 with it the loss is sum(loss * w) / max(bf16(sum(w)), 1) as the host forms it from a bf16 mask */
+  int loss_mask_dtype;        /* FRT_BF16 or FRT_F32 */
 } frt_step_inputs;
 
 typedef struct frt_step_result {

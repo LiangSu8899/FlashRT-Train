@@ -32,7 +32,13 @@ void FlowMatchingObjective::loss(const StepInputs& in, const std::vector<DTensor
   kernels::squared_error_f32(pi[0], in.actions, in.noise.as<float>(), kernels::Target::kNoiseMinusActions, false, loss_elements.as<float>());
 }
 
-void FlowMatchingObjective::loss_backward(const StepInputs& in, const std::vector<DTensor>& pi, const std::vector<DTensor>& d_pi) const {
+void FlowMatchingObjective::loss_backward(const StepInputs& in, const std::vector<DTensor>& pi, const std::vector<DTensor>& d_pi,
+                                          const DTensor& loss_mask, const DTensor& loss_count) const {
+  if (loss_mask.data) {  // d (sum(l * w) / count) / d v = 2 d * w / count
+    kernels::squared_error_backward(pi[0], in.actions, in.noise.as<float>(), kernels::Target::kNoiseMinusActions, loss_mask, loss_count.as<float>(),
+                                    d_pi[0]);
+    return;
+  }
   const float scale = 2.0f / static_cast<float>(pi[0].numel());  // d mean(d^2) / d v = 2 d / numel
   kernels::squared_error_backward(pi[0], in.actions, in.noise.as<float>(), kernels::Target::kNoiseMinusActions, scale, d_pi[0]);
 }

@@ -1147,9 +1147,25 @@ void Step::upload_tables(const StepInputs& in, StepState& st) {
 double Step::loss_mean(const StepState& st) const {
   std::vector<float> host(st.loss_elements.numel());
   copy_device_to_host(host.data(), st.loss_elements.data, host.size() * sizeof(float));
+  if (!st.loss_mask.data) {
+    double sum = 0.0;
+    for (float v : host) sum += v;
+    return sum / static_cast<double>(host.size());
+  }
+  // weighted: sum(l * w) / max(bf16(sum(w)), 1), the host's masked mean over a bf16 mask
+  std::vector<float> w(host.size());
+  if (st.loss_mask.dtype == DType::F32) {
+    copy_device_to_host(w.data(), st.loss_mask.data, w.size() * sizeof(float));
+  } else {
+    std::vector<uint16_t> w16(host.size());
+    copy_device_to_host(w16.data(), st.loss_mask.data, w16.size() * sizeof(uint16_t));
+    for (size_t i = 0; i < w.size(); ++i) w[i] = bf16_to_f32(w16[i]);
+  }
+  float count = 0.0f;
+  copy_device_to_host(&count, st.loss_count.data, sizeof(float));
   double sum = 0.0;
-  for (float v : host) sum += v;
-  return sum / static_cast<double>(host.size());
+  for (size_t i = 0; i < host.size(); ++i) sum += static_cast<double>(host[i]) * w[i];
+  return sum / static_cast<double>(count);
 }
 
 // ---- training forward ------------------------------------------------------------------------------------
@@ -1160,6 +1176,15 @@ StepOutputs Step::forward(const StepInputs& in, StepState& st, const CaptureFn& 
   if (activation_budget_ == kAutoBudget && B != auto_budget_batch_) {  // calibrate: recompute everything, measure the peak
     calibrating_budget_ = true;
     arena_.reset_peak();
+  }
+  if (in.loss_mask.data) {  // the loss weights and their bf16-rounded count, for the mean and the backward
+    if (in.loss_mask.numel() != B * S * A) throw std::runtime_error("loss_mask must be [batch, suffix_len, action_dim]");
+    st.loss_mask = in.loss_mask;
+    st.loss_count = alloc(DType::F32, {1});
+    kernels::loss_mask_count(in.loss_mask, st.loss_count.as<float>());
+  } else {
+    st.loss_mask = {};
+    st.loss_count = {};
   }
   const ActivationPlan plan = plan_activations(B);
   std::shared_ptr<SavedActivations> saved;
@@ -1377,7 +1402,7 @@ void Step::backward(const StepInputs& in, const StepState& st, DeviceBuffer& gra
   // loss -> action head -> final expert norm
   std::vector<DTensor> d_pi(blocks_);
   for (int blk = 0; blk < blocks_; ++blk) d_pi[blk] = alloc(st.pi[blk].dtype, {B, S, A});
-  objective_.loss_backward(in, st.pi, d_pi);
+  objective_.loss_backward(in, st.pi, d_pi, st.loss_mask, st.loss_count);
   const DType sd = f32_stream_ ? DType::F32 : DType::BF16;  // the VLM's residual streams
   DTensor d_suffix = zeros(DType::BF16, {B, blocks_ * S, DE});
   DTensor d_prefix = zeros(sd, {B, P, DV});

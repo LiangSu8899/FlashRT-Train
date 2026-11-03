@@ -33,6 +33,7 @@ struct StepState {
   std::vector<DTensor> x;                                            // [block] action_in_proj inputs [B, S, A] (its weights' dtype)
   std::vector<DTensor> time_embedding, conditions;                   // [block] [B, 1024] (the time MLP's dtype)
   std::vector<DTensor> final_modulation, final_normed, pi;           // [block]; pi [B, S, A] in the action head's dtype
+  DTensor loss_mask, loss_count;  // the step's loss weights (StepInputs::loss_mask) and f32 [1] max(bf16(sum(w)), 1); empty without
   DTensor mask_a, mask_b, rope_cos, rope_sin;
   DTensor loss_elements;
   int64_t text_len = 0;  // text columns kept in the prefix (Step::set_dynamic_text)

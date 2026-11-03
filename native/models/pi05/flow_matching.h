@@ -15,7 +15,8 @@ class FlowMatchingObjective final : public Objective {
   std::vector<float> block_times(int blk, const StepInputs& in) const override;
   void block_input(int blk, const StepInputs& in, const DTensor& time_dev, const DTensor& x) const override;
   void loss(const StepInputs& in, const std::vector<DTensor>& pi, const DTensor& loss_elements) const override;
-  void loss_backward(const StepInputs& in, const std::vector<DTensor>& pi, const std::vector<DTensor>& d_pi) const override;
+  void loss_backward(const StepInputs& in, const std::vector<DTensor>& pi, const std::vector<DTensor>& d_pi, const DTensor& loss_mask,
+                     const DTensor& loss_count) const override;
 };
 
 }  // namespace pi05

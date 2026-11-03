@@ -15,7 +15,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
-ABI_VERSION = 3
+ABI_VERSION = 4
 BF16, F32, I64 = 0, 1, 2
 _DTYPE_NAMES = {BF16: "bf16", F32: "f32", I64: "i64"}
 
@@ -57,6 +57,8 @@ class _Inputs(ctypes.Structure):
         ("actions_dtype", ctypes.c_int),
         ("noise", ctypes.c_void_p),
         ("time", ctypes.c_void_p),
+        ("loss_mask", ctypes.c_void_p),
+        ("loss_mask_dtype", ctypes.c_int),
     ]
 
 
@@ -269,7 +271,7 @@ class Trainer:
         self._check(self._lib.frt_trainer_set_stream(self._h, ctypes.c_void_p(cuda_stream) if cuda_stream else None))
 
     def _inputs(self, images: Sequence[Any], lang_tokens: Any, lang_masks: Any, actions: Any, actions_dtype: str, noise: Any,
-                time: Any | None):
+                time: Any | None, loss_mask: Any | None = None):
         if len(images) != 3:
             raise ValueError("three camera images are required")
         batch = int(getattr(images[0], "shape")[0])
@@ -293,20 +295,30 @@ class Trainer:
             if times.shape != (batch,):
                 raise ValueError("time must be [batch]")
             inp.time = times.ctypes.data
+        if loss_mask is not None:  # per-element loss weights (the host's padding mask), bf16 or f32 on the device
+            dtype = str(getattr(loss_mask, "dtype", ""))
+            if "bfloat16" in dtype:
+                inp.loss_mask_dtype = BF16
+            elif "float32" in dtype:
+                inp.loss_mask_dtype = F32
+            else:
+                raise ValueError(f"loss_mask must be bfloat16 or float32, got {dtype}")
+            inp.loss_mask = _device_ptr(loss_mask)
         return inp, (masks, times)  # the arrays must outlive the call
 
     def step(self, images: Sequence[Any], lang_tokens: Any, lang_masks: Any, actions: Any, noise: Any, *, lr: float,
-             actions_dtype: str = "bf16", time: Any | None = None) -> StepResult:
-        """Forward, backward, clip and AdamW at `lr`. Gradients stay in the trainer (ParamInfo.grad)."""
-        inp, keep = self._inputs(images, lang_tokens, lang_masks, actions, actions_dtype, noise, time)
+             actions_dtype: str = "bf16", time: Any | None = None, loss_mask: Any | None = None) -> StepResult:
+        """Forward, backward, clip and AdamW at `lr`. Gradients stay in the trainer (ParamInfo.grad). `loss_mask`: per-element
+        loss weights [batch, suffix_len, action_dim] (the host's padding mask), else every element weighs 1."""
+        inp, keep = self._inputs(images, lang_tokens, lang_masks, actions, actions_dtype, noise, time, loss_mask)
         r = _Result()
         self._check(self._lib.frt_trainer_step(self._h, ctypes.byref(inp), float(lr), ctypes.byref(r)))
         del keep
         return StepResult(r.loss_mean, r.grad_total_norm, r.clip_coefficient, r.optimizer_steps)
 
     def forward_backward(self, images: Sequence[Any], lang_tokens: Any, lang_masks: Any, actions: Any, noise: Any, *,
-                         actions_dtype: str = "bf16", time: Any | None = None) -> StepResult:
-        inp, keep = self._inputs(images, lang_tokens, lang_masks, actions, actions_dtype, noise, time)
+                         actions_dtype: str = "bf16", time: Any | None = None, loss_mask: Any | None = None) -> StepResult:
+        inp, keep = self._inputs(images, lang_tokens, lang_masks, actions, actions_dtype, noise, time, loss_mask)
         r = _Result()
         self._check(self._lib.frt_trainer_forward_backward(self._h, ctypes.byref(inp), ctypes.byref(r)))
         del keep

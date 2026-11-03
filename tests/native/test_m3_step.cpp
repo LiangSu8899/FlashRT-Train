@@ -133,6 +133,7 @@ StepInputs load_inputs(const std::string& path, std::vector<DeviceBuffer>& keep)
     const auto* p = reinterpret_cast<const float*>(inputs.data(*t));
     in.time.assign(p, p + numel(t->shape));
   }
+  if (inputs.find("loss_mask")) keep.push_back(upload_entry(inputs, "loss_mask", in.loss_mask));  // the host's padding mask
   in.batch = in.actions.shape[0];
   const auto& mask_entry = *inputs.find("lang_masks");
   in.lang_masks.assign(inputs.data(mask_entry), inputs.data(mask_entry) + numel(mask_entry.shape));
@@ -478,7 +479,31 @@ int main(int argc, char** argv) {
     std::vector<float> got_self(out2_self.loss_elements.numel());
     copy_device_to_host(got_self.data(), out2_self.loss_elements.data, got_self.size() * sizeof(float));
     arena.release(mark);
-    const double ref_loss1 = json_number(meta, "bench_losses", 0), ref_loss2 = json_number(meta, "bench_losses", 1);
+    const double ref_loss1 = json_number(meta, "bench_losses", 0);
+    double ref_loss2 = json_number(meta, "bench_losses", 1);
+    if (in2.loss_mask.data) {  // the host's masked mean of its step-2 losses: sum(l * w) / max(bf16(sum(w)), 1)
+      SafetensorsFile losses2_file(ref_dir + "/losses_step2.safetensors");
+      const auto& le = *losses2_file.find("losses_after_forward");
+      const auto* l = reinterpret_cast<const float*>(losses2_file.data(le));
+      SafetensorsFile in2_file(step2_path);
+      const auto& me = *in2_file.find("loss_mask");
+      const int64_t n = numel(me.shape);
+      std::vector<float> w(n);
+      if (me.dtype == DType::F32) {
+        std::memcpy(w.data(), in2_file.data(me), n * sizeof(float));
+      } else {
+        const auto* p = reinterpret_cast<const uint16_t*>(in2_file.data(me));
+        for (int64_t i = 0; i < n; ++i) w[i] = bf16_to_f32(p[i]);
+      }
+      float wsum = 0.0f;
+      for (float v : w) wsum += v;
+      const float count = std::max(bf16_to_f32(f32_to_bf16(wsum)), 1.0f);
+      double acc = 0.0;
+      for (int64_t i = 0; i < n; ++i) acc += static_cast<double>(l[i]) * w[i];
+      ref_loss2 = acc / count;
+      std::printf("step-2 loss mask: %.0f of %lld elements weigh 1; the host's masked mean %.8f (its unweighted mean %.8f)\n", wsum,
+                  static_cast<long long>(n), ref_loss2, json_number(meta, "bench_losses", 1));
+    }
     const double mean_eager_rel = std::fabs(out2.loss_mean - ref_loss2) / ref_loss2;
     const double mean_self_rel = std::fabs(out2_self.loss_mean - out2.loss_mean) / std::fabs(out2.loss_mean);
     std::printf("loss step1: cpp %.8f eager %.8f | step2: cpp %.8f eager %.8f (rel %.3e), self-perturbed %.8f (rel %.3e)\n", loss1, ref_loss1,

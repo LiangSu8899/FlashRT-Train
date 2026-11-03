@@ -146,6 +146,7 @@ int main(int argc, char** argv) {
   keep.push_back(upload_entry(inputs, "lang_tokens", in.lang_tokens));
   keep.push_back(upload_entry(inputs, "actions", in.actions));
   keep.push_back(upload_entry(inputs, "noise", in.noise));
+  if (inputs.find("loss_mask")) keep.push_back(upload_entry(inputs, "loss_mask", in.loss_mask));  // the host's padding mask
   if (const auto* t = inputs.find("time")) {  // per-sample flow-matching times (f32 [B]); absent for fixed-time objectives
     const auto* p = reinterpret_cast<const float*>(inputs.data(*t));
     in.time.assign(p, p + numel(t->shape));
@@ -419,9 +420,11 @@ int main(int argc, char** argv) {
       });
       char buffer[512];
       const std::vector<double> algo = perturb ? grad_values(algo_runs.front(), p) : got;
+      const size_t layers_at = name.rfind("layers.");
+      const std::string shown = layers_at == std::string::npos ? name : name.substr(layers_at);  // short form for layer parameters
       int len = std::snprintf(buffer, sizeof(buffer),
                               "  %s |g_cpp|/|g_eager|=%.5f eager_rel=%.3e self_rel=%.3e algo_rel=%.3e host_rel=%.3e top diff dims:",
-                              name.substr(name.find("model.", 6) == std::string::npos ? 0 : name.rfind("layers.")).c_str(),
+                              shown.c_str(),
                               row.eager.got_norm / std::max(row.eager.ref_norm, 1e-30), row.eager.rel_l2, row.self.rel_l2,
                               row.algo.rel_l2, row.host.rel_l2);
       for (size_t t = 0; t < top && len < 480; ++t) {

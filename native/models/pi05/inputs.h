@@ -23,6 +23,9 @@ struct StepInputs {
   // Flow-matching sample times, one per sample (host values; the step makes the device copy). Objectives that fix their
   // times leave it empty.
   std::vector<float> time;
+  // Per-element weights of the loss (the host's padding mask): bf16 or f32 [B, S, A]. Empty: every element weighs 1.
+  // With it the loss is sum(loss * w) / max(bf16(sum(w)), 1), as the host forms it from a bf16 mask.
+  DTensor loss_mask;
 };
 
 struct StepOutputs {

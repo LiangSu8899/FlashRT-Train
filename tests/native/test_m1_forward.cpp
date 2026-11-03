@@ -196,6 +196,17 @@ int main(int argc, char** argv) {
     const auto* p = reinterpret_cast<const float*>(inputs.data(*t));
     in.time.assign(p, p + numel(t->shape));
   }
+  std::vector<float> loss_weights;  // the host's padding mask (bf16 or f32), when the dump has one
+  if (const auto* m = inputs.find("loss_mask")) {
+    keep.push_back(upload_entry(inputs, "loss_mask", in.loss_mask, {DType::BF16, DType::F32}));
+    loss_weights.resize(numel(m->shape));
+    if (m->dtype == DType::F32) {
+      std::memcpy(loss_weights.data(), inputs.data(*m), loss_weights.size() * sizeof(float));
+    } else {
+      const auto* p = reinterpret_cast<const uint16_t*>(inputs.data(*m));
+      for (size_t i = 0; i < loss_weights.size(); ++i) loss_weights[i] = bf16_to_f32(p[i]);
+    }
+  }
   in.batch = in.actions.shape[0];
   const auto& mask_entry = *inputs.find("lang_masks");
   in.lang_masks.assign(inputs.data(mask_entry), inputs.data(mask_entry) + numel(mask_entry.shape));
@@ -297,8 +308,17 @@ int main(int argc, char** argv) {
   arena.release(mark);
   const auto ref_loss = inter.values("losses_after_forward");
   double ref_mean = 0;
-  for (double v : ref_loss) ref_mean += v;
-  ref_mean /= static_cast<double>(ref_loss.size());
+  if (loss_weights.empty()) {
+    for (double v : ref_loss) ref_mean += v;
+    ref_mean /= static_cast<double>(ref_loss.size());
+  } else {  // the host's masked mean: sum(l * w) / max(bf16(sum(w)), 1)
+    float wsum = 0.0f;
+    for (float w : loss_weights) wsum += w;
+    const float count = std::max(bf16_to_f32(f32_to_bf16(wsum)), 1.0f);
+    for (size_t i = 0; i < ref_loss.size(); ++i) ref_mean += ref_loss[i] * loss_weights[i];
+    ref_mean /= static_cast<double>(count);
+    std::printf("loss mask: %zu of %zu elements weigh 1 (count %.0f)\n", static_cast<size_t>(wsum), loss_weights.size(), count);
+  }
   std::printf("loss mean: cpp=%.8f eager=%.8f rel_diff=%.3e; worst cosine %.8f at %s; arena peak %.2f GiB\n", cpp_loss, ref_mean,
               std::fabs(cpp_loss - ref_mean) / std::fabs(ref_mean), worst_cosine, worst_name.c_str(), arena.peak() / 1073741824.0);
 

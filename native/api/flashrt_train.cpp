@@ -113,6 +113,10 @@ struct frt_trainer {
     s.actions = {const_cast<void*>(in.actions), {B, S, A}, in.actions_dtype == FRT_BF16 ? DType::BF16 : DType::F32};
     s.noise = {const_cast<float*>(in.noise), {B, S, A}, DType::F32};
     if (in.time) s.time.assign(in.time, in.time + B);
+    if (in.loss_mask) {
+      if (in.loss_mask_dtype != FRT_BF16 && in.loss_mask_dtype != FRT_F32) throw std::runtime_error("loss_mask_dtype must be FRT_BF16 or FRT_F32");
+      s.loss_mask = {const_cast<void*>(in.loss_mask), {B, S, A}, in.loss_mask_dtype == FRT_BF16 ? DType::BF16 : DType::F32};
+    }
     return s;
   }
 
