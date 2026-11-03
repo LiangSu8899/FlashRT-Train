@@ -669,6 +669,19 @@ __global__ void k_rms_norm_from_inv(const X* x, const float* inv, const W* weigh
   out[i] = bf16_store(load_f32(x[i]) * inv[i / dim] * (1.0f + load_f32(weight[i % dim])));
 }
 
+// bf16 x and weight by 16-byte vectors (dim % 8 == 0).
+__global__ void k_rms_norm_from_inv_vec(const uint16_t* x, const float* inv, const uint16_t* weight, uint16_t* out, int64_t dim, int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  const int64_t i = j * 8;
+  const float scale = inv[i / dim];
+  float v[8], w[8];
+  Vec16<uint16_t>::load(x + i, v);
+  Vec16<uint16_t>::load(weight + i % dim, w);
+  for (int k = 0; k < 8; ++k) v[k] = v[k] * scale * (1.0f + w[k]);
+  Vec16<uint16_t>::store(out + i, v);
+}
+
 template <typename M>
 __global__ void k_ada_rms_norm_from_inv(const uint16_t* x, const float* inv, const M* modulation, uint16_t* out, int64_t len,
                                         int64_t dim, int64_t n) {
@@ -713,6 +726,26 @@ __global__ void k_rope(const uint16_t* x, const uint16_t* cos, const uint16_t* s
   const float rotated = d < half ? -bf16_load(x[i + half]) : bf16_load(x[i - half]);
   const int64_t t = (b * len + l) * head_dim + d;
   out[i] = bf16_store(value * bf16_load(cos[t]) + rotated * bf16_load(sin[t]));
+}
+
+// The same by 16-byte vectors along head_dim (head_dim % 16 == 0: a vector and its rotated partner stay within a half).
+__global__ void k_rope_vec(const uint16_t* x, const uint16_t* cos, const uint16_t* sin, uint16_t* out, int64_t len, int64_t heads,
+                           int64_t head_dim, int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  const int64_t i = j * 8;
+  const int64_t d = i % head_dim;
+  const int64_t l = (i / (head_dim * heads)) % len;
+  const int64_t b = i / (head_dim * heads * len);
+  const int64_t half = head_dim / 2;
+  const int64_t t = (b * len + l) * head_dim + d;
+  float v[8], r[8], c[8], s[8];
+  Vec16<uint16_t>::load(x + i, v);
+  Vec16<uint16_t>::load(x + (d < half ? i + half : i - half), r);
+  Vec16<uint16_t>::load(cos + t, c);
+  Vec16<uint16_t>::load(sin + t, s);
+  for (int k = 0; k < 8; ++k) v[k] = v[k] * c[k] + (d < half ? -r[k] : r[k]) * s[k];
+  Vec16<uint16_t>::store(out + i, v);
 }
 
 // Masked softmax over rows t of z = bf16(logit * scale) in fp32, like PyTorch's float softmax: row max and count of
@@ -1453,6 +1486,51 @@ __global__ void k_geglu_bwd_vec(const uint16_t* gate, const uint16_t* up, const 
   Vec16<uint16_t>::store(grad_gate + j * 8, g_gate);
 }
 
+// Strided-row forms: rows of `width` (elements or 16-byte vectors) with their own strides.
+__global__ void k_geglu_rows(const uint16_t* gate, const uint16_t* up, int64_t in_stride, uint16_t* out, int64_t out_stride, int64_t width, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t r = i / width, c = i % width, at = r * in_stride + c;
+  out[r * out_stride + c] = bf16_store(geglu_elem(bf16_load(gate[at]), bf16_load(up[at])));
+}
+
+__global__ void k_geglu_rows_vec(const uint16_t* gate, const uint16_t* up, int64_t in_stride, uint16_t* out, int64_t out_stride, int64_t vec_width,
+                                 int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  const int64_t r = j / vec_width, c = (j % vec_width) * 8, at = r * in_stride + c;
+  float x[8], u[8];
+  Vec16<uint16_t>::load(gate + at, x);
+  Vec16<uint16_t>::load(up + at, u);
+  for (int i = 0; i < 8; ++i) x[i] = bf16_load(bf16_store(geglu_elem(x[i], u[i])));
+  Vec16<uint16_t>::store(out + r * out_stride + c, x);
+}
+
+__global__ void k_geglu_bwd_rows(const uint16_t* gate, const uint16_t* up, int64_t in_stride, const uint16_t* grad_out, int64_t grad_out_stride,
+                                 uint16_t* grad_up, uint16_t* grad_gate, int64_t grad_stride, int64_t width, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t r = i / width, c = i % width, at = r * in_stride + c;
+  float g_up, g_gate;
+  geglu_bwd_elem(bf16_load(gate[at]), bf16_load(up[at]), bf16_load(grad_out[r * grad_out_stride + c]), g_up, g_gate);
+  grad_up[r * grad_stride + c] = bf16_store(g_up);
+  grad_gate[r * grad_stride + c] = bf16_store(g_gate);
+}
+
+__global__ void k_geglu_bwd_rows_vec(const uint16_t* gate, const uint16_t* up, int64_t in_stride, const uint16_t* grad_out, int64_t grad_out_stride,
+                                     uint16_t* grad_up, uint16_t* grad_gate, int64_t grad_stride, int64_t vec_width, int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  const int64_t r = j / vec_width, c = (j % vec_width) * 8, at = r * in_stride + c;
+  float x[8], u[8], d[8], g_up[8], g_gate[8];
+  Vec16<uint16_t>::load(gate + at, x);
+  Vec16<uint16_t>::load(up + at, u);
+  Vec16<uint16_t>::load(grad_out + r * grad_out_stride + c, d);
+  for (int i = 0; i < 8; ++i) geglu_bwd_elem(x[i], u[i], d[i], g_up[i], g_gate[i]);
+  Vec16<uint16_t>::store(grad_up + r * grad_stride + c, g_up);
+  Vec16<uint16_t>::store(grad_gate + r * grad_stride + c, g_gate);
+}
+
 template <typename T>
 __global__ void k_silu_bwd(const T* x, const T* grad_out, T* grad_in, int64_t n) {
   const int64_t i = FRT_INDEX();
@@ -1524,6 +1602,30 @@ __global__ void k_rope_bwd(const uint16_t* grad_out, const uint16_t* cos, const 
   const float rotated = d < half ? bf16_load(grad_out[i + half]) * bf16_load(sin[t + d + half])
                                  : -bf16_load(grad_out[i - half]) * bf16_load(sin[t + d - half]);
   grad_in[i] = bf16_store(direct + rotated);
+}
+
+__global__ void k_rope_bwd_vec(const uint16_t* grad_out, const uint16_t* cos, const uint16_t* sin, uint16_t* grad_in, int64_t len,
+                               int64_t heads, int64_t head_dim, int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  const int64_t i = j * 8;
+  const int64_t d = i % head_dim;
+  const int64_t l = (i / (head_dim * heads)) % len;
+  const int64_t b = i / (head_dim * heads * len);
+  const int64_t half = head_dim / 2;
+  const int64_t t = (b * len + l) * head_dim;
+  const bool low = d < half;
+  float g[8], gr[8], c[8], s[8];
+  Vec16<uint16_t>::load(grad_out + i, g);
+  Vec16<uint16_t>::load(grad_out + (low ? i + half : i - half), gr);
+  Vec16<uint16_t>::load(cos + t + d, c);
+  Vec16<uint16_t>::load(sin + t + (low ? d + half : d - half), s);
+  for (int k = 0; k < 8; ++k) {
+    const float direct = g[k] * c[k];
+    const float rotated = low ? gr[k] * s[k] : -gr[k] * s[k];
+    g[k] = direct + rotated;
+  }
+  Vec16<uint16_t>::store(grad_in + i, g);
 }
 
 // d gate = sum over the sequence of (grad_out * y): the host forms the bf16 product tensor and reduces it, so each
@@ -1841,6 +1943,24 @@ void geglu_bf16(const uint16_t* gate, const uint16_t* up, uint16_t* out, int64_t
   }
 }
 
+void geglu_rows_bf16(const uint16_t* gate, const uint16_t* up, int64_t in_stride, uint16_t* out, int64_t out_stride, int64_t rows, int64_t width) {
+  if (width % 8 == 0 && in_stride % 8 == 0 && out_stride % 8 == 0 && aligned_to(gate, 16) && aligned_to(up, 16) && aligned_to(out, 16)) {
+    FRT_LAUNCH(k_geglu_rows_vec, rows * (width / 8), gate, up, in_stride, out, out_stride, width / 8);
+  } else {
+    FRT_LAUNCH(k_geglu_rows, rows * width, gate, up, in_stride, out, out_stride, width);
+  }
+}
+
+void geglu_backward_rows_bf16(const uint16_t* gate, const uint16_t* up, int64_t in_stride, const uint16_t* grad_out, int64_t grad_out_stride,
+                              uint16_t* grad_up, uint16_t* grad_gate, int64_t grad_stride, int64_t rows, int64_t width) {
+  if (width % 8 == 0 && in_stride % 8 == 0 && grad_out_stride % 8 == 0 && grad_stride % 8 == 0 && aligned_to(gate, 16) && aligned_to(up, 16) &&
+      aligned_to(grad_out, 16) && aligned_to(grad_up, 16) && aligned_to(grad_gate, 16)) {
+    FRT_LAUNCH(k_geglu_bwd_rows_vec, rows * (width / 8), gate, up, in_stride, grad_out, grad_out_stride, grad_up, grad_gate, grad_stride, width / 8);
+  } else {
+    FRT_LAUNCH(k_geglu_bwd_rows, rows * width, gate, up, in_stride, grad_out, grad_out_stride, grad_up, grad_gate, grad_stride, width);
+  }
+}
+
 void geglu_backward_bf16(const uint16_t* gate, const uint16_t* up, const uint16_t* grad_out, uint16_t* grad_up, uint16_t* grad_gate,
                          int64_t n) {
   if (vectorizable<uint16_t>(n, gate, up, grad_out, grad_up, grad_gate)) {
@@ -2045,6 +2165,10 @@ void rms_norm_backward_f32(const float* x, const float* inv, const float* weight
 
 void rope_backward_bf16(const uint16_t* grad_out, const uint16_t* cos, const uint16_t* sin, uint16_t* grad_in, int64_t batch,
                         int64_t len, int64_t heads, int64_t head_dim) {
+  if (head_dim % 16 == 0 && aligned_to(grad_out, 16) && aligned_to(cos, 16) && aligned_to(sin, 16) && aligned_to(grad_in, 16)) {
+    FRT_LAUNCH(k_rope_bwd_vec, batch * len * heads * head_dim / 8, grad_out, cos, sin, grad_in, len, heads, head_dim);
+    return;
+  }
   FRT_LAUNCH(k_rope_bwd, batch * len * heads * head_dim, grad_out, cos, sin, grad_in, len, heads, head_dim);
 }
 
@@ -2236,6 +2360,10 @@ void layer_norm_bf16(const uint16_t* x, const uint16_t* weight, const uint16_t* 
 }
 
 void rms_norm_from_inv_bf16(const uint16_t* x, const float* inv, const uint16_t* weight, uint16_t* out, int64_t rows, int64_t dim) {
+  if (dim % 8 == 0 && aligned_to(x, 16) && aligned_to(weight, 16) && aligned_to(out, 16)) {
+    FRT_LAUNCH(k_rms_norm_from_inv_vec, rows * dim / 8, x, inv, weight, out, dim);
+    return;
+  }
   FRT_LAUNCH(k_rms_norm_from_inv<uint16_t>, rows * dim, x, inv, weight, out, dim);
 }
 
@@ -2248,7 +2376,7 @@ void rms_norm_from_inv_bf16(const uint16_t* x, const float* inv, const DTensor& 
   if (weight.dtype == DType::F32) {
     FRT_LAUNCH(k_rms_norm_from_inv<float>, rows * dim, x, inv, weight.as<float>(), out, dim);
   } else {
-    FRT_LAUNCH(k_rms_norm_from_inv<uint16_t>, rows * dim, x, inv, weight.as<uint16_t>(), out, dim);
+    rms_norm_from_inv_bf16(x, inv, weight.as<const uint16_t>(), out, rows, dim);  // the vector path when the shapes allow
   }
 }
 
@@ -2289,6 +2417,10 @@ void layer_norm_f32_to_bf16(const float* x, const float* weight, const float* bi
 
 void rope_bf16(const uint16_t* x, const uint16_t* cos, const uint16_t* sin, uint16_t* out, int64_t batch, int64_t len,
                int64_t heads, int64_t head_dim) {
+  if (head_dim % 16 == 0 && aligned_to(x, 16) && aligned_to(cos, 16) && aligned_to(sin, 16) && aligned_to(out, 16)) {
+    FRT_LAUNCH(k_rope_vec, batch * len * heads * head_dim / 8, x, cos, sin, out, len, heads, head_dim);
+    return;
+  }
   FRT_LAUNCH(k_rope, batch * len * heads * head_dim, x, cos, sin, out, len, heads, head_dim);
 }
 

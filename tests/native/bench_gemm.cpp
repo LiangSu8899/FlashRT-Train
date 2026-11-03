@@ -53,12 +53,17 @@ int main(int argc, char** argv) {
   DeviceBuffer q = random_bf16(B * QH * HD, 1.0f), kv = random_bf16(B * K * HD, 1.0f), probs = random_bf16(B * QH * K, 1e-3f);
   DeviceBuffer logits(B * QH * K * 2), mixed(B * QH * HD * 2);
   DeviceBuffer x_v = random_bf16(V * VD, 2.0f), w_vm = random_bf16(VM * VD, 0.02f), b_vm = random_bf16(VM, 0.02f), out_vm(V * VM * 2);
+  // gate and up as one matrix (their rows are adjacent in the parameter layout): one GEMM of twice the width
+  DeviceBuffer w_2md = random_bf16(2 * M * D, 0.02f), dy_2m = random_bf16(R * 2 * M, 1e-3f), out_r2m(R * 2 * M * 2), dw_2md(2 * M * D * 2);
 
   const std::vector<Case> cases = {
       {"vlm gate/up fwd   " + std::to_string(R) + "x2048->16384", [&](Blas& b) { b.linear_bf16(x_d.data(), w_md.data(), nullptr, out_rm.data(), R, D, M); }},
       {"vlm down fwd      " + std::to_string(R) + "x16384->2048", [&](Blas& b) { b.linear_bf16(x_m.data(), dw_dm.data(), nullptr, out_rd.data(), R, M, D); }},
       {"vlm gate/up dW acc", [&](Blas& b) { b.matmul_bf16(true, dy_m.data(), R, M, false, x_d.data(), R, D, dw_md.data(), 1, 1.0f, 1.0f); }},
       {"vlm gate/up dX acc", [&](Blas& b) { b.matmul_bf16(false, dy_m.data(), R, M, false, w_md.data(), M, D, out_rd.data(), 1, 1.0f, 1.0f); }},
+      {"gate+up as one fwd ->32768", [&](Blas& b) { b.linear_bf16(x_d.data(), w_2md.data(), nullptr, out_r2m.data(), R, D, 2 * M); }},
+      {"gate+up as one dW acc (M=32768)", [&](Blas& b) { b.matmul_bf16(true, dy_2m.data(), R, 2 * M, false, x_d.data(), R, D, dw_2md.data(), 1, 1.0f, 1.0f); }},
+      {"gate+up as one dX (K=32768)", [&](Blas& b) { b.matmul_bf16(false, dy_2m.data(), R, 2 * M, false, w_2md.data(), 2 * M, D, out_rd.data(), 1); }},
       {"vlm down dW acc   ", [&](Blas& b) { b.matmul_bf16(true, dy_d.data(), R, D, false, x_m.data(), R, M, dw_dm.data(), 1, 1.0f, 1.0f); }},
       {"vlm down dX       ", [&](Blas& b) { b.matmul_bf16(false, dy_d.data(), R, D, false, dw_dm.data(), D, M, out_rm.data(), 1); }},
       {"vlm q_proj fwd    ", [&](Blas& b) { b.linear_bf16(x_d.data(), w_dd.data(), nullptr, out_rd.data(), R, D, D); }},

@@ -155,6 +155,12 @@ void silu_backward_bf16(const uint16_t* x, const uint16_t* grad_out, uint16_t* g
 void silu_backward_f32(const float* x, const float* grad_out, float* grad_in, int64_t n);
 // GeGLU out = bf16(gelu_tanh(gate)) * up, identical to gelu_tanh_bf16 followed by mul_bf16. out may alias gate or up.
 void geglu_bf16(const uint16_t* gate, const uint16_t* up, uint16_t* out, int64_t n);
+// The same over `rows` rows of `width` elements with their own row strides (gate and up share in_stride): the gate and
+// up halves of one [rows, 2 * width] GEMM output.
+void geglu_rows_bf16(const uint16_t* gate, const uint16_t* up, int64_t in_stride, uint16_t* out, int64_t out_stride, int64_t rows, int64_t width);
+// Backward of geglu_rows_bf16: grad_up / grad_gate with grad_stride (they may alias up / gate), grad_out with its stride.
+void geglu_backward_rows_bf16(const uint16_t* gate, const uint16_t* up, int64_t in_stride, const uint16_t* grad_out, int64_t grad_out_stride,
+                              uint16_t* grad_up, uint16_t* grad_gate, int64_t grad_stride, int64_t rows, int64_t width);
 // Its backward, identical to grad_up = mul(grad_out, gelu(gate)); grad_gate = gelu_backward(gate, mul(grad_out, up)).
 // Outputs may alias inputs elementwise: grad_up may be `up`, grad_gate may be `gate` or `grad_out`.
 void geglu_backward_bf16(const uint16_t* gate, const uint16_t* up, const uint16_t* grad_out, uint16_t* grad_up, uint16_t* grad_gate,
