@@ -40,6 +40,7 @@ class _Config(ctypes.Structure):
         ("text_bucket", ctypes.c_int64),
         ("optimizer", ctypes.c_int),
         ("device", ctypes.c_int),
+        ("shard_optimizer", ctypes.c_int),
     ]
 
 
@@ -118,6 +119,7 @@ def _load():
     lib.frt_trainer_param_index.restype = ctypes.c_int64
     lib.frt_trainer_read_param.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p, ctypes.c_size_t]
     lib.frt_trainer_write_param.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p, ctypes.c_size_t]
+    lib.frt_trainer_read_grad.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p, ctypes.c_size_t]
     lib.frt_trainer_prefix_len.argtypes = [ctypes.c_void_p]
     lib.frt_trainer_prefix_len.restype = ctypes.c_int64
     lib.frt_trainer_synchronize.argtypes = [ctypes.c_void_p]
@@ -201,7 +203,7 @@ class Trainer:
                  text_tokens: int | None = None, suffix_len: int | None = None, beta1: float | None = None, beta2: float | None = None,
                  eps: float | None = None, weight_decay: float | None = None, max_grad_norm: float | None = None,
                  arena_bytes: int = 0, arena_margin_bytes: int = 0, activation_budget: int | None = None, dynamic_text: bool = False,
-                 text_bucket: int = 1, optimizer: bool = True, device: int = -1):
+                 text_bucket: int = 1, optimizer: bool = True, device: int = -1, shard_optimizer: bool = True):
         lib = _load()
         c = _Config()
         lib.frt_trainer_config_default(ctypes.byref(c))
@@ -222,6 +224,7 @@ class Trainer:
         c.text_bucket = text_bucket
         c.optimizer = int(optimizer)
         c.device = int(device)  # CUDA ordinal; -1 = the current device
+        c.shard_optimizer = int(shard_optimizer)
         handle = ctypes.c_void_p()
         self._check(lib.frt_trainer_create(ctypes.byref(c), ctypes.byref(handle)))
         self._lib = lib
@@ -339,6 +342,11 @@ class Trainer:
         """Copies a parameter's device values into `dst` (a device tensor of the same size in bytes)."""
         nbytes = int(dst.numel() * dst.element_size()) if hasattr(dst, "element_size") else int(dst.nbytes)
         self._check(self._lib.frt_trainer_read_param(self._h, index, ctypes.c_void_p(_device_ptr(dst)), nbytes))
+
+    def read_grad(self, index: int, dst: Any) -> None:
+        """Copies a parameter's gradient from the last backward into `dst` (a device tensor of the gradient's size)."""
+        nbytes = int(dst.numel() * dst.element_size()) if hasattr(dst, "element_size") else int(dst.nbytes)
+        self._check(self._lib.frt_trainer_read_grad(self._h, index, ctypes.c_void_p(_device_ptr(dst)), nbytes))
 
     def write_param(self, index: int, src: Any) -> None:
         nbytes = int(src.numel() * src.element_size()) if hasattr(src, "element_size") else int(src.nbytes)

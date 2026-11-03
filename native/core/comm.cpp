@@ -62,6 +62,23 @@ void Comm::all_reduce_sum(void* data, size_t count, DType dtype, void* cuda_stre
   check_nccl(ncclAllReduce(data, data, count, t, ncclSum, static_cast<ncclComm_t>(comm_), static_cast<cudaStream_t>(cuda_stream)), "ncclAllReduce");
 }
 
+void Comm::broadcast(void* data, size_t count, DType dtype, int root, void* cuda_stream) {
+  if (world_ == 1 || count == 0) return;
+  ncclDataType_t t;
+  if (dtype == DType::BF16) {
+    t = ncclBfloat16;
+  } else if (dtype == DType::F32) {
+    t = ncclFloat32;
+  } else {
+    throw std::runtime_error("Comm::broadcast: bf16 or f32 only");
+  }
+  cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream ? cuda_stream : compute_stream());
+  check_nccl(ncclBroadcast(data, data, count, t, root, static_cast<ncclComm_t>(comm_), stream), "ncclBroadcast");
+}
+
+void Comm::group_begin() { check_nccl(ncclGroupStart(), "ncclGroupStart"); }
+void Comm::group_end() { check_nccl(ncclGroupEnd(), "ncclGroupEnd"); }
+
 void Comm::barrier() {
   if (world_ == 1) return;
   check_nccl(ncclAllReduce(flag_, flag_, 1, ncclFloat32, ncclSum, static_cast<ncclComm_t>(comm_), static_cast<cudaStream_t>(compute_stream())),
@@ -76,6 +93,9 @@ Comm::Comm(int, int, const void*) { throw std::runtime_error("this build has no 
 Comm::~Comm() = default;
 void Comm::all_reduce_sum(void*, size_t, DType) { throw std::runtime_error("this build has no NCCL"); }
 void Comm::all_reduce_sum(void*, size_t, DType, void*) { throw std::runtime_error("this build has no NCCL"); }
+void Comm::broadcast(void*, size_t, DType, int, void*) { throw std::runtime_error("this build has no NCCL"); }
+void Comm::group_begin() {}
+void Comm::group_end() {}
 void Comm::barrier() {}
 #endif
 

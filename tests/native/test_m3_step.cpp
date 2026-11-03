@@ -280,7 +280,7 @@ int main(int argc, char** argv) {
     const bool is_sq = e.name.size() > 11 && e.name.compare(e.name.size() - 11, 11, ".exp_avg_sq") == 0;
     const std::string param_name = e.name.substr(0, e.name.rfind(is_sq ? ".exp_avg_sq" : ".exp_avg"));
     const auto& p = weights.get(param_name);
-    if (!p.in_graph) {  // the host keeps a (zero) state for a parameter it never trains; the engine has none
+    if (!p.in_graph || !optimizer.owns(p)) {  // the host keeps a (zero) state for a parameter it never trains; the engine has none
       std::printf("       %-11s skipped: %s is outside the engine's training graph\n", is_sq ? "exp_avg_sq" : "exp_avg", param_name.c_str());
       continue;
     }

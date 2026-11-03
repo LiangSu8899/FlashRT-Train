@@ -31,6 +31,9 @@ struct AdamWConfig {
   double decay_lr = 2.5e-6;
   double max_grad_norm = 1.0;  // <= 0: no clipping (the norm is still computed and reported)
   AdamWImpl impl = AdamWImpl::kForeach;
+  // ZeRO-style sharding: this optimizer holds the states of, and updates, the `shard`-th of `shards` equal slices of the
+  // gradient layout (the host gathers the other ranks' updated parameters). 1 / 0: everything.
+  int shards = 1, shard = 0;
 };
 
 // Cosine decay with linear warmup (LambdaLR factor times the peak lr) for a 0-based step; the schedule the tests use. In
@@ -71,7 +74,13 @@ class FlatAdamW {
   const DeviceBuffer& exp_avg() const { return exp_avg_; }
   const DeviceBuffer& exp_avg_sq() const { return exp_avg_sq_; }
   DType state_dtype(DType param_dtype) const { return config_.impl == AdamWImpl::kFusedFp32Master ? DType::F32 : param_dtype; }
-  size_t state_offset(const ParamView& p) const { return config_.impl == AdamWImpl::kFusedFp32Master ? p.grad_offset * 2 : p.grad_offset; }
+  // Byte offset of a parameter's state in exp_avg() / exp_avg_sq() / master(); only for parameters this shard owns.
+  size_t state_offset(const ParamView& p) const { return (p.grad_offset - shard_begin_) * state_factor(); }
+  // Whether this shard holds the whole parameter (a parameter crossing a shard boundary is owned by no single shard).
+  bool owns(const ParamView& p) const { return p.in_graph && p.grad_offset >= shard_begin_ && p.grad_offset + p.nbytes <= shard_end_; }
+  // The gradient-layout byte range this shard updates.
+  size_t shard_begin() const { return shard_begin_; }
+  size_t shard_end() const { return shard_end_; }
   // The fp32 master copies (kFusedFp32Master only; same layout as the states), empty otherwise.
   const DeviceBuffer& master() const { return master_; }
   bool has_master() const { return master_.nbytes() > 0; }
@@ -100,6 +109,8 @@ class FlatAdamW {
   AdamWConfig config_;
   DeviceBuffer exp_avg_, exp_avg_sq_;
   DeviceBuffer master_;  // kFusedFp32Master
+  size_t shard_begin_ = 0, shard_end_ = 0;  // gradient-layout bytes this optimizer owns
+  size_t state_factor() const { return config_.impl == AdamWImpl::kFusedFp32Master ? 2 : 1; }
   int64_t step_ = 0;
   float pending_grad_scale_ = 1.0f;
   double lr_ = 0.0, bias_correction1_ = 1.0, bias_correction2_sqrt_ = 1.0;  // of the step in progress

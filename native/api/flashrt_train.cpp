@@ -113,6 +113,29 @@ struct frt_trainer {
   // clipping) and no parameter has bf16 shadows to refresh (a profile-wide refresh). Set per step by frt_trainer_step.
   bool early_updates = false;
   double step_lr = 0.0;
+  bool shard_optimizer = true;
+  std::vector<std::pair<size_t, size_t>> shard_bounds;  // per rank, gradient-layout bytes (from each rank's FlatAdamW rule)
+
+  // Parameter pieces of the gradient byte range [begin, end) updated by other ranks: broadcast from their owners.
+  void broadcast_params(size_t begin, size_t end, cudaStream_t stream) {
+    if (!comm || comm->world() <= 1 || !optimizer || shard_bounds.empty()) return;
+    const auto& params = weights->params();
+    comm->group_begin();
+    for (int r = 0; r < comm->world(); ++r) {
+      const size_t lo = std::max(begin, shard_bounds[r].first), hi = std::min(end, shard_bounds[r].second);
+      if (lo >= hi) continue;
+      // walk the in-graph parameters covering [lo, hi): contiguous runs share spacing between the two layouts
+      for (size_t i = 0; i < params.size(); ++i) {
+        const ParamView& p = params[i];
+        if (!p.in_graph) continue;
+        const size_t plo = std::max(lo, p.grad_offset), phi = std::min(hi, p.grad_offset + p.nbytes);
+        if (plo >= phi) continue;
+        char* dst = static_cast<char*>(weights->device_ptr(p)) + (plo - p.grad_offset);
+        comm->broadcast(dst, (phi - plo) / dtype_size(p.dtype), p.dtype, r, stream);
+      }
+    }
+    comm->group_end();
+  }
 
   void forward_backward(const frt_step_inputs& in, frt_step_result& result) {
     const StepInputs s = inputs(in);
@@ -176,8 +199,15 @@ struct frt_trainer {
         check_cuda(cudaStreamWaitEvent(reduce_stream, ready_event, 0), "cudaStreamWaitEvent");
       }
       update_on_reduce_stream(r.begin, r.end);
+      if (early_updates) broadcast_params(r.begin, r.end, reduce_stream);
       for (size_t i = r.reduced_flag_first; i < r.reduced_flag_last; ++i) reduced[i] = true;
     }
+  }
+
+  std::vector<std::pair<size_t, size_t>> broadcast_pending;  // ranges finish_reduction found unreduced (not updated early)
+  void broadcast_remaining() {
+    for (const auto& [b, e] : broadcast_pending) broadcast_params(b, e, static_cast<cudaStream_t>(compute_stream()));
+    broadcast_pending.clear();
   }
 
   // After the backward: the runs no layer hook covered, on the compute stream; then join the reduction stream.
@@ -195,6 +225,7 @@ struct frt_trainer {
       if (comm && comm->world() > 1) {
         scale_and_reduce(params[i].grad_offset, params[j].grad_offset + params[j].nbytes, dt, static_cast<cudaStream_t>(compute_stream()));
       }
+      broadcast_pending.emplace_back(params[i].grad_offset, params[j].grad_offset + params[j].nbytes);
       i = j + 1;
     }
     check_cuda(cudaEventRecord(done_event, reduce_stream), "cudaEventRecord");
@@ -298,6 +329,7 @@ void frt_trainer_config_default(frt_trainer_config* c) {
   c->activation_budget = static_cast<size_t>(-1);
   c->optimizer = 1;
   c->device = -1;
+  c->shard_optimizer = 1;
 }
 
 int frt_trainer_create(const frt_trainer_config* config, frt_trainer** out) {
@@ -331,6 +363,7 @@ int frt_trainer_create(const frt_trainer_config* config, frt_trainer** out) {
     t->adamw_config.max_grad_norm = config->max_grad_norm;
     t->adamw_config.impl = parse_adamw(config->adamw ? config->adamw : "foreach");
     if (config->optimizer) t->optimizer = std::make_unique<FlatAdamW>(*t->weights, t->adamw_config);
+    t->shard_optimizer = config->shard_optimizer != 0;
     size_t arena_bytes = config->arena_bytes;
     if (arena_bytes == 0) {
       const size_t margin = config->arena_margin_bytes ? config->arena_margin_bytes : (static_cast<size_t>(1) << 30);
@@ -387,11 +420,13 @@ int frt_trainer_step(frt_trainer* trainer, const frt_step_inputs* inputs, double
       if (trainer->early_updates) {
         const auto clip = trainer->optimizer->clip(*trainer->grads);  // the norm, reported; no clipping in this form
         trainer->optimizer->step_finish(*trainer->grads);
+        trainer->broadcast_remaining();
         result->grad_total_norm = clip.total_norm;
         result->clip_coefficient = clip.coefficient;
         result->optimizer_steps = trainer->optimizer->steps();
       } else {
         trainer->optimizer_step(lr, *result);
+        trainer->broadcast_params(0, trainer->grads->nbytes(), static_cast<cudaStream_t>(compute_stream()));
       }
     }
     trainer->early_updates = false;
@@ -448,7 +483,7 @@ int frt_trainer_param_info(const frt_trainer* trainer, int64_t index, frt_param_
     out->data = trainer->weights->device_ptr(p);
     if (p.in_graph) {
       out->grad = static_cast<char*>(trainer->grads->data()) + p.grad_offset;
-      if (trainer->optimizer) {
+      if (trainer->optimizer && trainer->optimizer->owns(p)) {
         const size_t so = trainer->optimizer->state_offset(p);
         out->state_dtype = to_frt_dtype(trainer->optimizer->state_dtype(p.dtype));
         out->exp_avg = static_cast<char*>(trainer->optimizer->exp_avg().data()) + so;
@@ -523,6 +558,24 @@ int frt_trainer_set_comm(frt_trainer* trainer, int world, int rank, const void* 
     trainer->make_current();
     trainer->comm = std::make_unique<Comm>(world, rank, unique_id);
     trainer->ensure_streams();
+    if (trainer->optimizer && trainer->shard_optimizer && world > 1) {
+      if (trainer->optimizer->steps() != 0) return fail("set the communicator before the first step");
+      AdamWConfig c = trainer->adamw_config;
+      c.shards = world;
+      c.shard = rank;
+      trainer->optimizer.reset();  // frees the replicated states first
+      trainer->optimizer = std::make_unique<FlatAdamW>(*trainer->weights, c);
+      trainer->shard_bounds.clear();
+      for (int r = 0; r < world; ++r) {
+        AdamWConfig probe = c;
+        probe.shard = r;
+        // the same rule every rank applies (FlatAdamW::shard_begin/end), without building another optimizer
+        const size_t total = trainer->weights->grad_total_bytes();
+        const size_t unit = (total + static_cast<size_t>(world) - 1) / static_cast<size_t>(world), aligned = (unit + 63) / 64 * 64;
+        trainer->shard_bounds.emplace_back(std::min(total, aligned * static_cast<size_t>(r)), std::min(total, aligned * static_cast<size_t>(r + 1)));
+      }
+      if (trainer->shard_bounds[rank] != std::make_pair(trainer->optimizer->shard_begin(), trainer->optimizer->shard_end())) return fail("shard bounds disagree");
+    }
     return 0;
   } catch (const std::exception& e) {
     return fail(e.what());
@@ -530,6 +583,23 @@ int frt_trainer_set_comm(frt_trainer* trainer, int world, int rank, const void* 
 }
 
 int frt_trainer_comm_world(const frt_trainer* trainer) { return trainer && trainer->comm ? trainer->comm->world() : 1; }
+
+int frt_trainer_read_grad(const frt_trainer* trainer, int64_t index, void* dst_device, size_t nbytes) {
+  if (!trainer || !dst_device) return fail("trainer and dst are required");
+  const auto& params = trainer->weights->params();
+  if (index < 0 || index >= static_cast<int64_t>(params.size())) return fail("parameter index out of range");
+  const ParamView& p = params[static_cast<size_t>(index)];
+  if (!p.in_graph) return fail("no gradient for out-of-graph parameter " + p.name);
+  if (nbytes != p.nbytes) return fail("size mismatch for parameter " + p.name);
+  try {
+    trainer->make_current();
+    copy_device_to_device(dst_device, static_cast<char*>(trainer->grads->data()) + p.grad_offset, nbytes);
+    trainer->finish();
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
 
 int64_t frt_trainer_prefix_len(const frt_trainer* trainer) { return trainer ? trainer->step->prefix_len() : 0; }
 

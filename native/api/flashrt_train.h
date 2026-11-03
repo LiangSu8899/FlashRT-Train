@@ -38,6 +38,8 @@ typedef struct frt_trainer_config {
   int64_t text_bucket;         /* with dynamic_text: round the kept length up to a multiple */
   int optimizer;               /* 1: allocate AdamW states and let frt_trainer_step update; 0: forward + backward only */
   int device;                  /* CUDA device ordinal the trainer lives on; -1 = the calling thread's current device */
+  int shard_optimizer;         /* 1 (default): with a communicator, each rank holds and updates 1/world of the optimizer
+                                  states and the updated parameters are broadcast (ZeRO stages 1-2); 0: replicated */
 } frt_trainer_config;
 
 /* Fills every field with its default (no checkpoint, flow_matching, openpi_bf16, foreach, openpi hyper-parameters). */
@@ -105,6 +107,8 @@ int64_t frt_trainer_param_index(const frt_trainer* trainer, const char* name);
    writing parameters of a profile with bf16 shadows, the shadows are refreshed. */
 int frt_trainer_read_param(const frt_trainer* trainer, int64_t index, void* dst_device, size_t nbytes);
 int frt_trainer_write_param(frt_trainer* trainer, int64_t index, const void* src_device, size_t nbytes);
+/* Device-to-device copy of a parameter's gradient from the last backward (its dtype), for gates and inspection. */
+int frt_trainer_read_grad(const frt_trainer* trainer, int64_t index, void* dst_device, size_t nbytes);
 
 /* Data parallelism: every rank holds the whole model and its own optimizer; after each backward the ranks' gradients
    are averaged the way DeepSpeed does it (each rank's bf16 gradient divided by the world size, then summed in bf16),
