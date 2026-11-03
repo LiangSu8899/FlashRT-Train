@@ -15,7 +15,7 @@ namespace pi05 {
 // One training step's inputs, as the host's policy forward receives them after preprocessing.
 struct StepInputs {
   int64_t batch = 0;
-  std::array<DTensor, arch::kCameras> images;  // bf16 [B, 3, 224, 224], already mapped to [-1, 1]
+  std::array<DTensor, arch::kCameras> images;  // bf16 [B, 3, 224, 224] or [B, frames, 3, 224, 224] (oldest to current), mapped to [-1, 1]
   DTensor lang_tokens;                         // int64 [B, text_tokens]
   std::vector<uint8_t> lang_masks;             // host [B, text_tokens], 1 = valid token
   DTensor actions;                             // bf16 or f32 [B, S, A] (the dtype the host feeds its forward)

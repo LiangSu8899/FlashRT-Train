@@ -15,7 +15,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
-ABI_VERSION = 5
+ABI_VERSION = 6
 BF16, F32, I64 = 0, 1, 2
 _DTYPE_NAMES = {BF16: "bf16", F32: "f32", I64: "i64"}
 
@@ -45,6 +45,9 @@ class _Config(ctypes.Structure):
         ("mlp_gate_up", ctypes.c_char_p),
         ("key_pitch", ctypes.c_char_p),
         ("soft_prompt_tokens", ctypes.c_int64),
+        ("image_frames", ctypes.c_int64),
+        ("mem_attention_every", ctypes.c_int64),
+        ("mem_drop_after", ctypes.c_int64),
     ]
 
 
@@ -211,7 +214,8 @@ class Trainer:
                  eps: float | None = None, weight_decay: float | None = None, max_grad_norm: float | None = None,
                  arena_bytes: int = 0, arena_margin_bytes: int = 0, activation_budget: int | None = None, dynamic_text: bool = False,
                  text_bucket: int = 1, optimizer: bool = True, device: int = -1, shard_optimizer: bool = True,
-                 gemm_algo: str | None = None, mlp_gate_up: str | None = None, key_pitch: str | None = None, soft_prompt_tokens: int = 0):
+                 gemm_algo: str | None = None, mlp_gate_up: str | None = None, key_pitch: str | None = None, soft_prompt_tokens: int = 0,
+                 image_frames: int = 1, mem_attention_every: int = 4, mem_drop_after: int = 0):
         """gemm_algo ("heuristic" | "autotune"), mlp_gate_up ("fused" | "split") and key_pitch ("aligned" | "packed") are
         Tier-2 choices (docs/EQUIVALENCE.md); None leaves them to the FRT_TRAIN_* environment variables, else the defaults."""
         lib = _load()
@@ -224,6 +228,10 @@ class Trainer:
                 self._strings.append(value.encode())
                 setattr(c, field, self._strings[-1])
         c.soft_prompt_tokens = int(soft_prompt_tokens)  # learned prompt tokens after the text (0: none); steps then need dataset_id
+        # image history (MEM): frames per camera (images [B, frames, 3, 224, 224], oldest to current), the host's
+        # image_history_length / mem_st_attn_every / mem_drop_past_after (0: two thirds of the tower)
+        c.image_frames, c.mem_attention_every, c.mem_drop_after = int(image_frames), int(mem_attention_every), int(mem_drop_after)
+        self.image_frames = int(image_frames)
         if text_tokens is not None:
             c.text_tokens = text_tokens
         if suffix_len is not None:
@@ -280,7 +288,11 @@ class Trainer:
         batch = int(getattr(images[0], "shape")[0])
         inp = _Inputs()
         inp.batch = batch
+        expected = (batch, 3, 224, 224) if self.image_frames == 1 else (batch, self.image_frames, 3, 224, 224)
         for i in range(3):
+            shape = tuple(int(d) for d in getattr(images[i], "shape"))
+            if shape != expected and not (self.image_frames == 1 and shape == (batch, 1, 3, 224, 224)):
+                raise ValueError(f"images[{i}] must be {expected} (bf16, [-1, 1]), got {shape}")
             inp.images[i] = _device_ptr(images[i])
         inp.lang_tokens = _device_ptr(lang_tokens)
         masks = _host_array(lang_masks, np.uint8)

@@ -2672,4 +2672,74 @@ void squared_error_backward(const DTensor& pi, const DTensor& actions, const flo
   }
 }
 
+// ---- image history (MEM space-time SigLIP) -----------------------------------------------------------
+namespace {
+__global__ void k_temporal_posemb_bf16(uint16_t* out, int64_t frames, int64_t dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t d = i % dim, f = i / dim, half = dim / 2;
+  const int64_t j = d < half ? d : d - half;
+  // the host: omega = 1 / temperature ** (arange(half) / half), angles = outer(t, omega), [sin, cos] - [sin 0, cos 0]
+  const float omega = 1.0f / powf(10000.0f, static_cast<float>(j) / static_cast<float>(half));
+  const float angle = static_cast<float>(f - (frames - 1)) * omega;
+  out[i] = bf16_store(d < half ? sinf(angle) : cosf(angle) - 1.0f);
+}
+__global__ void k_add_frame_table_bf16(uint16_t* x, const uint16_t* pe, int64_t frames, int64_t tokens, int64_t dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t d = i % dim, f = (i / (dim * tokens)) % frames;
+  x[i] = bf16_store(bf16_load(x[i]) + bf16_load(pe[f * dim + d]));
+}
+// pieces of 8 bf16 (16 bytes) along the head dimension
+__global__ void k_frames_to_time_major_vec(const uint4* in, uint4* out, int64_t frames, int64_t tokens, int64_t heads, int64_t pieces, int64_t n) {
+  const int64_t i = FRT_INDEX();  // piece index in the [(s, t, h), f, p] output
+  if (i >= n) return;
+  const int64_t p = i % pieces;
+  const int64_t f = (i / pieces) % frames;
+  const int64_t h = (i / (pieces * frames)) % heads;
+  const int64_t t = (i / (pieces * frames * heads)) % tokens;
+  const int64_t s = i / (pieces * frames * heads * tokens);
+  out[i] = in[(((s * frames + f) * tokens + t) * heads + h) * pieces + p];
+}
+__global__ void k_time_major_to_frames_vec(const uint4* in, uint4* out, int64_t frames, int64_t tokens, int64_t heads, int64_t pieces, int64_t n) {
+  const int64_t i = FRT_INDEX();  // piece index in the [s, f, t, h, p] output
+  if (i >= n) return;
+  const int64_t p = i % pieces;
+  const int64_t h = (i / pieces) % heads;
+  const int64_t t = (i / (pieces * heads)) % tokens;
+  const int64_t f = (i / (pieces * heads * tokens)) % frames;
+  const int64_t s = i / (pieces * heads * tokens * frames);
+  out[i] = in[(((s * tokens + t) * heads + h) * frames + f) * pieces + p];
+}
+__global__ void k_causal_mask(uint8_t* allowed, int64_t len, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t k = i % len, q = (i / len) % len;
+  allowed[i] = k <= q ? 1 : 0;
+}
+}  // namespace
+
+void temporal_posemb_bf16(uint16_t* out, int64_t frames, int64_t dim) {
+  if (dim % 2 != 0) throw std::runtime_error("temporal_posemb_bf16: dim must be even");
+  FRT_LAUNCH(k_temporal_posemb_bf16, frames * dim, out, frames, dim);
+}
+void add_frame_table_bf16(uint16_t* x, const uint16_t* pe, int64_t sequences, int64_t frames, int64_t tokens, int64_t dim) {
+  FRT_LAUNCH(k_add_frame_table_bf16, sequences * frames * tokens * dim, x, pe, frames, tokens, dim);
+}
+void frames_to_time_major_bf16(const uint16_t* in, uint16_t* out, int64_t sequences, int64_t frames, int64_t tokens, int64_t heads,
+                               int64_t head_dim) {
+  if (head_dim % 8 != 0 || !aligned_to(in, 16) || !aligned_to(out, 16)) throw std::runtime_error("frames_to_time_major_bf16: 16-byte head rows required");
+  const int64_t pieces = head_dim / 8;
+  FRT_LAUNCH(k_frames_to_time_major_vec, sequences * frames * tokens * heads * pieces, reinterpret_cast<const uint4*>(in), reinterpret_cast<uint4*>(out),
+             frames, tokens, heads, pieces);
+}
+void time_major_to_frames_bf16(const uint16_t* in, uint16_t* out, int64_t sequences, int64_t frames, int64_t tokens, int64_t heads,
+                               int64_t head_dim) {
+  if (head_dim % 8 != 0 || !aligned_to(in, 16) || !aligned_to(out, 16)) throw std::runtime_error("time_major_to_frames_bf16: 16-byte head rows required");
+  const int64_t pieces = head_dim / 8;
+  FRT_LAUNCH(k_time_major_to_frames_vec, sequences * frames * tokens * heads * pieces, reinterpret_cast<const uint4*>(in), reinterpret_cast<uint4*>(out),
+             frames, tokens, heads, pieces);
+}
+void causal_mask(uint8_t* allowed, int64_t batch, int64_t len) { FRT_LAUNCH(k_causal_mask, batch * len * len, allowed, len); }
+
 }  // namespace flashrt_train::kernels

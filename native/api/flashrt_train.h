@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define FRT_TRAIN_ABI_VERSION 5
+#define FRT_TRAIN_ABI_VERSION 6
 
 typedef struct frt_trainer frt_trainer;
 
@@ -49,6 +49,11 @@ typedef struct frt_trainer_config {
   const char* key_pitch;       /* "aligned" | "packed" */
   int64_t soft_prompt_tokens;  /* learned prompt tokens appended after the text (model.soft_prompt_embeddings rows of the
                                   sample's dataset id); 0 (default): none, the parameter stays out of the graph */
+  int64_t image_frames;        /* image history (MEM space-time SigLIP): frames per camera, oldest to current; images are then
+                                  [batch, image_frames, 3, 224, 224]. 1 (default): the plain tower */
+  int64_t mem_attention_every; /* image history: a causal attention over the frames every this many tower layers (default 4) */
+  int64_t mem_drop_after;      /* image history: tower layer after which only the current frame continues (0, default: two
+                                  thirds of the depth, 18) */
 } frt_trainer_config;
 
 /* Fills every field with its default (no checkpoint, flow_matching, openpi_bf16, foreach, openpi hyper-parameters). */

@@ -103,7 +103,7 @@ struct frt_trainer {
     s.batch = B;
     for (int cam = 0; cam < arch::kCameras; ++cam) {
       if (!in.images[cam]) throw std::runtime_error("images[" + std::to_string(cam) + "] is null");
-      s.images[cam] = {const_cast<void*>(in.images[cam]), {B, 3, arch::kImage, arch::kImage}, DType::BF16};
+      s.images[cam] = {const_cast<void*>(in.images[cam]), {B, model_config.image_frames, 3, arch::kImage, arch::kImage}, DType::BF16};
     }
     if (!in.lang_tokens || !in.lang_masks) throw std::runtime_error("lang_tokens and lang_masks are required");
     s.lang_tokens = {const_cast<int64_t*>(in.lang_tokens), {B, T}, DType::I64};
@@ -402,6 +402,9 @@ void frt_trainer_config_default(frt_trainer_config* c) {
   const Config model;
   c->text_tokens = model.text_tokens;
   c->suffix_len = model.suffix_len;
+  c->image_frames = model.image_frames;
+  c->mem_attention_every = model.mem_attention_every;
+  c->mem_drop_after = model.mem_drop_after;
   const AdamWConfig adamw;
   c->beta1 = adamw.beta1;
   c->beta2 = adamw.beta2;
@@ -433,6 +436,12 @@ int frt_trainer_create(const frt_trainer_config* config, frt_trainer** out) {
     if (config->soft_prompt_tokens < 0) throw std::runtime_error("soft_prompt_tokens must be >= 0");
     t->model_config.soft_prompt_tokens = config->soft_prompt_tokens;
     t->objective->set_soft_prompt(config->soft_prompt_tokens);
+    if (config->image_frames < 1 || config->mem_attention_every < 1 || config->mem_drop_after < 0) {
+      throw std::runtime_error("image_frames and mem_attention_every must be >= 1, mem_drop_after >= 0");
+    }
+    t->model_config.image_frames = config->image_frames;
+    t->model_config.mem_attention_every = config->mem_attention_every;
+    t->model_config.mem_drop_after = config->mem_drop_after;
     const Objective& objective = *t->objective;
     t->weights = std::make_unique<ModelWeights>(ModelWeights::load(
         config->model_path, [&objective](const std::string& name) { return out_of_graph(name) || objective.out_of_graph(name); },

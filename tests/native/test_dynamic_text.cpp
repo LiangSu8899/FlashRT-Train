@@ -62,11 +62,12 @@ int main(int argc, char** argv) {
   std::vector<int64_t> valid_len(batch);
   for (int cam = 0; cam < 3; ++cam) {
     std::uniform_int_distribution<int> pixel(0, 255);
-    std::vector<uint16_t> host(batch * 3 * arch::kImage * arch::kImage);
+    const int64_t frames = 1;  // image history: frames per camera
+    std::vector<uint16_t> host(batch * frames * 3 * arch::kImage * arch::kImage);
     for (auto& v : host) v = f32_to_bf16(static_cast<float>(pixel(rng)) / 255.0f * 2.0f - 1.0f);
     keep.emplace_back(host.size() * 2);
     copy_host_to_device(keep.back().data(), host.data(), host.size() * 2);
-    in.images[cam] = {keep.back().data(), {batch, 3, arch::kImage, arch::kImage}, DType::BF16};
+    in.images[cam] = {keep.back().data(), {batch, frames, 3, arch::kImage, arch::kImage}, DType::BF16};
   }
   {
     std::uniform_int_distribution<int64_t> token(1, 257151);

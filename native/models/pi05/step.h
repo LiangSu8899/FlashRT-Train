@@ -25,8 +25,11 @@ namespace pi05 {
 struct StepState {
   int64_t batch = 0;
   // The three cameras run through the SigLIP tower as one batch of 3 * B images (camera-major rows).
-  std::vector<DTensor> siglip_inputs;  // [layer] -> [3 * B, 256, 1152]
+  // With image history the rows are (camera, sample, frame) for the layers that see every frame: 3 * B * frames.
+  std::vector<DTensor> siglip_inputs;  // [layer] -> [3 * B (* frames), 256, 1152], after the temporal embedding
   DTensor siglip_outputs;              // tower output before post_layernorm, [3 * B, 256, 1152]
+  DTensor frame_posemb;                // image history: bf16 [frames, 1152] temporal embedding
+  DTensor causal_frames;               // image history: u8 [3 * B * 256 * heads, frames, frames] causal mask
   std::vector<DTensor> joint_prefix_inputs;                          // [layer] -> [B, P, 2048]
   std::vector<DTensor> joint_suffix_inputs;                          // [layer] -> [B, blocks * S, 1024]
   DTensor suffix_final;                                              // after the last joint layer
@@ -164,6 +167,7 @@ class Step {
   int blocks_ = 1;
   bool f32_stream_ = false;  // the VLM's residual streams (SigLIP, language model) in fp32 (Profile::kF32MasterAutocast)
   bool aligned_key_pitch_ = default_aligned_key_pitch();
+  DTensor st_causal_frames_;  // image history: the current step's causal mask over frames (StepState::causal_frames)
   bool fused_gate_up_ = default_fused_gate_up();
   uint16_t* grads_ = nullptr;
   std::unordered_set<std::string> grads_written_;  // stored names of the parameters whose gradient this backward has written
@@ -224,10 +228,21 @@ class Step {
   // samples), keeping activation memory per layer small.
   // lean (forward only): the kept cache leaves out what the backward rebuilds elementwise (softmax probabilities from
   // the logits, the GELU output from its input).
+  // batch = the tower rows of this layer (3 * B, or 3 * B * frames while the layer sees every frame of the history).
   void siglip_layer(const DTensor& h_in, DTensor& h_out, int64_t batch, int64_t layer, SiglipCache& cache, bool outputs = true,
                     bool lean = false);
   void siglip_layer_backward(const DTensor& h_in, const SiglipCache& cache, int64_t batch, int64_t layer, const DTensor& d_out,
                              DTensor& d_in);
+  // Image history: the causal attention over the frames of each token position (layer_norm1 and the layer's attention
+  // weights), its output (the spatial attention's input) into cache.t_out; `sequences` = 3 * B, `frames` per sequence.
+  void siglip_temporal(const DTensor& h_in, int64_t sequences, int64_t frames, int64_t layer, SiglipCache& cache, bool lean);
+  void siglip_temporal_backward(const DTensor& h_in, const SiglipCache& cache, int64_t sequences, int64_t frames, int64_t layer,
+                                const DTensor& d_out, DTensor& d_in);
+  int64_t frames() const { return config_.image_frames; }
+  // the first tower layer that sees the current frame only (the host's drop_past_after; 0 = two thirds of the depth)
+  int64_t vision_drop_layer() const { return config_.mem_drop_after > 0 ? config_.mem_drop_after : arch::kVisionLayers * 2 / 3; }
+  int64_t vision_frames_at(int64_t layer) const { return frames() > 1 && layer < vision_drop_layer() ? frames() : 1; }
+  bool temporal_layer(int64_t layer) const { return vision_frames_at(layer) > 1 && (layer + 1) % config_.mem_attention_every == 0; }
   // Block B's keys and values for every sample ([B, K_A, HD] each): the prefix rows, then the block's own rows.
   void gather_block_b_kv(const JointCache& cache, const DTensor& k_b, const DTensor& v_b);
   void joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTensor& prefix_out, DTensor& suffix_out, int64_t layer,

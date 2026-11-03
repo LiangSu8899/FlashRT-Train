@@ -69,6 +69,14 @@ on the same batch:
   its sigma gate fails too (or when no perturbation run exists to measure one).
 - The yardstick is measured again for every model, checkpoint and batch. It is
   not a constant.
+- **Image history.** The space-time tower's temporal attention runs the same
+  kernels as the spatial one (bf16 scores, the scaled bf16 score rounded as the
+  host rounds it, fp32 softmax rounded to bf16, bf16 mixing) over sequences of
+  `frames` keys per token position and head, batched through the same GEMM as
+  the spatial attention's, so it is Tier 2 by the same yardstick; the temporal
+  embedding is computed in fp32 exactly as the host computes it and added to
+  the bf16 stream at the same point; the frames the host slices off after the
+  drop layer contribute a zero gradient there, as in the host.
 
 ## Precision profiles
 

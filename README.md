@@ -66,6 +66,20 @@ bounded by the parameters, gradients and optimizer states alone (on an 80 GB
 A800, batch 32 per GPU for π0.5 with the fp32-master optimizer sharded over
 two GPUs; `activation_budget` sets a fixed budget instead).
 
+Beyond the base inputs a step takes what a host's model variants need, each off
+unless the host uses it: per-element loss weights (`loss_mask`, the host's
+padding mask: the loss is the weighted sum over the bf16-rounded weight count,
+exactly as the host divides it); a soft prompt (`soft_prompt_tokens` learned
+tokens of `model.soft_prompt_embeddings[dataset_id]` appended after the text,
+`dataset_id` per sample, the parameter joining the training graph only then);
+and an image history (`image_frames` frames per camera, oldest to current,
+images `[batch, frames, 3, 224, 224]`), where the SigLIP tower follows the
+host's space-time form: a sinusoidal temporal embedding added to the stream at
+the top of every layer that still sees several frames, a causal attention over
+the frames of each token position with the layer's own attention weights every
+`mem_attention_every` layers, and from layer `mem_drop_after` on (two thirds of
+the depth by default) the current frame alone.
+
 Three choices change only the accumulation order and are judged by the sigma
 gates ([docs/EQUIVALENCE.md](docs/EQUIVALENCE.md)): the GEMM algorithm
 (`gemm_algo`: the heuristic's first choice, or `autotune`, which times the

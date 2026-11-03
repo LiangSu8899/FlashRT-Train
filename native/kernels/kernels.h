@@ -254,6 +254,21 @@ void adamw_step_foreach(DType dtype, void* param, const void* grad, void* exp_av
                         double beta1, double beta2, double eps, double weight_decay, int64_t step);
 // A bf16 parameter run with an fp32 master copy and fp32 moments (DeepSpeed ZeRO over a bf16 model with torch's fused
 // AdamW on the master): g = fp32(grad) * grad_scale, fused fp32 math on the master, param = bf16(master).
+// ---- image history (MEM space-time SigLIP): the frames of a camera as a time axis -------------------------
+// pe[f, d] = (sin | cos)((f - (frames - 1)) * omega_j) - e(0), omega_j = 1 / 10000^(j / (dim / 2)), computed in fp32 like
+// the host's temporal_posemb_sincos and rounded to bf16; out [frames, dim].
+void temporal_posemb_bf16(uint16_t* out, int64_t frames, int64_t dim);
+// x[(s * frames + f) * tokens + t, :] = bf16(x + pe[f, :]) for every sequence s (the host's x + pe[None, :, None, :]).
+void add_frame_table_bf16(uint16_t* x, const uint16_t* pe, int64_t sequences, int64_t frames, int64_t tokens, int64_t dim);
+// Frame-major rows [s, f, t] with (h, d) columns <-> time-major [(s, t, h), f, d]: the frames of one token position and
+// head as a sequence of `frames` keys, one attention batch entry per (sequence, token, head).
+void frames_to_time_major_bf16(const uint16_t* in, uint16_t* out, int64_t sequences, int64_t frames, int64_t tokens, int64_t heads,
+                               int64_t head_dim);
+void time_major_to_frames_bf16(const uint16_t* in, uint16_t* out, int64_t sequences, int64_t frames, int64_t tokens, int64_t heads,
+                               int64_t head_dim);
+// allowed[b, q, k] = (k <= q) for `batch` entries of a len x len mask.
+void causal_mask(uint8_t* allowed, int64_t batch, int64_t len);
+
 void adamw_step_fused_master(uint16_t* param, const uint16_t* grad, float* master, float* exp_avg, float* exp_avg_sq, int64_t n, float grad_scale,
                              double lr, double beta1, double beta2, double eps, double weight_decay, double bias_correction1,
                              double bias_correction2_sqrt);

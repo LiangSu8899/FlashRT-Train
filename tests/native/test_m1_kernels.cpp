@@ -415,6 +415,67 @@ void test_matmul() {
   check_codes("matmul dY^T * X (wgrad)", dg.download(), wref);
 }
 
+
+// Image history: the frame <-> time-major permutes, the causal mask, the temporal embedding (the host's fp32 formula)
+// and its per-frame add.
+void test_image_history() {
+  const int64_t S = 2, F = 6, T = 5, H = 3, HD = 16, D = H * HD;
+  auto x = random_bf16(S * F * T * D);
+  Dev<uint16_t> dx(x), dt(x.size()), dback(x.size());
+  kernels::frames_to_time_major_bf16(dx.ptr(), dt.ptr(), S, F, T, H, HD);
+  kernels::time_major_to_frames_bf16(dt.ptr(), dback.ptr(), S, F, T, H, HD);
+  check_codes("frames/time-major roundtrip", dback.download(), x, 0);
+  std::vector<uint16_t> tref(x.size());
+  for (int64_t s = 0; s < S; ++s)
+    for (int64_t f = 0; f < F; ++f)
+      for (int64_t t = 0; t < T; ++t)
+        for (int64_t h = 0; h < H; ++h)
+          for (int64_t d = 0; d < HD; ++d)
+            tref[(((s * T + t) * H + h) * F + f) * HD + d] = x[(((s * F + f) * T + t) * H + h) * HD + d];
+  check_codes("frames->time-major", dt.download(), tref, 0);
+
+  Dev<uint8_t> dm(S * T * H * F * F);
+  kernels::causal_mask(dm.ptr(), S * T * H, F);
+  auto mask = dm.download();
+  bool mask_ok = true;
+  for (int64_t b = 0; b < S * T * H; ++b)
+    for (int64_t q = 0; q < F; ++q)
+      for (int64_t k = 0; k < F; ++k) mask_ok = mask_ok && mask[(b * F + q) * F + k] == (k <= q ? 1 : 0);
+  std::printf("%-40s %s\n", "causal_mask", mask_ok ? "ok" : "MISMATCH");
+  if (!mask_ok) ++failures;
+
+  const int64_t PD = 64;
+  Dev<uint16_t> dpe(F * PD);
+  kernels::temporal_posemb_bf16(dpe.ptr(), F, PD);
+  std::vector<uint16_t> pref(F * PD);
+  for (int64_t f = 0; f < F; ++f)
+    for (int64_t d = 0; d < PD; ++d) {
+      const int64_t half = PD / 2, j = d < half ? d : d - half;
+      const float omega = 1.0f / std::pow(10000.0f, static_cast<float>(j) / static_cast<float>(half));
+      const float angle = static_cast<float>(f - (F - 1)) * omega;
+      pref[f * PD + d] = f32_to_bf16(d < half ? std::sin(angle) : std::cos(angle) - 1.0f);
+    }
+  check_codes("temporal_posemb", dpe.download(), pref, 1);
+  auto pe = dpe.download();
+  bool current_zero = true;
+  for (int64_t d = 0; d < PD; ++d) current_zero = current_zero && (pe[(F - 1) * PD + d] & 0x7fff) == 0;
+  std::printf("%-40s %s\n", "temporal_posemb e(0) = 0", current_zero ? "ok" : "MISMATCH");
+  if (!current_zero) ++failures;
+
+  auto y = random_bf16(S * F * T * PD);
+  Dev<uint16_t> dy(y);
+  kernels::add_frame_table_bf16(dy.ptr(), dpe.ptr(), S, F, T, PD);
+  std::vector<uint16_t> aref(y.size());
+  for (int64_t s = 0; s < S; ++s)
+    for (int64_t f = 0; f < F; ++f)
+      for (int64_t t = 0; t < T; ++t)
+        for (int64_t d = 0; d < PD; ++d) {
+          const size_t i = ((s * F + f) * T + t) * PD + d;
+          aref[i] = f32_to_bf16(bf16_to_f32(y[i]) + bf16_to_f32(pe[f * PD + d]));
+        }
+  check_codes("add_frame_table", dy.download(), aref, 0);
+}
+
 }  // namespace
 
 int main() {
@@ -424,6 +485,7 @@ int main() {
   test_attention_helpers();
   test_inputs_and_loss();
   test_matmul();
+  test_image_history();
   cuda_synchronize();
   std::printf("M1 kernels %s (%d failures)\n", failures == 0 ? "OK" : "FAILED", failures);
   return failures == 0 ? 0 : 1;

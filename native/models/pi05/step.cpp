@@ -134,6 +134,9 @@ void silu_backward(const DTensor& x, const DTensor& grad_out, const DTensor& gra
 // ---- caches (layer internals needed by the backward) -----------------------------------------------------
 struct Step::SiglipCache {
   DTensor ln1_mean, ln1_inv, ln1, qh, kh, vh, logits, probs, attn, h_mid, ln2_mean, ln2_inv, ln2, fc1_pre, fc1_act;
+  // image history, temporal layers only: the causal attention over frames before the spatial attention (t_out = its
+  // output, the spatial sub-layer's input)
+  DTensor t_ln1_mean, t_ln1_inv, t_ln1, t_qh, t_kh, t_vh, t_logits, t_probs, t_attn, t_out;
 };
 
 struct Step::ExpertBlockCache {
@@ -162,6 +165,10 @@ Step::Step(const ModelWeights& weights, Blas& blas, Arena& arena, const Config& 
       text_len_(config.text_tokens) {
   if (blocks_ < 1 || blocks_ > 2) throw std::runtime_error("pi05 step: an objective runs 1 or 2 suffix blocks");
   if (config_.text_tokens <= 0 || config_.suffix_len <= 0) throw std::runtime_error("pi05 step: text_tokens and suffix_len must be positive");
+  if (config_.image_frames < 1 || config_.mem_attention_every < 1 || config_.mem_drop_after < 0 || config_.mem_drop_after > arch::kVisionLayers) {
+    throw std::runtime_error("pi05 step: image_frames and mem_attention_every must be positive, mem_drop_after within the tower depth");
+  }
+  if (config_.image_frames > 1 && f32_stream_) throw std::runtime_error("pi05 step: image history is implemented for bf16 streams only");
 }
 
 StepOutputs Forward::run(const StepInputs& inputs, const CaptureFn& capture, const ForwardHooks& hooks) {
@@ -199,11 +206,22 @@ Step::ActivationPlan Step::plan_activations(int64_t B) const {
   }
   const size_t vlm_post = 3 * arena_bytes(B * P * DV * 2) + arena_bytes(B * P * 4);  // att_p, r1_p, hn2_p, inv2_p
   const size_t mlp = 2 * arena_bytes(B * P * kVlmMlp * 2);
-  size_t siglip = 0;
-  for (int64_t n : {BV * T * 4, BV * T * 4, BV * T * VD * 2, BV * VH * T * VHD * 2, BV * VH * T * VHD * 2, BV * VH * T * VHD * 2,
-                    BV * VH * T * T * 2, BV * T * VD * 2, BV * T * VD * 2, BV * T * 4, BV * T * 4, BV * T * VD * 2, BV * T * kVisionMlp * 2}) {
-    siglip += arena_bytes(n);  // lean cache: no probabilities, no GELU output
-  }
+  // the tower's rows per layer: every frame of the history until the drop layer, the current frame after it
+  auto siglip_bytes = [&](int64_t layer) {
+    const int64_t F = vision_frames_at(layer), R = BV * F;
+    size_t bytes = 0;
+    for (int64_t n : {R * T * 4, R * T * 4, R * T * VD * 2, R * VH * T * VHD * 2, R * VH * T * VHD * 2, R * VH * T * VHD * 2,
+                      R * VH * T * T * 2, R * T * VD * 2, R * T * VD * 2, R * T * 4, R * T * 4, R * T * VD * 2, R * T * kVisionMlp * 2}) {
+      bytes += arena_bytes(n);  // lean cache: no probabilities, no GELU output
+    }
+    if (temporal_layer(layer)) {  // the temporal attention's cache: statistics, normed input, q/k/v, logits, mixed, output
+      for (int64_t n : {R * T * 4, R * T * 4, R * T * VD * 2, R * T * VD * 2, R * T * VD * 2, R * T * VD * 2, BV * T * VH * F * F * 2,
+                        R * T * VD * 2, R * T * VD * 2}) {
+        bytes += arena_bytes(n);
+      }
+    }
+    return bytes;
+  };
 
   // Greedy by recompute time saved per byte (B=16 profile: joint cores ~14-21 ms/GB, VLM MLP ~9, SigLIP ~7).
   auto take = [&](size_t bytes) {
@@ -213,7 +231,7 @@ Step::ActivationPlan Step::plan_activations(int64_t B) const {
   };
   for (int64_t l = 0; l < kLayers; ++l) plan.joint_core[l] = take(core + (l == kLayers - 1 ? 0 : vlm_post));
   for (int64_t l = 0; l < kLayers - 1; ++l) plan.joint_mlp[l] = plan.joint_core[l] && take(mlp);
-  for (int64_t l = 0; l < kVisionLayers; ++l) plan.siglip[l] = take(siglip);
+  for (int64_t l = 0; l < kVisionLayers; ++l) plan.siglip[l] = take(siglip_bytes(l));
   return plan;
 }
 
@@ -397,10 +415,14 @@ DTensor Step::gather_block(const DTensor& suffix, int block) {
 }
 
 // ---- SigLIP layer ------------------------------------------------------------------------------------------
-void Step::siglip_layer(const DTensor& h_in, DTensor& h_out, int64_t B, int64_t layer, SiglipCache& c, bool outputs, bool lean) {
+void Step::siglip_layer(const DTensor& h_in_layer, DTensor& h_out, int64_t B, int64_t layer, SiglipCache& c, bool outputs, bool lean) {
   const int64_t T = kVisionTokens, D = kVisionDim, H = kVisionHeads, HD = kVisionHeadDim;
   const std::string base = kVision + "encoder.layers." + std::to_string(layer) + ".";
-  const bool f32s = h_in.dtype == DType::F32;  // fp32 residual stream (norms read fp32, hand the linears bf16)
+  const bool f32s = h_in_layer.dtype == DType::F32;  // fp32 residual stream (norms read fp32, hand the linears bf16)
+  // image history: a temporal layer first attends over the frames of each token position; the spatial sub-layer reads
+  // its output
+  if (temporal_layer(layer)) siglip_temporal(h_in_layer, B / vision_frames_at(layer), vision_frames_at(layer), layer, c, lean);
+  const DTensor& h_in = temporal_layer(layer) ? c.t_out : h_in_layer;
   c.ln1_mean = alloc(DType::F32, {B * T});
   c.ln1_inv = alloc(DType::F32, {B * T});
   c.ln1 = alloc(DType::BF16, {B, T, D});
@@ -491,13 +513,18 @@ void Step::siglip_layer(const DTensor& h_in, DTensor& h_out, int64_t B, int64_t 
   arena_.release(mark);
 }
 
-void Step::siglip_layer_backward(const DTensor& h_in, const SiglipCache& c, int64_t B, int64_t layer, const DTensor& d_out,
-                                        DTensor& d_in) {
+void Step::siglip_layer_backward(const DTensor& h_in_layer, const SiglipCache& c, int64_t B, int64_t layer, const DTensor& d_out,
+                                        DTensor& d_in_layer) {
   const int64_t T = kVisionTokens, D = kVisionDim, H = kVisionHeads, HD = kVisionHeadDim;
   const std::string base = kVision + "encoder.layers." + std::to_string(layer) + ".";
   const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
-  const bool f32s = h_in.dtype == DType::F32;  // fp32 residual stream: the linears' bf16 gradients return through the casts
-  if (d_out.dtype != h_in.dtype || d_in.dtype != h_in.dtype) throw std::runtime_error("siglip_layer_backward: stream dtype mismatch");
+  const bool f32s = h_in_layer.dtype == DType::F32;  // fp32 residual stream: the linears' bf16 gradients return through the casts
+  if (d_out.dtype != h_in_layer.dtype || d_in_layer.dtype != h_in_layer.dtype) throw std::runtime_error("siglip_layer_backward: stream dtype mismatch");
+  // image history: the spatial sub-layer's input is the temporal attention's output; its input gradient then goes back
+  // through the temporal attention into the layer's input gradient
+  const bool temporal = temporal_layer(layer);
+  const DTensor& h_in = temporal ? c.t_out : h_in_layer;
+  DTensor d_in = temporal ? alloc(h_in.dtype, {B, T, D}) : d_in_layer;
   // A lean cache rebuilds the GELU output and the softmax probabilities with the forward's kernels.
   DTensor fc1_act = c.fc1_act, probs = c.probs;
   if (!fc1_act.data) {
@@ -565,6 +592,102 @@ void Step::siglip_layer_backward(const DTensor& h_in, const SiglipCache& c, int6
                                       u16(d_ln1), u16(d_norm1), grad(base + "layer_norm1.weight"), grad(base + "layer_norm1.bias"), B * T, D, ln_touch(base + "layer_norm1.weight", base + "layer_norm1.bias"));
     kernels::add_bf16(u16(d_h_mid), u16(d_norm1), u16(d_in), d_in.numel());
   }
+  if (temporal) siglip_temporal_backward(h_in_layer, c, B / vision_frames_at(layer), vision_frames_at(layer), layer, d_in, d_in_layer);
+}
+
+// ---- image history: the causal attention over the frames of each token position ---------------------------------
+// The host (st_siglip_encoder.py): h_t = x permuted to [(b, n), t, d]; h_t + out_proj(causal_attention(layer_norm1(h_t)))
+// with the layer's q/k/v/out projections; the rows of a (sequence, token) are its frames. Rows stay frame-major here
+// ((s, f, t) rows); q/k/v are permuted to [(s, t, h), f, d] for the batched attention and the mixed values back.
+void Step::siglip_temporal(const DTensor& h_in, int64_t S, int64_t F, int64_t layer, SiglipCache& c, bool lean) {
+  const int64_t T = kVisionTokens, D = kVisionDim, H = kVisionHeads, HD = kVisionHeadDim;
+  const int64_t R = S * F * T, Q = S * T * H;  // rows; attention batch entries (one per sequence, token and head)
+  const std::string base = kVision + "encoder.layers." + std::to_string(layer) + ".";
+  if (h_in.dtype != DType::BF16) throw std::runtime_error("siglip_temporal: bf16 stream only");
+  if (!st_causal_frames_.data) throw std::runtime_error("siglip_temporal: no causal mask for this step");
+  c.t_ln1_mean = alloc(DType::F32, {R});
+  c.t_ln1_inv = alloc(DType::F32, {R});
+  c.t_ln1 = alloc(DType::BF16, {R, D});
+  kernels::row_mean_inv_std(u16(h_in), f32(c.t_ln1_mean), f32(c.t_ln1_inv), kEps, R, D);
+  kernels::layer_norm_from_stats_bf16(u16(h_in), f32(c.t_ln1_mean), f32(c.t_ln1_inv), static_cast<uint16_t*>(param(base + "layer_norm1.weight")),
+                                      static_cast<uint16_t*>(param(base + "layer_norm1.bias")), u16(c.t_ln1), R, D);
+  c.t_qh = alloc(DType::BF16, {Q, F, HD});
+  c.t_kh = alloc(DType::BF16, {Q, F, HD});
+  c.t_vh = alloc(DType::BF16, {Q, F, HD});
+  {
+    const size_t mark = arena_.mark();
+    DTensor q = linear(c.t_ln1, base + "self_attn.q_proj", true, D);
+    DTensor k = linear(c.t_ln1, base + "self_attn.k_proj", true, D);
+    DTensor v = linear(c.t_ln1, base + "self_attn.v_proj", true, D);
+    kernels::frames_to_time_major_bf16(u16(q), u16(c.t_qh), S, F, T, H, HD);
+    kernels::frames_to_time_major_bf16(u16(k), u16(c.t_kh), S, F, T, H, HD);
+    kernels::frames_to_time_major_bf16(u16(v), u16(c.t_vh), S, F, T, H, HD);
+    arena_.release(mark);
+  }
+  c.t_logits = alloc(DType::BF16, {Q, F, F});
+  blas_.matmul_bf16(false, c.t_qh.data, F, HD, true, c.t_kh.data, F, HD, c.t_logits.data, Q);
+  const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
+  const uint8_t* causal = st_causal_frames_.as<uint8_t>();
+  if (!lean) {
+    c.t_probs = alloc(DType::BF16, {Q, F, F});
+    kernels::masked_softmax_bf16(u16(c.t_logits), causal, u16(c.t_probs), scale, Q, F, 1, F);
+  }
+  c.t_attn = alloc(DType::BF16, {R, D});
+  c.t_out = alloc(DType::BF16, {R, D});
+  {
+    const size_t mark = arena_.mark();
+    DTensor probs = c.t_probs;
+    if (lean) {
+      probs = alloc(DType::BF16, {Q, F, F});
+      kernels::masked_softmax_bf16(u16(c.t_logits), causal, u16(probs), scale, Q, F, 1, F);
+    }
+    DTensor mixed = alloc(DType::BF16, {Q, F, HD});
+    blas_.matmul_bf16(false, probs.data, F, F, false, c.t_vh.data, F, HD, mixed.data, Q);
+    kernels::time_major_to_frames_bf16(u16(mixed), u16(c.t_attn), S, F, T, H, HD);
+    DTensor attn_out = linear(c.t_attn, base + "self_attn.out_proj", true, D);
+    kernels::add_bf16(u16(h_in), u16(attn_out), u16(c.t_out), c.t_out.numel());
+    arena_.release(mark);
+  }
+}
+
+void Step::siglip_temporal_backward(const DTensor& h_in, const SiglipCache& c, int64_t S, int64_t F, int64_t layer, const DTensor& d_out,
+                                           DTensor& d_in) {
+  const int64_t T = kVisionTokens, D = kVisionDim, H = kVisionHeads, HD = kVisionHeadDim;
+  const int64_t R = S * F * T, Q = S * T * H;
+  const std::string base = kVision + "encoder.layers." + std::to_string(layer) + ".";
+  const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
+  const uint8_t* causal = st_causal_frames_.as<uint8_t>();
+  DTensor probs = c.t_probs;
+  if (!probs.data) {
+    probs = alloc(DType::BF16, {Q, F, F});
+    kernels::masked_softmax_bf16(u16(c.t_logits), causal, u16(probs), scale, Q, F, 1, F);
+  }
+  // t_out = h_in + out_proj(attention(ln1(h_in)))
+  DTensor d_attn = alloc(DType::BF16, {R, D});
+  linear_backward(c.t_attn, base + "self_attn.out_proj", true, d_out, &d_attn, false);
+  DTensor d_mixed = alloc(DType::BF16, {Q, F, HD});
+  kernels::frames_to_time_major_bf16(u16(d_attn), u16(d_mixed), S, F, T, H, HD);
+  DTensor d_probs = alloc(DType::BF16, {Q, F, F});
+  blas_.matmul_bf16(false, d_mixed.data, F, HD, true, c.t_vh.data, F, HD, d_probs.data, Q);
+  DTensor d_vh = alloc(DType::BF16, {Q, F, HD});
+  blas_.matmul_bf16(true, probs.data, F, F, false, d_mixed.data, F, HD, d_vh.data, Q);
+  kernels::masked_softmax_backward_bf16(u16(c.t_logits), causal, u16(d_probs), u16(d_probs), scale, Q, F, 1, F);
+  DTensor d_qh = alloc(DType::BF16, {Q, F, HD}), d_kh = alloc(DType::BF16, {Q, F, HD});
+  blas_.matmul_bf16(false, d_probs.data, F, F, false, c.t_kh.data, F, HD, d_qh.data, Q);
+  blas_.matmul_bf16(true, d_probs.data, F, F, false, c.t_qh.data, F, HD, d_kh.data, Q);
+  DTensor d_q = alloc(DType::BF16, {R, D}), d_k = alloc(DType::BF16, {R, D}), d_v = alloc(DType::BF16, {R, D});
+  kernels::time_major_to_frames_bf16(u16(d_qh), u16(d_q), S, F, T, H, HD);
+  kernels::time_major_to_frames_bf16(u16(d_kh), u16(d_k), S, F, T, H, HD);
+  kernels::time_major_to_frames_bf16(u16(d_vh), u16(d_v), S, F, T, H, HD);
+  DTensor d_ln1 = alloc(DType::BF16, {R, D});
+  linear_backward(c.t_ln1, base + "self_attn.q_proj", true, d_q, &d_ln1, false);
+  linear_backward(c.t_ln1, base + "self_attn.k_proj", true, d_k, &d_ln1, true);
+  linear_backward(c.t_ln1, base + "self_attn.v_proj", true, d_v, &d_ln1, true);
+  DTensor d_norm1 = alloc(DType::BF16, {R, D});
+  kernels::layer_norm_backward_bf16(u16(h_in), f32(c.t_ln1_mean), f32(c.t_ln1_inv), static_cast<uint16_t*>(param(base + "layer_norm1.weight")),
+                                    u16(d_ln1), u16(d_norm1), grad(base + "layer_norm1.weight"), grad(base + "layer_norm1.bias"), R, D,
+                                    ln_touch(base + "layer_norm1.weight", base + "layer_norm1.bias"));
+  kernels::add_bf16(u16(d_out), u16(d_norm1), u16(d_in), d_in.numel());
 }
 
 // ---- joint layer -------------------------------------------------------------------------------------------
@@ -1231,9 +1354,10 @@ StepOutputs Step::forward(const StepInputs& in, StepState& st, const CaptureFn& 
 
   // prefix: the SigLIP tower over the three cameras as one batch (camera-major rows), then text
   const int64_t BV = kCameras * B;
+  const int64_t F = frames(), BF = B * F;  // image history: every camera's frames, (camera, sample, frame) rows
   const DType sd = f32_stream_ ? DType::F32 : DType::BF16;  // the VLM's residual streams
   DTensor prefix = alloc(sd, {B, P, DV});
-  DTensor h = alloc(sd, {BV, T, VD});
+  DTensor h = alloc(sd, {BV * F, T, VD});
   {
     NvtxRange embed_range("fwd.siglip.embed");
     // The patch embedding runs in its weights' dtype (pixel_values.to(weight.dtype)), adds the position embedding in
@@ -1245,27 +1369,27 @@ StepOutputs Step::forward(const StepInputs& in, StepState& st, const CaptureFn& 
     if (f32_stream_ && pos.dtype != DType::F32) throw std::runtime_error("fp32 streams need an fp32 position embedding");
     for (int cam = 0; cam < kCameras; ++cam) {
       const size_t cam_mark = arena_.mark();
-      DTensor h_cam = view(h, cam * B * T * VD, {B, T, VD});
+      DTensor h_cam = view(h, cam * BF * T * VD, {BF, T, VD});
       if (f32_stream_) {
         // autocast: the convolution in bf16 from bf16 casts of the pixels and the weights, its bf16 output plus the fp32
         // position embedding is the tower's fp32 input
-        DTensor patches = alloc(DType::BF16, {B, T, 3 * kPatch * kPatch});
-        kernels::im2col_patches(in.images[cam], patches, B, 3, kImage, kPatch);
-        DTensor embedded = alloc(DType::BF16, {B, T, VD});
+        DTensor patches = alloc(DType::BF16, {BF, T, 3 * kPatch * kPatch});
+        kernels::im2col_patches(in.images[cam], patches, BF, 3, kImage, kPatch);
+        DTensor embedded = alloc(DType::BF16, {BF, T, VD});
         linear_into(patches, kVision + "embeddings.patch_embedding", true, embedded, 3 * kPatch * kPatch);
-        kernels::add_broadcast_rows_bf16_f32(u16(embedded), f32(pos), f32(h_cam), B, T, VD);
+        kernels::add_broadcast_rows_bf16_f32(u16(embedded), f32(pos), f32(h_cam), BF, T, VD);
         arena_.release(cam_mark);
         if (hooks.after_patch_embedding) hooks.after_patch_embedding(cam, h_cam);
         continue;
       }
-      DTensor patches = alloc(patch_w.dtype, {B, T, 3 * kPatch * kPatch});
-      kernels::im2col_patches(in.images[cam], patches, B, 3, kImage, kPatch);
-      DTensor embedded = patch_w.dtype == DType::BF16 ? h_cam : alloc(DType::F32, {B, T, VD});
+      DTensor patches = alloc(patch_w.dtype, {BF, T, 3 * kPatch * kPatch});
+      kernels::im2col_patches(in.images[cam], patches, BF, 3, kImage, kPatch);
+      DTensor embedded = patch_w.dtype == DType::BF16 ? h_cam : alloc(DType::F32, {BF, T, VD});
       linear_into(patches, kVision + "embeddings.patch_embedding", true, embedded, 3 * kPatch * kPatch);
       if (patch_w.dtype == DType::BF16) {
-        kernels::add_broadcast_rows_bf16(u16(h_cam), u16(pos), u16(h_cam), B, T, VD);
+        kernels::add_broadcast_rows_bf16(u16(h_cam), u16(pos), u16(h_cam), BF, T, VD);
       } else {
-        kernels::add_broadcast_rows_f32(f32(embedded), f32(pos), f32(embedded), B, T, VD);
+        kernels::add_broadcast_rows_f32(f32(embedded), f32(pos), f32(embedded), BF, T, VD);
         kernels::cast_f32_to_bf16(f32(embedded), u16(h_cam), h_cam.numel());
       }
       arena_.release(cam_mark);
@@ -1275,12 +1399,23 @@ StepOutputs Step::forward(const StepInputs& in, StepState& st, const CaptureFn& 
   }
   {
     NvtxRange tower_range("fwd.siglip");
+    if (F > 1) {  // image history: the temporal embedding table and the causal mask over frames, once per step
+      st.frame_posemb = alloc(DType::BF16, {F, VD});
+      kernels::temporal_posemb_bf16(u16(st.frame_posemb), F, VD);
+      st.causal_frames = alloc(DType::U8, {BV * T * kVisionHeads, F, F});
+      kernels::causal_mask(st.causal_frames.as<uint8_t>(), BV * T * kVisionHeads, F);
+    }
+    st_causal_frames_ = st.causal_frames;
     for (int64_t layer = 0; layer < kVisionLayers; ++layer) {
+      const int64_t Fl = vision_frames_at(layer), BVl = BV * Fl;
+      // the host adds the temporal embedding to the residual stream at the top of every layer that sees several frames;
+      // the layer input kept for the backward is the sum (the embedding is a constant: its gradient passes through)
+      if (Fl > 1) kernels::add_frame_table_bf16(u16(h), u16(st.frame_posemb), BV, Fl, T, VD);
       st.siglip_inputs.push_back(copy_of(h));
       const size_t mark = arena_.mark();
       SiglipCache cache;
       const bool keep = plan.siglip[layer];
-      siglip_layer(st.siglip_inputs.back(), h, BV, layer, cache, true, keep);
+      siglip_layer(st.siglip_inputs.back(), h, BVl, layer, cache, true, keep);
       if (keep) {
         saved->siglip[layer] = cache;
       } else {
@@ -1288,7 +1423,13 @@ StepOutputs Step::forward(const StepInputs& in, StepState& st, const CaptureFn& 
       }
       if (capture) {
         for (int cam = 0; cam < kCameras; ++cam)
-          capture("siglip.cam" + std::to_string(cam) + ".layer" + std::to_string(layer) + ".out", view(h, cam * B * T * VD, {B, T, VD}));
+          capture("siglip.cam" + std::to_string(cam) + ".layer" + std::to_string(layer) + ".out", view(h, cam * B * Fl * T * VD, {B * Fl, T, VD}));
+      }
+      if (Fl > 1 && layer + 1 == vision_drop_layer()) {  // MEM: from here on the current frame only (the past is sliced off)
+        DTensor current = alloc(sd, {BV, T, VD});
+        const int64_t row = T * VD * dtype_size(sd);
+        kernels::copy_rows(current.data, row, static_cast<const char*>(h.data) + (Fl - 1) * row, Fl * row, row, BV);
+        h = current;
       }
     }
     st.siglip_outputs = h;
@@ -1616,17 +1757,29 @@ void Step::backward(const StepInputs& in, const StepState& st, DeviceBuffer& gra
       kernels::layer_norm_backward_bf16(u16(tower_out), f32(mean), f32(inv), static_cast<uint16_t*>(param(post_ln_w)), u16(d_post), u16(d_h),
                                         grad(post_ln_w), grad(post_ln_b), BV * T, VD, ln_touch(post_ln_w, post_ln_b));
     }
+    st_causal_frames_ = st.causal_frames;
+    const int64_t F = frames(), BF = B * F;
     for (int64_t layer = kVisionLayers - 1; layer >= 0; --layer) {
+      const int64_t Fl = vision_frames_at(layer), BVl = BV * Fl;
+      if (Fl > 1 && layer + 1 == vision_drop_layer()) {
+        // MEM: the past frames were sliced off after this layer, so their output gradient is zero; the current frame's
+        // gradient goes to its rows
+        DTensor d_full = alloc(sd, {BVl, T, VD});
+        kernels::zero_bytes(d_full.data, static_cast<int64_t>(d_full.nbytes()));
+        const int64_t row = T * VD * dtype_size(sd);
+        kernels::copy_rows(static_cast<char*>(d_full.data) + (Fl - 1) * row, Fl * row, d_h.data, row, row, BV);
+        d_h = d_full;
+      }
       const size_t lmark = arena_.mark();
       SiglipCache recomputed;
       const SiglipCache* cache = saved && saved->siglip[layer].ln1.data ? &saved->siglip[layer] : nullptr;
       if (!cache) {
         DTensor h_out;  // not written by the recompute
-        siglip_layer(st.siglip_inputs[layer], h_out, BV, layer, recomputed, false);
+        siglip_layer(st.siglip_inputs[layer], h_out, BVl, layer, recomputed, false);
         cache = &recomputed;
       }
-      DTensor d_in = alloc(sd, {BV, T, VD});
-      siglip_layer_backward(st.siglip_inputs[layer], *cache, BV, layer, d_h, d_in);
+      DTensor d_in = alloc(sd, {BVl, T, VD});
+      siglip_layer_backward(st.siglip_inputs[layer], *cache, BVl, layer, d_h, d_in);
       copy_device_to_device(d_h.data, d_in.data, d_in.nbytes());
       arena_.release(lmark);
       if (gradients_ready_) gradients_ready_(kVision + "encoder.layers." + std::to_string(layer) + ".");
@@ -1637,14 +1790,15 @@ void Step::backward(const StepInputs& in, const StepState& st, DeviceBuffer& gra
     const DTensor d_embedded = as_dtype(d_h, patch_dtype);
     for (int cam = 0; cam < kCameras; ++cam) {
       const size_t cam_mark = arena_.mark();
-      DTensor patches = alloc(patch_dtype, {B, T, 3 * kPatch * kPatch});
-      kernels::im2col_patches(in.images[cam], patches, B, 3, kImage, kPatch);
-      linear_backward(patches, patch_embedding, true, view(d_embedded, cam * B * T * VD, {B, T, VD}), nullptr, false, 3 * kPatch * kPatch);
+      DTensor patches = alloc(patch_dtype, {BF, T, 3 * kPatch * kPatch});
+      kernels::im2col_patches(in.images[cam], patches, BF, 3, kImage, kPatch);
+      linear_backward(patches, patch_embedding, true, view(d_embedded, cam * BF * T * VD, {BF, T, VD}), nullptr, false, 3 * kPatch * kPatch);
       arena_.release(cam_mark);
     }
     // the position embedding is added in the stream's dtype: its gradient is the stream gradient summed over the batch
+    // (every frame of every camera)
     const DTensor pos_grad = grad_tensor(kVision + "embeddings.position_embedding.weight");
-    kernels::sum_rows_accumulate(pos_grad.dtype == d_h.dtype ? d_h : as_dtype(d_h, pos_grad.dtype), pos_grad, BV, T * VD,
+    kernels::sum_rows_accumulate(pos_grad.dtype == d_h.dtype ? d_h : as_dtype(d_h, pos_grad.dtype), pos_grad, BV * F, T * VD,
                                  touch(kVision + "embeddings.position_embedding.weight"));
     arena_.release(mark);
   }

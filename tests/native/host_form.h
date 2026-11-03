@@ -27,6 +27,9 @@ struct HostForm {
     if (const char* v = std::getenv("FRT_TRAIN_OBJECTIVE")) f.objective = v;
     if (const char* v = std::getenv("FRT_TRAIN_TEXT_TOKENS")) f.config.text_tokens = std::atoll(v);
     if (const char* v = std::getenv("FRT_TRAIN_SOFT_PROMPT")) f.config.soft_prompt_tokens = std::atoll(v);  // learned prompt tokens (0: none)
+    if (const char* v = std::getenv("FRT_TRAIN_IMAGE_FRAMES")) f.config.image_frames = std::atoll(v);        // image history frames per camera (1: none)
+    if (const char* v = std::getenv("FRT_TRAIN_MEM_ATTENTION_EVERY")) f.config.mem_attention_every = std::atoll(v);
+    if (const char* v = std::getenv("FRT_TRAIN_MEM_DROP_AFTER")) f.config.mem_drop_after = std::atoll(v);
     if (const char* v = std::getenv("FRT_TRAIN_PROFILE")) {
       const std::string p = v;
       if (p == "openpi_bf16") f.config.profile = pi05::Profile::kOpenpiBf16;

@@ -40,6 +40,13 @@ struct Config {
   // Soft prompt: this many learned tokens (rows of model.soft_prompt_embeddings[dataset_id]) appended to the prefix after
   // the text, always valid, attending and attended like the text; 0 = none (the parameter stays out of the graph).
   int64_t soft_prompt_tokens = 0;
+  // Image history (MEM space-time SigLIP): each camera arrives as `image_frames` frames (oldest to current). The tower
+  // adds a temporal sinusoidal embedding before every layer that still sees several frames, runs a causal attention
+  // over the frames of each token position (the layer's own attention weights) every `mem_attention_every` layers, and
+  // after layer `mem_drop_after` (0: two thirds of the depth) keeps the current frame only. 1 frame = the plain tower.
+  int64_t image_frames = 1;
+  int64_t mem_attention_every = 4;
+  int64_t mem_drop_after = 0;
   Profile profile = Profile::kOpenpiBf16;
 };
 
