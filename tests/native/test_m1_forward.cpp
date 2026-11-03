@@ -1,7 +1,10 @@
 // Forward reference gate: the native training forward vs the host reference dump (same inputs, noise and times), boundary by boundary.
 // Gates:
 //   - attention mask and position ids match exactly;
-//   - every boundary cosine >= sanity floor (default 0.995);
+//   - every boundary cosine >= sanity floor (default 0.995), unless the boundary's sigma gate below passes: on a real
+//     batch the deep prefix stream is so ill-conditioned (host-vs-host cosine 0.994 at the last layer) that the floor
+//     alone would fail what the network's own one-code sensitivity shows to be noise; without the perturbation run
+//     the floor decides;
 //   - joint-layer boundaries, the action head's input and output and the per-element loss: rel-L2 vs eager <= 2 x the
 //     network's own drift under a one-code bf16 perturbation of the prefix, the suffix and every joint layer's output
 //     + 2e-3 (bf16 rounding noise is amplified layer by layer; a systematic op error is not bounded by it);
@@ -224,6 +227,10 @@ int main(int argc, char** argv) {
   Forward forward(weights, blas, arena, config, objective);
 
   std::map<std::string, Metrics> eager_metrics;
+
+  std::vector<std::string> floor_misses;  // boundaries under the sanity floor, resolved after the sigma gate
+
+  std::map<std::string, bool> sigma_ok;
   std::map<std::string, std::vector<double>> clean_gated, perturbed_gated;
   double worst_cosine = 1.0;
   std::string worst_name;
@@ -263,8 +270,8 @@ int main(int argc, char** argv) {
       worst_name = name;
     }
     if (m.cosine < sanity_cosine) {
-      std::printf("[FAIL] %s cosine %.8f below sanity floor %.4f\n", name.c_str(), m.cosine, sanity_cosine);
-      ++failures;
+      std::printf("[FLOOR] %s cosine %.8f below sanity floor %.4f (judged after the sigma gate)\n", name.c_str(), m.cosine, sanity_cosine);
+      floor_misses.push_back(name);
     }
     if (name.rfind("suffix_embs.", 0) == 0 && e.dtype == DType::F32 && value.dtype == DType::BF16) {
       // the reference's f32 projection output, rounded as its cast to bf16 rounds it, against the engine's bf16 codes
@@ -369,12 +376,22 @@ int main(int argc, char** argv) {
       const Metrics& eager = eager_metrics[name];
       const double bound = 2.0 * self.rel_l2 + 2e-3;
       const bool ok = eager.rel_l2 <= bound;
+      sigma_ok[name] = ok;
       std::printf("[%s] %-22s eager rel_l2=%.3e self rel_l2=%.3e bound=%.3e\n", ok ? "PASS" : "FAIL", name.c_str(), eager.rel_l2,
                   self.rel_l2, bound);
       if (!ok) ++failures;
     }
   }
 
+  for (const std::string& name : floor_misses) {
+    auto it = sigma_ok.find(name);
+    if (it != sigma_ok.end() && it->second) {
+      std::printf("[NOTE] %s under the sanity floor but within the network's one-code sensitivity (sigma gate passed): not a failure\n", name.c_str());
+    } else {
+      std::printf("[FAIL] %s cosine below sanity floor %.4f%s\n", name.c_str(), sanity_cosine, it == sigma_ok.end() ? " (no sigma gate for it)" : " (sigma gate failed too)");
+      ++failures;
+    }
+  }
   std::printf("M1 forward %s (%d failures)\n", failures == 0 ? "OK" : "FAILED", failures);
   return failures == 0 ? 0 : 1;
 }

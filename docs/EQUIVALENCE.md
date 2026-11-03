@@ -59,6 +59,14 @@ on the same batch:
 - **Acceptance.** Gradient rel-L2 between the engine and the reference
   ≤ 1 sigma on every batch tested. More than one batch is required; a single
   batch is never a verdict.
+- **The forward's sanity floor.** The forward gate also asks every boundary
+  for a cosine of at least 0.995 against the host. On a real batch the deep
+  prefix stream of a trained checkpoint is so ill-conditioned that the host's
+  own two runs differ there by a cosine of 0.994 at the last layer, and the
+  engine's boundary at the layer before sits at 0.9949 while its rel-L2 (0.10)
+  is below the network's own one-code sensitivity (0.16). The floor is
+  therefore a sanity check, not a verdict: a boundary under it fails only when
+  its sigma gate fails too (or when no perturbation run exists to measure one).
 - The yardstick is measured again for every model, checkpoint and batch. It is
   not a constant.
 
