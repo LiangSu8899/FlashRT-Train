@@ -24,4 +24,11 @@ void Arena::release(size_t mark) {
   top_ = mark;
 }
 
+void Arena::resize(size_t capacity_bytes) {
+  if (top_ != 0) throw std::runtime_error("Arena::resize with live allocations");
+  buffer_.reset();
+  buffer_ = DeviceBuffer(capacity_bytes);
+  peak_ = 0;
+}
+
 }  // namespace flashrt_train

@@ -114,6 +114,7 @@ struct frt_trainer {
   bool early_updates = false;
   double step_lr = 0.0;
   bool shard_optimizer = true;
+  size_t auto_arena_margin = 0;  // nonzero: the arena was sized from the free memory with this margin (it may grow later)
   std::vector<std::pair<size_t, size_t>> shard_bounds;  // per rank, gradient-layout bytes (from each rank's FlatAdamW rule)
 
   // Parameter pieces of the gradient byte range [begin, end) updated by other ranks: broadcast from their owners.
@@ -370,6 +371,7 @@ int frt_trainer_create(const frt_trainer_config* config, frt_trainer** out) {
       const size_t free_bytes = cuda_free_bytes();
       if (free_bytes <= margin) throw std::runtime_error("not enough free device memory for the activation arena");
       arena_bytes = free_bytes - margin;
+      t->auto_arena_margin = margin;
     }
     t->arena = std::make_unique<Arena>(arena_bytes);
     t->step = std::make_unique<Step>(*t->weights, *t->blas, *t->arena, t->model_config, objective);
@@ -575,6 +577,13 @@ int frt_trainer_set_comm(frt_trainer* trainer, int world, int rank, const void* 
         trainer->shard_bounds.emplace_back(std::min(total, aligned * static_cast<size_t>(r)), std::min(total, aligned * static_cast<size_t>(r + 1)));
       }
       if (trainer->shard_bounds[rank] != std::make_pair(trainer->optimizer->shard_begin(), trainer->optimizer->shard_end())) return fail("shard bounds disagree");
+      // The replicated states were allocated before the arena took the rest of the memory: the arena grows into what the
+      // sharded states hand back.
+      if (trainer->auto_arena_margin && trainer->arena->used() == 0) {
+        cuda_synchronize();
+        const size_t free_bytes = cuda_free_bytes();
+        if (free_bytes > trainer->auto_arena_margin) trainer->arena->resize(trainer->arena->capacity() + free_bytes - trainer->auto_arena_margin);
+      }
     }
     return 0;
   } catch (const std::exception& e) {

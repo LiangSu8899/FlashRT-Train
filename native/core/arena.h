@@ -17,6 +17,8 @@ class Arena {
   size_t used() const { return top_; }
   size_t peak() const { return peak_; }
   size_t capacity() const { return buffer_.nbytes(); }
+  // A new capacity while nothing is allocated (the old buffer is freed first, so the new one may take its memory).
+  void resize(size_t capacity_bytes);
 
  private:
   DeviceBuffer buffer_;
