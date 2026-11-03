@@ -1034,24 +1034,30 @@ __device__ __forceinline__ float lane_ordered_sum(float part) {
 
 // Loads the lane's share of a row (z = bf16(logit * scale) per key, mask bits and key count per run) and returns the
 // row's max and count of allowed keys (exact in any order) and its sum of exp(z - max) over the allowed keys in the
-// stated order.
+// stated order. On return `e` holds exp(z - max) per key (the output pass divides it by the sum: the same expf value,
+// computed once); runs no key fills are skipped.
 template <int kSeg, Align A>
 __device__ __forceinline__ WarpRowStats warp_softmax_load(const uint16_t* row, const uint8_t* mask, float scale, int64_t k_len, int lane,
-                                                          float (&z)[kSeg][kRun], uint32_t (&on)[kSeg], int (&n)[kSeg]) {
+                                                          float (&e)[kSeg][kRun], uint32_t (&on)[kSeg], int (&n)[kSeg]) {
   float max_z = kLowestFloat, count = 0.0f;
 #pragma unroll
   for (int j = 0; j < kSeg; ++j) {
     const int64_t begin = static_cast<int64_t>(j) * kSegmentKeys + lane * kLaneKeys;
     n[j] = run_keys(begin, k_len);
-    const int64_t off = n[j] > 0 ? begin : 0;
-    load_run_bf16<A>(row + off, n[j], z[j]);
-    on[j] = load_run_mask<A>(mask ? mask + off : nullptr, n[j]);
+    if (n[j] > 0) {
+      load_run_bf16<A>(row + begin, n[j], e[j]);
+      on[j] = load_run_mask<A>(mask ? mask + begin : nullptr, n[j]);
 #pragma unroll
-    for (int i = 0; i < kRun; ++i) {
-      z[j][i] = bf16_load(bf16_store(z[j][i] * scale));
-      const bool o = (on[j] >> i) & 1u;
-      max_z = (o && z[j][i] > max_z) ? z[j][i] : max_z;
-      count += o ? 1.0f : 0.0f;
+      for (int i = 0; i < kRun; ++i) {
+        e[j][i] = bf16_load(bf16_store(e[j][i] * scale));
+        const bool o = (on[j] >> i) & 1u;
+        max_z = (o && e[j][i] > max_z) ? e[j][i] : max_z;
+        count += o ? 1.0f : 0.0f;
+      }
+    } else {
+      on[j] = 0u;
+#pragma unroll
+      for (int i = 0; i < kRun; ++i) e[j][i] = 0.0f;
     }
   }
 #pragma unroll
@@ -1062,12 +1068,14 @@ __device__ __forceinline__ WarpRowStats warp_softmax_load(const uint16_t* row, c
   }
   float part = 0.0f;
 #pragma unroll
-  for (int j = 0; j < kSeg; ++j)
+  for (int j = 0; j < kSeg; ++j) {
+    if (n[j] == 0) continue;
 #pragma unroll
     for (int i = 0; i < kRun; ++i) {
-      const float e = std::exp(z[j][i] - max_z);
-      part += ((on[j] >> i) & 1u) ? e : 0.0f;
+      e[j][i] = std::exp(e[j][i] - max_z);
+      part += ((on[j] >> i) & 1u) ? e[j][i] : 0.0f;
     }
+  }
   return WarpRowStats{max_z, count, lane_ordered_sum(part)};
 }
 
@@ -1078,10 +1086,10 @@ __global__ void k_softmax_warp(const uint16_t* logits, const uint8_t* allowed, u
   const int64_t t = static_cast<int64_t>(blockIdx.x) * kSoftmaxWarps + threadIdx.x / 32;
   if (t >= rows) return;
   const uint8_t* mask = allowed ? mask_row(allowed, t, q_len, heads, k_pitch) : nullptr;
-  float z[kSeg][kRun];
+  float e[kSeg][kRun];
   uint32_t on[kSeg];
   int n[kSeg];
-  const WarpRowStats st = warp_softmax_load<kSeg, A>(logits + t * k_pitch, mask, scale, k_len, lane, z, on, n);
+  const WarpRowStats st = warp_softmax_load<kSeg, A>(logits + t * k_pitch, mask, scale, k_len, lane, e, on, n);
   const bool empty = st.count == 0.0f;
   const float uniform = 1.0f / static_cast<float>(k_len);
 #pragma unroll
@@ -1091,8 +1099,8 @@ __global__ void k_softmax_warp(const uint16_t* logits, const uint8_t* allowed, u
     float p[kRun];
 #pragma unroll
     for (int i = 0; i < kRun; ++i) {
-      const float e = std::exp(z[j][i] - st.max_z) / st.sum;
-      p[i] = empty ? uniform : (((on[j] >> i) & 1u) ? e : 0.0f);
+      const float q = e[j][i] / st.sum;
+      p[i] = empty ? uniform : (((on[j] >> i) & 1u) ? q : 0.0f);
     }
     if constexpr (kProbs) store_run_f32<A>(probs + at, n[j], p);
     store_run_bf16<A>(out + at, n[j], p);
@@ -1112,13 +1120,14 @@ __global__ void k_softmax_bwd_warp(const uint16_t* logits, const float* probs_in
   uint32_t on[kSeg];
   int n[kSeg];
   if constexpr (!kFromProbs) {
-    const WarpRowStats st = warp_softmax_load<kSeg, A>(logits + t * k_pitch, mask, scale, k_len, lane, p, on, n);
+    const WarpRowStats st = warp_softmax_load<kSeg, A>(logits + t * k_pitch, mask, scale, k_len, lane, p, on, n);  // p: exp(z - max)
     const bool empty = st.count == 0.0f;
 #pragma unroll
     for (int j = 0; j < kSeg; ++j) {
       if (empty || mask == nullptr) on[j] = load_run_mask<A>(nullptr, n[j]);
+      if (n[j] == 0) continue;
 #pragma unroll
-      for (int i = 0; i < kRun; ++i) p[j][i] = empty ? 1.0f / static_cast<float>(k_len) : std::exp(p[j][i] - st.max_z) / st.sum;
+      for (int i = 0; i < kRun; ++i) p[j][i] = empty ? 1.0f / static_cast<float>(k_len) : p[j][i] / st.sum;
     }
   } else {
     const float* prow = probs_in + t * k_pitch;
@@ -1185,8 +1194,8 @@ Align softmax_align(int64_t pitch, std::initializer_list<const void*> bf16_rows,
   return Align::k2;
 }
 
-// Calls f(segments, align) with std::integral_constant arguments: the row's 256-key segment count rounded up to 1, 4
-// or 8, and its Align.
+// Calls f(segments, align) with std::integral_constant arguments: the row's exact 256-key segment count (1..8; a lane
+// then holds no register run that no key fills) and its Align.
 template <typename F>
 void softmax_dispatch(int64_t k_len, Align a, F&& f) {
   const auto with_align = [&](auto seg) {
@@ -1197,9 +1206,16 @@ void softmax_dispatch(int64_t k_len, Align a, F&& f) {
     }
   };
   const int64_t segments = (k_len + kSegmentKeys - 1) / kSegmentKeys;
-  if (segments <= 1) with_align(std::integral_constant<int, 1>{});
-  else if (segments <= 4) with_align(std::integral_constant<int, 4>{});
-  else with_align(std::integral_constant<int, 8>{});
+  switch (segments) {
+    case 1: with_align(std::integral_constant<int, 1>{}); break;
+    case 2: with_align(std::integral_constant<int, 2>{}); break;
+    case 3: with_align(std::integral_constant<int, 3>{}); break;
+    case 4: with_align(std::integral_constant<int, 4>{}); break;
+    case 5: with_align(std::integral_constant<int, 5>{}); break;
+    case 6: with_align(std::integral_constant<int, 6>{}); break;
+    case 7: with_align(std::integral_constant<int, 7>{}); break;
+    default: with_align(std::integral_constant<int, 8>{}); break;
+  }
 }
 
 __global__ void k_permute_blhd_bhld(const uint16_t* in, uint16_t* out, int64_t len, int64_t heads, int64_t head_dim,
