@@ -68,6 +68,18 @@ bool fused_temporal_attention_setting() {
   return fused;
 }
 
+// SigLIP attention as fused kernels on the token-major projection rows (vision_attention.cu), or as the head permutes +
+// batched GEMM + masked softmax + GEMM path it replaces (FRT_TRAIN_VISION_ATTENTION=split).
+bool fused_vision_attention_setting() {
+  static const bool fused = [] {
+    const char* env = std::getenv("FRT_TRAIN_VISION_ATTENTION");
+    if (!env || std::strcmp(env, "fused") == 0) return true;
+    if (std::strcmp(env, "split") == 0) return false;
+    throw std::runtime_error("FRT_TRAIN_VISION_ATTENTION must be fused or split");
+  }();
+  return fused;
+}
+
 uint16_t* u16(const DTensor& t) { return t.as<uint16_t>(); }
 float* f32(const DTensor& t) { return t.as<float>(); }
 
@@ -146,6 +158,7 @@ void silu_backward(const DTensor& x, const DTensor& grad_out, const DTensor& gra
 // ---- caches (layer internals needed by the backward) -----------------------------------------------------
 struct Step::SiglipCache {
   DTensor ln1_mean, ln1_inv, ln1, qh, kh, vh, logits, probs, attn, h_mid, ln2_mean, ln2_inv, ln2, fc1_pre, fc1_act;
+  DTensor att_m, att_l;  // fused attention: the softmax rows' max and sum (fp32 [B * heads * T]), in place of the logits
   // image history, temporal layers only: the causal attention over frames before the spatial attention (t_out = its
   // output, the spatial sub-layer's input)
   DTensor t_ln1_mean, t_ln1_inv, t_ln1, t_qh, t_kh, t_vh, t_logits, t_probs, t_attn, t_out;
@@ -223,9 +236,11 @@ Step::ActivationPlan Step::plan_activations(int64_t B) const {
     const int64_t F = vision_frames_at(layer), R = BV * F;
     size_t bytes = 0;
     for (int64_t n : {R * T * 4, R * T * 4, R * T * VD * 2, R * VH * T * VHD * 2, R * VH * T * VHD * 2, R * VH * T * VHD * 2,
-                      R * VH * T * T * 2, R * T * VD * 2, R * T * VD * 2, R * T * 4, R * T * 4, R * T * VD * 2, R * T * kVisionMlp * 2}) {
+                      R * T * VD * 2, R * T * VD * 2, R * T * 4, R * T * 4, R * T * VD * 2, R * T * kVisionMlp * 2}) {
       bytes += arena_bytes(n);  // lean cache: no probabilities, no GELU output
     }
+    // the attention's kept state: the logits on the split path, the rows' max and sum on the fused one
+    bytes += fused_vision_attention_ ? 2 * arena_bytes(R * VH * T * 4) : arena_bytes(R * VH * T * T * 2);
     if (temporal_layer(layer)) {  // the temporal attention's cache: statistics, normed input, q/k/v, logits, mixed, output
       for (int64_t n : {R * T * 4, R * T * 4, R * T * VD * 2, R * T * VD * 2, R * T * VD * 2, R * T * VD * 2, R * T * VD * 2, R * T * VD * 2}) {
         bytes += arena_bytes(n);
@@ -251,6 +266,7 @@ Step::ActivationPlan Step::plan_activations(int64_t B) const {
 bool Step::default_aligned_key_pitch() { return aligned_key_pitch_setting(); }
 bool Step::default_fused_gate_up() { return fused_gate_up_setting(); }
 bool Step::default_fused_temporal_attention() { return fused_temporal_attention_setting(); }
+bool Step::default_fused_vision_attention() { return fused_vision_attention_setting(); }
 
 // Whether gate and up can run as one GEMM: both bf16 weights in the graph, adjacent and unpadded in the parameter and
 // the gradient layouts (one [2F, D] matrix each way).
@@ -451,6 +467,27 @@ void Step::siglip_layer(const DTensor& h_in_layer, DTensor& h_out, int64_t B, in
   }
   // Temporaries the backward never reads (q/k/v before the head permute, the mixed values, the projections) are scoped
   // so a cache the forward keeps holds only what the backward uses.
+  const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
+  if (fused_vision_attention_) {
+    // q, k, v stay in the token-major rows the projections wrote; the fused kernels attend per head on them and write
+    // the mixed rows the out projection reads, keeping only the softmax rows' max and sum for the backward
+    c.qh = linear(c.ln1, base + "self_attn.q_proj", true, D);
+    c.kh = linear(c.ln1, base + "self_attn.k_proj", true, D);
+    c.vh = linear(c.ln1, base + "self_attn.v_proj", true, D);
+    c.att_m = alloc(DType::F32, {B * H * T});
+    c.att_l = alloc(DType::F32, {B * H * T});
+    c.attn = alloc(DType::BF16, {B, T, D});
+    kernels::vision_attention_forward_bf16(u16(c.qh), u16(c.kh), u16(c.vh), u16(c.attn), f32(c.att_m), f32(c.att_l), scale, B, T, H, HD, D);
+    c.h_mid = alloc(h_in.dtype, {B, T, D});
+    const size_t mark = arena_.mark();
+    DTensor attn_out = linear(c.attn, base + "self_attn.out_proj", true, D);
+    if (f32s) {
+      kernels::add_f32_bf16(f32(h_in), u16(attn_out), f32(c.h_mid), c.h_mid.numel());
+    } else {
+      kernels::add_bf16(u16(h_in), u16(attn_out), u16(c.h_mid), c.h_mid.numel());
+    }
+    arena_.release(mark);
+  } else {
   c.qh = alloc(DType::BF16, {B * H, T, HD});
   c.kh = alloc(DType::BF16, {B * H, T, HD});
   c.vh = alloc(DType::BF16, {B * H, T, HD});
@@ -466,7 +503,6 @@ void Step::siglip_layer(const DTensor& h_in_layer, DTensor& h_out, int64_t B, in
   }
   c.logits = alloc(DType::BF16, {B * H, T, T});
   blas_.matmul_bf16(false, c.qh.data, T, HD, true, c.kh.data, T, HD, c.logits.data, B * H);
-  const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
   if (!lean) {
     c.probs = alloc(DType::BF16, {B * H, T, T});
     kernels::masked_softmax_bf16(u16(c.logits), nullptr, u16(c.probs), scale, B * H, T, 1, T);
@@ -491,6 +527,7 @@ void Step::siglip_layer(const DTensor& h_in_layer, DTensor& h_out, int64_t B, in
     }
     arena_.release(mark);
   }
+  }  // split attention
 
   c.ln2_mean = alloc(DType::F32, {B * T});
   c.ln2_inv = alloc(DType::F32, {B * T});
@@ -544,7 +581,7 @@ void Step::siglip_layer_backward(const DTensor& h_in_layer, const SiglipCache& c
     fc1_act = alloc(DType::BF16, c.fc1_pre.shape);
     kernels::gelu_tanh_bf16(u16(c.fc1_pre), u16(fc1_act), c.fc1_pre.numel());
   }
-  if (!probs.data) {
+  if (!probs.data && !fused_vision_attention_) {
     probs = alloc(DType::BF16, {B * H, T, T});
     kernels::masked_softmax_bf16(u16(c.logits), nullptr, u16(probs), scale, B * H, T, 1, T);
   }
@@ -572,20 +609,28 @@ void Step::siglip_layer_backward(const DTensor& h_in_layer, const SiglipCache& c
   // h_mid = h_in + out_proj(attention(ln1(h_in)))
   DTensor d_attn = alloc(DType::BF16, {B, T, D});
   linear_backward(c.attn, base + "self_attn.out_proj", true, as_dtype(d_h_mid, DType::BF16), &d_attn, false);
-  DTensor d_mixed = alloc(DType::BF16, {B * H, T, HD});
-  kernels::permute_blhd_to_bhld_bf16(u16(d_attn), u16(d_mixed), B, T, H, HD);
-  DTensor d_probs = alloc(DType::BF16, {B * H, T, T});
-  blas_.matmul_bf16(false, d_mixed.data, T, HD, true, c.vh.data, T, HD, d_probs.data, B * H);
-  DTensor d_vh = alloc(DType::BF16, {B * H, T, HD});
-  blas_.matmul_bf16(true, probs.data, T, T, false, d_mixed.data, T, HD, d_vh.data, B * H);
-  kernels::masked_softmax_backward_bf16(u16(c.logits), nullptr, u16(d_probs), u16(d_probs), scale, B * H, T, 1, T);
-  DTensor d_qh = alloc(DType::BF16, {B * H, T, HD}), d_kh = alloc(DType::BF16, {B * H, T, HD});
-  blas_.matmul_bf16(false, d_probs.data, T, T, false, c.kh.data, T, HD, d_qh.data, B * H);
-  blas_.matmul_bf16(true, d_probs.data, T, T, false, c.qh.data, T, HD, d_kh.data, B * H);
   DTensor d_q = alloc(DType::BF16, {B, T, D}), d_k = alloc(DType::BF16, {B, T, D}), d_v = alloc(DType::BF16, {B, T, D});
-  kernels::permute_bhld_to_blhd_bf16(u16(d_qh), u16(d_q), B, T, H, HD);
-  kernels::permute_bhld_to_blhd_bf16(u16(d_kh), u16(d_k), B, T, H, HD);
-  kernels::permute_bhld_to_blhd_bf16(u16(d_vh), u16(d_v), B, T, H, HD);
+  if (fused_vision_attention_) {
+    const size_t mark = arena_.mark();
+    DTensor row_dot = alloc(DType::F32, {B * H * T});
+    kernels::vision_attention_backward_bf16(u16(c.qh), u16(c.kh), u16(c.vh), u16(d_attn), f32(c.att_m), f32(c.att_l), f32(row_dot), u16(d_q), u16(d_k),
+                                            u16(d_v), scale, B, T, H, HD, D);
+    arena_.release(mark);
+  } else {
+    DTensor d_mixed = alloc(DType::BF16, {B * H, T, HD});
+    kernels::permute_blhd_to_bhld_bf16(u16(d_attn), u16(d_mixed), B, T, H, HD);
+    DTensor d_probs = alloc(DType::BF16, {B * H, T, T});
+    blas_.matmul_bf16(false, d_mixed.data, T, HD, true, c.vh.data, T, HD, d_probs.data, B * H);
+    DTensor d_vh = alloc(DType::BF16, {B * H, T, HD});
+    blas_.matmul_bf16(true, probs.data, T, T, false, d_mixed.data, T, HD, d_vh.data, B * H);
+    kernels::masked_softmax_backward_bf16(u16(c.logits), nullptr, u16(d_probs), u16(d_probs), scale, B * H, T, 1, T);
+    DTensor d_qh = alloc(DType::BF16, {B * H, T, HD}), d_kh = alloc(DType::BF16, {B * H, T, HD});
+    blas_.matmul_bf16(false, d_probs.data, T, T, false, c.kh.data, T, HD, d_qh.data, B * H);
+    blas_.matmul_bf16(true, d_probs.data, T, T, false, c.qh.data, T, HD, d_kh.data, B * H);
+    kernels::permute_bhld_to_blhd_bf16(u16(d_qh), u16(d_q), B, T, H, HD);
+    kernels::permute_bhld_to_blhd_bf16(u16(d_kh), u16(d_k), B, T, H, HD);
+    kernels::permute_bhld_to_blhd_bf16(u16(d_vh), u16(d_v), B, T, H, HD);
+  }
   DTensor d_norm1 = alloc(h_in.dtype, {B, T, D});
   if (f32s) {  // the three projections' input gradients return to fp32 and are summed there
     DTensor d_ln1 = alloc(DType::F32, {B, T, D});

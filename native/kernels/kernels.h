@@ -277,6 +277,15 @@ void temporal_attention_forward_bf16(const uint16_t* q, const uint16_t* k, const
 // from q and k, the gradients rounded where the GEMMs rounded).
 void temporal_attention_backward_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v, const uint16_t* d_out, uint16_t* d_q, uint16_t* d_k,
                                       uint16_t* d_v, float scale, int64_t sequences, int64_t frames, int64_t tokens, int64_t heads, int64_t head_dim);
+// Fused attention of the SigLIP tower (vision_attention.cu): 256 tokens, heads of 72, no mask, on token-major rows
+// [batch, 256, row_stride] with head h at columns h * 72 (q, k, v, out and the gradients alike), with the rounding
+// points of the GEMM + masked softmax + GEMM path over the head-major layout. The forward keeps m and l per row
+// (fp32 [batch * heads * 256]); the backward takes them and a row_dot scratch of the same size.
+void vision_attention_forward_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out, float* row_m, float* row_l, float scale,
+                                   int64_t batch, int64_t tokens, int64_t heads, int64_t head_dim, int64_t row_stride);
+void vision_attention_backward_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v, const uint16_t* d_out, const float* row_m,
+                                    const float* row_l, float* row_dot, uint16_t* d_q, uint16_t* d_k, uint16_t* d_v, float scale, int64_t batch,
+                                    int64_t tokens, int64_t heads, int64_t head_dim, int64_t row_stride);
 
 void adamw_step_fused_master(uint16_t* param, const uint16_t* grad, float* master, float* exp_avg, float* exp_avg_sq, int64_t n, float grad_scale,
                              double lr, double beta1, double beta2, double eps, double weight_decay, double bias_correction1,

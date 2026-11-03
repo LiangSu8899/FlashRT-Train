@@ -52,6 +52,7 @@ add_library(flashrt_train_native STATIC
   kernels/kernels.cu
   kernels/attention.cu
   kernels/temporal.cu
+  kernels/vision_attention.cu
   models/pi05/inputs.cpp
   models/pi05/flow_matching.cpp
   models/pi05/objectives.cpp

@@ -122,12 +122,15 @@ class Step {
   void set_aligned_key_pitch(bool on) { aligned_key_pitch_ = on; }
   void set_fused_gate_up(bool on) { fused_gate_up_ = on; }
   void set_fused_temporal_attention(bool on) { fused_temporal_attention_ = on; }
+  void set_fused_vision_attention(bool on) { fused_vision_attention_ = on; }
   bool aligned_key_pitch() const { return aligned_key_pitch_; }
   bool fused_gate_up() const { return fused_gate_up_; }
   bool fused_temporal_attention() const { return fused_temporal_attention_; }
+  bool fused_vision_attention() const { return fused_vision_attention_; }
   static bool default_aligned_key_pitch();
   static bool default_fused_gate_up();
   static bool default_fused_temporal_attention();
+  static bool default_fused_vision_attention();
 
   // Host part of a step: resets `state`, reads the token ids (synchronizes) and fills the inputs derived on the host (time
   // embeddings, text-embedding backward indices and, with `tables`, attention masks and RoPE tables) through queued
@@ -173,6 +176,7 @@ class Step {
   DTensor st_causal_frames_;  // image history: the current step's causal mask over frames (StepState::causal_frames)
   bool fused_gate_up_ = default_fused_gate_up();
   bool fused_temporal_attention_ = default_fused_temporal_attention();  // image history: the frame attention as one kernel
+  bool fused_vision_attention_ = default_fused_vision_attention();      // SigLIP attention as fused kernels on token-major rows
   uint16_t* grads_ = nullptr;
   std::unordered_set<std::string> grads_written_;  // stored names of the parameters whose gradient this backward has written
   std::vector<std::string> grads_unproduced_;      // in-graph parameters no producer wrote this step (their gradient is zeroed)

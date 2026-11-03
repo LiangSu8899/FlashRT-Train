@@ -541,6 +541,75 @@ void test_temporal_attention() {
   check_codes("temporal_attention d_v", gv.download(), dv_ref, 1, 1e-3f);
 }
 
+// The fused SigLIP attention (256 tokens, heads of 72, token-major rows) against a CPU model of the replaced path's
+// rounding points; fp32 accumulation orders differ (tensor cores, row sums), so two codes and a small absolute slack.
+void test_vision_attention() {
+  const int64_t B = 2, H = 2, T = 256, HD = 72, D = H * HD, R = B * T;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
+  auto q = random_bf16(R * D), k = random_bf16(R * D), v = random_bf16(R * D), dout = random_bf16(R * D);
+  Dev<uint16_t> dq(q), dk(k), dv(v), ddout(dout), dres(R * D), gq(R * D), gk(R * D), gv(R * D);
+  Dev<float> dm(B * H * T), dl(B * H * T), ddot(B * H * T);
+  kernels::vision_attention_forward_bf16(dq.ptr(), dk.ptr(), dv.ptr(), dres.ptr(), dm.ptr(), dl.ptr(), scale, B, T, H, HD, D);
+  kernels::vision_attention_backward_bf16(dq.ptr(), dk.ptr(), dv.ptr(), ddout.ptr(), dm.ptr(), dl.ptr(), ddot.ptr(), gq.ptr(), gk.ptr(), gv.ptr(), scale, B,
+                                          T, H, HD, D);
+  const auto rb = [](float x) { return bf16_to_f32(f32_to_bf16(x)); };
+  const auto row = [&](int64_t b, int64_t t, int64_t h) { return (b * T + t) * D + h * HD; };
+  std::vector<uint16_t> out_ref(R * D), dq_ref(R * D), dk_ref(R * D), dv_ref(R * D);
+  std::vector<float> dk_acc(T * HD), dv_acc(T * HD), z(T), p(T), dp(T);
+  for (int64_t b = 0; b < B; ++b)
+    for (int64_t h = 0; h < H; ++h) {
+      std::fill(dk_acc.begin(), dk_acc.end(), 0.0f);
+      std::fill(dv_acc.begin(), dv_acc.end(), 0.0f);
+      for (int64_t i = 0; i < T; ++i) {
+        const uint16_t* qi = &q[row(b, i, h)];
+        const uint16_t* di = &dout[row(b, i, h)];
+        float m = -3.0e38f;
+        for (int64_t j = 0; j < T; ++j) {
+          float dot = 0.0f;
+          const uint16_t* kj = &k[row(b, j, h)];
+          for (int64_t d = 0; d < HD; ++d) dot = std::fma(bf16_to_f32(qi[d]), bf16_to_f32(kj[d]), dot);
+          z[j] = rb(rb(dot) * scale);
+          m = std::max(m, z[j]);
+        }
+        float l = 0.0f;
+        for (int64_t j = 0; j < T; ++j) {
+          z[j] = std::exp(z[j] - m);
+          l += z[j];
+        }
+        float sum_pdp = 0.0f;
+        for (int64_t j = 0; j < T; ++j) {
+          p[j] = z[j] / l;
+          float dot = 0.0f;
+          const uint16_t* vj = &v[row(b, j, h)];
+          for (int64_t d = 0; d < HD; ++d) dot = std::fma(bf16_to_f32(di[d]), bf16_to_f32(vj[d]), dot);
+          dp[j] = rb(dot);
+          sum_pdp = std::fma(p[j], dp[j], sum_pdp);
+        }
+        for (int64_t d = 0; d < HD; ++d) {
+          float o = 0.0f, gq_d = 0.0f;
+          for (int64_t j = 0; j < T; ++j) {
+            const float pb = rb(p[j]), g = rb(rb(p[j] * (dp[j] - sum_pdp)) * scale);
+            o = std::fma(pb, bf16_to_f32(v[row(b, j, h) + d]), o);
+            gq_d = std::fma(g, bf16_to_f32(k[row(b, j, h) + d]), gq_d);
+            dk_acc[j * HD + d] = std::fma(g, bf16_to_f32(qi[d]), dk_acc[j * HD + d]);
+            dv_acc[j * HD + d] = std::fma(pb, bf16_to_f32(di[d]), dv_acc[j * HD + d]);
+          }
+          out_ref[row(b, i, h) + d] = f32_to_bf16(o);
+          dq_ref[row(b, i, h) + d] = f32_to_bf16(gq_d);
+        }
+      }
+      for (int64_t j = 0; j < T; ++j)
+        for (int64_t d = 0; d < HD; ++d) {
+          dk_ref[row(b, j, h) + d] = f32_to_bf16(dk_acc[j * HD + d]);
+          dv_ref[row(b, j, h) + d] = f32_to_bf16(dv_acc[j * HD + d]);
+        }
+    }
+  check_codes("vision_attention fwd", dres.download(), out_ref, 2, 1e-3f);
+  check_codes("vision_attention d_q", gq.download(), dq_ref, 2, 1e-3f);
+  check_codes("vision_attention d_k", gk.download(), dk_ref, 2, 1e-3f);
+  check_codes("vision_attention d_v", gv.download(), dv_ref, 2, 1e-3f);
+}
+
 }  // namespace
 
 int main() {
@@ -552,6 +621,7 @@ int main() {
   test_matmul();
   test_image_history();
   test_temporal_attention();
+  test_vision_attention();
   cuda_synchronize();
   std::printf("M1 kernels %s (%d failures)\n", failures == 0 ? "OK" : "FAILED", failures);
   return failures == 0 ? 0 : 1;
