@@ -101,6 +101,10 @@ does not clip (DeepSpeed clips only when its config says so; a host that calls
 Accelerate's `clip_grad_norm_` under DeepSpeed gets a no-op), and the total norm
 is still computed and reported.
 
+The three switches below (`gemm_algo`, `mlp_gate_up`, `key_pitch`) are fields
+of `frt_trainer_config` / arguments of the Python `Trainer`; left unset, the
+environment variable of the same name decides, else the default.
+
 The GEMM algorithm is a switch of the same kind. By default every GEMM runs the
 first algorithm cuBLASLt's heuristic ranks for its shape, which is what fixes
 the engine's bitwise anchors. `FRT_TRAIN_GEMM_ALGO=autotune` (`Blas::set_autotune`)

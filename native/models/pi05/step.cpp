@@ -45,12 +45,15 @@ const int64_t kMlpChunkSamples = [] {
 // The VLM MLP's gate and up projections as one GEMM over their adjacent weights (one [2F, D] matrix in the parameter
 // layout, one [2F, D] gradient): the same forward products; the input gradient is one fp32 accumulation over both
 // instead of two accumulated through bf16 (FRT_TRAIN_MLP_GATE_UP=split restores the two GEMMs).
-const bool kFusedGateUp = [] {
-  const char* env = std::getenv("FRT_TRAIN_MLP_GATE_UP");
-  if (!env || std::strcmp(env, "fused") == 0) return true;
-  if (std::strcmp(env, "split") == 0) return false;
-  throw std::runtime_error("FRT_TRAIN_MLP_GATE_UP must be fused or split");
-}();
+bool fused_gate_up_setting() {
+  static const bool fused = [] {
+    const char* env = std::getenv("FRT_TRAIN_MLP_GATE_UP");
+    if (!env || std::strcmp(env, "fused") == 0) return true;
+    if (std::strcmp(env, "split") == 0) return false;
+    throw std::runtime_error("FRT_TRAIN_MLP_GATE_UP must be fused or split");
+  }();
+  return fused;
+}
 
 uint16_t* u16(const DTensor& t) { return t.as<uint16_t>(); }
 float* f32(const DTensor& t) { return t.as<float>(); }
@@ -73,12 +76,6 @@ bool aligned_key_pitch_setting() {
 // GEMMs read, the fp32 copy (read by the softmax backward alone) a multiple of 8 so its rows take 16-byte stores.
 int64_t probs_pitch(int64_t key_pitch) { return (key_pitch + 7) / 8 * 8; }
 
-// Whether gate and up can run as one GEMM: both bf16 weights in the graph, adjacent and unpadded in the parameter and
-// the gradient layouts (one [2F, D] matrix each way).
-bool fused_gate_up(const ParamView& gate, const ParamView& up) {
-  return kFusedGateUp && gate.dtype == DType::BF16 && up.dtype == DType::BF16 && gate.in_graph && up.in_graph &&
-         up.offset == gate.offset + gate.nbytes && up.grad_offset == gate.grad_offset + gate.nbytes;
-}
 
 // dst[b, dst_pos .. dst_pos + count) = src[b, src_pos .. src_pos + count), `width` elements per token.
 // One strided copy kernel: the samples are the rows, a sample's token range the row width.
@@ -219,7 +216,15 @@ Step::ActivationPlan Step::plan_activations(int64_t B) const {
 }
 
 // ---- helpers ---------------------------------------------------------------------------------------------
-bool Step::aligned_key_pitch() { return aligned_key_pitch_setting(); }
+bool Step::default_aligned_key_pitch() { return aligned_key_pitch_setting(); }
+bool Step::default_fused_gate_up() { return fused_gate_up_setting(); }
+
+// Whether gate and up can run as one GEMM: both bf16 weights in the graph, adjacent and unpadded in the parameter and
+// the gradient layouts (one [2F, D] matrix each way).
+bool Step::fused_gate_up(const ParamView& gate, const ParamView& up) const {
+  return fused_gate_up_ && gate.dtype == DType::BF16 && up.dtype == DType::BF16 && gate.in_graph && up.in_graph &&
+         up.offset == gate.offset + gate.nbytes && up.grad_offset == gate.grad_offset + gate.nbytes;
+}
 
 DTensor Step::alloc(DType dtype, std::vector<int64_t> shape) {
   DTensor t{nullptr, std::move(shape), dtype};

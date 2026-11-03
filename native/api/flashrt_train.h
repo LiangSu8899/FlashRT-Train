@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define FRT_TRAIN_ABI_VERSION 2
+#define FRT_TRAIN_ABI_VERSION 3
 
 typedef struct frt_trainer frt_trainer;
 
@@ -40,6 +40,11 @@ typedef struct frt_trainer_config {
   int device;                  /* CUDA device ordinal the trainer lives on; -1 = the calling thread's current device */
   int shard_optimizer;         /* 1 (default): with a communicator, each rank holds and updates 1/world of the optimizer
                                   states and the updated parameters are broadcast (ZeRO stages 1-2); 0: replicated */
+  /* Tier-2 choices (another accumulation order, gated; docs/EQUIVALENCE.md). NULL: the environment variable of the same
+     name (FRT_TRAIN_GEMM_ALGO, FRT_TRAIN_MLP_GATE_UP, FRT_TRAIN_KEY_PITCH), else the default named first. */
+  const char* gemm_algo;       /* "heuristic" | "autotune" */
+  const char* mlp_gate_up;     /* "fused" | "split" */
+  const char* key_pitch;       /* "aligned" | "packed" */
 } frt_trainer_config;
 
 /* Fills every field with its default (no checkpoint, flow_matching, openpi_bf16, foreach, openpi hyper-parameters). */

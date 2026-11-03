@@ -15,7 +15,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
-ABI_VERSION = 2
+ABI_VERSION = 3
 BF16, F32, I64 = 0, 1, 2
 _DTYPE_NAMES = {BF16: "bf16", F32: "f32", I64: "i64"}
 
@@ -41,6 +41,9 @@ class _Config(ctypes.Structure):
         ("optimizer", ctypes.c_int),
         ("device", ctypes.c_int),
         ("shard_optimizer", ctypes.c_int),
+        ("gemm_algo", ctypes.c_char_p),
+        ("mlp_gate_up", ctypes.c_char_p),
+        ("key_pitch", ctypes.c_char_p),
     ]
 
 
@@ -203,12 +206,19 @@ class Trainer:
                  text_tokens: int | None = None, suffix_len: int | None = None, beta1: float | None = None, beta2: float | None = None,
                  eps: float | None = None, weight_decay: float | None = None, max_grad_norm: float | None = None,
                  arena_bytes: int = 0, arena_margin_bytes: int = 0, activation_budget: int | None = None, dynamic_text: bool = False,
-                 text_bucket: int = 1, optimizer: bool = True, device: int = -1, shard_optimizer: bool = True):
+                 text_bucket: int = 1, optimizer: bool = True, device: int = -1, shard_optimizer: bool = True,
+                 gemm_algo: str | None = None, mlp_gate_up: str | None = None, key_pitch: str | None = None):
+        """gemm_algo ("heuristic" | "autotune"), mlp_gate_up ("fused" | "split") and key_pitch ("aligned" | "packed") are
+        Tier-2 choices (docs/EQUIVALENCE.md); None leaves them to the FRT_TRAIN_* environment variables, else the defaults."""
         lib = _load()
         c = _Config()
         lib.frt_trainer_config_default(ctypes.byref(c))
         self._strings = [s.encode() for s in (model_path, profile, objective, adamw)]  # keep the bytes alive
         c.model_path, c.profile, c.objective, c.adamw = self._strings
+        for field, value in (("gemm_algo", gemm_algo), ("mlp_gate_up", mlp_gate_up), ("key_pitch", key_pitch)):
+            if value is not None:
+                self._strings.append(value.encode())
+                setattr(c, field, self._strings[-1])
         if text_tokens is not None:
             c.text_tokens = text_tokens
         if suffix_len is not None:

@@ -440,6 +440,15 @@ int frt_trainer_create(const frt_trainer_config* config, frt_trainer** out) {
     t->adamw_config.impl = parse_adamw(config->adamw ? config->adamw : "foreach");
     if (config->optimizer) t->optimizer = std::make_unique<FlatAdamW>(*t->weights, t->adamw_config);
     t->shard_optimizer = config->shard_optimizer != 0;
+    if (config->gemm_algo) {
+      if (std::strcmp(config->gemm_algo, "autotune") == 0) {
+        t->blas->set_autotune(true);
+      } else if (std::strcmp(config->gemm_algo, "heuristic") == 0) {
+        t->blas->set_autotune(false);
+      } else {
+        throw std::runtime_error("gemm_algo must be heuristic or autotune");
+      }
+    }
     size_t arena_bytes = config->arena_bytes;
     if (arena_bytes == 0) {
       const size_t margin = config->arena_margin_bytes ? config->arena_margin_bytes : (static_cast<size_t>(1) << 30);
@@ -451,6 +460,24 @@ int frt_trainer_create(const frt_trainer_config* config, frt_trainer** out) {
     t->arena = std::make_unique<Arena>(arena_bytes);
     t->step = std::make_unique<Step>(*t->weights, *t->blas, *t->arena, t->model_config, objective);
     t->step->set_activation_budget(config->activation_budget);
+    if (config->mlp_gate_up) {
+      if (std::strcmp(config->mlp_gate_up, "fused") == 0) {
+        t->step->set_fused_gate_up(true);
+      } else if (std::strcmp(config->mlp_gate_up, "split") == 0) {
+        t->step->set_fused_gate_up(false);
+      } else {
+        throw std::runtime_error("mlp_gate_up must be fused or split");
+      }
+    }
+    if (config->key_pitch) {
+      if (std::strcmp(config->key_pitch, "aligned") == 0) {
+        t->step->set_aligned_key_pitch(true);
+      } else if (std::strcmp(config->key_pitch, "packed") == 0) {
+        t->step->set_aligned_key_pitch(false);
+      } else {
+        throw std::runtime_error("key_pitch must be aligned or packed");
+      }
+    }
     t->step->set_dynamic_text(config->dynamic_text != 0, config->text_bucket);
     cuda_synchronize();
     *out = t.release();

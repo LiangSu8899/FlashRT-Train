@@ -67,6 +67,7 @@ class Step {
   // for every budget: the recompute repeats the forward's calls exactly.
   static constexpr size_t kSaveEverything = static_cast<size_t>(-1);
   void set_activation_budget(size_t bytes) { activation_budget_ = bytes; }
+  bool fused_gate_up(const ParamView& gate, const ParamView& up) const;  // whether these two run as one GEMM
   size_t activation_budget() const { return activation_budget_; }
 
   struct ActivationPlan {
@@ -95,11 +96,18 @@ class Step {
   // FRT_TRAIN_KEY_PITCH=packed restores packed rows (another accumulation order, the earlier digests).
   int64_t key_pitch() const {
     const int64_t keys = prefix_len() + config_.suffix_len;
-    if (!aligned_key_pitch()) return keys;
+    if (!aligned_key_pitch_) return keys;
     const int64_t pitch = (keys + 7) / 8 * 8;
     return (pitch & (pitch - 1)) == 0 ? pitch + 8 : pitch;  // not a power of two
   }
-  static bool aligned_key_pitch();
+  // The two switches below default to the environment (FRT_TRAIN_KEY_PITCH, FRT_TRAIN_MLP_GATE_UP) and are set by a host
+  // before the first step; both are Tier-2 choices (see docs/EQUIVALENCE.md).
+  void set_aligned_key_pitch(bool on) { aligned_key_pitch_ = on; }
+  void set_fused_gate_up(bool on) { fused_gate_up_ = on; }
+  bool aligned_key_pitch() const { return aligned_key_pitch_; }
+  bool fused_gate_up() const { return fused_gate_up_; }
+  static bool default_aligned_key_pitch();
+  static bool default_fused_gate_up();
 
   // Host part of a step: resets `state`, reads the token ids (synchronizes) and fills the inputs derived on the host (time
   // embeddings, text-embedding backward indices and, with `tables`, attention masks and RoPE tables) through queued
@@ -141,6 +149,8 @@ class Step {
   const Objective& objective_;
   int blocks_ = 1;
   bool f32_stream_ = false;  // the VLM's residual streams (SigLIP, language model) in fp32 (Profile::kF32MasterAutocast)
+  bool aligned_key_pitch_ = default_aligned_key_pitch();
+  bool fused_gate_up_ = default_fused_gate_up();
   uint16_t* grads_ = nullptr;
   std::unordered_set<std::string> grads_written_;  // stored names of the parameters whose gradient this backward has written
   std::vector<std::string> grads_unproduced_;      // in-graph parameters no producer wrote this step (their gradient is zeroed)
