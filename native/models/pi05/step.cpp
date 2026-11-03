@@ -1186,6 +1186,15 @@ void Step::prepare(const StepInputs& in, StepState& st, bool tables) {
   st.embed_group_offsets = alloc(DType::I64, {BT + 1});
   st.embed_group_order = alloc(DType::I64, {BT});
   st.embed_unique_count = alloc(DType::I64, {1});
+  for (int cam = 0; cam < kCameras; ++cam) {  // [B, 3, 224, 224] with one frame, or [B, frames, 3, 224, 224]
+    const auto& s = in.images[cam].shape;
+    const bool one = s.size() == 4 && frames() == 1 && s[0] == B && s[1] == 3 && s[2] == kImage && s[3] == kImage;
+    const bool many = s.size() == 5 && s[0] == B && s[1] == frames() && s[2] == 3 && s[3] == kImage && s[4] == kImage;
+    if (!one && !many)
+      throw std::runtime_error("images[" + std::to_string(cam) + "] must be [B, 3, 224, 224] with one frame or [B, " + std::to_string(frames()) +
+                               ", 3, 224, 224]");
+    if (in.images[cam].dtype != DType::BF16) throw std::runtime_error("images must be bf16");
+  }
   const int64_t L = soft_len(), BL = B * L;
   if (L > 0) {
     if (static_cast<int64_t>(in.dataset_id.size()) != B) throw std::runtime_error("the soft prompt needs StepInputs::dataset_id, one per sample");
