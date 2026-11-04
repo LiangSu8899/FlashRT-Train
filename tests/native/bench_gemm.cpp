@@ -53,6 +53,7 @@ int main(int argc, char** argv) {
   DeviceBuffer q = random_bf16(B * QH * HD, 1.0f), kv = random_bf16(B * K * HD, 1.0f), probs = random_bf16(B * QH * 1208, 1e-3f);
   const int64_t KP = 1208;  // the key pitch rounded up to 8 (16-byte rows)
   DeviceBuffer logits(B * QH * KP * 2), mixed(B * QH * HD * 2), dkv(B * K * HD * 2);
+  DeviceBuffer kv_pad = random_bf16(B * KP * HD, 1.0f);  // keys padded to the pitch: the K extent of P V / dS K a multiple of 8
   DeviceBuffer x_v = random_bf16(V * VD, 2.0f), w_vm = random_bf16(VM * VD, 0.02f), b_vm = random_bf16(VM, 0.02f), out_vm(V * VM * 2);
   // gate and up as one matrix (their rows are adjacent in the parameter layout): one GEMM of twice the width
   DeviceBuffer w_2md = random_bf16(2 * M * D, 0.02f), dy_2m = random_bf16(R * 2 * M, 1e-3f), out_r2m(R * 2 * M * 2), dw_2md(2 * M * D * 2);
@@ -73,6 +74,11 @@ int main(int argc, char** argv) {
       {"attn Q K^T, pitch 1208", [&](Blas& b) { b.matmul(DType::BF16, false, q.data(), QH, HD, HD, QH * HD, true, kv.data(), K, HD, HD, K * HD, logits.data(), KP, QH * KP, B); }},
       {"attn P V, pitch 1208  ", [&](Blas& b) { b.matmul(DType::BF16, false, probs.data(), QH, K, KP, QH * KP, false, kv.data(), K, HD, HD, K * HD, mixed.data(), HD, QH * HD, B); }},
       {"attn dP = dO V^T      ", [&](Blas& b) { b.matmul_bf16(false, mixed.data(), QH, HD, true, kv.data(), K, HD, logits.data(), B); }},
+      {"attn Q K^T, N padded 1208", [&](Blas& b) { b.matmul(DType::BF16, false, q.data(), QH, HD, HD, QH * HD, true, kv_pad.data(), KP, HD, HD, KP * HD, logits.data(), KP, QH * KP, B); }},
+      {"attn dP = dO V^T, N padded", [&](Blas& b) { b.matmul(DType::BF16, false, mixed.data(), QH, HD, HD, QH * HD, true, kv_pad.data(), KP, HD, HD, KP * HD, logits.data(), KP, QH * KP, B); }},
+      {"attn P V, K padded 1208", [&](Blas& b) { b.matmul(DType::BF16, false, probs.data(), QH, KP, KP, QH * KP, false, kv_pad.data(), KP, HD, HD, KP * HD, mixed.data(), HD, QH * HD, B); }},
+      {"attn dQ = dS K, K 1202 ", [&](Blas& b) { b.matmul(DType::BF16, false, probs.data(), QH, K, KP, QH * KP, false, kv.data(), K, HD, HD, K * HD, mixed.data(), HD, QH * HD, B); }},
+      {"attn dQ = dS K, K 1208 ", [&](Blas& b) { b.matmul(DType::BF16, false, probs.data(), QH, KP, KP, QH * KP, false, kv_pad.data(), KP, HD, HD, KP * HD, mixed.data(), HD, QH * HD, B); }},
       {"attn dV = P^T dO      ", [&](Blas& b) { b.matmul_bf16(true, probs.data(), QH, K, false, mixed.data(), QH, HD, dkv.data(), B); }},
       {"attn dV, pitch 1208   ", [&](Blas& b) { b.matmul(DType::BF16, true, probs.data(), QH, K, KP, QH * KP, false, mixed.data(), QH, HD, HD, QH * HD, dkv.data(), HD, K * HD, B); }},
       {"attn dQ = dP K        ", [&](Blas& b) { b.matmul_bf16(false, probs.data(), QH, K, false, kv.data(), K, HD, mixed.data(), B); }},

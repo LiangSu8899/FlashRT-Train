@@ -111,6 +111,13 @@ class Step {
   // transposed reads of the probabilities then run cuBLASLt's aligned kernels. A power-of-two pitch is avoided (1018
   // keys go to 1032, not 1024): a power-of-two row stride measured a slower forward on an A100.
   // FRT_TRAIN_KEY_PITCH=packed restores packed rows (another accumulation order, the earlier digests).
+  // Key extent of the joint attention GEMMs: the pitch (a multiple of 8, cuBLASLt's aligned kernels) when the padding
+  // keys can be read (the keys of block B's tokens follow block A's in every sample) and FRT_TRAIN_KEY_EXTENT allows
+  // it; the probabilities' and logit gradients' padding columns are zeroed, so the products are unchanged.
+  int64_t key_extent() const {
+    const int64_t keys = prefix_len() + config_.suffix_len, pitch = key_pitch();
+    return padded_key_extent_ && pitch <= joint_len() ? pitch : keys;
+  }
   int64_t key_pitch() const {
     const int64_t keys = prefix_len() + config_.suffix_len;
     if (!aligned_key_pitch_) return keys;
@@ -123,14 +130,17 @@ class Step {
   void set_fused_gate_up(bool on) { fused_gate_up_ = on; }
   void set_fused_temporal_attention(bool on) { fused_temporal_attention_ = on; }
   void set_fused_vision_attention(bool on) { fused_vision_attention_ = on; }
+  void set_padded_key_extent(bool on) { padded_key_extent_ = on; }
   bool aligned_key_pitch() const { return aligned_key_pitch_; }
   bool fused_gate_up() const { return fused_gate_up_; }
   bool fused_temporal_attention() const { return fused_temporal_attention_; }
   bool fused_vision_attention() const { return fused_vision_attention_; }
+  bool padded_key_extent() const { return padded_key_extent_; }
   static bool default_aligned_key_pitch();
   static bool default_fused_gate_up();
   static bool default_fused_temporal_attention();
   static bool default_fused_vision_attention();
+  static bool default_padded_key_extent();
 
   // Host part of a step: resets `state`, reads the token ids (synchronizes) and fills the inputs derived on the host (time
   // embeddings, text-embedding backward indices and, with `tables`, attention masks and RoPE tables) through queued
@@ -177,6 +187,7 @@ class Step {
   bool fused_gate_up_ = default_fused_gate_up();
   bool fused_temporal_attention_ = default_fused_temporal_attention();  // image history: the frame attention as one kernel
   bool fused_vision_attention_ = default_fused_vision_attention();      // SigLIP attention as fused kernels on token-major rows
+  bool padded_key_extent_ = default_padded_key_extent();  // joint attention GEMMs over the key pitch (zero padding keys), not K_A
   uint16_t* grads_ = nullptr;
   std::unordered_set<std::string> grads_written_;  // stored names of the parameters whose gradient this backward has written
   std::vector<std::string> grads_unproduced_;      // in-graph parameters no producer wrote this step (their gradient is zeroed)
@@ -254,7 +265,7 @@ class Step {
   int64_t vision_frames_at(int64_t layer) const { return frames() > 1 && layer < vision_drop_layer() ? frames() : 1; }
   bool temporal_layer(int64_t layer) const { return vision_frames_at(layer) > 1 && (layer + 1) % config_.mem_attention_every == 0; }
   // Block B's keys and values for every sample ([B, K_A, HD] each): the prefix rows, then the block's own rows.
-  void gather_block_b_kv(const JointCache& cache, const DTensor& k_b, const DTensor& v_b);
+  void gather_block_b_kv(const JointCache& cache, const DTensor& k_b, const DTensor& v_b, int64_t rows);  // rows: scratch rows per sample (>= K_A)
   void joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTensor& prefix_out, DTensor& suffix_out, int64_t layer,
                    const StepState& state, JointCache& cache, bool outputs = true, bool save = false, bool save_mlp = false);
   void joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_in, const JointCache& cache, int64_t layer,

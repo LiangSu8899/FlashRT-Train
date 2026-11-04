@@ -2291,6 +2291,18 @@ void copy_rows(void* dst, int64_t dst_pitch, const void* src, int64_t src_pitch,
   FRT_LAUNCH(k_copy_rows_bytes, rows * width, static_cast<const uint8_t*>(src), src_pitch, static_cast<uint8_t*>(dst), dst_pitch, width);
 }
 
+__global__ void k_zero_row_tail(uint16_t* buf, int64_t k_len, int64_t k_pitch, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t tail = k_pitch - k_len, r = i / tail, c = i % tail;
+  buf[r * k_pitch + k_len + c] = 0;
+}
+
+void zero_row_tail_bf16(uint16_t* buf, int64_t rows, int64_t k_len, int64_t k_pitch) {
+  if (k_pitch <= k_len) return;
+  FRT_LAUNCH(k_zero_row_tail, rows * (k_pitch - k_len), buf, k_len, k_pitch);
+}
+
 void zero_bytes(void* dst, int64_t nbytes) {
   const int64_t vectors = reinterpret_cast<uintptr_t>(dst) % 16 == 0 ? nbytes / 16 : 0;
   FRT_LAUNCH(k_zero_vec, vectors, static_cast<uint4*>(dst));

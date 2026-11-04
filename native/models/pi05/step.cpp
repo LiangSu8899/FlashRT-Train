@@ -80,6 +80,19 @@ bool fused_vision_attention_setting() {
   return fused;
 }
 
+// The joint attention GEMMs over the padded key pitch instead of the exact key count (FRT_TRAIN_KEY_EXTENT=exact keeps
+// the exact extent): a key extent that is a multiple of 8 runs cuBLASLt's aligned kernels (2-3x faster P V, dS K,
+// Q K^T and dO V^T); the padding keys multiply exact zeros.
+bool padded_key_extent_setting() {
+  static const bool padded = [] {
+    const char* env = std::getenv("FRT_TRAIN_KEY_EXTENT");
+    if (!env || std::strcmp(env, "padded") == 0) return true;
+    if (std::strcmp(env, "exact") == 0) return false;
+    throw std::runtime_error("FRT_TRAIN_KEY_EXTENT must be padded or exact");
+  }();
+  return padded;
+}
+
 uint16_t* u16(const DTensor& t) { return t.as<uint16_t>(); }
 float* f32(const DTensor& t) { return t.as<float>(); }
 
@@ -267,6 +280,7 @@ bool Step::default_aligned_key_pitch() { return aligned_key_pitch_setting(); }
 bool Step::default_fused_gate_up() { return fused_gate_up_setting(); }
 bool Step::default_fused_temporal_attention() { return fused_temporal_attention_setting(); }
 bool Step::default_fused_vision_attention() { return fused_vision_attention_setting(); }
+bool Step::default_padded_key_extent() { return padded_key_extent_setting(); }
 
 // Whether gate and up can run as one GEMM: both bf16 weights in the graph, adjacent and unpadded in the parameter and
 // the gradient layouts (one [2F, D] matrix each way).
@@ -778,11 +792,12 @@ void Step::siglip_temporal_backward(const DTensor& h_in, const SiglipCache& c, i
 // ---- joint layer -------------------------------------------------------------------------------------------
 // Block B's keys and values for every sample: the prefix rows followed by the block's own rows, [B, K_A, HD] each,
 // two strided copies per tensor.
-void Step::gather_block_b_kv(const JointCache& c, const DTensor& k_b, const DTensor& v_b) {
+void Step::gather_block_b_kv(const JointCache& c, const DTensor& k_b, const DTensor& v_b, int64_t rows) {
   const int64_t B = c.k_rot.shape[0], P = prefix_len(), S = config_.suffix_len, J = joint_len(), HD = kHeadDim, K_A = P + S;
   for (const auto& [gathered, source] : {std::pair<const DTensor*, const DTensor*>{&k_b, &c.k_rot}, {&v_b, &c.v_all}}) {
-    kernels::copy_rows(gathered->data, K_A * HD * 2, source->data, J * HD * 2, P * HD * 2, B);
-    kernels::copy_rows(at(*gathered, P * HD), K_A * HD * 2, at(*source, K_A * HD), J * HD * 2, S * HD * 2, B);
+    if (rows > K_A) kernels::zero_bytes(gathered->data, static_cast<int64_t>(gathered->nbytes()));  // the padding keys read as zeros
+    kernels::copy_rows(gathered->data, rows * HD * 2, source->data, J * HD * 2, P * HD * 2, B);
+    kernels::copy_rows(at(*gathered, P * HD), rows * HD * 2, at(*source, K_A * HD), J * HD * 2, S * HD * 2, B);
   }
 }
 
@@ -869,21 +884,25 @@ void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTens
     const size_t mark = arena_.mark();
     const float att_scale = 1.0f / std::sqrt(static_cast<float>(HD));
     const int64_t q_stride = J * H * HD, kv_stride = J * HD;
+    // K_E: the GEMMs' key extent (the pitch when padded, see key_extent): the logits' padding columns receive finite
+    // products of block B's keys (ignored by the softmax); the probabilities' padding columns are zeroed before P V
+    const int64_t K_E = key_extent();
     DTensor logits = keep_logits ? c.logits_a : alloc(DType::BF16, {B, K_A * H, K_P});
     DTensor probs = alloc(DType::BF16, {B, K_A * H, K_P});
-    blas_.matmul(DType::BF16, false, c.q_rot.data, K_A * H, HD, HD, q_stride, true, c.k_rot.data, K_A, HD, HD, kv_stride, logits.data, K_P, probs_a_len, B);
+    blas_.matmul(DType::BF16, false, c.q_rot.data, K_A * H, HD, HD, q_stride, true, c.k_rot.data, K_E, HD, HD, kv_stride, logits.data, K_P, probs_a_len, B);
     if (c.p32_a.data) {
       kernels::masked_softmax_with_probs_bf16(u16(logits), st.mask_a.as<uint8_t>(), u16(probs), f32(c.p32_a), att_scale, B, K_A, H, K_A, K_P, K_P32);
     } else {
       kernels::masked_softmax_bf16(u16(logits), st.mask_a.as<uint8_t>(), u16(probs), att_scale, B, K_A, H, K_A, K_P);
     }
-    blas_.matmul(DType::BF16, false, probs.data, K_A * H, K_A, K_P, probs_a_len, false, c.v_all.data, K_A, HD, HD, kv_stride, c.att.data, HD, q_stride, B);
+    if (K_E > K_A) kernels::zero_row_tail_bf16(u16(probs), B * K_A * H, K_A, K_P);
+    blas_.matmul(DType::BF16, false, probs.data, K_A * H, K_E, K_P, probs_a_len, false, c.v_all.data, K_E, HD, HD, kv_stride, c.att.data, HD, q_stride, B);
     if (blocks_ == 2) {
-      DTensor k_b = alloc(DType::BF16, {B, K_A, HD}), v_b = alloc(DType::BF16, {B, K_A, HD});
-      gather_block_b_kv(c, k_b, v_b);
+      DTensor k_b = alloc(DType::BF16, {B, K_E, HD}), v_b = alloc(DType::BF16, {B, K_E, HD});
+      gather_block_b_kv(c, k_b, v_b, K_E);
       DTensor logits_b = keep_logits ? c.logits_b : alloc(DType::BF16, {B, S * H, K_P});
       DTensor probs_b = alloc(DType::BF16, {B, S * H, K_P});
-      blas_.matmul(DType::BF16, false, at(c.q_rot, K_A * H * HD), S * H, HD, HD, q_stride, true, k_b.data, K_A, HD, HD, K_A * HD, logits_b.data, K_P,
+      blas_.matmul(DType::BF16, false, at(c.q_rot, K_A * H * HD), S * H, HD, HD, q_stride, true, k_b.data, K_E, HD, HD, K_E * HD, logits_b.data, K_P,
                    probs_b_len, B);
       if (c.p32_b.data) {
         kernels::masked_softmax_with_probs_bf16(u16(logits_b), st.mask_b.as<uint8_t>(), u16(probs_b), f32(c.p32_b), att_scale, B, S, H, K_A, K_P,
@@ -891,7 +910,8 @@ void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTens
       } else {
         kernels::masked_softmax_bf16(u16(logits_b), st.mask_b.as<uint8_t>(), u16(probs_b), att_scale, B, S, H, K_A, K_P);
       }
-      blas_.matmul(DType::BF16, false, probs_b.data, S * H, K_A, K_P, probs_b_len, false, v_b.data, K_A, HD, HD, K_A * HD, at(c.att, K_A * DV), HD, q_stride,
+      if (K_E > K_A) kernels::zero_row_tail_bf16(u16(probs_b), B * S * H, K_A, K_P);
+      blas_.matmul(DType::BF16, false, probs_b.data, S * H, K_E, K_P, probs_b_len, false, v_b.data, K_E, HD, HD, K_E * HD, at(c.att, K_A * DV), HD, q_stride,
                    B);
     }
     arena_.release(mark);
@@ -1124,6 +1144,7 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
     const size_t mark = arena_.mark();
     const int64_t K_P = key_pitch(), K_P32 = probs_pitch(K_P), probs_a_len = K_A * H * K_P, probs_b_len = S * H * K_P;
     const int64_t q_stride = J * H * HD, kv_stride = J * HD;
+    const int64_t K_E = key_extent();  // padded key extent of Q K^T, dO V^T, P V and dS K (see the forward)
     const uint8_t* mask_a = st.mask_a.as<uint8_t>();
     const bool cached = c.p32_a.data != nullptr;
     // block A
@@ -1134,24 +1155,25 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
       logits = c.logits_a;
       if (!logits.data) {
         logits = alloc(DType::BF16, {B, K_A * H, K_P});
-        blas_.matmul(DType::BF16, false, c.q_rot.data, K_A * H, HD, HD, q_stride, true, c.k_rot.data, K_A, HD, HD, kv_stride, logits.data, K_P, probs_a_len,
+        blas_.matmul(DType::BF16, false, c.q_rot.data, K_A * H, HD, HD, q_stride, true, c.k_rot.data, K_E, HD, HD, kv_stride, logits.data, K_P, probs_a_len,
                      B);
       }
       kernels::masked_softmax_bf16(u16(logits), mask_a, u16(probs), attn_scale, B, K_A, H, K_A, K_P);
     }
-    blas_.matmul(DType::BF16, false, d_att.data, K_A * H, HD, HD, q_stride, true, c.v_all.data, K_A, HD, HD, kv_stride, d_probs.data, K_P, probs_a_len, B);
+    blas_.matmul(DType::BF16, false, d_att.data, K_A * H, HD, HD, q_stride, true, c.v_all.data, K_E, HD, HD, kv_stride, d_probs.data, K_P, probs_a_len, B);
     blas_.matmul(DType::BF16, true, probs.data, K_A * H, K_A, K_P, probs_a_len, false, d_att.data, K_A * H, HD, HD, q_stride, d_v_all.data, HD, kv_stride, B);
     if (cached) {
       kernels::masked_softmax_backward_from_probs_bf16(f32(c.p32_a), mask_a, u16(d_probs), u16(d_probs), attn_scale, B, K_A, H, K_A, K_P, K_P32);
     } else {
       kernels::masked_softmax_backward_bf16(u16(logits), mask_a, u16(d_probs), u16(d_probs), attn_scale, B, K_A, H, K_A, K_P);
     }
-    blas_.matmul(DType::BF16, false, d_probs.data, K_A * H, K_A, K_P, probs_a_len, false, c.k_rot.data, K_A, HD, HD, kv_stride, d_q_rot.data, HD, q_stride, B);
+    if (K_E > K_A) kernels::zero_row_tail_bf16(u16(d_probs), B * K_A * H, K_A, K_P);
+    blas_.matmul(DType::BF16, false, d_probs.data, K_A * H, K_E, K_P, probs_a_len, false, c.k_rot.data, K_E, HD, HD, kv_stride, d_q_rot.data, HD, q_stride, B);
     blas_.matmul(DType::BF16, true, d_probs.data, K_A * H, K_A, K_P, probs_a_len, false, c.q_rot.data, K_A * H, HD, HD, q_stride, d_k_rot.data, HD, kv_stride, B);
     if (blocks_ == 2) {
       const uint8_t* mask_b = st.mask_b.as<uint8_t>();
-      DTensor k_b = alloc(DType::BF16, {B, K_A, HD}), v_b = alloc(DType::BF16, {B, K_A, HD});
-      gather_block_b_kv(c, k_b, v_b);
+      DTensor k_b = alloc(DType::BF16, {B, K_E, HD}), v_b = alloc(DType::BF16, {B, K_E, HD});
+      gather_block_b_kv(c, k_b, v_b, K_E);
       DTensor probs_b = alloc(DType::BF16, {B, S * H, K_P}), d_probs_b = alloc(DType::BF16, {B, S * H, K_P}), logits_b;
       const void* q_b = at(c.q_rot, K_A * H * HD);
       const void* d_out_b = at(d_att, K_A * H * HD);
@@ -1161,19 +1183,20 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
         logits_b = c.logits_b;
         if (!logits_b.data) {
           logits_b = alloc(DType::BF16, {B, S * H, K_P});
-          blas_.matmul(DType::BF16, false, q_b, S * H, HD, HD, q_stride, true, k_b.data, K_A, HD, HD, K_A * HD, logits_b.data, K_P, probs_b_len, B);
+          blas_.matmul(DType::BF16, false, q_b, S * H, HD, HD, q_stride, true, k_b.data, K_E, HD, HD, K_E * HD, logits_b.data, K_P, probs_b_len, B);
         }
         kernels::masked_softmax_bf16(u16(logits_b), mask_b, u16(probs_b), attn_scale, B, S, H, K_A, K_P);
       }
       DTensor d_k_b = alloc(DType::BF16, {B, K_A, HD}), d_v_b = alloc(DType::BF16, {B, K_A, HD});
-      blas_.matmul(DType::BF16, false, d_out_b, S * H, HD, HD, q_stride, true, v_b.data, K_A, HD, HD, K_A * HD, d_probs_b.data, K_P, probs_b_len, B);
+      blas_.matmul(DType::BF16, false, d_out_b, S * H, HD, HD, q_stride, true, v_b.data, K_E, HD, HD, K_E * HD, d_probs_b.data, K_P, probs_b_len, B);
       blas_.matmul(DType::BF16, true, probs_b.data, S * H, K_A, K_P, probs_b_len, false, d_out_b, S * H, HD, HD, q_stride, d_v_b.data, HD, K_A * HD, B);
       if (cached) {
         kernels::masked_softmax_backward_from_probs_bf16(f32(c.p32_b), mask_b, u16(d_probs_b), u16(d_probs_b), attn_scale, B, S, H, K_A, K_P, K_P32);
       } else {
         kernels::masked_softmax_backward_bf16(u16(logits_b), mask_b, u16(d_probs_b), u16(d_probs_b), attn_scale, B, S, H, K_A, K_P);
       }
-      blas_.matmul(DType::BF16, false, d_probs_b.data, S * H, K_A, K_P, probs_b_len, false, k_b.data, K_A, HD, HD, K_A * HD, at(d_q_rot, K_A * H * HD), HD,
+      if (K_E > K_A) kernels::zero_row_tail_bf16(u16(d_probs_b), B * S * H, K_A, K_P);
+      blas_.matmul(DType::BF16, false, d_probs_b.data, S * H, K_E, K_P, probs_b_len, false, k_b.data, K_E, HD, HD, K_E * HD, at(d_q_rot, K_A * H * HD), HD,
                    q_stride, B);
       blas_.matmul(DType::BF16, true, d_probs_b.data, S * H, K_A, K_P, probs_b_len, false, q_b, S * H, HD, HD, q_stride, d_k_b.data, HD, K_A * HD, B);
       // the gathered grads return: added to the prefix rows, written to the block's own rows
