@@ -448,6 +448,51 @@ int main(int argc, char** argv) {
     rows.push_back(row);
     ++compared;
   }
+  // FRT_TRAIN_GATE_CSV=<path>: every parameter's row (the gate prints only the worst ones), for offline analysis of the
+  // distributions behind the verdict.
+  if (const char* csv = std::getenv("FRT_TRAIN_GATE_CSV")) {
+    std::ofstream out(csv);
+    out << "name,eager_rel_l2,eager_cosine,self_rel_l2,algo_rel_l2,host_rel_l2,noise_dominated,gate_ok\n";
+    for (const Row& r : rows)
+      out << r.name << ',' << r.eager.rel_l2 << ',' << r.eager.cosine << ',' << r.self.rel_l2 << ','
+          << r.algo.rel_l2 << ',' << r.host.rel_l2 << ',' << (r.noise ? 1 : 0) << ',' << (r.ok ? 1 : 0) << "\n";
+    std::printf("wrote %zu rows to %s\n", rows.size(), csv);
+  }
+  // The sigma report: one sigma is a noise magnitude, not a bound, so next to the gate (2 sigma + 1e-2 on the
+  // well-conditioned parameters) every parameter is counted against 1 sigma, 2 sigma and 2 sigma + 1e-2 without exemption,
+  // and the host's own two runs of the batch against 1 sigma of the engine's yardsticks as the control.
+  if (perturb && !rows.empty()) {
+    std::vector<double> ratio, over_host;
+    size_t beyond1 = 0, beyond2 = 0, beyond2c = 0, gated = 0, gated_fail = 0, host_rows = 0, host_beyond1 = 0;
+    for (const Row& r : rows) {
+      const double sigma = std::max({r.self.rel_l2, r.algo.rel_l2, r.host.rel_l2});
+      ratio.push_back(r.eager.rel_l2 / std::max(sigma, 1e-12));
+      beyond1 += r.eager.rel_l2 > sigma;
+      beyond2 += r.eager.rel_l2 > 2.0 * sigma;
+      beyond2c += r.eager.rel_l2 > 2.0 * sigma + 1e-2;
+      if (sigma < 0.5) {
+        ++gated;
+        gated_fail += r.eager.rel_l2 > 2.0 * sigma + 1e-2;
+      }
+      if (host_index.count(r.name)) {
+        ++host_rows;
+        host_beyond1 += r.host.rel_l2 > std::max(r.self.rel_l2, r.algo.rel_l2);
+        over_host.push_back(r.eager.rel_l2 / std::max(r.host.rel_l2, 1e-12));
+      }
+    }
+    std::sort(ratio.begin(), ratio.end());
+    const auto at = [](const std::vector<double>& v, double q) { return v[std::min(v.size() - 1, static_cast<size_t>(q * v.size()))]; };
+    const size_t n = rows.size();
+    std::printf("sigma report, all %zu parameters, no exemption (sigma = max of one-code perturbation, algorithm swap, host pair):\n", n);
+    std::printf("  engine-vs-host / sigma: median %.3f p90 %.3f p99 %.3f max %.3f\n", at(ratio, 0.5), at(ratio, 0.9), at(ratio, 0.99), ratio.back());
+    std::printf("  beyond 1 sigma: %zu/%zu; beyond 2 sigma: %zu/%zu; beyond 2 sigma + 1e-2: %zu/%zu\n", beyond1, n, beyond2, n, beyond2c, n);
+    std::printf("  gate (2 sigma + 1e-2 on the %zu parameters with sigma < 0.5; %zu noise-dominated listed): %zu beyond\n", gated, n - gated, gated_fail);
+    if (host_rows > 0) {
+      std::sort(over_host.begin(), over_host.end());
+      std::printf("  control, host run vs host run (doubled batch) beyond 1 sigma of the engine's yardsticks: %zu/%zu\n", host_beyond1, host_rows);
+      std::printf("  engine-vs-host over host-vs-host: median %.3f\n", at(over_host, 0.5));
+    }
+  }
   size_t in_graph = 0;
   for (const auto& p : weights.params()) in_graph += p.in_graph;
   std::printf("compared %zu reference grads (C++ in-graph params: %zu); noise-dominated beyond 2 sigma + 1e-2 (listed, not gated): %zu\n", compared, in_graph,

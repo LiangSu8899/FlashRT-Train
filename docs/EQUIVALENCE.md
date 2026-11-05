@@ -56,9 +56,24 @@ on the same batch:
   the two host runs (update rel-L2 0.32 for layer 24's fc1 bias) exceed what
   the one-code perturbation moves (0.13); the engine's difference from the
   host (0.29) sits inside the host's own.
-- **Acceptance.** Gradient rel-L2 between the engine and the reference
-  ≤ 1 sigma on every batch tested. More than one batch is required; a single
-  batch is never a verdict.
+- **Acceptance.** One sigma is a noise magnitude, not a bound: two runs of
+  the reference on the same batch, which differ in accumulation order and
+  nothing else, already leave about one parameter in a hundred beyond it, so
+  a threshold of 1 sigma on every parameter would reject the reference's own
+  second run. The gates (`test_backward_reference` for the gradients,
+  `test_step_reference` for the step-1 update) hold every well-conditioned
+  parameter (yardstick below 0.5) to a rel-L2 of at most 2 sigma + 1e-2
+  against the reference; a parameter whose yardstick is 0.5 or more is
+  noise-dominated (its gradient is noise around zero), listed and not gated.
+  Beside the verdict they print a sigma report over every parameter, with no
+  exemption: the distribution of the engine-vs-reference difference in sigma
+  units, how many parameters lie beyond 1 sigma, beyond 2 sigma and beyond
+  2 sigma + 1e-2, and as the control how many lie beyond 1 sigma between the
+  reference's own two runs (`FRT_TRAIN_GATE_CSV=<path>` writes every
+  parameter's row). The reading: nothing beyond 2 sigma, and for the gradients
+  a count beyond 1 sigma that is not above the control's. More than one batch
+  is required; a single batch is never a verdict. A reference report closes
+  this document.
 - **The forward's sanity floor.** The forward gate also asks every boundary
   for a cosine of at least 0.995 against the host. On a real batch the deep
   prefix stream of a trained checkpoint is so ill-conditioned that the host's
@@ -223,3 +238,35 @@ communication; the engine's goal is to drive it towards zero.
 The gates live in `flashrt_train/gates/` and are runnable from the command
 line, so that any claim about this engine, or about another training
 accelerator, can be checked with the same instrument.
+
+## Reference: a sigma report
+
+What the gates print for one step, as a scale for reading other reports. A
+fine-tuned checkpoint in a production training form (bf16 module, fp32 master
+copies, fused AdamW, no clipping), 804 parameters, the engine against the
+host's step; sigma is the largest of the one-code perturbation, the GEMM
+algorithm swap and the host's own two runs of the batch (the step-1 update has
+no algorithm-swap arm).
+
+| | real batch | synthetic batch |
+|---|---|---|
+| Gradients, engine-vs-host / sigma: median, p99, max | 0.53, 0.95, 1.64 | 0.41, 0.88, 1.61 |
+| beyond 2 sigma | 0 of 804 | 0 of 804 |
+| beyond 1 sigma | 6 of 804 | 5 of 804 |
+| control, the host's two runs beyond 1 sigma | 8 of 804 | 5 of 804 |
+| engine-vs-host over host-vs-host, median | 1.12 | 1.28 |
+| Step-1 update, engine-vs-host / sigma: median, p99, max | 0.77, 1.05, 1.26 | 0.74, 1.02, 1.29 |
+| beyond 2 sigma | 0 of 804 | 0 of 804 |
+| beyond 1 sigma | 25 of 804 | 14 of 804 |
+| control, the host's two runs beyond 1 sigma | 9 of 804 | 13 of 804 |
+
+Every parameter is within 2 sigma. For the gradients the count beyond 1 sigma
+is not above the host's own, and the engine differs from the host by 1.1 to
+1.3 times what the host's two runs differ by at the median: the size of an
+accumulation-order change. The step-1 update g / (|g| + eps) is close to a
+sign function, so gradient elements that are noise around zero move it by
+order one; its distribution sits nearer to one sigma, and on the real batch
+more parameters cross it than between the host's two runs (25 against 9), all
+of them below 1.3 sigma. The host's two runs differ by one change of
+accumulation order, the engine differs from the host in every kernel. The
+1-sigma counts are reported, not gated.

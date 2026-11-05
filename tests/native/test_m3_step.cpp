@@ -423,6 +423,8 @@ int main(int argc, char** argv) {
     size_t gated = 0, failed = 0, noisy = 0;
     double worst_ratio = 0.0;
     std::string worst_name;
+    std::ostringstream csv_rows;  // FRT_TRAIN_GATE_CSV: every parameter's update row
+    std::vector<double> all_eager, all_self, all_host;  // every parameter, for the sigma report
     for (const auto& [name, shard] : grad_index) {
       if (!grad_shards.count(shard)) grad_shards[shard] = std::make_unique<SafetensorsFile>(ref_dir + "/" + shard);
       const auto* ge = grad_shards[shard]->find(name);
@@ -443,6 +445,10 @@ int main(int argc, char** argv) {
         }
       }
       const double sigma = std::max(self_rel, host_rel);
+      csv_rows << name << ',' << n << ',' << eager_rel << ',' << self_rel << ',' << host_rel << "\n";
+      all_eager.push_back(eager_rel);
+      all_self.push_back(self_rel);
+      all_host.push_back(host_rel);
       if (sigma >= 0.5) {
         ++noisy;
         continue;
@@ -457,6 +463,31 @@ int main(int argc, char** argv) {
         worst_ratio = eager_rel / std::max(sigma, 1e-12);
         worst_name = name;
       }
+    }
+    if (const char* csv = std::getenv("FRT_TRAIN_GATE_CSV")) {
+      std::ofstream out(csv);
+      out << "name,elements,eager_rel_l2,self_rel_l2,host_rel_l2\n" << csv_rows.str();
+      std::printf("wrote the update rows to %s\n", csv);
+    }
+    if (!all_eager.empty()) {  // the sigma report (see test_m2_backward): every parameter, no exemption
+      std::vector<double> ratio;
+      size_t beyond1 = 0, beyond2 = 0, beyond2c = 0, host_beyond1 = 0;
+      for (size_t i = 0; i < all_eager.size(); ++i) {
+        const double sigma = std::max(all_self[i], all_host[i]);
+        ratio.push_back(all_eager[i] / std::max(sigma, 1e-12));
+        beyond1 += all_eager[i] > sigma;
+        beyond2 += all_eager[i] > 2.0 * sigma;
+        beyond2c += all_eager[i] > 2.0 * sigma + 1e-2;
+        host_beyond1 += all_host[i] > all_self[i];
+      }
+      std::sort(ratio.begin(), ratio.end());
+      const auto at = [&](double q) { return ratio[std::min(ratio.size() - 1, static_cast<size_t>(q * ratio.size()))]; };
+      const size_t total = all_eager.size();
+      std::printf("sigma report, step-1 update of all %zu parameters, no exemption (sigma = max of one-code perturbation, host pair):\n", total);
+      std::printf("  engine-vs-host / sigma: median %.3f p90 %.3f p99 %.3f max %.3f\n", at(0.5), at(0.9), at(0.99), ratio.back());
+      std::printf("  beyond 1 sigma: %zu/%zu; beyond 2 sigma: %zu/%zu; beyond 2 sigma + 1e-2: %zu/%zu\n", beyond1, total, beyond2, total, beyond2c, total);
+      if (!host_index.empty())
+        std::printf("  control, host run vs host run (doubled batch) beyond 1 sigma of the engine's perturbation yardstick: %zu/%zu\n", host_beyond1, total);
     }
     std::printf("step-1 updates: %zu parameters gated (%zu noise-dominated listed only), %zu fail; worst eager/yardstick ratio %.2f at %s\n", gated,
                 noisy, failed, worst_ratio, worst_name.c_str());
