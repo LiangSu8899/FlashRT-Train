@@ -1301,7 +1301,7 @@ void Step::prepare(const StepInputs& in, StepState& st, bool tables) {
     if (!one && !many)
       throw std::runtime_error("images[" + std::to_string(cam) + "] must be [B, 3, 224, 224] with one frame or [B, " + std::to_string(frames()) +
                                ", 3, 224, 224]");
-    if (in.images[cam].dtype != DType::BF16) throw std::runtime_error("images must be bf16");
+    if (in.images[cam].dtype != DType::BF16 && in.images[cam].dtype != DType::F32) throw std::runtime_error("images must be bf16 or fp32");
   }
   const int64_t L = soft_len(), BL = B * L;
   if (L > 0) {
