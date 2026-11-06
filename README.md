@@ -12,17 +12,18 @@ driven through a small C ABI, and bound to the host framework as a single
 `loss = step(batch)` call. The host keeps its model definition, data pipeline,
 checkpoint format and training loop.
 
-Every pipeline ships with an equivalence gate. A step is accepted only when its
-loss and parameter gradients are bit-identical to the host's eager step on the
-same device, or when the difference is below a measured noise yardstick
+Every pipeline ships with its equivalence tests. A step is accepted only when
+its loss and parameter gradients are bit-identical to the host's eager step on
+the same device, or when it differs from the host no more than the host differs
+from itself under a one-code perturbation
 (see [docs/EQUIVALENCE.md](docs/EQUIVALENCE.md)). Speed is reported only from
 same-window, interleaved A/B runs.
 
 ## Status
 
-Pre-alpha. The native π0.5 training step (`native/`) runs on sm80 and is gated
+Pre-alpha. The native π0.5 training step (`native/`) runs on sm80 and is tested
 against the openpi PyTorch host (`tools/dump_reference_openpi.py` produces the
-reference; `tests/native/` holds the kernel, forward, backward and step gates).
+reference; `tests/native/` holds the kernel, forward, backward and step tests).
 Three precision profiles are implemented: the openpi profile (bf16 backbone
 with the host's fp32 parameters), an all-bf16 profile, and an fp32-master
 profile trained under bf16 autocast. Nothing here is released
@@ -35,7 +36,7 @@ yet; see [docs/ROADMAP.md](docs/ROADMAP.md) for the order of work and
 |---|---|
 | A step-execution engine: native forward + backward + gradient path + optimizer per `(model, target)` | A trainer or a training framework |
 | Bound to PyTorch (first) and JAX (second) through a C ABI | A replacement for the host's data pipeline, logging or checkpointing |
-| Proven by equivalence gates on every target | "Faster" without a numerical contract |
+| Shown equivalent to the host on every target, bitwise or against the host's own noise | "Faster" without a numerical account |
 | Built for the training hardware people actually use: NVIDIA A/H-class GPUs, Hygon DCUs, then others | A single-vendor library |
 
 ## Using the engine from a host
@@ -80,8 +81,8 @@ the frames of each token position with the layer's own attention weights every
 `mem_attention_every` layers, and from layer `mem_drop_after` on (two thirds of
 the depth by default) the current frame alone.
 
-Three choices change only the accumulation order and are judged by the sigma
-gates ([docs/EQUIVALENCE.md](docs/EQUIVALENCE.md)): the GEMM algorithm
+Three choices change only the accumulation order and are judged at the sigma
+level ([docs/EQUIVALENCE.md](docs/EQUIVALENCE.md)): the GEMM algorithm
 (`gemm_algo`: the heuristic's first choice, or `autotune`, which times the
 ranked candidates on each shape's first call), the language model's gate and
 up projections as one GEMM (`mlp_gate_up`, fused by default) and the attention
@@ -105,10 +106,11 @@ updating everything after an all-reduce.
 
 ```
 native/        C++/CUDA engine: shared semantic contract, per-target bundles, C ABI
-flashrt_train/ Python package: frontends (torch, jax) and gate tooling
-tests/         kernel-level, step-level and gate tests
+flashrt_train/ Python package: frontends (torch, jax)
+tests/         kernel-level and step-level tests against the host reference
+tools/         host reference dumps and the sigma-level assessment
 benchmarks/    same-window A/B timing
-docs/          architecture, equivalence contract, roadmap
+docs/          architecture, equivalence, roadmap
 ```
 
 ## License

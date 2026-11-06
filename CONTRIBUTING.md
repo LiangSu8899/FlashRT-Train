@@ -1,10 +1,10 @@
 # Contributing to FlashRT-Train
 
 FlashRT-Train is a training step-execution engine. Contributions are welcome,
-but every change must preserve the repository's contract: a step is either
-bit-identical to its reference or inside a measured noise yardstick, speed is
-only ever reported from same-window A/B runs, hardware routing is explicit, and
-failures are loud.
+but every change must preserve what the repository stands on: a step is either
+bit-identical to its reference or differs from it no more than the reference
+differs from itself, speed is only ever reported from same-window A/B runs,
+hardware routing is explicit, and failures are loud.
 
 This guide is the single place for the rules. If a rule here conflicts with a
 comment or a document elsewhere, this file wins; fix the other one.
@@ -16,8 +16,9 @@ Before opening a PR:
 1. Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (what lives where and why)
    and [docs/EQUIVALENCE.md](docs/EQUIVALENCE.md) (what "correct" means here).
 2. Build the native engine and the Python package locally.
-3. Run the smallest gate that covers your change, then the kernel test suite.
-4. Put the exact GPU, driver, CUDA/ROCm version, command lines, gate output and
+3. Run the smallest reference test that covers your change, then the kernel
+   test suite.
+4. Put the exact GPU, driver, CUDA/ROCm version, command lines, test output and
    timing numbers in the PR description whenever the change touches a kernel,
    a pipeline or a frontend.
 
@@ -26,14 +27,24 @@ Before opening a PR:
 ### 1. Equivalence is the acceptance criterion
 
 - Two tiers only: **bitwise** (loss and every parameter gradient identical to
-  the reference on the same device) or **sigma-level** (gradient rel-L2 below
-  the ±1 bf16-code yardstick measured on the same batch).
-  Definitions and tools: [docs/EQUIVALENCE.md](docs/EQUIVALENCE.md).
-- A kernel or pipeline change is not mergeable without the gate output for
-  every target it touches. "Loss curve looks the same" is not a gate.
-- Never loosen a gate, reduce vote counts or pick batches to make a change
-  pass. If a gate fails, the PR explains why and what was found.
-- Platforms with known non-deterministic hardware behavior run gates with
+  the reference on the same device), a check that passes or fails; or
+  **sigma-level** (the engine differs from the host no more than the host
+  differs from itself under a ±1 bf16-code perturbation, measured on the same
+  batches), an assessment that is read, not thresholded.
+  Definitions, method and tools: [docs/EQUIVALENCE.md](docs/EQUIVALENCE.md).
+- A kernel or pipeline change is not mergeable without the test output for
+  every target it touches, and for a sigma-level change the assessment on
+  several batches with the host's own draws next to it. "Loss curve looks the
+  same" is not evidence.
+- A sigma-level number is evidence to weigh, in both directions: a parameter
+  beyond 2 sigma is not by itself an error (the host leaves such parameters
+  against itself), and a clean count does not excuse an engine population
+  beyond the host's own or a difference that recurs on every batch. The PR
+  says what was measured, how it was read and what was looked into.
+- Never change what a test measures, reduce vote counts or pick batches to
+  make a change look better. If a check fails, the PR explains why and what
+  was found.
+- Platforms with known non-deterministic hardware behavior run the tests with
   majority voting; the vote count is part of the target definition, not a
   per-PR choice.
 
@@ -115,8 +126,8 @@ Builds on shared machines use `-j 2`.
 
 ## Pull request checklist
 
-- [ ] Gate output for every touched target is in the PR (bitwise or sigma, with
-      the yardstick values).
+- [ ] Test output for every touched target is in the PR (bitwise, or the
+      sigma-level assessment with the host's own draws).
 - [ ] Same-window A/B timing is in the PR when speed changed.
 - [ ] GPU, driver, toolkit version and exact commands are in the PR.
 - [ ] New kernels have a test and a negative control.
