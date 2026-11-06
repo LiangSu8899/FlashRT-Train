@@ -56,6 +56,9 @@ def parse():
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--valid-tokens", type=int, default=160, help="valid prompt tokens of sample 0 (sample b has 17 fewer)")
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--perturb-seed", type=int, default=0,
+                    help="nonzero: the one-code perturbation of the native tests on the host's step-1 forward (see Perturb). "
+                         "The dump is then a host one-code draw for tools/sigma_assess.py, not a reference")
     ap.add_argument("--duplicate-batch", action="store_true",
                     help="run the batch twice over (every sample duplicated): in exact arithmetic the mean loss and every parameter "
                          "gradient equal the undoubled run's, so the difference between the two dumps is the host's own "
@@ -147,9 +150,45 @@ def make_observation(config, batch, seed, valid_tokens, device):
 
 
 # ---- capture ---------------------------------------------------------------------------------------------------------
+class Perturb:
+    """The one-code perturbation of the native tests (tests/native/test_m2_backward.cpp), applied to the host's forward:
+    one bf16 code (magnitude up or down, a fair coin) on every nonzero element of the SigLIP layer-0 input, of the valid
+    prefix tokens and of the suffix, and one code per channel (the same direction for every token) on every joint
+    layer's outputs. A run with it is the reference implementation one code away from itself: what it does against the
+    unperturbed reference is the control tools/sigma_assess.py reads an engine against."""
+
+    def __init__(self, seed):
+        self.g = torch.Generator().manual_seed(seed)
+        self.signs = {}
+        self.on = False
+
+    @staticmethod
+    def _nudge(t, up, valid=None):
+        bits = t.detach().to(torch.bfloat16).contiguous().view(torch.int16)  # the bf16 codes the joint layers see
+        ok = ((bits & 0x7FFF) != 0) & ((bits & 0x7F80) != 0x7F80)
+        if valid is not None:
+            ok = ok & valid
+        step = torch.where(up.to(bits.device), 1, -1).to(torch.int16)
+        new = torch.where(ok, bits + step, bits).view(torch.bfloat16)
+        return t + (new.to(t.dtype) - t.detach())  # exactly `new`; the gradient passes through unchanged
+
+    def elements(self, t, valid=None):
+        if not self.on:
+            return t
+        return self._nudge(t, torch.rand(t.shape, generator=self.g) < 0.5, valid)
+
+    def channels(self, t, key):
+        if not self.on:
+            return t
+        if key not in self.signs:
+            self.signs[key] = torch.rand(t.shape[-1], generator=self.g) < 0.5
+        return self._nudge(t, self.signs[key].expand(t.shape))
+
+
 class Capture:
     def __init__(self, out: pathlib.Path):
         self.out = out
+        self.perturb = None  # a Perturb: the host's own one-code run (--perturb-seed)
         self.inputs, self.inter, self.act_grads, self.meta = {}, {}, {}, {}
         self.active = False
         self.counters = {"image": 0, "siglip": 0, "suffix": 0, "action_out": 0}
@@ -171,6 +210,9 @@ class Capture:
 
         def checkpoint_wrapper(function, *args, **kwargs):
             output = orig_checkpoint(function, *args, **kwargs)
+            if cap.perturb is not None and cap.perturb.on and getattr(function, "__name__", "") == "compute_layer_complete":
+                layer = int(args[0])
+                output = (cap.perturb.channels(output[0], ("prefix", layer)), cap.perturb.channels(output[1], ("suffix", layer))) + tuple(output[2:])
             if cap.active and getattr(function, "__name__", "") == "compute_layer_complete":
                 layer = int(args[0])
                 cap.inter[f"joint.{layer}.prefix_out"] = cpu(output[0])
@@ -192,6 +234,11 @@ class Capture:
                     cap.inter[f"siglip.cam{cam}.layer{layer_idx}.out"] = cpu(hidden)
             self.handles.append(layer.register_forward_hook(siglip_hook))
 
+        def patch_hook(module, inputs, output):  # SigLIP layer-0 input: patch + position embeddings
+            return cap.perturb.elements(output) if cap.perturb is not None else None
+
+        self.handles.append(tower.vision_model.embeddings.register_forward_hook(patch_hook))
+
         orig_embed_image = gp.PaliGemmaWithExpertModel.embed_image
 
         def embed_image_capture(self_, image):
@@ -212,6 +259,8 @@ class Capture:
 
         def embed_prefix_capture(self_, images, img_masks, lang_tokens, lang_masks):
             embs, pad_masks, att_masks = orig_embed_prefix(self_, images, img_masks, lang_tokens, lang_masks)
+            if cap.perturb is not None:
+                embs = cap.perturb.elements(embs, pad_masks.bool().unsqueeze(-1))
             if cap.active:
                 for i, m in enumerate(img_masks):
                     cap.inputs[f"image_mask_{i}"] = cpu(m).to(torch.uint8)
@@ -228,6 +277,8 @@ class Capture:
 
         def embed_suffix_capture(self_, state, noisy_actions, timestep):
             embs, pad_masks, att_masks, cond = orig_embed_suffix(self_, state, noisy_actions, timestep)
+            if cap.perturb is not None:
+                embs = cap.perturb.elements(embs)
             if cap.active:
                 b = cap.counters["suffix"]
                 cap.counters["suffix"] += 1
@@ -336,8 +387,14 @@ def main():
         actions, noise, time = dup(actions), dup(noise), dup(time)
         cap.meta["duplicate_batch"] = True
     cap.active = True
+    if args.perturb_seed:
+        cap.perturb = Perturb(args.perturb_seed)
+        cap.perturb.on = True
+        cap.meta["perturb_seed"] = args.perturb_seed
     losses = model(obs, actions, noise=noise, time=time)
     cap.active = False
+    if cap.perturb is not None:
+        cap.perturb.on = False
     for h in cap.handles:
         h.remove()
     cap.inputs.update(actions=cpu(actions), noise=cpu(noise), time=cpu(time), state=cpu(obs.state))
