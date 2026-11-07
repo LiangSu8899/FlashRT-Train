@@ -25,19 +25,26 @@ what to recompute is an explicit plan.
 ## Layers
 
 ```
-host framework      PyTorch · JAX                            model definition, data, loop, checkpoint
+host framework      PyTorch · JAX · none                     model definition, data, loop, checkpoint
 ───────────────────────────────────────────────────────────────────────────────────────────────────
+hosts               flashrt_train/hosts/<host>/              adapters and the production-form probe
 frontends           flashrt_train/frontends/<framework>/     loss = step(batch); weights in / out
+runtime · apps      native/runtime/ · apps/train_<model>/    framework-free execution of the same step
 ───────────────────────────────────────────────────────────────────────────────────────────────────
 C ABI               native/api/flashrt_train.h               create · step · parameters in / out
 ───────────────────────────────────────────────────────────────────────────────────────────────────
-semantic contract   native/models/<model>/contract           operation sequence, values, aliasing,
+semantic contract   native/models/<model>/contract/          operation sequence, values, aliasing,
                                                              saved-tensor plan, objective interface
+precision profiles  native/models/<model>/profiles/          dtype per parameter, cast points, optimizer
 target bundles      native/models/<model>/targets/<target>/  physical bindings: kernels, formats, fusion
+targets             native/targets/<target>/                 toolchain, reduction tree, rounding, voting
 core                native/core/                             arena, streams, graph capture, BLAS,
                                                              collectives, optimizer, safetensors
-kernels             native/kernels/                          forward + backward kernels, per target
+kernels             native/kernels/{shared,backward,optimizer,collective}/ and <family>/<target>/
 ```
+
+The directory contract, with what each directory may and may not hold and
+which test accepts it, is [LAYOUT.md](LAYOUT.md).
 
 ### Semantic contract
 
@@ -72,12 +79,61 @@ Model-agnostic machinery: the device arena and its marks, pinned staging,
 CUDA/HIP graph capture of a step, BLAS handles with pinned algorithms,
 collectives for the gradient path, the optimizer kernels, safetensors I/O.
 
-### Frontends
+### Targets
+
+A target is a training hardware class. Its directory holds the toolchain and
+the device conventions the whole engine relies on: how the platform's own
+framework reduces (block width, shuffle pattern, grid clamps), how it rounds
+(contraction, `rsqrt`, bf16 rounding, NaN encoding), its vote count when its
+kernels are known to return occasional wrong results, and the detection of
+those faults. Bundles and target-specialized kernels build on it; shared code
+never branches on it.
+
+### Same-source kernels with FlashRT
+
+The forward kernels under `native/kernels/shared/` are the same source files
+as FlashRT's inference kernels, imported by commit and checked by hash. This
+is not code reuse for its own sake: it is what makes the training step's
+forward bitwise with the inference pipeline on the same target, so that a
+checkpoint trained here and deployed there has one arithmetic, and the
+cross-device gate in [EQUIVALENCE.md](EQUIVALENCE.md) measures only the
+declared precision difference between training and deployment profiles. The
+backward kernels, the optimizer and the collectives are training-only.
+
+### Training and inference on one architecture
+
+A training target and a deployment target on the same hardware class (an
+H100 training step and an H100 inference pipeline, say) share the bundle's
+kernel sources and differ only in the precision profile. The training step
+can emulate the deployment profile (FP8 or NVFP4 GEMMs, the deployed
+attention rounding point) and the cross-device gate certifies the pair. The
+reverse direction, on-policy fine-tuning inside the inference engine, uses
+the same contract and the same kernels.
+
+### Frontends and hosts
 
 A frontend hands the engine a batch and receives the loss; it loads weights
 from the host's checkpoint into the engine and exports them back in the host's
-format. The PyTorch frontend comes first, JAX (GPU) second through the FFI.
-Frontends adapt to hosts; they do not patch them.
+format. The PyTorch frontend comes first, JAX (GPU) second: dlpack zero-copy
+first, the FFI custom call after. Frontends adapt to hosts; they do not patch
+them.
+
+A host adapter under `flashrt_train/hosts/<host>/` carries what is specific to
+one training stack (openpi, LeRobot, a DeepSpeed launcher): the mapping of its
+batch to the step's inputs, and the production-form probe that reads the
+launcher's real configuration (parallel backend, mixed precision, optimizer
+implementation, clipping, batch per device, sequence length, feature flags)
+and verifies the form the engine is asked to reproduce. The form is read, not
+assumed: a DeepSpeed backend makes autocast a no-op, unset clipping means
+none, and the launcher's sequence length overrides the checkpoint's.
+
+### Runtime and apps
+
+`native/runtime/` executes the same step without any framework: a batch
+reader for pre-processed batches, checkpoint write-back in the host format,
+the schedule, logging. `apps/train_<model>` is one executable per model. It
+is the fastest form of the engine and the reference arm the frontends are
+measured against; it is not a trainer framework and owns no data pipeline.
 
 ## Tiers of binding
 

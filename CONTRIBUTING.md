@@ -56,14 +56,35 @@ Before opening a PR:
   compiled path when that is what it ships), never a weakened copy of it.
 - Differences under 0.5% are noise; say so.
 
-### 3. Routing
+### 3. Routing and layout
 
-- One native pipeline per `(model, target)`: `native/models/<model>/targets/<target>/`.
-- One frontend per `(framework, model)`: `flashrt_train/frontends/<framework>/<model>.py`.
+[docs/LAYOUT.md](docs/LAYOUT.md) is the directory contract: what each
+directory holds, what it does not, and which test accepts it. In short:
+
+- A target is `<vendor>_<arch>` (`cuda_sm80`, `cuda_sm90`, `rocm_gfx936`,
+  `ascend_910b`). Its toolchain and device conventions live in
+  `native/targets/<target>/`; it is selected with `-DFRT_TRAIN_TARGETS=`.
+- One semantic contract per model: `native/models/<model>/contract/`,
+  target-independent, carrying the reference arithmetic. Precision profiles
+  are data under `native/models/<model>/profiles/`.
+- One bundle per `(model, target)`: `native/models/<model>/targets/<target>/`.
+  A bundle binds operations to kernels, formats, fusion defaults and GEMM
+  policy; it may not change the contract's numerics beyond accumulation order.
+- Kernels live in four directories: `native/kernels/shared/` (same source as
+  FlashRT, listed in `MANIFEST.json`), `backward/`, `optimizer/`,
+  `collective/`, plus `<family>/<target>/` for target-specialized instances.
+- One frontend per `(framework, model)`: `flashrt_train/frontends/<framework>/<model>.py`,
+  class `<Model><Framework>Frontend`. One host adapter per host:
+  `flashrt_train/hosts/<host>/`, with the production-form probe.
+- The framework-free path is `native/runtime/` and `apps/train_<model>/`.
+- Benchmarks live in `benchmarks/`, tests in `tests/native/{kernels,reference,targets}/`
+  and `tests/python/`.
 - Shared code is model-agnostic. Model names, dimensions or control flow do
-  not belong in `native/core/` or in a hardware helper.
-- No runtime hardware forks (`if arch == ...`) inside a shared pipeline or
-  frontend. Add a target instead.
+  not belong in `native/core/`, a target directory, or a kernel directory.
+- No runtime hardware forks (`if arch == ...`) inside a shared pipeline,
+  kernel or frontend. Add a target, or a target-specialized kernel instance.
+- Moving a file between directories is a Tier 1 change: the digest anchors
+  are unchanged, or the move does not merge.
 
 ### 4. Failure modes
 
@@ -86,6 +107,14 @@ Before opening a PR:
   reference math on real-distribution inputs, plus a negative control that
   must fail.
 - Kernels are named by operation and format, not by model.
+- Forward kernels under `native/kernels/shared/` have the same source as
+  FlashRT's: `native/kernels/MANIFEST.json` records the source repository,
+  commit, path and sha256 of every file, and `tools/kernel_provenance.py
+  --check` fails the build when a file drifts. A change to a shared kernel is
+  made in FlashRT first and re-imported; this is what makes the training
+  step's forward bitwise with the inference pipeline on the same target.
+- Backward kernels are `<op>_backward_<format>`; target-specialized instances
+  are `<op>_<format>_<target>` and live only under `<family>/<target>/`.
 - Floating-point arithmetic in a kernel is written as it is meant to round:
   every multiply-add that may be contracted is spelled `std::fma` or kept apart
   on purpose, and reductions state their order (partials over fixed chunks,
@@ -101,7 +130,18 @@ Before opening a PR:
 - Host-specific test data, checkpoints and private model variants never enter
   this repository. Public checkpoints only.
 
-### 7. Hygiene
+### 7. Receipt lines
+
+Every benchmark and every reference tool prints one machine-readable line
+(the formats are in [docs/LAYOUT.md](docs/LAYOUT.md#receipt-lines)): the
+experiment line from a timing run (target, engine commit, active path,
+fallback count, other processes on the device, interleaved or not), the
+determinism line from a reference dump, the sigma line from the assessment,
+the provenance line from the manifest check. A PR that touches a benchmark or
+a tool keeps its line intact. These lines are evidence that an experiment
+stood, not a replacement for the log.
+
+### 8. Hygiene
 
 - No absolute paths, hostnames, user names, credentials or internal URLs in
   code, docs, tests or commit messages.
@@ -117,11 +157,14 @@ Before opening a PR:
 git clone https://github.com/LiangSu8899/FlashRT-Train.git
 cd FlashRT-Train
 pip install -e ".[torch]"
-cmake -S native -B build -G Ninja -DCMAKE_CUDA_ARCHITECTURES=80
+cmake -S . -B build -G Ninja -DFRT_TRAIN_TARGETS=cuda_sm80
 cmake --build build -j 2
 ```
 
-Use `-DCMAKE_CUDA_ARCHITECTURES=<arch>` for the training GPU you are on.
+Use `-DFRT_TRAIN_TARGETS=<target>` for the training GPU you are on (while the
+layout migration is in progress the top-level `CMakeLists.txt` may still be
+`native/CMakeLists.txt` with `-DCMAKE_CUDA_ARCHITECTURES=<arch>`; the README
+states which).
 Builds on shared machines use `-j 2`.
 
 ## Pull request checklist
@@ -133,3 +176,7 @@ Builds on shared machines use `-j 2`.
 - [ ] New kernels have a test and a negative control.
 - [ ] No private paths, data or model variants.
 - [ ] Docs updated with the code.
+- [ ] A moved file kept the digest anchors (Tier 1).
+- [ ] A shared kernel change was made in FlashRT first; `MANIFEST.json` and
+      the provenance check are updated.
+- [ ] Benchmarks and tools still print their receipt lines.
