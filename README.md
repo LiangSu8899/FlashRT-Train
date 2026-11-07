@@ -85,11 +85,14 @@ Three choices change only the accumulation order and are judged at the sigma
 level ([docs/EQUIVALENCE.md](docs/EQUIVALENCE.md)): the GEMM algorithm
 (`gemm_algo`: the heuristic's first choice, or `autotune`, which times the
 ranked candidates on each shape's first call), the language model's gate and
-up projections as one GEMM (`mlp_gate_up`, fused by default) and the attention
-rows' key pitch (`key_pitch`, aligned to 8 keys by default). Each is a
-`Trainer` argument / `frt_trainer_config` field, or the environment variable
-of the same name (`FRT_TRAIN_GEMM_ALGO`, `FRT_TRAIN_MLP_GATE_UP`,
-`FRT_TRAIN_KEY_PITCH`) when the field is left unset.
+up projections as one GEMM (`mlp_gate_up`, fused by default), the attention
+rows' key pitch (`key_pitch`, aligned to 8 keys by default) and the joint
+attention's score precision (`attention_logits`: `bf16`, the eager host's
+rounding point, by default; `fp32`, the fused SDPA kernels' rounding point).
+Each is a `Trainer` argument / `frt_trainer_config` field, or the environment
+variable of the same name (`FRT_TRAIN_GEMM_ALGO`, `FRT_TRAIN_MLP_GATE_UP`,
+`FRT_TRAIN_KEY_PITCH`, `FRT_TRAIN_ATTENTION_LOGITS`) when the field is left
+unset.
 
 Several GPUs run data-parallel: one process per GPU, each with the whole model;
 rank 0 makes a communicator id (`comm_unique_id()`), the host hands it to every

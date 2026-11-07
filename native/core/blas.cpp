@@ -57,6 +57,10 @@ cudaDataType cuda_type(DType dtype) {
 }
 
 // Column-major layout of rows x cols with leading dimension ld (the row pitch of the row-major matrix it views).
+// PlanKey's dtype code: the operands' DType in the low bits, kOutF32Flag set when C is fp32 over bf16 operands.
+constexpr int kDTypeMask = 0xff;
+constexpr int kOutF32Flag = 0x100;
+
 cublasLtMatrixLayoutOpaque_t* make_layout(DType dtype, int64_t rows, int64_t cols, int64_t ld, int64_t stride, int64_t batch) {
   cublasLtMatrixLayoutOpaque_t* layout = nullptr;
   check_cublas(cublasLtMatrixLayoutCreate(&layout, cuda_type(dtype), rows, cols, ld), "cublasLtMatrixLayoutCreate");
@@ -95,7 +99,9 @@ Blas::Plan& Blas::plan(const PlanKey& key) {
   const auto [kind, dtype_code, transpose_first, transpose_second, first_rows, first_cols, second_rows, second_cols, out_rows, out_cols,
               batch, has_bias, first_ld, second_ld, out_ld, first_stride, second_stride, out_stride] = key;
   (void)kind;
-  const DType dtype = static_cast<DType>(dtype_code);
+  // dtype_code: the operands' DType, plus kOutF32Flag when C is fp32 over bf16 operands
+  const DType dtype = static_cast<DType>(dtype_code & kDTypeMask);
+  const DType out_dtype = (dtype_code & kOutF32Flag) ? DType::F32 : dtype;
   auto plan = std::make_unique<Plan>();
   // CUBLAS_COMPUTE_32F accumulates in fp32 and, for f32 operands, computes in true fp32 (TF32 would be the _FAST_TF32 mode).
   check_cublas(cublasLtMatmulDescCreate(&plan->desc, CUBLAS_COMPUTE_32F, CUDA_R_32F), "cublasLtMatmulDescCreate");
@@ -112,7 +118,7 @@ Blas::Plan& Blas::plan(const PlanKey& key) {
   }
   plan->first = make_layout(dtype, first_rows, first_cols, first_ld, first_stride, batch);
   plan->second = make_layout(dtype, second_rows, second_cols, second_ld, second_stride, batch);
-  plan->out = make_layout(dtype, out_rows, out_cols, out_ld, out_stride, batch);
+  plan->out = make_layout(out_dtype, out_rows, out_cols, out_ld, out_stride, batch);
 
   cublasLtMatmulPreferenceOpaque_t* preference = nullptr;
   check_cublas(cublasLtMatmulPreferenceCreate(&preference), "cublasLtMatmulPreferenceCreate");
@@ -237,9 +243,11 @@ void Blas::matmul(DType dtype, bool transpose_a, const void* a, int64_t a_rows, 
          batch, alpha, beta);
 }
 
-void Blas::matmul(DType dtype, bool transpose_a, const void* a, int64_t a_rows, int64_t a_cols, int64_t a_pitch, int64_t a_stride,
+void Blas::matmul(DType dtype, DType out_dtype, bool transpose_a, const void* a, int64_t a_rows, int64_t a_cols, int64_t a_pitch, int64_t a_stride,
                   bool transpose_b, const void* b, int64_t b_rows, int64_t b_cols, int64_t b_pitch, int64_t b_stride, void* c, int64_t c_pitch,
                   int64_t c_stride, int64_t batch, float alpha, float beta) {
+  if (out_dtype != dtype && !(dtype == DType::BF16 && out_dtype == DType::F32)) throw std::runtime_error("matmul: unsupported output dtype");
+  const int dtype_code = static_cast<int>(dtype) | (out_dtype != dtype ? kOutF32Flag : 0);
   const int64_t m = transpose_a ? a_cols : a_rows;
   const int64_t k = transpose_a ? a_rows : a_cols;
   const int64_t kb = transpose_b ? b_cols : b_rows;
@@ -251,12 +259,12 @@ void Blas::matmul(DType dtype, bool transpose_a, const void* a, int64_t a_rows, 
   if (profile::enabled()) {
     std::snprintf(label, sizeof(label), "gemm.matmul %lldx%lldx%lld batch=%lld%s%s%s", static_cast<long long>(m),
                   static_cast<long long>(k), static_cast<long long>(n), static_cast<long long>(batch), beta != 0.0f ? " acc" : "",
-                  dtype == DType::F32 ? " f32" : "", pitched ? " pitched" : "");
+                  dtype == DType::F32 ? " f32" : out_dtype == DType::F32 ? " f32out" : "", pitched ? " pitched" : "");
   }
   const profile::Scope scope("op:", label);
   // Column-major: C_cm (n x m) = op(B_cm) * op(A_cm), where X_cm = X^T and op flags carry over unchanged; a row-major
   // matrix's row pitch is its column-major view's leading dimension.
-  Plan& p = plan({1, static_cast<int>(dtype), transpose_b, transpose_a, b_cols, b_rows, a_cols, a_rows, n, m, batch, false, b_pitch, a_pitch,
+  Plan& p = plan({1, dtype_code, transpose_b, transpose_a, b_cols, b_rows, a_cols, a_rows, n, m, batch, false, b_pitch, a_pitch,
                   c_pitch, b_stride, a_stride, c_stride});
   tuned(p, b, a, c, &alpha, &beta);
   check_cublas(cublasLtMatmul(handle_, p.desc, &alpha, b, p.first, a, p.second, &beta, c, p.out, c, p.out, &p.algo,

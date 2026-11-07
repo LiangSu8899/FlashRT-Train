@@ -311,6 +311,41 @@ void test_attention() {
   check_codes("masked_softmax_backward", dg.download(), sref);
   check_codes("masked_softmax_backward inplace", dinplace.download(), sref);
 
+  // From fp32 scores (z = logit * scale in fp32): the same backward from the fp32 logits and from the forward's kept
+  // fp32 probabilities, against the reference with that rounding point.
+  const auto rng_before = rng;  // the draws below leave the later tests' data unchanged
+  {
+    const int64_t n = logits.size();
+    auto tail = random_bf16(n, 0.01f);
+    std::vector<float> lf(n);
+    for (int64_t i = 0; i < n; ++i) lf[i] = L(logits[i]) + L(tail[i]);
+    Dev<float> dlf(lf), dp32f(n);
+    Dev<uint16_t> dgf(n), dpf16(n), dfromf(n);
+    kernels::masked_softmax_backward_f32_logits(dlf.ptr(), da.ptr(), ddp.ptr(), dgf.ptr(), scale, batch, q_len, heads, k_len, k_len);
+    kernels::masked_softmax_with_probs_f32_logits(dlf.ptr(), da.ptr(), dpf16.ptr(), dp32f.ptr(), scale, batch, q_len, heads, k_len, k_len, k_len);
+    kernels::masked_softmax_backward_from_probs_bf16(dp32f.ptr(), da.ptr(), ddp.ptr(), dfromf.ptr(), scale, batch, q_len, heads, k_len);
+    std::vector<uint16_t> fref(n);
+    for (int64_t t = 0; t < batch * q_len * heads; ++t) {
+      const int64_t b = t / (q_len * heads), q = (t % (q_len * heads)) / heads;
+      const uint8_t* m = allowed.data() + (b * q_len + q) * k_len;
+      float mx = -3.4028235e38f;
+      int64_t count = 0;
+      for (int64_t k = 0; k < k_len; ++k)
+        if (m[k]) {
+          mx = std::max(mx, lf[t * k_len + k] * scale);
+          ++count;
+        }
+      const float sum = softmax_sum(k_len, [&](int64_t k) { return m[k] ? std::exp(lf[t * k_len + k] * scale - mx) : 0.0f; });
+      auto prob = [&](int64_t k) -> float { return count == 0 ? 1.0f / float(k_len) : std::exp(lf[t * k_len + k] * scale - mx) / sum; };
+      const float d = softmax_sum(k_len, [&](int64_t k) { return (count == 0 || m[k]) ? prob(k) * L(dp[t * k_len + k]) : 0.0f; });
+      for (int64_t k = 0; k < k_len; ++k)
+        fref[t * k_len + k] = (count == 0 || m[k]) ? S(L(S(prob(k) * (L(dp[t * k_len + k]) - d))) * scale) : 0;
+    }
+    check_codes("masked_softmax_backward_f32_logits", dgf.download(), fref);
+    check_codes("softmax backward from fp32-score probs", dfromf.download(), dgf.download(), 0);
+  }
+  rng = rng_before;
+
   // From the forward's fp32 probabilities: identical to the logits-based backward.
   Dev<uint16_t> dprobs16(logits.size()), dfrom(logits.size()), dfrom_inplace(dp);
   Dev<float> dp32(logits.size());

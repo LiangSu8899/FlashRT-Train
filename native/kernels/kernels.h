@@ -105,6 +105,13 @@ void masked_softmax_bf16(const uint16_t* logits, const uint8_t* allowed, uint16_
 // 32-byte aligned for vector stores whatever the bf16 pitch is.
 void masked_softmax_with_probs_bf16(const uint16_t* logits, const uint8_t* allowed, uint16_t* out, float* probs, float scale, int64_t batch,
                                     int64_t q_len, int64_t heads, int64_t k_len, int64_t k_pitch = 0, int64_t probs_pitch = 0);
+// The same two over fp32 logits: z = logit * scale in fp32 (no bf16 rounding of the scores: the rounding point of the
+// host's fused attention kernels); probabilities, their fp32 copy and the pitches as above. The rows share the bf16
+// rows' pitch (fp32 rows of a pitch that is a multiple of 8 take 16-byte accesses).
+void masked_softmax_f32_logits(const float* logits, const uint8_t* allowed, uint16_t* out, float scale, int64_t batch, int64_t q_len,
+                               int64_t heads, int64_t k_len, int64_t k_pitch);
+void masked_softmax_with_probs_f32_logits(const float* logits, const uint8_t* allowed, uint16_t* out, float* probs, float scale, int64_t batch,
+                                          int64_t q_len, int64_t heads, int64_t k_len, int64_t k_pitch, int64_t probs_pitch);
 // Fused masked attention forward (attention.cu): out = softmax(bf16(bf16(q k^T) * scale), masked) v with the eager
 // rounding points, without materializing logits or probabilities. q/out [batch, q_tokens * heads, head_dim] (token-major
 // rows; a token's heads share its mask row), k/v [batch, k_len, head_dim], allowed [batch, q_tokens, k_len] or null.
@@ -211,6 +218,10 @@ void rope_backward_bf16(const uint16_t* grad_out, const uint16_t* cos, const uin
 void masked_softmax_backward_bf16(const uint16_t* logits, const uint8_t* allowed, const uint16_t* grad_probs,
                                   uint16_t* grad_logits, float scale, int64_t batch, int64_t q_len, int64_t heads,
                                   int64_t k_len, int64_t k_pitch = 0);
+// The same backward recomputing the probabilities from fp32 logits (masked_softmax_f32_logits's forward); the
+// gradient keeps the bf16 rounding points above.
+void masked_softmax_backward_f32_logits(const float* logits, const uint8_t* allowed, const uint16_t* grad_probs, uint16_t* grad_logits,
+                                        float scale, int64_t batch, int64_t q_len, int64_t heads, int64_t k_len, int64_t k_pitch);
 // The same backward from masked_softmax_with_probs_bf16's fp32 probabilities (identical result, no recomputation).
 // grad_logits may alias grad_probs. probs_pitch as in masked_softmax_with_probs_bf16.
 void masked_softmax_backward_from_probs_bf16(const float* probs, const uint8_t* allowed, const uint16_t* grad_probs, uint16_t* grad_logits,

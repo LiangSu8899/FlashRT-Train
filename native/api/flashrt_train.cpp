@@ -496,6 +496,15 @@ int frt_trainer_create(const frt_trainer_config* config, frt_trainer** out) {
         throw std::runtime_error("key_pitch must be aligned or packed");
       }
     }
+    if (config->attention_logits) {
+      if (std::strcmp(config->attention_logits, "bf16") == 0) {
+        t->step->set_fp32_attention_logits(false);
+      } else if (std::strcmp(config->attention_logits, "fp32") == 0) {
+        t->step->set_fp32_attention_logits(true);
+      } else {
+        throw std::runtime_error("attention_logits must be bf16 or fp32");
+      }
+    }
     t->step->set_dynamic_text(config->dynamic_text != 0, config->text_bucket);
     cuda_synchronize();
     *out = t.release();

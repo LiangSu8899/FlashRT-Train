@@ -40,7 +40,15 @@ class Blas {
   // that keeps every row 16-byte aligned lets cuBLASLt use its aligned kernels where the packed shape would not.
   void matmul(DType dtype, bool transpose_a, const void* a, int64_t a_rows, int64_t a_cols, int64_t a_pitch, int64_t a_stride,
               bool transpose_b, const void* b, int64_t b_rows, int64_t b_cols, int64_t b_pitch, int64_t b_stride, void* c,
-              int64_t c_pitch, int64_t c_stride, int64_t batch, float alpha = 1.0f, float beta = 0.0f);
+              int64_t c_pitch, int64_t c_stride, int64_t batch, float alpha = 1.0f, float beta = 0.0f) {
+    matmul(dtype, dtype, transpose_a, a, a_rows, a_cols, a_pitch, a_stride, transpose_b, b, b_rows, b_cols, b_pitch, b_stride, c, c_pitch, c_stride,
+           batch, alpha, beta);
+  }
+  // The same with C in `out_dtype` (BF16 operands with F32 output: the fp32 accumulator stored unrounded, the same
+  // kernels as the bf16 output); beta scales an fp32 C.
+  void matmul(DType dtype, DType out_dtype, bool transpose_a, const void* a, int64_t a_rows, int64_t a_cols, int64_t a_pitch, int64_t a_stride,
+              bool transpose_b, const void* b, int64_t b_rows, int64_t b_cols, int64_t b_pitch, int64_t b_stride, void* c, int64_t c_pitch,
+              int64_t c_stride, int64_t batch, float alpha = 1.0f, float beta = 0.0f);
   void matmul_bf16(bool transpose_a, const void* a, int64_t a_rows, int64_t a_cols, bool transpose_b, const void* b,
                    int64_t b_rows, int64_t b_cols, void* c, int64_t batch, float alpha = 1.0f, float beta = 0.0f) {
     matmul(DType::BF16, transpose_a, a, a_rows, a_cols, transpose_b, b, b_rows, b_cols, c, batch, alpha, beta);

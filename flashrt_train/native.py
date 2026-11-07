@@ -15,7 +15,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
-ABI_VERSION = 6
+ABI_VERSION = 7
 BF16, F32, I64 = 0, 1, 2
 _DTYPE_NAMES = {BF16: "bf16", F32: "f32", I64: "i64"}
 
@@ -48,6 +48,7 @@ class _Config(ctypes.Structure):
         ("image_frames", ctypes.c_int64),
         ("mem_attention_every", ctypes.c_int64),
         ("mem_drop_after", ctypes.c_int64),
+        ("attention_logits", ctypes.c_char_p),
     ]
 
 
@@ -215,15 +216,17 @@ class Trainer:
                  arena_bytes: int = 0, arena_margin_bytes: int = 0, activation_budget: int | None = None, dynamic_text: bool = False,
                  text_bucket: int = 1, optimizer: bool = True, device: int = -1, shard_optimizer: bool = True,
                  gemm_algo: str | None = None, mlp_gate_up: str | None = None, key_pitch: str | None = None, soft_prompt_tokens: int = 0,
-                 image_frames: int = 1, mem_attention_every: int = 4, mem_drop_after: int = 0):
-        """gemm_algo ("heuristic" | "autotune"), mlp_gate_up ("fused" | "split") and key_pitch ("aligned" | "packed") are
-        Tier-2 choices (docs/EQUIVALENCE.md); None leaves them to the FRT_TRAIN_* environment variables, else the defaults."""
+                 image_frames: int = 1, mem_attention_every: int = 4, mem_drop_after: int = 0, attention_logits: str | None = None):
+        """gemm_algo ("heuristic" | "autotune"), mlp_gate_up ("fused" | "split"), key_pitch ("aligned" | "packed") and
+        attention_logits ("bf16" | "fp32": the joint attention's scores rounded to bf16 before the softmax as in the host's
+        eager attention, or kept in fp32 as in its fused SDPA kernels) are Tier-2 choices (docs/EQUIVALENCE.md); None leaves
+        them to the FRT_TRAIN_* environment variables, else the defaults."""
         lib = _load()
         c = _Config()
         lib.frt_trainer_config_default(ctypes.byref(c))
         self._strings = [s.encode() for s in (model_path, profile, objective, adamw)]  # keep the bytes alive
         c.model_path, c.profile, c.objective, c.adamw = self._strings
-        for field, value in (("gemm_algo", gemm_algo), ("mlp_gate_up", mlp_gate_up), ("key_pitch", key_pitch)):
+        for field, value in (("gemm_algo", gemm_algo), ("mlp_gate_up", mlp_gate_up), ("key_pitch", key_pitch), ("attention_logits", attention_logits)):
             if value is not None:
                 self._strings.append(value.encode())
                 setattr(c, field, self._strings[-1])

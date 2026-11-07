@@ -257,6 +257,24 @@ Tier 2: the digests change and the step is assessed at the sigma level.
 `FRT_TRAIN_KEY_PITCH=packed` restores the packed
 rows and their digests. The step is about 2% faster at batch 4 per GPU.
 
+The joint attention's scores have two rounding points to choose from
+(`FRT_TRAIN_ATTENTION_LOGITS`, `attention_logits`). `bf16`, the default, is
+the host's eager attention: Q K^T stored in bf16, scaled in bf16, softmax in
+fp32, probabilities in bf16; the engine is bitwise against that host. `fp32`
+is the rounding point of the host's fused attention kernels
+(`scaled_dot_product_attention`, flash or memory-efficient), which keep the
+scores in fp32 up to the softmax and round only the probabilities: Q K^T is
+stored unrounded (cuBLASLt with bf16 operands and an fp32 output, the same
+kernels and accumulation) and scaled in fp32, the softmax reads it, and the
+probabilities, their gradient and the score gradient stay bf16 as before.
+Against an eager host it is Tier 2 (another realisation of the same scores);
+against a host that runs SDPA it removes the one named rounding-point
+difference between the two, which the fp32 adjudication of the method above
+("Reading a comparison") can tell apart from realisation noise on several
+batches. The digests change; a kept score matrix is twice the bytes, which the
+activation plan accounts for. The kernels, including the softmax and its
+backward, are shared with the bf16 path and instantiated on the score type.
+
 Under `f32_autocast` an input gradient that reaches a cast returns through it:
 the bf16 input gradient of a linear whose input was cast from an fp32 stream is
 widened and summed in fp32, as autograd does, and the fp32 stream's norm

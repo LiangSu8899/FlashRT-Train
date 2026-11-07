@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define FRT_TRAIN_ABI_VERSION 6
+#define FRT_TRAIN_ABI_VERSION 7
 
 typedef struct frt_trainer frt_trainer;
 
@@ -54,6 +54,9 @@ typedef struct frt_trainer_config {
   int64_t mem_attention_every; /* image history: a causal attention over the frames every this many tower layers (default 4) */
   int64_t mem_drop_after;      /* image history: tower layer after which only the current frame continues (0, default: two
                                   thirds of the depth, 18) */
+  const char* attention_logits; /* "bf16" | "fp32": the joint attention's scores rounded to bf16 before the softmax (the
+                                  host's eager attention) or kept in fp32 (its fused SDPA kernels). A Tier-2 choice;
+                                  NULL: FRT_TRAIN_ATTENTION_LOGITS, else bf16 */
 } frt_trainer_config;
 
 /* Fills every field with its default (no checkpoint, flow_matching, openpi_bf16, foreach, openpi hyper-parameters). */

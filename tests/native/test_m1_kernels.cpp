@@ -305,6 +305,51 @@ void test_attention_helpers() {
   std::vector<uint16_t> rounded(p32.size());
   for (size_t i = 0; i < p32.size(); ++i) rounded[i] = S(p32[i]);
   check_codes("masked_softmax fp32 probs round", rounded, with_probs, 0);
+
+  // fp32 scores (Step's fp32 attention logits): z = logit * scale in fp32, the rest as above. Rows of 1202 keys (the
+  // warp kernels) and of 2300 (the long-row kernels); the logits are not bf16-representable.
+  const auto rng_before = rng;  // the draws below leave the later tests' data unchanged
+  for (int64_t kl : {int64_t{1202}, int64_t{2300}}) {
+    const int64_t n = batch * q_len * heads * kl;
+    auto base = random_bf16(n, 40.0f), tail = random_bf16(n, 0.01f);
+    std::vector<float> lf(n);
+    for (int64_t i = 0; i < n; ++i) lf[i] = L(base[i]) + L(tail[i]);
+    std::vector<uint8_t> al(batch * q_len * kl);
+    for (auto& a : al) a = keep(rng) ? 1 : 0;
+    for (int64_t k = 0; k < kl; ++k) al[(1 * q_len + 3) * kl + k] = 0;
+    Dev<float> dlf(lf), dp32f(n);
+    Dev<uint8_t> daf(al);
+    Dev<uint16_t> dsmf(n), dsmf_probs(n);
+    kernels::masked_softmax_f32_logits(dlf.ptr(), daf.ptr(), dsmf.ptr(), scale, batch, q_len, heads, kl, kl);
+    kernels::masked_softmax_with_probs_f32_logits(dlf.ptr(), daf.ptr(), dsmf_probs.ptr(), dp32f.ptr(), scale, batch, q_len, heads, kl, kl, kl);
+    std::vector<uint16_t> fref(n);
+    for (int64_t t = 0; t < batch * q_len * heads; ++t) {
+      const int64_t b = t / (q_len * heads), q = (t % (q_len * heads)) / heads;
+      const uint8_t* m = al.data() + (b * q_len + q) * kl;
+      float max_z = -INFINITY;
+      int64_t count = 0;
+      for (int64_t k = 0; k < kl; ++k)
+        if (m[k]) {
+          max_z = std::max(max_z, lf[t * kl + k] * scale);
+          ++count;
+        }
+      if (!count) {
+        for (int64_t k = 0; k < kl; ++k) fref[t * kl + k] = S(1.0f / kl);
+        continue;
+      }
+      const float sum = softmax_sum(kl, [&](int64_t k) { return m[k] ? std::exp(lf[t * kl + k] * scale - max_z) : 0.0f; });
+      for (int64_t k = 0; k < kl; ++k) fref[t * kl + k] = m[k] ? S(std::exp(lf[t * kl + k] * scale - max_z) / sum) : 0;
+    }
+    const std::string name = "masked_softmax_f32_logits k=" + std::to_string(kl);
+    check_codes(name.c_str(), dsmf.download(), fref);
+    const auto fprobs = dsmf_probs.download();
+    check_codes((name + " with probs codes").c_str(), fprobs, dsmf.download(), 0);
+    const auto f32 = dp32f.download();
+    std::vector<uint16_t> fr(f32.size());
+    for (size_t i = 0; i < f32.size(); ++i) fr[i] = S(f32[i]);
+    check_codes((name + " fp32 probs round").c_str(), fr, fprobs, 0);
+  }
+  rng = rng_before;
 }
 
 void test_inputs_and_loss() {

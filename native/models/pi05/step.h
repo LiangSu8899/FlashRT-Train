@@ -131,13 +131,20 @@ class Step {
   void set_fused_temporal_attention(bool on) { fused_temporal_attention_ = on; }
   void set_fused_vision_attention(bool on) { fused_vision_attention_ = on; }
   void set_padded_key_extent(bool on) { padded_key_extent_ = on; }
+  // Joint attention scores in fp32 (FRT_TRAIN_ATTENTION_LOGITS=fp32): Q K^T stored unrounded and scaled in fp32 up to
+  // the softmax, the rounding point of the host's fused attention kernels (SDPA); off (bf16, the default): the scores
+  // rounded to bf16 and scaled in bf16, the rounding point of the host's eager attention. Probabilities, their
+  // gradient and the score gradient are bf16 either way. A Tier-2 choice (docs/EQUIVALENCE.md).
+  void set_fp32_attention_logits(bool on) { fp32_attention_logits_ = on; }
   bool aligned_key_pitch() const { return aligned_key_pitch_; }
+  bool fp32_attention_logits() const { return fp32_attention_logits_; }
   bool fused_gate_up() const { return fused_gate_up_; }
   bool fused_temporal_attention() const { return fused_temporal_attention_; }
   bool fused_vision_attention() const { return fused_vision_attention_; }
   bool padded_key_extent() const { return padded_key_extent_; }
   static bool default_aligned_key_pitch();
   static bool default_fused_gate_up();
+  static bool default_fp32_attention_logits();
   static bool default_fused_temporal_attention();
   static bool default_fused_vision_attention();
   static bool default_padded_key_extent();
@@ -185,6 +192,7 @@ class Step {
   bool aligned_key_pitch_ = default_aligned_key_pitch();
   DTensor st_causal_frames_;  // image history: the current step's causal mask over frames (StepState::causal_frames)
   bool fused_gate_up_ = default_fused_gate_up();
+  bool fp32_attention_logits_ = default_fp32_attention_logits();
   bool fused_temporal_attention_ = default_fused_temporal_attention();  // image history: the frame attention as one kernel
   bool fused_vision_attention_ = default_fused_vision_attention();      // SigLIP attention as fused kernels on token-major rows
   bool padded_key_extent_ = default_padded_key_extent();  // joint attention GEMMs over the key pitch (zero padding keys), not K_A
