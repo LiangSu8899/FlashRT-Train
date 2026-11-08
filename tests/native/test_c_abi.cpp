@@ -162,7 +162,7 @@ int main(int argc, char** argv) {
   frt_trainer_config config;
   frt_trainer_config_default(&config);
   config.model_path = argv[1];
-  const std::string profile = model_config.profile == Profile::kAllBf16 ? "all_bf16" : model_config.profile == Profile::kF32MasterAutocast ? "f32_autocast" : "openpi_bf16";
+  const std::string profile = pi05::profile_name(model_config.profile);
   const std::string adamw_name = form.adamw == AdamWImpl::kFusedBf16 ? "fused_bf16" : form.adamw == AdamWImpl::kFusedFp32Master ? "fused_fp32_master" : "foreach";
   config.profile = profile.c_str();
   config.objective = form.objective.c_str();

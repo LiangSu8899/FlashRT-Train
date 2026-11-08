@@ -35,6 +35,9 @@ struct StepState {
   DTensor suffix_final;                                              // after the last joint layer
   std::vector<DTensor> x;                                            // [block] action_in_proj inputs [B, S, A] (its weights' dtype)
   std::vector<DTensor> time_embedding, conditions;                   // [block] [B, 1024] (the time MLP's dtype)
+  std::vector<DTensor> dense_conditions;  // [block] the conditions as the adaptive-norm dense layers read them: the same
+                                          // tensors, or bf16 casts when those layers compute in bf16 from fp32 conditions
+                                          // (Profile::kOpenpiJax)
   std::vector<DTensor> final_modulation, final_normed, pi;           // [block]; pi [B, S, A] in the action head's dtype
   DTensor loss_mask, loss_count;  // the step's loss weights (StepInputs::loss_mask) and f32 [1] max(bf16(sum(w)), 1); empty without
   DTensor mask_a, mask_b, rope_cos, rope_sin;
@@ -244,6 +247,9 @@ class Step {
                        bool accumulate_dx, int64_t in_features = 0);
   // The input gradient of a linear whose input was cast from an fp32 stream: the bf16 gradient is widened and added
   // into (or written to) the fp32 `dx`.
+  // The backward of an adaptive-norm dense layer (prefix) of block blk: dW, db, and d_cond accumulated in the conditions'
+  // dtype (through the cast when the layer computes in bf16 from fp32 conditions).
+  void dense_backward(const StepState& st, int blk, const std::string& prefix, const DTensor& d_mod, std::vector<DTensor>& d_cond);
   void linear_backward_f32_input(const DTensor& x, const std::string& prefix, bool has_bias, const DTensor& dy, const DTensor& dx,
                                  bool accumulate_dx, int64_t in_features = 0);
   DTensor gather_block(const DTensor& suffix, int block);

@@ -2,7 +2,7 @@
 // The host form a test or benchmark reproduces, from the environment (defaults: the public openpi π0.5 form):
 //   FRT_TRAIN_OBJECTIVE    objective name (flow_matching; a private build may register others)
 //   FRT_TRAIN_TEXT_TOKENS  tokenized prompt length the host pads to (200)
-//   FRT_TRAIN_PROFILE      precision profile: openpi_bf16 | all_bf16 | f32_autocast
+//   FRT_TRAIN_PROFILE      precision profile: openpi_bf16 | all_bf16 | f32_autocast | openpi_jax (models/pi05/profiles.h)
 //   FRT_TRAIN_ADAMW        optimizer implementation the host runs: foreach | fused_bf16 | fused_fp32_master
 //   FRT_TRAIN_MAX_GRAD_NORM  gradient clipping threshold (1.0); 0 = the host does not clip
 #include <cstdlib>
@@ -30,13 +30,7 @@ struct HostForm {
     if (const char* v = std::getenv("FRT_TRAIN_IMAGE_FRAMES")) f.config.image_frames = std::atoll(v);        // image history frames per camera (1: none)
     if (const char* v = std::getenv("FRT_TRAIN_MEM_ATTENTION_EVERY")) f.config.mem_attention_every = std::atoll(v);
     if (const char* v = std::getenv("FRT_TRAIN_MEM_DROP_AFTER")) f.config.mem_drop_after = std::atoll(v);
-    if (const char* v = std::getenv("FRT_TRAIN_PROFILE")) {
-      const std::string p = v;
-      if (p == "openpi_bf16") f.config.profile = pi05::Profile::kOpenpiBf16;
-      else if (p == "all_bf16") f.config.profile = pi05::Profile::kAllBf16;
-      else if (p == "f32_autocast") f.config.profile = pi05::Profile::kF32MasterAutocast;
-      else throw std::runtime_error("FRT_TRAIN_PROFILE: openpi_bf16 | all_bf16 | f32_autocast");
-    }
+    if (const char* v = std::getenv("FRT_TRAIN_PROFILE")) f.config.profile = pi05::parse_profile(v);
     if (const char* v = std::getenv("FRT_TRAIN_ADAMW")) {
       const std::string a = v;
       if (a == "foreach") f.adamw = AdamWImpl::kForeach;
@@ -64,7 +58,7 @@ struct HostForm {
   }
   std::string describe() const {
     return objective + ", " + std::to_string(config.text_tokens) + " text tokens, " +
-           (config.profile == pi05::Profile::kAllBf16 ? "all_bf16" : config.profile == pi05::Profile::kF32MasterAutocast ? "f32_autocast" : "openpi_bf16") +
+           pi05::profile_name(config.profile) +
            ", adamw " +
            (adamw == AdamWImpl::kFusedBf16 ? "fused_bf16" : adamw == AdamWImpl::kFusedFp32Master ? "fused_fp32_master" : "foreach") +
            ", max_grad_norm " + std::to_string(max_grad_norm);

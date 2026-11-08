@@ -195,13 +195,15 @@ fused and in its default (foreach) implementation, and a clip over
 mixed-dtype gradients computes its total norm in fp32 while an all-bf16 clip
 computes it in bf16.
 
-The engine implements three profiles of the pi05 step, selected by
-`Config::profile` (`FRT_TRAIN_PROFILE` in the tests and benchmarks):
+The engine implements four profiles of the pi05 step
+(`native/models/pi05/profiles.h`), selected by `Config::profile`
+(`FRT_TRAIN_PROFILE` in the tests and benchmarks):
 
 | profile | parameters | linears and the patch convolution | residual streams | gradients, optimizer |
 |---|---|---|---|---|
 | `openpi_bf16` | bf16 backbone; norm weights, adaptive-norm dense layers, patch and position embeddings and the policy-level projections fp32 | in the weight's dtype | bf16 | in the parameter's dtype; mixed-dtype clip in fp32 |
 | `all_bf16` | every parameter bf16 | bf16 | bf16 | bf16; clip in bf16 |
+| `openpi_jax` | as `openpi_bf16` (openpi's JAX trainer holds every parameter in fp32 and casts the backbone to bf16 at use; what it computes in fp32 is what the PyTorch host keeps in fp32) | in the weight's dtype, except the adaptive-norm dense layers, which compute in bf16 from bf16 copies of their weights and a bf16 cast of the condition (`nn.Dense(dtype=bfloat16)`) | bf16 | the host form pairs it with `fused_fp32_master` (fp32 masters and moments for every parameter) and fp32 attention scores (`attention_logits=fp32`) |
 | `f32_autocast` | every parameter fp32 (an fp32 master trained under bf16 autocast) | bf16, from bf16 copies of the weights (shadows the optimizer refreshes after each step) and bf16 casts of the inputs | fp32 where the host's are (the vision tower and the language model: their embeddings are fp32 and norms and residual adds are not autocast); bf16 for the action expert (explicit casts) | fp32; a linear's weight gradient is the bf16 gradient of its copy, widened; clip and AdamW in fp32 |
 
 The optimizer is declared separately (`AdamWConfig::impl`, `FRT_TRAIN_ADAMW`),
@@ -211,7 +213,7 @@ because a host can pair any of the above with a different update arithmetic:
 |---|---|---|
 | `foreach` | `torch.optim.AdamW` default (foreach) | in the parameter's dtype, every list op rounding to it |
 | `fused_bf16` | `torch.optim.AdamW(fused=True)` on bf16 parameters | bf16 parameters and moments, one fp32 pass per element |
-| `fused_fp32_master` | DeepSpeed ZeRO (stages 1 and 2) over a bf16 module with `fused=True` AdamW | bf16 parameters, fp32 master copies and fp32 moments; the bf16 gradient is widened, the fused fp32 math runs on the master, the parameter is the master rounded to bf16 |
+| `fused_fp32_master` | DeepSpeed ZeRO (stages 1 and 2) over a bf16 module with `fused=True` AdamW; openpi's JAX trainer (optax AdamW on fp32 parameters, bf16 compute) | bf16 parameters, fp32 master copies and fp32 moments; the bf16 gradient is widened, the fused fp32 math runs on the master, the parameter is the master rounded to bf16. Under a mixed profile (`openpi_bf16`) the fp32 parameters are their own masters, updated in place with the same math |
 
 Clipping belongs to the host too: `max_grad_norm <= 0` declares a host that
 does not clip (DeepSpeed clips only when its config says so; a host that calls

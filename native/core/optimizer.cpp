@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/cuda_buffer.h"
 #include "kernels/kernels.h"
 #include "core/profile.h"
 #include "core/tensor.h"
@@ -70,12 +71,13 @@ std::pair<size_t, size_t> shard_bounds(size_t total, int shards, int shard) {
 }
 }  // namespace
 
-size_t FlatAdamW::state_at(size_t grad_offset) const {
-  auto it = std::upper_bound(owned_.begin(), owned_.end(), std::make_pair(grad_offset, std::numeric_limits<size_t>::max()));
-  if (it == owned_.begin()) throw std::runtime_error("FlatAdamW: gradient byte not owned by this shard");
+size_t FlatAdamW::state_byte(size_t grad_offset) const {
+  auto it = std::upper_bound(segments_.begin(), segments_.end(), grad_offset,
+                             [](size_t g, const StateSegment& seg) { return g < seg.grad_lo; });
+  if (it == segments_.begin()) throw std::runtime_error("FlatAdamW: gradient byte not owned by this shard");
   --it;
-  if (grad_offset >= it->second) throw std::runtime_error("FlatAdamW: gradient byte not owned by this shard");
-  return owned_state_lo_[static_cast<size_t>(it - owned_.begin())] + (grad_offset - it->first);
+  if (grad_offset >= it->grad_hi) throw std::runtime_error("FlatAdamW: gradient byte not owned by this shard");
+  return it->state_lo + (grad_offset - it->grad_lo) * it->factor;
 }
 
 bool FlatAdamW::owns(const ParamView& p) const {
@@ -97,32 +99,64 @@ FlatAdamW::FlatAdamW(ModelWeights& weights, const AdamWConfig& config) : weights
       }
     }
   }
-  size_t shard_bytes = 0;
-  for (const auto& [lo, hi] : owned_) {
-    owned_state_lo_.push_back(shard_bytes);
-    shard_bytes += hi - lo;
+  // The state layout: every owned byte in gradient order, at the state factor of the in-graph parameter it belongs to.
+  // Alignment padding between parameters (zero in the gradients and the states, never read as a parameter) stays with
+  // the parameter before it, so that an update run over consecutive parameters of one dtype is one linear range.
+  for (const auto& [olo, ohi] : owned_) {
+    size_t cursor = olo;
+    for (const auto& p : weights_.params()) {  // layout order
+      if (!p.in_graph) continue;
+      const size_t lo = std::max(p.grad_offset, olo), hi = std::min(p.grad_offset + p.nbytes, ohi);
+      if (lo >= hi) continue;
+      const size_t factor = state_factor(p.dtype);
+      if (lo > cursor) {  // a gap before this parameter
+        if (!segments_.empty() && segments_.back().grad_hi == cursor) {
+          segments_.back().grad_hi = lo;
+          state_bytes_ += (lo - cursor) * segments_.back().factor;
+        } else {
+          segments_.push_back({cursor, lo, state_bytes_, factor});
+          state_bytes_ += (lo - cursor) * factor;
+        }
+      }
+      segments_.push_back({lo, hi, state_bytes_, factor});
+      state_bytes_ += (hi - lo) * factor;
+      cursor = hi;
+    }
+    if (cursor < ohi) {  // a gap after the last parameter of the range
+      if (!segments_.empty() && segments_.back().grad_hi == cursor) {
+        state_bytes_ += (ohi - cursor) * segments_.back().factor;
+        segments_.back().grad_hi = ohi;
+      } else {
+        segments_.push_back({cursor, ohi, state_bytes_, 1});
+        state_bytes_ += ohi - cursor;
+      }
+    }
   }
-  exp_avg_ = DeviceBuffer(std::max<size_t>(shard_bytes * state_factor(), 1));
-  exp_avg_sq_ = DeviceBuffer(std::max<size_t>(shard_bytes * state_factor(), 1));
+  exp_avg_ = DeviceBuffer(std::max<size_t>(state_bytes_, 1));
+  exp_avg_sq_ = DeviceBuffer(std::max<size_t>(state_bytes_, 1));
   zero_device(exp_avg_.data(), exp_avg_.nbytes());
   zero_device(exp_avg_sq_.data(), exp_avg_sq_.nbytes());
   const ParamView& first = weights_.params().front();
   param_base_ = static_cast<char*>(weights_.device_ptr(first)) - first.offset;
   if (config_.impl == AdamWImpl::kFusedFp32Master) {
     // fp32 masters start as the bf16 parameters widened (DeepSpeed: the bf16 partition cloned and cast to fp32)
-    master_ = DeviceBuffer(std::max<size_t>(shard_bytes * 2, 1));
+    master_ = DeviceBuffer(std::max<size_t>(state_bytes_, 1));
     zero_device(master_.data(), master_.nbytes());
     for (const auto& p : weights_.params()) {
       if (!p.in_graph) continue;
-      if (p.dtype != DType::BF16) {
-        throw std::runtime_error("FlatAdamW: the fp32-master implementation needs bf16 parameters (" + p.name + " is " + dtype_name(p.dtype) + ")");
+      if (p.dtype != DType::BF16 && p.dtype != DType::F32) {
+        throw std::runtime_error("FlatAdamW: the fp32-master implementation needs bf16 or fp32 parameters (" + p.name + " is " + dtype_name(p.dtype) + ")");
       }
       for (const auto& [olo, ohi] : owned_) {
         const size_t lo = std::max(p.grad_offset, olo), hi = std::min(p.grad_offset + p.nbytes, ohi);
         if (lo >= hi) continue;
-        kernels::cast_bf16_to_f32(
-            static_cast<const uint16_t*>(static_cast<const void*>(static_cast<const char*>(weights_.device_ptr(p)) + (lo - p.grad_offset))),
-            static_cast<float*>(static_cast<void*>(byte_at(master_, state_at(lo) * 2))), static_cast<int64_t>((hi - lo) / 2));
+        const char* src = static_cast<const char*>(weights_.device_ptr(p)) + (lo - p.grad_offset);
+        if (p.dtype == DType::BF16) {
+          kernels::cast_bf16_to_f32(static_cast<const uint16_t*>(static_cast<const void*>(src)),
+                                    static_cast<float*>(static_cast<void*>(byte_at(master_, state_byte(lo)))), static_cast<int64_t>((hi - lo) / 2));
+        } else {
+          copy_device_to_device(byte_at(master_, state_byte(lo)), src, hi - lo);  // an fp32 parameter is its own master: a copy
+        }
       }
     }
   }
@@ -138,7 +172,7 @@ FlatAdamW::FlatAdamW(ModelWeights& weights, const AdamWConfig& config) : weights
     }
     plan_index(p.dtype);
     (p.dtype == DType::BF16 ? has_bf16 : has_f32) = true;
-    if ((config_.impl == AdamWImpl::kFusedBf16 || config_.impl == AdamWImpl::kFusedFp32Master) && p.dtype != DType::BF16) {
+    if (config_.impl == AdamWImpl::kFusedBf16 && p.dtype != DType::BF16) {
       throw std::runtime_error("FlatAdamW: the fused bf16 implementation needs bf16 parameters (" + p.name + " is " + dtype_name(p.dtype) + ")");
     }
     if (!open || update_ranges_.back().dtype != p.dtype) update_ranges_.push_back({p.dtype, p.offset, p.grad_offset, 0});
@@ -261,22 +295,31 @@ FlatAdamW::ClipResult FlatAdamW::clip(const DeviceBuffer& grads) {
 void FlatAdamW::update_range(DeviceBuffer& grads, size_t param_offset, size_t grad_offset, size_t nbytes, DType dtype) {
   const int64_t n = static_cast<int64_t>(nbytes / dtype_size(dtype));
   if (n <= 0) return;
-  if (config_.impl == AdamWImpl::kFusedFp32Master) {
+  if (config_.impl == AdamWImpl::kFusedFp32Master && dtype == DType::F32) {
+    // an fp32 parameter under the fp32-master optimizer: updated in place with the same fused fp32 math (it is its own
+    // master), fp32 moments in the state layout; the master slot is kept equal to it for readers of master()
+    float* param = static_cast<float*>(static_cast<void*>(param_base_ + param_offset));
+    kernels::adamw_step_fused_master_f32(param, static_cast<const float*>(static_cast<const void*>(byte_at(grads, grad_offset))),
+                                         static_cast<float*>(static_cast<void*>(byte_at(exp_avg_, state_byte(grad_offset)))),
+                                         static_cast<float*>(static_cast<void*>(byte_at(exp_avg_sq_, state_byte(grad_offset)))), n, pending_grad_scale_, lr_,
+                                         config_.beta1, config_.beta2, config_.eps, config_.weight_decay, bias_correction1_, bias_correction2_sqrt_);
+    copy_device_to_device(byte_at(master_, state_byte(grad_offset)), param, nbytes);
+  } else if (config_.impl == AdamWImpl::kFusedFp32Master) {
     kernels::adamw_step_fused_master(static_cast<uint16_t*>(static_cast<void*>(param_base_ + param_offset)),
                                      static_cast<const uint16_t*>(static_cast<void*>(byte_at(grads, grad_offset))),
-                                     static_cast<float*>(static_cast<void*>(byte_at(master_, state_at(grad_offset) * 2))),
-                                     static_cast<float*>(static_cast<void*>(byte_at(exp_avg_, state_at(grad_offset) * 2))),
-                                     static_cast<float*>(static_cast<void*>(byte_at(exp_avg_sq_, state_at(grad_offset) * 2))), n, pending_grad_scale_, lr_,
+                                     static_cast<float*>(static_cast<void*>(byte_at(master_, state_byte(grad_offset)))),
+                                     static_cast<float*>(static_cast<void*>(byte_at(exp_avg_, state_byte(grad_offset)))),
+                                     static_cast<float*>(static_cast<void*>(byte_at(exp_avg_sq_, state_byte(grad_offset)))), n, pending_grad_scale_, lr_,
                                      config_.beta1, config_.beta2, config_.eps, config_.weight_decay, bias_correction1_, bias_correction2_sqrt_);
   } else if (config_.impl == AdamWImpl::kFusedBf16) {
     kernels::adamw_step_bf16(static_cast<uint16_t*>(static_cast<void*>(param_base_ + param_offset)),
                              static_cast<const uint16_t*>(static_cast<void*>(byte_at(grads, grad_offset))),
-                             static_cast<uint16_t*>(static_cast<void*>(byte_at(exp_avg_, state_at(grad_offset)))),
-                             static_cast<uint16_t*>(static_cast<void*>(byte_at(exp_avg_sq_, state_at(grad_offset)))), n, pending_grad_scale_, lr_, config_.beta1,
+                             static_cast<uint16_t*>(static_cast<void*>(byte_at(exp_avg_, state_byte(grad_offset)))),
+                             static_cast<uint16_t*>(static_cast<void*>(byte_at(exp_avg_sq_, state_byte(grad_offset)))), n, pending_grad_scale_, lr_, config_.beta1,
                              config_.beta2, config_.eps, config_.weight_decay, bias_correction1_, bias_correction2_sqrt_);
   } else {
-    kernels::adamw_step_foreach(dtype, param_base_ + param_offset, byte_at(grads, grad_offset), byte_at(exp_avg_, state_at(grad_offset)),
-                                byte_at(exp_avg_sq_, state_at(grad_offset)), n, pending_grad_scale_, lr_, config_.beta1, config_.beta2, config_.eps,
+    kernels::adamw_step_foreach(dtype, param_base_ + param_offset, byte_at(grads, grad_offset), byte_at(exp_avg_, state_byte(grad_offset)),
+                                byte_at(exp_avg_sq_, state_byte(grad_offset)), n, pending_grad_scale_, lr_, config_.beta1, config_.beta2, config_.eps,
                                 config_.weight_decay, step_);
   }
 }

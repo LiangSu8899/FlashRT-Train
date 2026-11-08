@@ -25,7 +25,7 @@ enum frt_dtype { FRT_BF16 = 0, FRT_F32 = 1, FRT_I64 = 2 };
 
 typedef struct frt_trainer_config {
   const char* model_path;      /* safetensors checkpoint */
-  const char* profile;         /* precision profile: "openpi_bf16" | "all_bf16" | "f32_autocast" */
+  const char* profile;         /* precision profile: "openpi_bf16" | "all_bf16" | "f32_autocast" | "openpi_jax" */
   const char* objective;       /* registered objective name ("flow_matching", or one a private build registers) */
   const char* adamw;           /* "foreach" | "fused_bf16" | "fused_fp32_master": the host optimizer's implementation (its rounding) */
   int64_t text_tokens;         /* tokenized prompt length the host pads to */

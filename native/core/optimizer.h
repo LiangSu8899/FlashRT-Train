@@ -72,14 +72,14 @@ class FlatAdamW {
   void step_finish(DeviceBuffer& grads);
 
   int64_t steps() const { return step_; }
-  // Optimizer states in the gradient layout (ParamView::grad_offset, ModelWeights::grad_total_bytes), each parameter's
-  // state in state_dtype(): the parameter's dtype, or fp32 for every parameter under kFusedFp32Master (then the byte
-  // offset of a parameter's state is grad_offset * 2).
+  // Optimizer states in the state layout: the owned gradient bytes in order, each parameter's state in state_dtype()
+  // (the parameter's dtype, or fp32 for every parameter under kFusedFp32Master, where a bf16 parameter's state takes
+  // twice its gradient bytes and an fp32 parameter's the same). state_offset() gives a parameter's byte offset.
   const DeviceBuffer& exp_avg() const { return exp_avg_; }
   const DeviceBuffer& exp_avg_sq() const { return exp_avg_sq_; }
   DType state_dtype(DType param_dtype) const { return config_.impl == AdamWImpl::kFusedFp32Master ? DType::F32 : param_dtype; }
   // Byte offset of a parameter's state in exp_avg() / exp_avg_sq() / master(); only for parameters this shard owns.
-  size_t state_offset(const ParamView& p) const { return state_at(p.grad_offset) * state_factor(); }
+  size_t state_offset(const ParamView& p) const { return state_byte(p.grad_offset); }
   // Whether this shard holds the whole parameter (a parameter crossing a shard boundary is owned by no single shard).
   bool owns(const ParamView& p) const;
   // The gradient-layout byte ranges this optimizer holds and updates (one, with the shards/shard rule).
@@ -89,7 +89,8 @@ class FlatAdamW {
   // clip() sums the gradient squares of the owned bytes only; a sharded host sets this to sum the per-parameter sums
   // over the ranks (in place, one double per in-graph parameter) before the norms are formed.
   void set_norm_reducer(std::function<void(std::vector<double>&)> reducer) { norm_reducer_ = std::move(reducer); }
-  // The fp32 master copies (kFusedFp32Master only; same layout as the states), empty otherwise.
+  // The fp32 master copies (kFusedFp32Master only; same layout as the states), empty otherwise. An fp32 parameter is
+  // its own master and is updated in place; its slot here holds an equal copy.
   const DeviceBuffer& master() const { return master_; }
   bool has_master() const { return master_.nbytes() > 0; }
 
@@ -118,11 +119,18 @@ class FlatAdamW {
   DeviceBuffer exp_avg_, exp_avg_sq_;
   DeviceBuffer master_;  // kFusedFp32Master
   std::vector<std::pair<size_t, size_t>> owned_;  // gradient-layout bytes this optimizer owns, sorted and disjoint
-  std::vector<size_t> owned_state_lo_;            // each owned range's first byte in the state layout (in gradient bytes)
-  // Offset in the state layout (gradient bytes, before state_factor()) of a gradient byte this optimizer owns.
-  size_t state_at(size_t grad_offset) const;
+  // The state layout: one segment per (owned range x in-graph parameter) overlap, in gradient order; a segment's state
+  // bytes are its gradient bytes times the parameter's state factor (2 for a bf16 parameter under kFusedFp32Master, 1
+  // otherwise), so a parameter split by a shard boundary has two segments and any sub-range maps linearly.
+  struct StateSegment {
+    size_t grad_lo, grad_hi, state_lo, factor;
+  };
+  std::vector<StateSegment> segments_;
+  size_t state_bytes_ = 0;
+  // Byte offset in exp_avg() / exp_avg_sq() / master() of a gradient byte this optimizer owns.
+  size_t state_byte(size_t grad_offset) const;
   std::function<void(std::vector<double>&)> norm_reducer_;
-  size_t state_factor() const { return config_.impl == AdamWImpl::kFusedFp32Master ? 2 : 1; }
+  size_t state_factor(DType param_dtype) const { return config_.impl == AdamWImpl::kFusedFp32Master && param_dtype == DType::BF16 ? 2 : 1; }
   int64_t step_ = 0;
   float pending_grad_scale_ = 1.0f;
   double lr_ = 0.0, bias_correction1_ = 1.0, bias_correction2_sqrt_ = 1.0;  // of the step in progress

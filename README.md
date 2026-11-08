@@ -65,8 +65,11 @@ engine in the openpi profile with its automatic activation budget.
 
 Against openpi's JAX implementation in its training form (`train_step` under
 `jax.jit`, rematerialized blocks, optax AdamW on fp32 parameters), same window:
-292 / 668–683 / 1158 ms at batch 1 / 4 / 8, so the engine is **2.2× / 1.9× /
-1.86×** faster than the JAX host.
+292 / 668–683 / 1158 ms at batch 1 / 4 / 8. The engine in the PyTorch host's
+form above is **2.2× / 1.9× / 1.86×** faster; in the JAX host's own form
+(`openpi_jax` profile, fp32 masters for every parameter, fp32 attention
+scores: 163 / 373 / 649 ms, the difference being the optimizer's fp32 memory
+traffic) it is **1.8× / 1.8× / 1.78×** faster.
 
 Where the time goes, by sub-structure (the host's time from CUDA events at its
 module boundaries, the engine's from its profiled ranges):
@@ -87,9 +90,11 @@ every run are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 Pre-alpha. The native π0.5 training step (`native/`) runs on sm80 and is tested
 against the openpi PyTorch host (`tools/dump_reference_openpi.py` produces the
 reference; `tests/native/` holds the kernel, forward, backward and step tests).
-Three precision profiles are implemented: the openpi profile (bf16 backbone
-with the host's fp32 parameters), an all-bf16 profile, and an fp32-master
-profile trained under bf16 autocast. Nothing here is released
+Four precision profiles are implemented ([native/models/pi05/profiles.h](native/models/pi05/profiles.h)):
+the openpi PyTorch profile (bf16 backbone with the host's fp32 parameters),
+the openpi JAX profile (the same points, the adaptive-norm dense layers in
+bf16, fp32 masters for every parameter), an all-bf16 profile, and an
+fp32-master profile trained under bf16 autocast. Nothing here is released
 yet; see [docs/ROADMAP.md](docs/ROADMAP.md) for the order of work and
 [CONTRIBUTING.md](CONTRIBUTING.md) for the rules every change follows.
 

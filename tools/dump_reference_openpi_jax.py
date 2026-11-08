@@ -329,7 +329,8 @@ def main():
         named.append((k, t))
     save_sharded(out, "grads", named)
     torch_new = jax_params_to_torch_state(pure(new_params))
-    save_sharded(out, "master_step1", sorted(torch_new.items()))  # the host's fp32 parameters after the step
+    # the host's fp32 parameters after the step, one file: test_step_reference reads master_step1.safetensors whole
+    save_file(dict(sorted(torch_new.items())), out / "master_step1.safetensors")
     # the updated parameters in the PyTorch host's dtypes: what the host's bf16 compute sees on the next step
     save_sharded(out, "params_step1", [(k, in_host_dtype(k, v)) for k, v in sorted(torch_new.items())])
     # Adam moments of a few parameters (optax: mu, nu inside the chained adamw state)

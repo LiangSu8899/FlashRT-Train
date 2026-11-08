@@ -287,10 +287,16 @@ __global__ void k_scale_f32(const float* in, float* out, float scale, int64_t n)
   if (i < n) out[i] = in[i] * scale;
 }
 // bf16 copies of fp32 parameter ranges (element index shared by the two layouts): one block per range.
+// Element ranges [begin[t], end[t]) of fp32 values rounded into their bf16 shadows: kCastChunks blocks per range, each
+// striding over its range (a few large ranges would otherwise be a few blocks: the refresh after a step is memory-bound
+// and needs the whole device).
+inline constexpr int kCastChunks = 32;
+
 __global__ void k_cast_ranges_f32_bf16(const float* src, uint16_t* dst, const int64_t* begin, const int64_t* end, int64_t tasks) {
-  const int64_t task = blockIdx.x;
+  const int64_t task = blockIdx.x / kCastChunks, chunk = blockIdx.x % kCastChunks;
   if (task >= tasks) return;
-  for (int64_t i = begin[task] + threadIdx.x; i < end[task]; i += blockDim.x) dst[i] = bf16_store(src[i]);
+  const int64_t stride = static_cast<int64_t>(blockDim.x) * kCastChunks;
+  for (int64_t i = begin[task] + chunk * blockDim.x + threadIdx.x; i < end[task]; i += stride) dst[i] = bf16_store(src[i]);
 }
 
 // x + y * gate with the host's two rounding points: y * gate is a bf16 tensor before the add. A single rounding of the
@@ -1835,6 +1841,35 @@ __global__ void k_adamw_master_elem(uint16_t* param, const uint16_t* grad, float
   param[i] = bf16_store(p);
 }
 
+// An fp32 parameter under the fp32-master optimizer: the parameter is its own master (no rounding on the store), the
+// gradient fp32, the same fused math. One 16-byte vector (4 elements) of each buffer per thread.
+template <typename Update>
+__global__ void k_adamw_master_f32_vec(float* param, const float* grad, float* exp_avg, float* exp_avg_sq, Update update, int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  const int64_t o = j * 4;
+  float p[4], g[4], m[4], v[4];
+  Vec16<float>::load(param + o, p);
+  Vec16<float>::load(grad + o, g);
+  Vec16<float>::load(exp_avg + o, m);
+  Vec16<float>::load(exp_avg_sq + o, v);
+  for (int i = 0; i < 4; ++i) update(p[i], g[i], m[i], v[i]);
+  Vec16<float>::store(param + o, p);
+  Vec16<float>::store(exp_avg + o, m);
+  Vec16<float>::store(exp_avg_sq + o, v);
+}
+
+template <typename Update>
+__global__ void k_adamw_master_f32_elem(float* param, const float* grad, float* exp_avg, float* exp_avg_sq, Update update, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  float p = param[i], m = exp_avg[i], v = exp_avg_sq[i];
+  update(p, grad[i], m, v);
+  param[i] = p;
+  exp_avg[i] = m;
+  exp_avg_sq[i] = v;
+}
+
 // Element-wise update of a flat run: one 16-byte vector of each of param / grad / exp_avg / exp_avg_sq per thread, the
 // per-element math in `Update` (FusedAdamW or ForeachAdamW<T>); results round to T on the store.
 template <typename T, typename Update>
@@ -1976,6 +2011,23 @@ void adamw_step_fused_master(uint16_t* param, const uint16_t* grad, float* maste
   FRT_LAUNCH((k_adamw_master_vec<FusedAdamW>), vectors, param, grad, master, exp_avg, exp_avg_sq, update);
   const int64_t done = vectors * 8;
   FRT_LAUNCH((k_adamw_master_elem<FusedAdamW>), n - done, param + done, grad + done, master + done, exp_avg + done, exp_avg_sq + done, update);
+}
+
+void adamw_step_fused_master_f32(float* param, const float* grad, float* exp_avg, float* exp_avg_sq, int64_t n, float grad_scale, double lr,
+                                 double beta1, double beta2, double eps, double weight_decay, double bias_correction1,
+                                 double bias_correction2_sqrt) {
+  const float bc1 = static_cast<float>(bias_correction1), bc2_sqrt = static_cast<float>(bias_correction2_sqrt);
+  const float step_size = static_cast<float>(lr / bc1);
+  const double lr_weight_decay = lr * weight_decay;
+  const bool decay = !(std::fabs(lr_weight_decay) < 0x1p-27);
+  FusedAdamW update{grad_scale, decay, lr_weight_decay, beta1, 1 - beta1, beta2, 1 - beta2, eps, step_size, bc2_sqrt};
+  update.scale_in_f32 = true;
+  const bool aligned = (reinterpret_cast<uintptr_t>(param) | reinterpret_cast<uintptr_t>(grad) | reinterpret_cast<uintptr_t>(exp_avg) |
+                        reinterpret_cast<uintptr_t>(exp_avg_sq)) % 16 == 0;
+  const int64_t vectors = aligned ? n / 4 : 0;
+  FRT_LAUNCH((k_adamw_master_f32_vec<FusedAdamW>), vectors, param, grad, exp_avg, exp_avg_sq, update);
+  const int64_t done = vectors * 4;
+  FRT_LAUNCH((k_adamw_master_f32_elem<FusedAdamW>), n - done, param + done, grad + done, exp_avg + done, exp_avg_sq + done, update);
 }
 
 void gelu_tanh_backward_bf16(const uint16_t* x, const uint16_t* grad_out, uint16_t* grad_in, int64_t n) {
@@ -2441,7 +2493,8 @@ void scale_f32(const float* in, float* out, float scale, int64_t n) { FRT_LAUNCH
 void cast_ranges_f32_to_bf16(const float* src, uint16_t* dst, const int64_t* begin, const int64_t* end, int64_t tasks) {
   if (tasks <= 0) return;
   const ::flashrt_train::profile::Scope scope("op:", "cast_ranges_f32_bf16", tasks);
-  k_cast_ranges_f32_bf16<<<static_cast<unsigned>(tasks), 256, 0, static_cast<cudaStream_t>(::flashrt_train::compute_stream())>>>(src, dst, begin, end, tasks);
+  k_cast_ranges_f32_bf16<<<static_cast<unsigned>(tasks * kCastChunks), 256, 0, static_cast<cudaStream_t>(::flashrt_train::compute_stream())>>>(
+      src, dst, begin, end, tasks);
   check_launch("cast_ranges_f32_to_bf16");
 }
 

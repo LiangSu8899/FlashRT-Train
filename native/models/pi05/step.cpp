@@ -480,6 +480,15 @@ void Step::linear_backward(const DTensor& x, const std::string& prefix, bool has
   }
 }
 
+void Step::dense_backward(const StepState& st, int blk, const std::string& prefix, const DTensor& d_mod, std::vector<DTensor>& d_cond) {
+  const DTensor& x = st.dense_conditions[blk];
+  if (x.dtype == d_cond[blk].dtype) {
+    linear_backward(x, prefix, true, d_mod, &d_cond[blk], true);
+  } else {
+    linear_backward_f32_input(x, prefix, true, d_mod, d_cond[blk], true);  // through the condition's cast to bf16
+  }
+}
+
 void Step::linear_backward_f32_input(const DTensor& x, const std::string& prefix, bool has_bias, const DTensor& dy, const DTensor& dx,
                                             bool accumulate_dx, int64_t in_features) {
   if (dx.dtype != DType::F32) throw std::runtime_error("linear_backward_f32_input: dx must be fp32 at " + prefix);
@@ -863,7 +872,7 @@ void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTens
   for (int blk = 0; blk < blocks_; ++blk) {
     ExpertBlockCache& e = c.blocks[blk];
     e.x_in = gather_block(suffix_in, blk);
-    e.mod_in = linear(st.conditions[blk], layer_name(kExpert, layer, "input_layernorm.dense"), true, 3 * DE);
+    e.mod_in = linear(st.dense_conditions[blk], layer_name(kExpert, layer, "input_layernorm.dense"), true, 3 * DE);
     e.inv_in = alloc(DType::F32, {B * S});
     kernels::row_inv_rms(u16(e.x_in), f32(e.inv_in), kEps, B * S, DE);
     e.hn = alloc(DType::BF16, {B, S, DE});
@@ -1024,7 +1033,7 @@ void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTens
     e.o = linear(e.att_s, layer_name(kExpert, layer, "self_attn.o_proj"), false, DE);
     e.r1 = alloc(DType::BF16, {B, S, DE});
     kernels::gated_residual_bf16(u16(e.x_in), u16(e.o), u16(e.gate_in), u16(e.r1), B, S, DE);
-    e.mod2 = linear(st.conditions[blk], layer_name(kExpert, layer, "post_attention_layernorm.dense"), true, 3 * DE);
+    e.mod2 = linear(st.dense_conditions[blk], layer_name(kExpert, layer, "post_attention_layernorm.dense"), true, 3 * DE);
     e.inv2 = alloc(DType::F32, {B * S});
     kernels::row_inv_rms(u16(e.r1), f32(e.inv2), kEps, B * S, DE);
     e.hn2 = alloc(DType::BF16, {B, S, DE});
@@ -1074,7 +1083,7 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
     kernels::ada_rms_norm_backward_bf16(u16(e.r1), f32(e.inv2), e.mod2, u16(d_hn2), u16(d_gate_post), u16(d_r1_norm), d_mod2, B, S, DE);
     kernels::add_bf16(u16(d_r1), u16(d_r1_norm), u16(d_r1), d_r1.numel());
     if (capture) capture("grad.adarms_mod." + std::to_string(layer) + ".post." + std::to_string(blk), d_mod2);
-    linear_backward(st.conditions[blk], layer_name(kExpert, layer, "post_attention_layernorm.dense"), true, d_mod2, &d_cond[blk], true);
+    dense_backward(st, blk, layer_name(kExpert, layer, "post_attention_layernorm.dense"), d_mod2, d_cond);
     // r1 = x_in + o * gate_in
     DTensor d_o = alloc(DType::BF16, {B, S, DE});
     d_gate_in[blk] = alloc(DType::BF16, {B, DE});
@@ -1286,7 +1295,7 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
     DTensor d_mod = alloc(e.mod_in.dtype, {B, 3 * DE}), d_norm = alloc(DType::BF16, {B, S, DE});
     kernels::ada_rms_norm_backward_bf16(u16(e.x_in), f32(e.inv_in), e.mod_in, u16(d_hn), u16(d_gate_in[blk]), u16(d_norm), d_mod, B, S, DE);
     if (capture) capture("grad.adarms_mod." + std::to_string(layer) + ".input." + std::to_string(blk), d_mod);
-    linear_backward(st.conditions[blk], layer_name(kExpert, layer, "input_layernorm.dense"), true, d_mod, &d_cond[blk], true);
+    dense_backward(st, blk, layer_name(kExpert, layer, "input_layernorm.dense"), d_mod, d_cond);
     kernels::add_bf16(u16(d_x_in[blk]), u16(d_norm), u16(d_x_in[blk]), d_x_in[blk].numel());
     copy_tokens(d_suffix, blocks_ * S, blk * S, d_x_in[blk], S, 0, S, DE, B);
   }
@@ -1314,7 +1323,9 @@ void Step::prepare(const StepInputs& in, StepState& st, bool tables) {
   st.batch = B;
   st.text_len = text_len_;
   st.prepared = true;
-  for (auto* v : {&st.x, &st.time_embedding, &st.conditions, &st.final_modulation, &st.final_normed, &st.pi}) v->assign(blocks_, DTensor{});
+  for (auto* v : {&st.x, &st.time_embedding, &st.conditions, &st.dense_conditions, &st.final_modulation, &st.final_normed, &st.pi}) {
+    v->assign(blocks_, DTensor{});
+  }
   st.text_ids = alloc(DType::I64, {BT});
   const DType time_dtype = compute_dtype("model.time_mlp_in");  // the time MLP runs in its compute dtype (its weights', or bf16 under autocast)
   for (int blk = 0; blk < blocks_; ++blk) st.time_embedding[blk] = alloc(time_dtype, {B, DE});
@@ -1648,6 +1659,8 @@ StepOutputs Step::forward(const StepInputs& in, StepState& st, const CaptureFn& 
     silu(h1, h1);
     st.conditions[blk] = linear(h1, "model.time_mlp_out", true, DE);
     silu(st.conditions[blk], st.conditions[blk]);
+    // the adaptive-norm dense layers read the condition in their compute dtype (the JAX host casts it to bf16 there)
+    st.dense_conditions[blk] = as_dtype(st.conditions[blk], compute_dtype(kExpertNorm));
   }
   if (capture) {
     const size_t mark = arena_.mark();
@@ -1696,7 +1709,7 @@ StepOutputs Step::forward(const StepInputs& in, StepState& st, const CaptureFn& 
   const DType head_dtype = compute_dtype("model.action_out_proj");
   for (int blk = 0; blk < blocks_; ++blk) {
     // Persistent tensors first; the scratch (x_c, gate, the head's input cast) sits above them and is released.
-    st.final_modulation[blk] = linear(st.conditions[blk], kExpertNorm, true, 3 * DE);
+    st.final_modulation[blk] = linear(st.dense_conditions[blk], kExpertNorm, true, 3 * DE);
     st.final_normed[blk] = alloc(DType::BF16, {B, S, DE});
     st.pi[blk] = alloc(head_dtype, {B, S, A});
     {
@@ -1765,7 +1778,7 @@ void Step::backward(const StepInputs& in, const StepState& st, DeviceBuffer& gra
     DTensor d_mod = alloc(st.final_modulation[blk].dtype, {B, 3 * DE}), d_x = alloc(DType::BF16, {B, S, DE});
     kernels::ada_rms_norm_backward_bf16(u16(x_c), f32(inv), st.final_modulation[blk], u16(d_normed), u16(d_gate), u16(d_x), d_mod, B, S, DE);
     if (capture) capture("grad.adarms_mod.final." + std::to_string(blk), d_mod);
-    linear_backward(st.conditions[blk], kExpertNorm, true, d_mod, &d_cond[blk], true);
+    dense_backward(st, blk, kExpertNorm, d_mod, d_cond);
     copy_tokens(d_suffix, blocks_ * S, blk * S, d_x, S, 0, S, DE, B);
     arena_.release(mark);
   }

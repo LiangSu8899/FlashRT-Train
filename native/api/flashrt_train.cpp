@@ -35,13 +35,6 @@ int fail(const std::string& what, int code = 1) {
   return code;
 }
 
-Profile parse_profile(const std::string& name) {
-  if (name == "openpi_bf16") return Profile::kOpenpiBf16;
-  if (name == "all_bf16") return Profile::kAllBf16;
-  if (name == "f32_autocast") return Profile::kF32MasterAutocast;
-  throw std::runtime_error("unknown profile '" + name + "' (openpi_bf16 | all_bf16 | f32_autocast)");
-}
-
 AdamWImpl parse_adamw(const std::string& name) {
   if (name == "foreach") return AdamWImpl::kForeach;
   if (name == "fused_bf16") return AdamWImpl::kFusedBf16;
@@ -431,7 +424,7 @@ int frt_trainer_create(const frt_trainer_config* config, frt_trainer** out) {
     t->make_current();
     t->model_config.text_tokens = config->text_tokens;
     t->model_config.suffix_len = config->suffix_len;
-    t->model_config.profile = parse_profile(config->profile ? config->profile : "openpi_bf16");
+    t->model_config.profile = pi05::parse_profile(config->profile ? config->profile : "openpi_bf16");
     t->objective = make_objective(config->objective ? config->objective : "flow_matching");
     if (config->soft_prompt_tokens < 0) throw std::runtime_error("soft_prompt_tokens must be >= 0");
     t->model_config.soft_prompt_tokens = config->soft_prompt_tokens;

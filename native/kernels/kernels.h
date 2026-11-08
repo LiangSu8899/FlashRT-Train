@@ -304,5 +304,9 @@ void vision_attention_backward_bf16(const uint16_t* q, const uint16_t* k, const 
 void adamw_step_fused_master(uint16_t* param, const uint16_t* grad, float* master, float* exp_avg, float* exp_avg_sq, int64_t n, float grad_scale,
                              double lr, double beta1, double beta2, double eps, double weight_decay, double bias_correction1,
                              double bias_correction2_sqrt);
+// The same update for an fp32 parameter, which is its own master: fp32 gradient and moments, nothing rounded.
+void adamw_step_fused_master_f32(float* param, const float* grad, float* exp_avg, float* exp_avg_sq, int64_t n, float grad_scale, double lr,
+                                 double beta1, double beta2, double eps, double weight_decay, double bias_correction1,
+                                 double bias_correction2_sqrt);
 
 }  // namespace flashrt_train::kernels

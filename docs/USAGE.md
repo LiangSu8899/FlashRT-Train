@@ -114,6 +114,16 @@ build/tests/test_c_abi              $CKPT                 # the library's step b
 build/tests/step_digest             $CKPT 1 2             # the Tier-1 anchor: digests of grads / params / moments after two steps
 ```
 
+The JAX host's form is the `openpi_jax` profile with fp32 masters and fp32
+attention scores; against `$REF_JAX` (section 2.2):
+
+```bash
+export FRT_TRAIN_PROFILE=openpi_jax FRT_TRAIN_ADAMW=fused_fp32_master FRT_TRAIN_ATTENTION_LOGITS=fp32
+build/tests/test_forward_reference  $CKPT $REF_JAX
+build/tests/test_backward_reference $CKPT $REF_JAX ${REF_JAX}_dup
+build/tests/test_step_reference     $CKPT $REF_JAX ${REF_JAX}_dup
+```
+
 `test_kernels_forward`, `test_kernels_backward`, `test_attention`,
 `test_reduction_order`, `test_activation_policy`, `test_dynamic_text`,
 `test_adamw_torch` are the kernel- and policy-level tests (no dump needed;
