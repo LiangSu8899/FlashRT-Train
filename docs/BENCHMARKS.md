@@ -16,6 +16,7 @@ measured it says so.
 | Engine | FlashRT-Train at the commit the receipt names; `openpi_bf16` profile, `flow_matching` objective, foreach AdamW, 200 text tokens, clip 1.0, `--activation-budget-gib auto` |
 | Host, PyTorch | openpi `PI0Pytorch` (openpi 215abfb, transformers 4.53.2 with `transformers_replace`), π0.5 config, bf16 weights with openpi's fp32 parameters, TF32 on, foreach AdamW, `clip_grad_norm_(1.0)`; **checkpointing on** = `gradient_checkpointing_enable()` as `scripts/train_pytorch.py` configures it; **checkpointing off** = `gradient_checkpointing_disable()` (openpi still forces the action expert's per-layer checkpointing on in this form, see § 3) |
 | Host, JAX | openpi's JAX `Pi0` (same commit), `scripts/train.py`'s `train_step` under `jax.jit`: `compute_loss(train=True)`, `clip_by_global_norm(1.0)`, optax AdamW on fp32 parameters, bf16 compute, rematerialized blocks (openpi's fixed setting) |
+| Host, LeRobot | LeRobot `PI05Policy` (lerobot 3f797de, transformers 5.16.1, peft 0.21.2, torch 2.7.1+cu126, Python 3.12), one `lerobot_train.py` step without accumulation: `policy.forward` (the mean flow-matching loss), backward, `clip_grad_norm_(1.0)`, the policy's AdamW preset (wd 0.01); its forms in § 5 |
 | Inputs | synthetic, the host's shapes: three 224×224 cameras, 200 prompt tokens (160 valid on sample 0, 17 fewer per further sample), 50×32 actions; identical generator for both hosts and the engine (`tools/dump_reference_openpi.py`, `tools/openpi_jax.py`) |
 | Checkpoint | `lerobot/pi05_base` (`model.safetensors`, fp32), the same file for every arm |
 | Weights of the step | forward, backward, gradient clipping, one AdamW step; the loss is the mean flow-matching loss; `lr` from the host's schedule |
@@ -219,10 +220,85 @@ Against the JAX host in its own form, then: **292 / 668–683 / 1158 ms vs
 the 2.2× / 1.9× / 1.86× of [section 4](#4-the-jax-host) are the engine in
 the PyTorch host's form against the JAX host.
 
-## 5. Method notes
+## 5. The LeRobot host
+
+[LeRobot](https://github.com/huggingface/lerobot)'s π0.5 (`lerobot.policies.pi05`)
+is the third host, for timing: its trainer offers several forms of the same
+step and every one of them is measured against the engine in the openpi form
+(`openpi_bf16`, foreach AdamW, automatic activation budget). Receipt S46,
+2026-11-08, `benchmarks/a800/lerobot.json`; the host tool is
+[tools/bench_host_lerobot.py](../tools/bench_host_lerobot.py) (USAGE § 2.3).
+Order: engine, bf16, bf16 + checkpointing, the three again, then each other
+form once, the engine again at the end (132.7 / 344.3 / 623.2 ms, the same
+as at the start). Inputs: three 224×224 cameras, a 32-dim state, a 50×32
+action chunk and a task string through the policy's own preprocessor
+(tokenization, identity normalization statistics), synthetic, one generator.
+The checkpoint is `lerobot/pi05_base`: 812 of 812 tensors placed (the SigLIP
+tower's key prefix remapped for transformers 5; the tied embedding read
+through `lm_head`), so every timing runs on the trained weights.
+
+### 5.1 Full-parameter forms
+
+| LeRobot form | batch 1 | batch 4 | batch 8 | peak memory, host (GiB) |
+|---|---|---|---|---|
+| `dtype=bfloat16` | 345.4 / 346.5 → **2.6×** | 615.0 / 613.5 → **1.78×** | 994.3 / 996.7 → **1.60×** | 37.0 / 45.1 / 67.2 |
+| `dtype=bfloat16`, `gradient_checkpointing` | 573.7 / 540.6 → 4.1–4.3× | 891.8 / 888.3 → 2.58× | 1507.1 / 1503.8 → 2.41× | 36.9 / 36.9 / 37.0 |
+| `dtype=float32` (the config default; TF32 matmuls) | 448.8 → 3.38× | 902.9 → 2.62× | out of memory | 64.0 / 70.6 / — |
+| `dtype=float32`, `use_amp` (bf16 autocast) | 420.2 → 3.17× | 704.4 → 2.04× | out of memory | 64.0 / 66.7 / — |
+| `dtype=bfloat16`, `compile_model` (max-autotune) | 271.7 → 2.05× | 525.2 → 1.52× | 866.4 → 1.39× | 36.9 / 40.4 / 57.6 |
+| **engine**, `openpi_bf16` + `foreach` | **132.8 / 132.4** | **345.1 / 346.1** | **623.8 / 625.0** | |
+
+Two readings per cell where the form was run twice (round 1 / round 2); the
+multiple is the host's mean over the engine's. The fp32 forms hold 4.14 B
+fp32 parameters, gradients and two moments, 64 GB before any activation, and
+batch 8 does not fit the 80 GB device. `torch.compile` compiled 6–7 minutes
+per batch size (not timed); a number of its autotune candidates failed at run
+time and inductor fell back, which is the form as shipped on this machine.
+
+### 5.2 Partial-parameter forms
+
+| LeRobot form | trainable parameters | batch 1 | batch 4 | batch 8 | peak memory, host (GiB) |
+|---|---|---|---|---|---|
+| `dtype=bfloat16`, PEFT LoRA (the policy's default targets: the expert's q/v projections and the action and time projections) | 0.68 M of 4144.1 M | 137.6 | 303.5 | 551.8 | 11.8 / 21.4 / 34.0 |
+| `dtype=bfloat16`, `train_expert_only` | 693.4 M | 153.3 | 322.4 | 572.3 | 13.9 / 23.5 / 36.1 |
+| `dtype=bfloat16`, `freeze_vision_encoder` | 3731.0 M | 248.0 | 473.2 | 778.5 | 30.8 / 36.5 / 53.0 |
+| engine, every parameter trained | 4143.4 M | 132.8 | 345.1 | 623.8 | |
+
+The engine has no frozen- or low-rank-parameter form; its full step, which
+computes and applies the gradient of every parameter, is level with LeRobot's
+LoRA step at batch 1 and 12% behind it at batch 4 and 8. The LoRA form's
+backward still carries every activation gradient through the whole network
+(the frozen weights' input gradients), which is why it is not far below the
+full step; what it saves is the weight gradients (one GEMM per linear layer)
+and the optimizer. A frozen-parameter form of the engine would save the same
+and is roadmap work.
+
+### 5.3 Reading the comparison
+
+- LeRobot's bf16 form keeps the SigLIP tower, the multi-modal projector and
+  the language model's RMSNorm weights in fp32 (533.6 M parameters;
+  `params_to_keep_float32` in its model) and runs the images through the
+  tower in fp32; openpi's PyTorch host and the engine's `openpi_bf16` profile
+  keep the tower in bf16. The LeRobot rows therefore
+  compare the same model, step, optimizer and clipping at a different
+  precision point in the vision tower. A LeRobot precision profile (the tower
+  in fp32) is precision work, deferred to the next version with the other
+  mixed-precision profiles; the engine's gradients have been gated against the
+  two openpi hosts (§ 4.1, EQUIVALENCE.md) and not yet against LeRobot's.
+- LeRobot's `dtype=bfloat16` step is faster than openpi's PyTorch step without
+  checkpointing (346 vs 433 ms at batch 1). One difference is known: openpi
+  forces the expert's per-layer checkpoint in that form (the recompute row of
+  § 3.3) and LeRobot checkpoints nothing unless asked; both run eager
+  attention. The rest of the gap was not profiled.
+- The environment: a Python 3.12 virtualenv with LeRobot's `src/` on
+  `PYTHONPATH` (its π0.5 needs transformers ≥ 5.4) and the PaliGemma tokenizer
+  in the local Hugging Face cache (`HF_HUB_OFFLINE=1`); the machine was
+  otherwise as in § 1.
+
+## 6. Method notes
 
 - Interleaving order and timestamps are in the logs named by each receipt
-  (`s29.log`, `s30.log`, `s31.log`; the host JSON lines beside them). A run
+  (`s29.log`, `s30.log`, `s31.log`, `s46.log`; the host JSON lines beside them). A run
   during which another tenant's load reached the GPU is discarded, not
   averaged.
 - Host and engine take the same synthetic inputs; the host's data

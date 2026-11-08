@@ -1,23 +1,40 @@
 # FlashRT-Train
 
-**FlashRT-Train is the training counterpart of [FlashRT](https://github.com/flashrt-project/FlashRT):
-a native step-execution engine for Physical AI training.**
+**Native step execution for training embodied models — the training half of
+[FlashRT](https://github.com/flashrt-project/FlashRT), the same engine family
+that runs them at inference.**
 
-FlashRT runs robot policies and world models as model-specific, statically
-scheduled native pipelines, one per `(model, hardware)` target, and proves each
-pipeline against its reference. FlashRT-Train applies the same construction to
-the training step: the forward, the backward, the gradient path and the
-optimizer of one model are written as a native pipeline per training target,
-driven through a small C ABI, and bound to the host framework as a single
-`loss = step(batch)` call. The host keeps its model definition, data pipeline,
-checkpoint format and training loop.
+FlashRT-Train takes one model's training step — forward, backward, gradient
+path, optimizer — and executes it as a native, statically scheduled pipeline
+of kernels for one hardware target, behind a C ABI. The host keeps its model
+definition, its data pipeline, its checkpoint format and its training loop;
+one call, `loss = step(batch)`, replaces the step. The gain comes from two
+places and nothing else: **kernels** (fused, written to the model's shapes and
+rounding points) and **execution structure** (one static schedule instead of
+thousands of framework-dispatched ops, activation budgets decided by the
+engine, optimizer and collectives overlapped with the backward). No
+precision is traded for it: a step is accepted only when its loss and
+gradients are bit-identical to the host's, or within the host's own
+one-code noise ([docs/EQUIVALENCE.md](docs/EQUIVALENCE.md)).
 
-Every pipeline ships with its equivalence tests. A step is accepted only when
-its loss and parameter gradients are bit-identical to the host's eager step on
-the same device, or when it differs from the host no more than the host differs
-from itself under a one-code perturbation
-(see [docs/EQUIVALENCE.md](docs/EQUIVALENCE.md)). Speed is reported only from
-same-window, interleaved A/B runs.
+Three things set it apart:
+
+- **Training and inference from one engine.** FlashRT runs the same models
+  for inference; FlashRT-Train trains them. The forward kernels are shared by
+  construction, and the roadmap closes the loop — one kernel set for the
+  training forward and the deployed pipeline, so that what is trained is what
+  runs ([docs/ROADMAP.md](docs/ROADMAP.md), M2.5 and M7).
+- **Framework-independent.** The engine does not know what a framework is: it
+  takes device pointers and returns a loss. The same library sits under a
+  PyTorch host, a JAX host or a native training loop, with the same numbers
+  and the same tests — the receipts below are against openpi's PyTorch and
+  JAX trainers and against LeRobot, all from one build.
+- **Embodied models, not one policy.** The first pipeline is π0.5 (a 3.6B
+  vision-language-action model: SigLIP, PaliGemma, an action expert, a flow
+  matching objective). The construction — a per-model contract, a per-target
+  kernel bundle, declared precision profiles, gates against the host — is
+  what the repository is; VLAs and world-action models follow the same path
+  ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)).
 
 ## Quick start
 
@@ -40,39 +57,54 @@ trainer = Trainer(ckpt, device=0, profile="openpi_bf16", objective="flow_matchin
 result = trainer.step(images, lang_tokens, lang_masks, actions, noise, lr=lr, time=times)   # loss and clip statistics
 ```
 
-Building, the two openpi hosts (PyTorch and JAX), the reference dumps, every
-test and benchmark command: **[docs/USAGE.md](docs/USAGE.md)**. How a result
+Building, the three hosts (openpi PyTorch, openpi JAX, LeRobot), the
+reference dumps, every test and benchmark command:
+**[docs/USAGE.md](docs/USAGE.md)**. How a result
 is judged: **[docs/EQUIVALENCE.md](docs/EQUIVALENCE.md)**. The numbers below
 with their method and machine state: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
 
 ## Speed
 
-Same GPU, same window, host and engine interleaved; medians over the timed
-steps. A800 80 GB, one GPU, the openpi PyTorch host in its training form (TF32
-on, gradient checkpointing on, foreach AdamW) and without checkpointing; the
-engine in the openpi profile with its automatic activation budget.
+Same GPU, same window, host and engine interleaved, medians over the timed
+steps; one A800 80 GB; the engine runs the π0.5 step with its automatic
+activation budget. Every host is measured in its own training form, and the
+engine in the host's precision form where it has one:
+
+| host (its training form) | batch 1 | batch 4 | batch 8 | engine form |
+|---|---|---|---|---|
+| **openpi PyTorch** (TF32, gradient checkpointing, foreach AdamW) | 574 → **133 ms, 4.3×** | 837 → **344, 2.4×** | 1341 → **624, 2.15×** | `openpi_bf16`, `foreach` |
+| openpi PyTorch, checkpointing off | 433 → 133, 3.3× | 655 → 344, 1.9× | 1071 → 624, 1.7× | same |
+| **openpi JAX** (`jax.jit` train step, rematerialized blocks, optax AdamW on fp32 parameters) | 292 → **163 ms, 1.8×** | 668–683 → **373, 1.8×** | 1158 → **649, 1.78×** | `openpi_jax`, `fused_fp32_master`, fp32 scores |
+| openpi JAX, engine in the PyTorch form | 292 → 133, 2.2× | 668–683 → 344, 1.9× | 1158 → 624, 1.86× | `openpi_bf16`, `foreach` |
+| **LeRobot** (`--policy.dtype=bfloat16`, TF32, AdamW) | 346 → **133 ms, 2.6×** | 614 → **344, 1.8×** | 995 → **624, 1.6×** | `openpi_bf16`, `foreach` |
+| LeRobot, gradient checkpointing | 541–574 → 133, 4.1–4.3× | 890 → 344, 2.6× | 1505 → 624, 2.4× | same |
+| LeRobot, fp32 (its config default, TF32) | 449 → 133, 3.4× | 903 → 344, 2.6× | out of memory | same |
+| LeRobot, `torch.compile` (max-autotune) | 272 → 133, 2.0× | 525 → 344, 1.5× | 866 → 624, 1.4× | same |
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/openpi_torch_step_dark.svg">
-  <img alt="π0.5 training step time, openpi PyTorch host vs FlashRT-Train, batch 1/4/8 on one A800" src="docs/assets/openpi_torch_step_light.svg" width="820">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hosts_step_dark.svg">
+  <img alt="π0.5 training step time, openpi PyTorch, openpi JAX and LeRobot hosts vs FlashRT-Train, batch 1/4/8 on one A800" src="docs/assets/hosts_step_light.svg" width="860">
 </picture>
 
-| batch per GPU | host, checkpointing on | host, checkpointing off | engine | engine vs host (on / off) |
-|---|---|---|---|---|
-| 1 | 574 ms | 433 ms | **133 ms** | **4.3× / 3.3×** |
-| 4 | 837 ms | 655 ms | **344 ms** | **2.4× / 1.9×** |
-| 8 | 1341 ms | 1071 ms | **624 ms** | **2.15× / 1.7×** |
+LeRobot's partial-parameter forms are measured too: PEFT LoRA on the expert's
+q/v projections and the action projections (0.68 M trainable) takes 138 / 304 /
+552 ms, `train_expert_only` (0.69 B) 153 / 322 / 572, `freeze_vision_encoder`
+248 / 473 / 779. The engine's full-parameter step — all 4.1 B parameters
+getting gradients and an AdamW update — is 133 / 344 / 624: level with
+LeRobot's LoRA at batch 1 and within 12% of it at batch 4 and 8. A frozen- or
+low-rank-parameter form of the engine, which would drop the weight gradients
+of the frozen parameters, is roadmap work. Two things to read these rows
+with: LeRobot's bf16 form keeps the SigLIP tower, the projector and the
+RMSNorm weights in fp32 (0.53 B parameters) where openpi and the engine's
+`openpi_bf16` profile keep the tower bf16, so the LeRobot rows compare the
+same model, step and optimizer at a different precision point in the vision
+tower; and the engine's gradients
+have so far been gated against the two openpi hosts, not yet against
+LeRobot's.
 
-Against openpi's JAX implementation in its training form (`train_step` under
-`jax.jit`, rematerialized blocks, optax AdamW on fp32 parameters), same window:
-292 / 668–683 / 1158 ms at batch 1 / 4 / 8. The engine in the PyTorch host's
-form above is **2.2× / 1.9× / 1.86×** faster; in the JAX host's own form
-(`openpi_jax` profile, fp32 masters for every parameter, fp32 attention
-scores: 163 / 373 / 649 ms, the difference being the optimizer's fp32 memory
-traffic) it is **1.8× / 1.8× / 1.78×** faster.
-
-Where the time goes, by sub-structure (the host's time from CUDA events at its
-module boundaries, the engine's from its profiled ranges):
+Where the time goes against the openpi PyTorch host, by sub-structure (the
+host's time from CUDA events at its module boundaries, the engine's from its
+profiled ranges; the host's two checkpointing forms):
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/openpi_torch_parts_dark.svg">
@@ -80,10 +112,11 @@ module boundaries, the engine's from its profiled ranges):
 </picture>
 
 The gradients behind these times are the host's: bitwise where the arithmetic
-is the same, and within the host's own one-code noise where only the
-accumulation order differs ([docs/EQUIVALENCE.md](docs/EQUIVALENCE.md)). The
-full tables, the per-batch breakdowns, the JAX host and the machine state of
-every run are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+is the same, within the host's own one-code noise where only the accumulation
+order differs ([docs/EQUIVALENCE.md](docs/EQUIVALENCE.md)); the JAX form's
+extra cost over the PyTorch form is the optimizer's fp32 masters, nothing in
+the forward or backward. Full tables, per-batch breakdowns, every host form
+and the machine state of every run: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Status
 
@@ -102,9 +135,9 @@ yet; see [docs/ROADMAP.md](docs/ROADMAP.md) for the order of work and
 
 | FlashRT-Train is | FlashRT-Train is not |
 |---|---|
-| A step-execution engine: native forward + backward + gradient path + optimizer per `(model, target)` | A trainer or a training framework |
-| Bound to PyTorch (first) and JAX (second) through a C ABI | A replacement for the host's data pipeline, logging or checkpointing |
-| Shown equivalent to the host on every target, bitwise or against the host's own noise | "Faster" without a numerical account |
+| A step-execution engine for embodied models: native forward + backward + gradient path + optimizer per `(model, target)` | A trainer or a training framework |
+| Framework-independent: the same library under PyTorch, JAX or a native loop, through a C ABI | A replacement for the host's data pipeline, logging or checkpointing |
+| Shown equivalent to the host on every target, bitwise or against the host's own noise; one kernel set for training and inference on the roadmap | "Faster" without a numerical account; a lower-precision shortcut |
 | Built for the training hardware people actually use: NVIDIA A/H-class GPUs, Hygon DCUs, then others | A single-vendor library |
 
 ## The engine from a host

@@ -34,7 +34,8 @@ The engine is tested against two public hosts of the same model, both from
 (`PI0Pytorch`) and its original JAX implementation. The host supplies the
 reference: a *dump* of one training step (inputs, intermediate boundaries,
 every parameter gradient, the parameters after one optimizer step, a second
-forward) that the tests read.
+forward) that the tests read. A third host, LeRobot's π0.5, is timed in each
+of its training forms (§ 2.3); a reference dump from it is not written yet.
 
 ### 2.1 openpi PyTorch
 
@@ -96,6 +97,33 @@ Its form against the engine's profiles is read in [BENCHMARKS.md](BENCHMARKS.md)
 § 4 and [EQUIVALENCE.md](EQUIVALENCE.md); the engine's frontend for JAX arrays
 is the next item on the [roadmap](ROADMAP.md).
 
+### 2.3 LeRobot
+
+A checkout of [LeRobot](https://github.com/huggingface/lerobot) with its
+`src/` on `PYTHONPATH` (its π0.5 policy needs transformers ≥ 5.4 and Python
+≥ 3.12; `peft` for the LoRA form) and the PaliGemma tokenizer in the local
+Hugging Face cache (`HF_HUB_OFFLINE=1` keeps it from reaching the hub). The
+checkpoint is the LeRobot directory of `lerobot/pi05_base` (`config.json` +
+`model.safetensors`); the tool loads it through `PI05Policy.from_pretrained`
+and then places the tensors a current transformers names differently (the
+SigLIP tower's prefix), reporting what is left so that no timing runs on
+random weights:
+
+```bash
+export PYTHONPATH=<lerobot>/src HF_HUB_OFFLINE=1
+python tools/bench_host_lerobot.py --checkpoint <lerobot pi05_base dir> --batch 1 4 8 --steps 6 --warmup 2                 # --policy.dtype=bfloat16
+python tools/bench_host_lerobot.py --checkpoint <dir> --batch 1 4 8 --gradient-checkpointing                                 # + gradient checkpointing
+python tools/bench_host_lerobot.py --checkpoint <dir> --batch 1 4 --dtype float32 [--amp]                                   # the config default (TF32), use_amp
+python tools/bench_host_lerobot.py --checkpoint <dir> --batch 1 4 8 --lora | --train-expert-only | --freeze-vision-encoder   # partial-parameter forms
+python tools/bench_host_lerobot.py --checkpoint <dir> --batch 1 4 8 --compile                                                # compile_model, max-autotune
+```
+
+One step is `policy.forward` (the mean flow-matching loss), backward,
+`clip_grad_norm_` at the policy's clip norm and the policy's AdamW preset, as
+`lerobot_train.py` runs it on one device; the batch is the policy's own
+preprocessor over synthetic observations of the checkpoint's features. The
+results are in [BENCHMARKS.md](BENCHMARKS.md) § 5.
+
 ## 3. Equivalence tests
 
 The engine's form is selected by environment variables read by every test
@@ -150,6 +178,8 @@ python tools/bench_host_openpi.py --checkpoint $CKPT --batch 1 4 8 --steps 6 --w
 python tools/profile_host_openpi.py --checkpoint $CKPT --batch 1 4 8          # the host's time by sub-structure
 # openpi JAX host
 python tools/bench_host_openpi_jax.py --checkpoint $CKPT --batch 1 4 8
+# LeRobot host, each of its forms (section 2.3)
+PYTHONPATH=<lerobot>/src HF_HUB_OFFLINE=1 python tools/bench_host_lerobot.py --checkpoint <lerobot pi05_base dir> --batch 1 4 8 --steps 6 --warmup 2
 ```
 
 `--activation-budget-gib auto` is the engine's default policy (keep as many

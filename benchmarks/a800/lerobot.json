@@ -1,0 +1,38 @@
+{
+  "title": "π0.5 training step, A800 80GB, one GPU: LeRobot host in its training forms vs FlashRT-Train",
+  "receipt": "S46, 2026-11-08, engine at the public tree 118a0a6 (openpi_bf16, foreach, auto activation budget); LeRobot 3f797de, transformers 5.16.1, peft 0.21.2, torch 2.7.1+cu126; order engine -> bf16 -> bf16+checkpointing, twice; then the other forms once; engine again at the end",
+  "step_ms": {
+    "batch": [1, 4, 8],
+    "engine": [[132.8, 132.4, 132.7], [345.1, 346.1, 344.3], [623.8, 625.0, 623.2]],
+    "lerobot_bf16": [[345.4, 346.5], [615.0, 613.5], [994.3, 996.7]],
+    "lerobot_bf16_checkpointing": [[573.7, 540.6], [891.8, 888.3], [1507.1, 1503.8]],
+    "lerobot_fp32": [448.8, 902.9, null],
+    "lerobot_fp32_amp": [420.2, 704.4, null],
+    "lerobot_bf16_compile_max_autotune": [271.7, 525.2, 866.4],
+    "lerobot_bf16_lora": [137.6, 303.5, 551.8],
+    "lerobot_bf16_train_expert_only": [153.3, 322.4, 572.3],
+    "lerobot_bf16_freeze_vision_encoder": [248.0, 473.2, 778.5]
+  },
+  "peak_gib": {
+    "lerobot_bf16": [37.0, 45.1, 67.2],
+    "lerobot_bf16_checkpointing": [36.9, 36.9, 37.0],
+    "lerobot_fp32": [64.0, 70.6, null],
+    "lerobot_fp32_amp": [64.0, 66.7, null],
+    "lerobot_bf16_compile_max_autotune": [36.9, 40.4, 57.6],
+    "lerobot_bf16_lora": [11.8, 21.4, 34.0],
+    "lerobot_bf16_train_expert_only": [13.9, 23.5, 36.1],
+    "lerobot_bf16_freeze_vision_encoder": [30.8, 36.5, 53.0]
+  },
+  "trainable_parameters": {
+    "full": 4143404816,
+    "lora": 676352,
+    "train_expert_only": 693422112,
+    "freeze_vision_encoder": 3730962464
+  },
+  "notes": [
+    "null = CUDA out of memory on the 80 GB device at that batch (fp32 parameters, gradients and moments: 64 GB before activations)",
+    "LeRobot's bf16 form keeps the SigLIP tower and the multi-modal projector in fp32 (533.6 M of 4143.4 M parameters); the engine is in the openpi form, bf16 there",
+    "torch.compile: PI05Config.compile_model with its max-autotune mode; several autotune candidates failed at run time and inductor fell back; compile 6-7 minutes per batch size, not timed",
+    "checkpoint: lerobot/pi05_base; 812 of 812 tensors placed after remapping the vision tower's key prefix, the tied embedding read through lm_head"
+  ]
+}

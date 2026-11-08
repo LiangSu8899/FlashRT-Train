@@ -9,7 +9,7 @@ Order of work. Each milestone is accepted by its gate, not by a demo.
 | M1.5 | Layout: targets, bundles, contract/profiles split, kernel directories with the FlashRT provenance manifest, benchmarks and receipt lines ([LAYOUT.md](LAYOUT.md)) | every move keeps the digest anchors; `kernel_provenance.py --check` passes |
 | M2 | Multi-GPU: gradient reduction and parameter sharding inside the step | bitwise against the single-GPU step summed over ranks where the contract allows; 8 GPUs |
 | M2.5 | Target `cuda_sm90` (H100 / H800 class): new bundle, same contract; training and inference on one architecture with FlashRT's H100 pipeline | gates pass; cross-device gate between the training forward and the inference pipeline on the same device and profile |
-| M3 | PyTorch frontend and host adapters (LeRobot, openpi PyTorch) | one-line switch in the host loop; gates pass; same-window efficiency card per host |
+| M3 | PyTorch frontend and host adapters (LeRobot, openpi PyTorch); the hosts' partial-parameter forms (frozen vision tower, expert only, LoRA) with the frozen parameters' weight gradients and optimizer states dropped | one-line switch in the host loop; gates pass, the partial forms against the host's own; same-window efficiency card per host and form |
 | M4 | Target `gfx936` (Hygon) | same contract, new bundle; platform voting; gates pass |
 | M3.5 | Framework-free runtime and `apps/train_<model>` | bitwise with the PyTorch frontend on the same batches; the fastest arm in the efficiency card |
 | M5 | JAX frontend (GPU): dlpack first, FFI second | same engine, same gates, JAX host |

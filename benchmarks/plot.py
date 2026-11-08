@@ -1,7 +1,8 @@
 """Figures for docs/BENCHMARKS.md and the README from the same-window receipts in benchmarks/<gpu>/*.json.
 
 Usage: python benchmarks/plot.py benchmarks/a800/openpi_torch.json docs/assets
-Writes <name>_step_{light,dark}.svg and <name>_parts_{light,dark}.svg.
+Writes <name>_step_{light,dark}.svg and <name>_parts_{light,dark}.svg; for a file with "hosts": true (several hosts
+against the engine, benchmarks/a800/hosts.json) it writes <name>_step_{light,dark}.svg alone.
 """
 
 import json
@@ -20,6 +21,7 @@ THEMES = {
         muted="#52514e",
         grid="#e4e3df",
         series={"engine": "#2a78d6", "host_ckpt": "#eb6834", "host_nockpt": "#1baf7a"},
+        hosts={"openpi_torch": "#eb6834", "openpi_jax": "#1baf7a", "lerobot": "#eda100", "engine": "#2a78d6"},
     ),
     "dark": dict(
         surface="#1a1a19",
@@ -27,9 +29,11 @@ THEMES = {
         muted="#c3c2b7",
         grid="#34332f",
         series={"engine": "#3987e5", "host_ckpt": "#d95926", "host_nockpt": "#199e70"},
+        hosts={"openpi_torch": "#d95926", "openpi_jax": "#199e70", "lerobot": "#c98500", "engine": "#3987e5"},
     ),
 }
 ORDER = ["host_ckpt", "host_nockpt", "engine"]
+HOSTS_ORDER = ["openpi_torch", "openpi_jax", "lerobot", "engine"]
 
 
 def style(ax, th):
@@ -68,12 +72,62 @@ def grouped(ax, th, groups, series, data, width=0.22, fmt="{:.0f}"):
     ax.set_xticklabels(groups)
 
 
+def hosts_figure(d, out, name):
+    """Several hosts, each in its training form, against the engine: one bar group per batch size."""
+    series = [k for k in HOSTS_ORDER if k in d["series"]]
+    groups = [f"batch {b}" for b in d["batch"]]
+    for theme, th in THEMES.items():
+        plt.rcParams.update({"font.family": "DejaVu Sans", "text.color": th["text"], "axes.labelcolor": th["muted"]})
+        fig, ax = plt.subplots(figsize=(8.6, 4.6), dpi=160)
+        fig.patch.set_facecolor(th["surface"])
+        style(ax, th)
+        th_hosts = dict(th, series=th["hosts"])
+        data = {k: d["series"][k]["ms"] for k in series}
+        data["labels"] = {k: d["series"][k]["label"] for k in series}
+        grouped(ax, th_hosts, groups, series, data, width=0.19)
+        ax.set_ylabel("ms per training step", fontsize=9)
+        ax.set_title(d["title"], loc="left", fontsize=11, color=th["text"], pad=30)
+        ax.text(
+            0, 1.015, d["subtitle"], transform=ax.transAxes, fontsize=7.0, color=th["muted"], va="bottom", wrap=True
+        )
+        ax.set_ylim(0, max(max(v) for v in data.values() if isinstance(v, list)) * 1.32)
+        engine = d["series"]["engine"]["ms"]
+        jax_form = d.get("engine_jax_form_ms")
+        for i in range(len(d["batch"])):
+            parts = []
+            for k in series:
+                if k == "engine":
+                    continue
+                ref = jax_form[i] if (k == "openpi_jax" and jax_form) else engine[i]
+                parts.append(f"{d['series'][k]['ms'][i] / ref:.1f}×" + ("*" if k == "openpi_jax" and jax_form else ""))
+            ax.annotate(
+                " · ".join(parts),
+                (i, 0),
+                xytext=(0, -24),
+                textcoords="offset points",
+                ha="center",
+                va="top",
+                fontsize=8.5,
+                color=th["text"],
+            )
+        ax.text(0, -0.25, d["footnote"], transform=ax.transAxes, fontsize=7.0, color=th["muted"], ha="left", wrap=True)
+        ax.legend(frameon=False, fontsize=8, loc="upper left", ncol=1, labelcolor=th["text"])
+        fig.tight_layout()
+        fig.savefig(out / f"{name}_step_{theme}.svg", facecolor=th["surface"])
+        fig.savefig(out / f"{name}_step_{theme}.png", facecolor=th["surface"])
+        plt.close(fig)
+    print("wrote", sorted(p.name for p in out.iterdir() if p.name.startswith(name)))
+
+
 def main():
     src = pathlib.Path(sys.argv[1])
     out = pathlib.Path(sys.argv[2])
     out.mkdir(parents=True, exist_ok=True)
     d = json.loads(src.read_text())
     name = src.stem
+    if d.get("hosts"):
+        hosts_figure(d, out, name)
+        return
     labels = d["labels"]
     for theme, th in THEMES.items():
         plt.rcParams.update({"font.family": "DejaVu Sans", "text.color": th["text"], "axes.labelcolor": th["muted"]})
