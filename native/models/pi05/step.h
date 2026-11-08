@@ -41,6 +41,8 @@ struct StepState {
   std::vector<DTensor> final_modulation, final_normed, pi;           // [block]; pi [B, S, A] in the action head's dtype
   DTensor loss_mask, loss_count;  // the step's loss weights (StepInputs::loss_mask) and f32 [1] max(bf16(sum(w)), 1); empty without
   DTensor mask_a, mask_b, rope_cos, rope_sin;
+  DTensor mask_s;  // block A's action-token query rows of mask_a, [B, S, K_P]: the attention backward over those rows alone
+                   // (joint layers whose VLM half is frozen); empty when no layer runs it
   DTensor loss_elements;
   int64_t text_len = 0;  // text columns kept in the prefix (Step::set_dynamic_text)
   DTensor text_ids;      // [B * text_len] token ids of the kept columns
@@ -219,7 +221,7 @@ class Step {
   // device gets to them, so each slot is written once per step.
   enum StagingSlot {
     kStageMaskA, kStageMaskB, kStageCos, kStageSin, kStageUnique, kStageOffsets, kStageOrder, kStageCount, kStageTokens, kStageTime,
-    kStageSoftIds, kStageSoftUnique, kStageSoftOffsets, kStageSoftOrder, kStageSoftCount,
+    kStageSoftIds, kStageSoftUnique, kStageSoftOffsets, kStageSoftOrder, kStageSoftCount, kStageMaskS,
     kStageTimeEmbed0, kStageSlots = kStageTimeEmbed0 + 8  // one time-embedding slot per block
   };
   std::array<PinnedBuffer, kStageSlots> staging_;
@@ -233,6 +235,34 @@ class Step {
   uint16_t* grad(const std::string& name) const;
   DTensor param_tensor(const std::string& name) const;  // with the parameter's shape and dtype
   DTensor grad_tensor(const std::string& name) const;
+  // The gradient slot of a parameter the backward writes unconditionally (norm weights and biases), or arena scratch of
+  // its shape when the parameter is frozen (the gradient is computed and dropped).
+  DTensor grad_slot(const std::string& name);
+
+  // ---- partial-parameter forms ----
+  // A PEFT LoRA pair over a linear: y = base(x) + B(A(x_f32)) * scaling in fp32, rounded to the base output's dtype;
+  // keyed by the linear's stored weight name. The base weight is frozen (PEFT) unless the host says otherwise.
+  struct Lora {
+    std::string a, b;  // "<linear>.lora_A.weight" [r, in], "<linear>.lora_B.weight" [out, r]
+  };
+  std::unordered_map<std::string, Lora> lora_;
+  const Lora* lora(const std::string& weight_name) const {
+    const auto it = lora_.find(weight_name);
+    return it == lora_.end() ? nullptr : &it->second;
+  }
+  void lora_forward(const DTensor& x, const Lora& l, const DTensor& y);
+  // dA, dB (+)= their gradients; the pair's input gradient joins dx (bf16: through the host's cast, rounded, then summed)
+  void lora_backward(const DTensor& x, const Lora& l, const DTensor& dy, DTensor* dx);
+  // What the frozen parameters leave out of the backward, derived from ParamView::in_graph at construction: the
+  // gradient of a frozen parameter is never formed, and a region whose parameters and inputs are all frozen is not
+  // walked (its activation gradients reach nothing). Gradients of the trainable parameters are the full step's.
+  bool tower_backward_ = true;          // some vision-tower parameter trains
+  int64_t tower_backward_from_ = 0;     // the lowest tower layer with a trainable parameter (nothing below it is walked)
+  bool tower_embed_backward_ = true;    // the patch / position embeddings train
+  bool projector_backward_ = true;      // the projector trains (its weight gradient; the tower below it may still be frozen)
+  bool prefix_grad_ = true;             // the prefix embeddings' gradient reaches something trainable
+  std::vector<bool> vlm_backward_;      // [joint layer] the VLM half's backward runs: its parameters or something below it train
+  bool restricted_attention_ = false;   // some joint layer runs the attention backward over the action tokens' rows only
   // The tensor in `dtype`: itself when it already is, else a cast copy (the host's bf16 <-> f32 cast points).
   DTensor as_dtype(const DTensor& t, DType dtype);
   // Linear layers run in their weights' dtype; x (and y) must be in it.

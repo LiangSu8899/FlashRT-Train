@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "core/adapter.h"
 #include "core/arena.h"
 #include "core/blas.h"
 #include "core/comm.h"
@@ -436,9 +437,36 @@ int frt_trainer_create(const frt_trainer_config* config, frt_trainer** out) {
     t->model_config.mem_attention_every = config->mem_attention_every;
     t->model_config.mem_drop_after = config->mem_drop_after;
     const Objective& objective = *t->objective;
+    // partial-parameter forms: frozen name fragments and a PEFT adapter (every base parameter frozen, the pairs trained)
+    std::vector<std::string> frozen, adapters;
+    if (config->frozen) {
+      std::string list = config->frozen;
+      for (size_t at = 0; at <= list.size();) {
+        const size_t comma = list.find(',', at);
+        const std::string item = list.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+        if (!item.empty()) frozen.push_back(item);
+        if (comma == std::string::npos) break;
+        at = comma + 1;
+      }
+    }
+    const bool has_adapter = config->adapter && config->adapter[0];
+    if (has_adapter) {
+      const AdapterSpec adapter = read_adapter(config->adapter);
+      adapters.push_back(adapter.weights);
+      t->model_config.lora_scaling = adapter.scaling;
+    }
+    const auto frozen_param = [frozen, has_adapter](const std::string& name) {
+      if (is_adapter_param(name)) return false;
+      if (has_adapter) return true;
+      for (const std::string& fragment : frozen) {
+        if (name.find(fragment) != std::string::npos) return true;
+      }
+      return false;
+    };
     t->weights = std::make_unique<ModelWeights>(ModelWeights::load(
-        config->model_path, [&objective](const std::string& name) { return out_of_graph(name) || objective.out_of_graph(name); },
-        param_dtype_fn(t->model_config.profile), 64, shadow_fn(t->model_config.profile)));
+        config->model_path,
+        [&objective, frozen_param](const std::string& name) { return out_of_graph(name) || objective.out_of_graph(name) || frozen_param(name); },
+        param_dtype_fn(t->model_config.profile), 64, shadow_fn(t->model_config.profile), adapters));
     for (const auto& p : t->weights->params()) t->names.push_back(p.name);
     t->blas = std::make_unique<Blas>();
     t->grads = std::make_unique<DeviceBuffer>(t->weights->grad_total_bytes());

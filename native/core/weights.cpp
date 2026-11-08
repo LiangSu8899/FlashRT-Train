@@ -2,9 +2,11 @@
 
 #include "kernels/kernels.h"
 
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
+#include "core/adapter.h"
 #include "core/safetensors.h"
 
 namespace flashrt_train {
@@ -16,22 +18,37 @@ void ModelWeights::refresh_shadows() {
 }
 
 ModelWeights ModelWeights::load(const std::string& safetensors_path, const OutOfGraphFn& out_of_graph, const ParamDTypeFn& dtype_for,
-                                size_t alignment, const ShadowFn& shadow_for) {
-  SafetensorsFile file(safetensors_path);
+                                size_t alignment, const ShadowFn& shadow_for, const std::vector<std::string>& adapters) {
+  std::vector<std::unique_ptr<SafetensorsFile>> files;
+  files.push_back(std::make_unique<SafetensorsFile>(safetensors_path));
+  for (const std::string& path : adapters) files.push_back(std::make_unique<SafetensorsFile>(path));
+  const SafetensorsFile& file = *files.front();
   ModelWeights weights;
+  // (file, entry) of every parameter in layout order: the checkpoint's tensors, then each adapter's under its engine names
+  struct Source {
+    const SafetensorsFile* file;
+    const SafetensorsEntry* entry;
+  };
+  std::vector<Source> sources;
 
   size_t cursor = 0;
-  for (const auto& entry : file.entries()) {
-    const DType dtype = dtype_for ? dtype_for(entry.name, entry.dtype) : entry.dtype;
-    if (dtype != entry.dtype && !((dtype == DType::BF16 && entry.dtype == DType::F32) || (dtype == DType::F32 && entry.dtype == DType::BF16))) {
-      throw std::runtime_error("ModelWeights: can only convert between f32 and bf16 at load (" + entry.name + ")");
+  for (size_t fi = 0; fi < files.size(); ++fi) {
+    for (const auto& entry : files[fi]->entries()) {
+      const std::string name = fi == 0 ? entry.name : adapter_param_name(entry.name);
+      if (fi > 0 && !is_adapter_param(name)) throw std::runtime_error("ModelWeights: adapter tensor is not a LoRA factor: " + entry.name);
+      if (weights.index_.count(name)) throw std::runtime_error("ModelWeights: duplicate parameter " + name);
+      const DType dtype = dtype_for ? dtype_for(name, entry.dtype) : entry.dtype;
+      if (dtype != entry.dtype && !((dtype == DType::BF16 && entry.dtype == DType::F32) || (dtype == DType::F32 && entry.dtype == DType::BF16))) {
+        throw std::runtime_error("ModelWeights: can only convert between f32 and bf16 at load (" + name + ")");
+      }
+      const size_t nbytes = static_cast<size_t>(numel(entry.shape)) * dtype_size(dtype);
+      cursor = (cursor + alignment - 1) / alignment * alignment;
+      weights.index_[name] = weights.params_.size();
+      const bool in_graph = !(out_of_graph && out_of_graph(name));
+      weights.params_.push_back({name, dtype, entry.dtype, entry.shape, cursor, nbytes, in_graph, ParamView::kNoGrad});
+      sources.push_back({files[fi].get(), &entry});
+      cursor += nbytes;
     }
-    const size_t nbytes = static_cast<size_t>(numel(entry.shape)) * dtype_size(dtype);
-    cursor = (cursor + alignment - 1) / alignment * alignment;
-    weights.index_[entry.name] = weights.params_.size();
-    const bool in_graph = !(out_of_graph && out_of_graph(entry.name));
-    weights.params_.push_back({entry.name, dtype, entry.dtype, entry.shape, cursor, nbytes, in_graph, ParamView::kNoGrad});
-    cursor += nbytes;
   }
   // Gradient layout: cut each out-of-graph tensor together with the padding up to the next tensor.
   size_t removed = 0;
@@ -52,22 +69,24 @@ ModelWeights ModelWeights::load(const std::string& safetensors_path, const OutOf
 
   weights.buffer_ = DeviceBuffer(cursor);
   std::vector<uint8_t> converted;
-  for (const auto& param : weights.params_) {
-    const auto* entry = file.find(param.name);
+  for (size_t i = 0; i < weights.params_.size(); ++i) {
+    const ParamView& param = weights.params_[i];
+    const SafetensorsFile& src_file = *sources[i].file;
+    const SafetensorsEntry* entry = sources[i].entry;
     if (param.dtype == param.stored_dtype) {
-      copy_host_to_device(weights.device_ptr(param), file.data(*entry), param.nbytes);
+      copy_host_to_device(weights.device_ptr(param), src_file.data(*entry), param.nbytes);
       continue;
     }
     const int64_t n = numel(param.shape);
     converted.resize(param.nbytes);
     if (param.dtype == DType::BF16) {  // f32 -> bf16, round to nearest even
-      const auto* src = reinterpret_cast<const float*>(file.data(*entry));
+      const auto* src = reinterpret_cast<const float*>(src_file.data(*entry));
       auto* dst = reinterpret_cast<uint16_t*>(converted.data());
-      for (int64_t i = 0; i < n; ++i) dst[i] = f32_to_bf16(src[i]);
+      for (int64_t k = 0; k < n; ++k) dst[k] = f32_to_bf16(src[k]);
     } else {  // bf16 -> f32, exact
-      const auto* src = reinterpret_cast<const uint16_t*>(file.data(*entry));
+      const auto* src = reinterpret_cast<const uint16_t*>(src_file.data(*entry));
       auto* dst = reinterpret_cast<float*>(converted.data());
-      for (int64_t i = 0; i < n; ++i) dst[i] = bf16_to_f32(src[i]);
+      for (int64_t k = 0; k < n; ++k) dst[k] = bf16_to_f32(src[k]);
     }
     copy_host_to_device(weights.device_ptr(param), converted.data(), param.nbytes);
   }

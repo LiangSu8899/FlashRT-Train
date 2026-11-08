@@ -50,6 +50,10 @@ void add_bf16_rows(const uint16_t* a, const uint16_t* b, uint16_t* out, int64_t 
 void add_f32_bf16(const float* a, const uint16_t* b, float* out, int64_t n);  // out may alias a
 void scale_f32(const float* in, float* out, float scale, int64_t n);           // out may alias in
 void add_bf16_into_f32(const uint16_t* src, float* dst, int64_t n, bool accumulate);  // dst = [dst +] widen(src)
+// ---- LoRA (PEFT over a bf16 or fp32 linear: the low-rank path computes in fp32 and joins the base output) ----
+void add_scaled_f32_into_bf16(const float* src, float scale, uint16_t* dst, int64_t n);  // dst = bf16(float(dst) + src * scale)
+void add_scaled_f32(const float* src, float scale, float* dst, int64_t n);               // dst = dst + src * scale
+void add_rounded_f32_into_bf16(const float* src, uint16_t* dst, int64_t n);               // dst = bf16(float(dst) + float(bf16(src)))
 void row_inv_rms_f32(const float* x, float* inv, float eps, int64_t rows, int64_t dim);
 void row_mean_inv_std_f32(const float* x, float* mean, float* inv, float eps, int64_t rows, int64_t dim);
 void rms_norm_from_inv_f32_to_bf16(const float* x, const float* inv, const float* weight, uint16_t* out, int64_t rows, int64_t dim);

@@ -45,6 +45,7 @@ add_library(flashrt_train_native STATIC
   core/cuda_buffer.cpp
   core/arena.cpp
   core/weights.cpp
+  core/adapter.cpp
   core/blas.cpp
   core/optimizer.cpp
   core/step_graph.cpp

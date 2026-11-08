@@ -36,6 +36,9 @@ struct Config {
   int64_t mem_attention_every = 4;
   int64_t mem_drop_after = 0;
   Profile profile = Profile::kOpenpiBf16;
+  // PEFT LoRA adapter over a frozen base model: the scaling (alpha / r) of its low-rank pairs; 1.0 when there is none
+  // (the pairs are parameters named "<linear>.lora_A.weight" / "<linear>.lora_B.weight" next to the linear's weight).
+  double lora_scaling = 1.0;
 };
 
 // Parameters the training step never touches, so their gradient stays None in the reference: the expert's unused head

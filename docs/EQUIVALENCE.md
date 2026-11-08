@@ -295,6 +295,29 @@ Two things a profile does not include:
 - **Accumulation order** inside a GEMM or a reduction, which the sigma
   yardstick above accounts for.
 
+## Partial-parameter forms
+
+A host that freezes parameters (`requires_grad=False`) or trains a PEFT LoRA
+adapter changes which gradients exist, not how the existing ones are formed:
+the gradient of a trainable parameter is the same function of the batch
+whether or not another parameter is frozen. The engine therefore reproduces a
+frozen form by leaving work out, never by changing arithmetic: a frozen
+parameter's gradient is not formed (it stays `None` in the host), and a region
+whose parameters and inputs are all frozen is not walked. Two checks apply:
+
+- **Against the full step (Tier 1).** The trainable parameters' gradients of
+  the frozen form against the engine's own full step on the same batch, bit
+  for bit (`test_partial_forms`). The one place where the frozen form runs a
+  GEMM over fewer rows is the attention backward of a joint layer whose VLM
+  half is frozen (the action tokens' query rows alone); a difference there is
+  an accumulation-order difference, read at one code.
+- **Against the host (Tier 1 / 2 as for the full step).** The host's dump of
+  the same form (`tools/dump_reference_openpi.py --freeze ... | --lora`): m1,
+  m2 over the trainable parameters, m3 with the clip norm over the trainable
+  gradients only (as `clip_grad_norm_` skips `None`), and the LoRA factors
+  under their own names (`<linear>.lora_A.weight`, `.lora_B.weight`, fp32,
+  the PEFT arithmetic in fp32 with the sum rounded to the base output's dtype).
+
 ## Voting
 
 On hardware known to return occasional wrong results from otherwise

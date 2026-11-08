@@ -59,12 +59,31 @@ def parse():
     ap.add_argument("--perturb-seed", type=int, default=0,
                     help="nonzero: the one-code perturbation of the native tests on the host's step-1 forward (see Perturb). "
                          "The dump is then a host one-code draw for tools/sigma_assess.py, not a reference")
+    ap.add_argument("--freeze", default="",
+                    help="comma-separated name fragments: parameters containing one get requires_grad=False "
+                    "(LeRobot's freeze_vision_encoder = 'vision_tower', train_expert_only = 'paligemma.')")
+    ap.add_argument("--lora", action="store_true",
+                    help="PEFT LoRA over the action expert's q/v projections and the action/time projections (LeRobot's "
+                    "default targets), every base parameter frozen; the initial adapter is saved under <out>/adapter")
+    ap.add_argument("--lora-r", type=int, default=8)
+    ap.add_argument("--lora-alpha", type=int, default=8)
     ap.add_argument("--duplicate-batch", action="store_true",
                     help="run the batch twice over (every sample duplicated): in exact arithmetic the mean loss and every parameter "
                          "gradient equal the undoubled run's, so the difference between the two dumps is the host's own "
                          "accumulation-order noise (another GEMM shape, another kernel), the yardstick test_backward_reference "
                          "takes as its third argument")
     return ap.parse_args()
+
+
+def engine_name(name):
+    """A parameter's name as the engine stores it: PEFT's wrapper segments removed ("<linear>.base_layer.weight" is the
+    linear's weight, "<linear>.lora_A.default.weight" its first factor)."""
+    name = name.replace(".base_layer.", ".")
+    return name.replace(".lora_A.default.", ".lora_A.").replace(".lora_B.default.", ".lora_B.")
+
+
+def named_parameters(model):
+    return [(engine_name(n), p) for n, p in model.named_parameters()]
 
 
 def cpu(t):
@@ -352,10 +371,38 @@ def main():
     torch.backends.cudnn.allow_tf32 = False
     assert torch.get_float32_matmul_precision() == "highest" and not torch.backends.cuda.matmul.allow_tf32
     cap = Capture(out)
+    # partial-parameter forms: the host's requires_grad=False sets, or a PEFT LoRA adapter over a frozen base
+    adam_subset = list(ADAM_SUBSET)
+    if args.freeze:
+        fragments = [f for f in args.freeze.split(",") if f]
+        for name, p in model.named_parameters():
+            if any(f in name for f in fragments):
+                p.requires_grad_(False)
+        cap.meta["frozen"] = fragments
+    if args.lora:
+        from peft import LoraConfig, get_peft_model
+
+        targets = (r"(.*\.gemma_expert\..*\.self_attn\.(q|v)_proj"
+                   r"|(action_in_proj|action_out_proj|time_mlp_in|time_mlp_out))")
+        lora_config = LoraConfig(r=args.lora_r, lora_alpha=args.lora_alpha, lora_dropout=0.0, target_modules=targets,
+                                 bias="none", init_lora_weights=True)
+        for p in model.parameters():
+            p.requires_grad_(False)
+        # the factors' initialization draws from the global generator: the same adapter for every dump of a seed
+        torch.manual_seed(args.seed)
+        peft_model = get_peft_model(model, lora_config)  # replaces the target linears inside `model` with LoRA layers
+        peft_model.save_pretrained(str(out / "adapter"))  # the initial factors (A kaiming-uniform, B zero), for the engine
+        cap.meta["adapter"] = "adapter"
+        cap.meta["lora"] = {"r": args.lora_r, "lora_alpha": args.lora_alpha, "scaling": args.lora_alpha / args.lora_r,
+                            "target_modules": targets, "peft_version": __import__("peft").__version__,
+                            "layers": sum(1 for n, _ in model.named_modules() if n.endswith(".lora_A"))}
+        adam_subset += [".lora_A.weight", ".lora_B.weight"]
     cap.install(model)
     cap.meta["checkpoint_missing_keys"] = list(missing)
     cap.meta["checkpoint_unexpected_keys"] = list(unexpected)
-    cap.meta["param_dtypes"] = {n: str(p.dtype).replace("torch.", "") for n, p in model.named_parameters()}
+    cap.meta["param_dtypes"] = {n: str(p.dtype).replace("torch.", "") for n, p in named_parameters(model)}
+    cap.meta["trainable"] = {"params": sum(1 for _, p in model.named_parameters() if p.requires_grad),
+                             "elements": sum(p.numel() for _, p in model.named_parameters() if p.requires_grad)}
     cap.meta["float32_matmul_precision"] = torch.get_float32_matmul_precision()
     cap.meta["cudnn_allow_tf32"] = bool(torch.backends.cudnn.allow_tf32)
     cap.meta["config"] = {
@@ -406,10 +453,10 @@ def main():
     loss.backward()
     save_file(cap.act_grads, str(out / "activation_grads.safetensors"))
     cap.meta["activation_grads"] = sorted(cap.act_grads)
-    named = [(n, p.grad) for n, p in model.named_parameters() if p.grad is not None]
+    named = [(n, p.grad) for n, p in named_parameters(model) if p.grad is not None]
     cap.meta["params_total"] = sum(1 for _ in model.named_parameters())
     cap.meta["params_with_grad"] = len(named)
-    cap.meta["params_without_grad"] = [n for n, p in model.named_parameters() if p.grad is None]
+    cap.meta["params_without_grad"] = [n for n, p in named_parameters(model) if p.grad is None]
     cap.meta["grad_total_norm_fp64"] = float(torch.stack([g.double().norm() for _, g in named]).norm())
     save_sharded(out, "grads", named)
     total = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
@@ -418,10 +465,10 @@ def main():
     cap.meta["lr_step0"] = float(optimizer.param_groups[0]["lr"])
     cap.meta["losses_after_forward_mean"] = float(loss)
     optimizer.step()
-    save_sharded(out, "params_step1", list(model.named_parameters()))
+    save_sharded(out, "params_step1", named_parameters(model))
     states = {}
-    for name, p in model.named_parameters():
-        if any(name.endswith(s) for s in ADAM_SUBSET) and p in optimizer.state:
+    for name, p in named_parameters(model):
+        if any(name.endswith(s) for s in adam_subset) and p in optimizer.state:
             st = optimizer.state[p]
             states[f"{name}.exp_avg"] = cpu(st["exp_avg"])
             states[f"{name}.exp_avg_sq"] = cpu(st["exp_avg_sq"])

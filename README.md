@@ -66,41 +66,39 @@ with their method and machine state: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)*
 ## Speed
 
 Same GPU, same window, host and engine interleaved, medians over the timed
-steps; one A800 80 GB; the engine runs the π0.5 step with its automatic
-activation budget. Every host is measured in its own training form, and the
-engine in the host's precision form where it has one:
-
-| host (its training form) | batch 1 | batch 4 | batch 8 | engine form |
-|---|---|---|---|---|
-| **openpi PyTorch** (TF32, gradient checkpointing, foreach AdamW) | 574 → **133 ms, 4.3×** | 837 → **344, 2.4×** | 1341 → **624, 2.15×** | `openpi_bf16`, `foreach` |
-| openpi PyTorch, checkpointing off | 433 → 133, 3.3× | 655 → 344, 1.9× | 1071 → 624, 1.7× | same |
-| **openpi JAX** (`jax.jit` train step, rematerialized blocks, optax AdamW on fp32 parameters) | 292 → **163 ms, 1.8×** | 668–683 → **373, 1.8×** | 1158 → **649, 1.78×** | `openpi_jax`, `fused_fp32_master`, fp32 scores |
-| openpi JAX, engine in the PyTorch form | 292 → 133, 2.2× | 668–683 → 344, 1.9× | 1158 → 624, 1.86× | `openpi_bf16`, `foreach` |
-| **LeRobot** (`--policy.dtype=bfloat16`, TF32, AdamW) | 346 → **133 ms, 2.6×** | 614 → **344, 1.8×** | 995 → **624, 1.6×** | `openpi_bf16`, `foreach` |
-| LeRobot, gradient checkpointing | 541–574 → 133, 4.1–4.3× | 890 → 344, 2.6× | 1505 → 624, 2.4× | same |
-| LeRobot, fp32 (its config default, TF32) | 449 → 133, 3.4× | 903 → 344, 2.6× | out of memory | same |
-| LeRobot, `torch.compile` (max-autotune) | 272 → 133, 2.0× | 525 → 344, 1.5× | 866 → 624, 1.4× | same |
+steps; one A800 80 GB. Every host is measured in its own training form and the
+engine in the host's precision form where it has one (the openpi JAX form holds
+fp32 masters for every parameter); the engine's gradients are the host's,
+bitwise or within its one-code noise.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hosts_step_dark.svg">
   <img alt="π0.5 training step time, openpi PyTorch, openpi JAX and LeRobot hosts vs FlashRT-Train, batch 1/4/8 on one A800" src="docs/assets/hosts_step_light.svg" width="860">
 </picture>
 
-LeRobot's partial-parameter forms are measured too: PEFT LoRA on the expert's
-q/v projections and the action projections (0.68 M trainable) takes 138 / 304 /
-552 ms, `train_expert_only` (0.69 B) 153 / 322 / 572, `freeze_vision_encoder`
-248 / 473 / 779. The engine's full-parameter step — all 4.1 B parameters
-getting gradients and an AdamW update — is 133 / 344 / 624: level with
-LeRobot's LoRA at batch 1 and within 12% of it at batch 4 and 8. A frozen- or
-low-rank-parameter form of the engine, which would drop the weight gradients
-of the frozen parameters, is roadmap work. Two things to read these rows
-with: LeRobot's bf16 form keeps the SigLIP tower, the projector and the
-RMSNorm weights in fp32 (0.53 B parameters) where openpi and the engine's
-`openpi_bf16` profile keep the tower bf16, so the LeRobot rows compare the
-same model, step and optimizer at a different precision point in the vision
-tower; and the engine's gradients
-have so far been gated against the two openpi hosts, not yet against
-LeRobot's.
+Step-time multiples, host over engine, at batch 1 / 4 / 8:
+
+| host, in its training form | 1 | 4 | 8 |
+|---|---|---|---|
+| **openpi PyTorch**, gradient checkpointing (its trainer's form) | **4.3×** | **2.4×** | **2.15×** |
+| openpi PyTorch, checkpointing off | 3.3× | 1.9× | 1.7× |
+| **openpi JAX**, engine in the JAX form (fp32 masters, fp32 scores) | **1.8×** | **1.8×** | **1.78×** |
+| openpi JAX, engine in the PyTorch form | 2.2× | 1.9× | 1.86× |
+| **LeRobot**, bf16 | **2.6×** | **1.8×** | **1.6×** |
+| LeRobot, bf16 + gradient checkpointing | 4.1–4.3× | 2.6× | 2.4× |
+| LeRobot, fp32 (its config default, TF32) | 3.4× | 2.6× | out of memory |
+| LeRobot, `torch.compile` max-autotune | 2.0× | 1.5× | 1.4× |
+| LeRobot, PEFT LoRA (r 8, 0.68 M trainable) → engine with the same adapter | **3.3×** | **2.7×** | **2.6×** |
+| LeRobot, `train_expert_only` → engine with PaliGemma frozen | 2.5–3.1× | 2.7× | 2.6× |
+| LeRobot, `freeze_vision_encoder` → engine with the tower frozen | 2.2× | 1.6× | 1.45× |
+
+The last three rows are the hosts' partial-parameter forms, which the engine
+takes as `frozen` name fragments or a PEFT adapter directory: a frozen
+parameter gets no gradient and no optimizer state, and the backward leaves
+out every part only frozen parameters would need. With PaliGemma frozen or
+under LoRA the whole backward is 8–15 ms at batch 1–8, so the step is the
+forward plus a few milliseconds, with the trainable gradients the host's
+([docs/EQUIVALENCE.md](docs/EQUIVALENCE.md), partial-parameter forms).
 
 Where the time goes against the openpi PyTorch host, by sub-structure (the
 host's time from CUDA events at its module boundaries, the engine's from its
@@ -111,18 +109,18 @@ profiled ranges; the host's two checkpointing forms):
   <img alt="π0.5 training step by sub-structure at batch 8: SigLIP, joint transformer, recompute, clip, AdamW" src="docs/assets/openpi_torch_parts_light.svg" width="900">
 </picture>
 
-The gradients behind these times are the host's: bitwise where the arithmetic
-is the same, within the host's own one-code noise where only the accumulation
-order differs ([docs/EQUIVALENCE.md](docs/EQUIVALENCE.md)); the JAX form's
-extra cost over the PyTorch form is the optimizer's fp32 masters, nothing in
-the forward or backward. Full tables, per-batch breakdowns, every host form
-and the machine state of every run: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Milliseconds behind every multiple, per-batch breakdowns, every host form
+(LeRobot's partial-parameter forms among them), the machine state of every run
+and how to read the LeRobot rows (its bf16 form keeps the vision tower in fp32):
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Status
 
 Pre-alpha. The native π0.5 training step (`native/`) runs on sm80 and is tested
 against the openpi PyTorch host (`tools/dump_reference_openpi.py` produces the
 reference; `tests/native/` holds the kernel, forward, backward and step tests).
+Partial-parameter forms (frozen parameters by name fragment, PEFT LoRA
+adapters) are taken by every entry point and gated like the full step.
 Four precision profiles are implemented ([native/models/pi05/profiles.h](native/models/pi05/profiles.h)):
 the openpi PyTorch profile (bf16 backbone with the host's fp32 parameters),
 the openpi JAX profile (the same points, the adaptive-norm dense layers in
@@ -175,6 +173,18 @@ the top of every layer that still sees several frames, a causal attention over
 the frames of each token position with the layer's own attention weights every
 `mem_attention_every` layers, and from layer `mem_drop_after` on (two thirds of
 the depth by default) the current frame alone.
+
+Partial-parameter training is declared, not patched in: `frozen` (name
+fragments; a parameter whose name contains one is frozen, e.g. `vision_tower`
+or `paligemma.`) and `adapter` (a PEFT LoRA adapter directory, whose pairs
+load as fp32 parameters `<linear>.lora_A.weight` / `.lora_B.weight` next to
+the linear's weight, every base parameter frozen). A frozen parameter gets no
+gradient and no optimizer state, and the backward leaves out what only frozen
+parameters would need: a frozen tower is not walked; a frozen PaliGemma leaves
+out the VLM half of every joint layer and runs the attention backward over the
+action tokens' rows alone. An adapted linear runs as PEFT's,
+`y = base(x) + B(A(x_f32)) * alpha/r` in fp32, rounded to the base output's
+dtype.
 
 Three choices change only the accumulation order and are judged at the sigma
 level ([docs/EQUIVALENCE.md](docs/EQUIVALENCE.md)): the GEMM algorithm

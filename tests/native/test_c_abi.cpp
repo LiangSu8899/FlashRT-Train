@@ -135,8 +135,7 @@ int main(int argc, char** argv) {
   {
     const auto objective_ptr = form.make_objective();
     const Objective& objective = *objective_ptr;
-    auto weights = ModelWeights::load(argv[1], HostForm::out_of_graph_fn(objective), param_dtype_fn(model_config.profile), 64,
-                                      shadow_fn(model_config.profile));
+    auto weights = form.load_weights(argv[1], objective);
     const int64_t A = weights.get("model.action_out_proj.weight").shape[0];
     Synthetic in = make_inputs(batch, model_config.text_tokens, model_config.suffix_len, A);
     Blas blas;
@@ -170,6 +169,10 @@ int main(int argc, char** argv) {
   config.text_tokens = model_config.text_tokens;
   config.suffix_len = model_config.suffix_len;
   config.max_grad_norm = form.max_grad_norm;
+  std::string frozen_list;
+  for (const std::string& f : form.frozen) frozen_list += (frozen_list.empty() ? "" : ",") + f;
+  if (!frozen_list.empty()) config.frozen = frozen_list.c_str();
+  if (!form.adapter.empty()) config.adapter = form.adapter.c_str();
   frt_trainer* trainer = nullptr;
   if (frt_trainer_create(&config, &trainer) != 0) {
     std::printf("[FAIL] frt_trainer_create: %s\n", frt_last_error());

@@ -61,6 +61,8 @@ inline Profile parse_profile(const std::string& name) {
 // The dtype a parameter is held in under `profile`, given the dtype the checkpoint stores it in (ModelWeights::load).
 // Names are the host-wrapper names ("model.<...>"); the same suffixes match the shorter export names.
 inline DType param_dtype(Profile profile, const std::string& name, DType stored) {
+  // a PEFT adapter's low-rank factors stay as the host holds them (fp32 over a bf16 model) under every profile
+  if (name.find(".lora_A.") != std::string::npos || name.find(".lora_B.") != std::string::npos) return stored;
   if (profile == Profile::kAllBf16) return DType::BF16;
   if (profile == Profile::kF32MasterAutocast) return DType::F32;
   // kOpenpiBf16 and kOpenpiJax: the openpi PyTorch host's f32 parameters
@@ -96,6 +98,7 @@ inline bool ends_with(const std::string& name, const char* tail) {
 // kF32MasterAutocast: every linear and the patch convolution (norm weights and biases, the position embedding and the
 // token embedding stay fp32: their ops are not autocast). kOpenpiJax: the adaptive-norm dense layers only.
 inline bool bf16_operand(Profile profile, const std::string& name) {
+  if (name.find(".lora_A.") != std::string::npos || name.find(".lora_B.") != std::string::npos) return false;  // the adapter computes in fp32
   if (profile == Profile::kOpenpiJax) {
     return detail::ends_with(name, "input_layernorm.dense.weight") || detail::ends_with(name, "input_layernorm.dense.bias") ||
            detail::ends_with(name, "post_attention_layernorm.dense.weight") || detail::ends_with(name, "post_attention_layernorm.dense.bias") ||

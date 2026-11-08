@@ -286,6 +286,22 @@ __global__ void k_scale_f32(const float* in, float* out, float scale, int64_t n)
   const int64_t i = FRT_INDEX();
   if (i < n) out[i] = in[i] * scale;
 }
+// LoRA: the fp32 low-rank output (times PEFT's scaling) joins the base output; the host adds a bf16 result to an fp32
+// tensor (promoted to fp32) and rounds the sum back to bf16.
+__global__ void k_add_scaled_f32_into_bf16(const float* src, float scale, uint16_t* dst, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i < n) dst[i] = bf16_store(bf16_load(dst[i]) + src[i] * scale);
+}
+__global__ void k_add_scaled_f32(const float* src, float scale, float* dst, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i < n) dst[i] = dst[i] + src[i] * scale;
+}
+// The input gradient through the host's x.to(fp32) cast of the LoRA path: rounded to bf16 there, then summed with the
+// base path's bf16 gradient as autograd accumulates two bf16 gradients (in fp32, rounded once).
+__global__ void k_add_rounded_f32_into_bf16(const float* src, uint16_t* dst, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i < n) dst[i] = bf16_store(bf16_load(dst[i]) + bf16_load(bf16_store(src[i])));
+}
 // bf16 copies of fp32 parameter ranges (element index shared by the two layouts): one block per range.
 // Element ranges [begin[t], end[t]) of fp32 values rounded into their bf16 shadows: kCastChunks blocks per range, each
 // striding over its range (a few large ranges would otherwise be a few blocks: the refresh after a step is memory-bound
@@ -2490,6 +2506,9 @@ void add_bf16_rows(const uint16_t* a, const uint16_t* b, uint16_t* out, int64_t 
 void add_f32(const float* a, const float* b, float* out, int64_t n) { FRT_LAUNCH(k_add_f32, n, a, b, out); }
 void add_bf16_into_f32(const uint16_t* src, float* dst, int64_t n, bool accumulate) { FRT_LAUNCH(k_add_bf16_into_f32, n, src, dst, accumulate); }
 void scale_f32(const float* in, float* out, float scale, int64_t n) { FRT_LAUNCH(k_scale_f32, n, in, out, scale); }
+void add_scaled_f32_into_bf16(const float* src, float scale, uint16_t* dst, int64_t n) { FRT_LAUNCH(k_add_scaled_f32_into_bf16, n, src, scale, dst); }
+void add_scaled_f32(const float* src, float scale, float* dst, int64_t n) { FRT_LAUNCH(k_add_scaled_f32, n, src, scale, dst); }
+void add_rounded_f32_into_bf16(const float* src, uint16_t* dst, int64_t n) { FRT_LAUNCH(k_add_rounded_f32_into_bf16, n, src, dst); }
 void cast_ranges_f32_to_bf16(const float* src, uint16_t* dst, const int64_t* begin, const int64_t* end, int64_t tasks) {
   if (tasks <= 0) return;
   const ::flashrt_train::profile::Scope scope("op:", "cast_ranges_f32_bf16", tasks);

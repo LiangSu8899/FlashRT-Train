@@ -264,16 +264,81 @@ time and inductor fell back, which is the form as shipped on this machine.
 | `dtype=bfloat16`, `freeze_vision_encoder` | 3731.0 M | 248.0 | 473.2 | 778.5 | 30.8 / 36.5 / 53.0 |
 | engine, every parameter trained | 4143.4 M | 132.8 | 345.1 | 623.8 | |
 
-The engine has no frozen- or low-rank-parameter form; its full step, which
-computes and applies the gradient of every parameter, is level with LeRobot's
-LoRA step at batch 1 and 12% behind it at batch 4 and 8. The LoRA form's
-backward still carries every activation gradient through the whole network
-(the frozen weights' input gradients), which is why it is not far below the
-full step; what it saves is the weight gradients (one GEMM per linear layer)
-and the optimizer. A frozen-parameter form of the engine would save the same
-and is roadmap work.
+The engine's full step, which computes and applies the gradient of every
+parameter, is level with LeRobot's LoRA step at batch 1 and 12% behind it at
+batch 4 and 8: the host's LoRA backward still carries every activation
+gradient through the whole network (the frozen weights' input gradients),
+which is why it is not far below its full step. The engine's own partial
+forms are § 5.3.
 
-### 5.3 Reading the comparison
+### 5.3 The engine in the partial-parameter forms
+
+The engine takes LeRobot's three forms (USAGE § 2.4): `frozen=vision_tower`
+(`freeze_vision_encoder`), `frozen=paligemma.` (`train_expert_only`) and a
+PEFT adapter (`--peft`, PEFT's defaults as LeRobot's trainer applied them in
+§ 5.2: r 8, alpha 8, scaling 1, dropout 0, 40 adapted linears, 0.68 M
+trainable). A frozen parameter gets no gradient and no optimizer state; the
+backward leaves out what only frozen parameters would need. What that is
+worth per form, on the same batch and in one process (`test_partial_forms`,
+receipt S47a, build of this commit), backward alone:
+
+| form | trainable parameters | backward, batch 1 | backward, batch 8 | arena peak, batch 8 |
+|---|---|---|---|---|
+| full step | 805 (4.14 B) | 66.1 ms | 393.3 ms | 19.2 GiB |
+| frozen vision tower | 368 (3.73 B) | 50.6 ms | 312.8 ms | 15.0 GiB |
+| frozen PaliGemma (expert only) | 208 (0.43 B in the graph) | **8.1 ms** | **14.5 ms** | 5.2 GiB |
+| LoRA r 8 | 80 (0.68 M) | 10.5 ms (bench, batch 4) | 14.1 ms (bench) | |
+
+The forward is the same work in every form (the frozen parameters still
+compute), so the step of a frozen-PaliGemma or LoRA form is the forward plus
+a few milliseconds. The loss is bit-identical across the forms. The trainable
+parameters' gradients against the full step on the same batch: the frozen
+tower's 368 are **bit for bit** the full step's; the frozen PaliGemma's 208
+differ at the one-code level (median element unchanged, max |Δ| / max |g|
+8e-3 ≈ one bf16 code), because the one GEMM that then runs over fewer rows,
+the attention backward over the action tokens' 51 query rows instead of all
+1019, accumulates in another order, and the one-code difference at the top
+layer walks down 18 bf16 layers as any one-code perturbation does. Whether
+that is inside the host's own noise is the gates' question.
+
+Against the openpi PyTorch host in the same forms (dumps `--freeze vision_tower`,
+`--freeze paligemma.`, `--lora`, each with its doubled-batch pair; receipt
+S47b; σ = max of the engine's one-code perturbation, its GEMM-algorithm swap
+and the host pair):
+
+| form | m1 | m2: engine vs host / σ over the trainable gradients | m3: step-1 update / σ; parameters after the step |
+|---|---|---|---|
+| frozen vision tower | OK | 368 parameters: median 0.30, p90 0.45, max 2.16; 2 beyond 2σ (adaptive-norm dense biases), 0 beyond 2σ + 1e-2 | median 0.60, max 1.70, 0 beyond 2σ; 99.23% identical, the clip norm over the trainable gradients within |
+| frozen PaliGemma | OK | 208: median 0.28, p90 0.43, max 2.21; 2 beyond 2σ, 0 beyond 2σ + 1e-2 | median 0.65, max 1.73, 0 beyond 2σ; 99.37% identical |
+| LoRA r 8 | OK | 80 factors: median 0.13, p90 0.38, max 2.21; 1 beyond 2σ, 0 beyond 2σ + 1e-2 (the A factors' gradients are exactly zero on both sides: B starts at zero) | median 0.00 (A moves by weight decay alone, identically), max 1.71, 0 beyond 2σ; 356,608 elements changed by both, 99.99% identical overall; the factors' Adam moments cos > 0.99997 |
+
+The C ABI reproduces the engine's step bit for bit under each form (9 of 9
+checks). The restricted attention backward thus reads as the same class of
+difference as a GEMM algorithm swap, and the expert's gradients under a
+frozen PaliGemma sit where they sit under the full step.
+
+Same window against LeRobot's forms (receipt S47c; order: engine full, then
+per round engine LoRA → LeRobot LoRA → engine frozen PaliGemma → LeRobot
+`train_expert_only` → engine frozen tower → LeRobot `freeze_vision_encoder`,
+two rounds, engine full again at the end: 132.7 / 344.3 / 623.3 ms, the same
+as at the start). Medians, ms, two rounds where two numbers:
+
+| form | batch 1 | batch 4 | batch 8 | engine step split (round 1, batch 1 / 8) |
+|---|---|---|---|---|
+| LeRobot PEFT LoRA r 8 → engine, the same adapter | 136.6 / 143.6 → **41.4 / 42.9, 3.3×** | 301.8 / 302.5 → **113.4 / 113.5, 2.7×** | 550.7 / 552.3 → **210.6 / 210.7, 2.6×** | fwd 33.6 / 196.5, bwd 7.8 / 14.1, clip + AdamW 0.0 / 0.1 |
+| LeRobot `train_expert_only` → engine, `frozen=paligemma.` | 143.6 / 142.1 → 46.7 / 55.8, 2.5–3.1× | 320.7 / 320.4 → 118.2 / 118.7, 2.7× | 570.7 / 571.2 → 216.9 / 215.5, 2.6× | fwd 32.7 / 196.3, bwd 8.2 / 14.8, clip 0.7, AdamW 5.0 |
+| LeRobot `freeze_vision_encoder` → engine, `frozen=vision_tower` | 250.1 / 256.9 → 113.1 / 112.8, 2.2× | 474.4 / 474.1 → 298.6 / 298.1, 1.6× | 778.6 / 778.5 → 539.2 / 538.9, 1.45× | fwd 32.8 / 196.7, bwd 50.6 / 312.5, clip 3.6, AdamW 26.1 |
+
+The engine's expert-only step at batch 1 read 46.7 ms in round 1 and 55.8 ms
+in round 2 (the forward 32.7 vs 40.1 ms; the backward and optimizer the same):
+the slow reading is one of the two, not averaged away; the shared machine was
+otherwise idle. The host's LoRA and expert-only steps are within 7 ms of each
+other at every batch (both carry the full backward of the activation
+gradients through the network); the engine's are within 6 ms of each other
+too, and both are the forward plus 8–15 ms. The frozen tower saves the
+engine 16 / 46 / 81 ms of backward at batch 1 / 4 / 8 and 3.6 ms of optimizer.
+
+### 5.4 Reading the comparison
 
 - LeRobot's bf16 form keeps the SigLIP tower, the multi-modal projector and
   the language model's RMSNorm weights in fp32 (533.6 M parameters;
@@ -298,7 +363,7 @@ and is roadmap work.
 ## 6. Method notes
 
 - Interleaving order and timestamps are in the logs named by each receipt
-  (`s29.log`, `s30.log`, `s31.log`, `s46.log`; the host JSON lines beside them). A run
+  (`s29.log`, `s30.log`, `s31.log`, `s46.log`, `s47a.log`–`s47c.log`; the host JSON lines beside them). A run
   during which another tenant's load reached the GPU is discarded, not
   averaged.
 - Host and engine take the same synthetic inputs; the host's data

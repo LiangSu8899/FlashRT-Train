@@ -22,6 +22,7 @@ frt_train_test(test_backward_reference test_m2_backward.cpp)
 frt_train_test(test_step_reference test_m3_step.cpp)
 frt_train_test(test_activation_policy test_activation_policy.cpp)
 frt_train_test(test_dynamic_text test_dynamic_text.cpp)
+frt_train_test(test_partial_forms test_partial_forms.cpp)
 frt_train_test(step_digest step_digest.cpp)
 # The C ABI against the engine's own interface (links the shared library).
 add_executable(test_c_abi test_c_abi.cpp)

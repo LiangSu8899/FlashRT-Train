@@ -124,6 +124,49 @@ One step is `policy.forward` (the mean flow-matching loss), backward,
 preprocessor over synthetic observations of the checkpoint's features. The
 results are in [BENCHMARKS.md](BENCHMARKS.md) § 5.
 
+### 2.4 Partial-parameter forms: frozen parameters and LoRA
+
+The hosts train subsets of the model: LeRobot's `freeze_vision_encoder`
+(`requires_grad=False` on the SigLIP tower), `train_expert_only` (on all of
+PaliGemma), and PEFT LoRA (low-rank pairs over the action expert's q/v
+projections and the action and time projections, every base parameter
+frozen). The engine takes the same forms:
+
+- `frozen`: name fragments; a parameter whose name contains one is frozen.
+  LeRobot's two sets are `vision_tower` and `paligemma.`. A frozen parameter
+  gets no gradient and no optimizer state, and the backward leaves out every
+  part only frozen parameters would need: a frozen tower is not walked (the
+  projector's weight gradient is still formed); a frozen PaliGemma leaves out
+  the VLM half of every joint layer, and the attention backward runs over the
+  action tokens' query rows alone.
+- `adapter`: a PEFT adapter directory (`adapter_config.json` +
+  `adapter_model.safetensors`, as `PeftModel.save_pretrained` writes it). Its
+  pairs load as fp32 parameters `<linear>.lora_A.weight` / `<linear>.lora_B.weight`
+  next to the linear's weight, every base parameter is frozen (as PEFT does),
+  and each adapted linear runs as PEFT's: `y = base(x) + B(A(x_f32)) * alpha/r`
+  in fp32, rounded to the base output's dtype. Dropout, rsLoRA, DoRA and
+  `modules_to_save` are refused.
+
+Both are `Trainer` arguments / `frt_trainer_config` fields; the tests and
+benchmarks read `FRT_TRAIN_FROZEN` (comma-separated) and `FRT_TRAIN_ADAPTER`.
+The gradients of the trainable parameters are the full step's: a frozen form
+is checked against the engine's own full step bit for bit
+(`test_partial_forms`), and every form against the host's dump of the same
+form (the dump tool's `--freeze <fragments>` and `--lora [--lora-r 8 --lora-alpha 8]`,
+which saves the initial adapter under `<out>/adapter`):
+
+```bash
+# the host in LeRobot's three forms (openpi's PyTorch model with the same requires_grad sets / PEFT targets)
+python tools/dump_reference_openpi.py --checkpoint $CKPT --out $REF_FV --freeze vision_tower
+python tools/dump_reference_openpi.py --checkpoint $CKPT --out $REF_EO --freeze paligemma.
+python tools/dump_reference_openpi.py --checkpoint $CKPT --out $REF_LORA --lora          # PEFT in the host's environment
+# the engine in each form, the same tests
+FRT_TRAIN_FROZEN=paligemma. build/tests/test_partial_forms $CKPT 1                        # trainable grads vs the full step
+FRT_TRAIN_FROZEN=paligemma. build/tests/test_backward_reference $CKPT $REF_EO ${REF_EO}_dup
+FRT_TRAIN_ADAPTER=$REF_LORA/adapter build/tests/test_step_reference $CKPT $REF_LORA ${REF_LORA}_dup
+FRT_TRAIN_ADAPTER=$REF_LORA/adapter build/tests/bench_step $CKPT 8 6 2 --activation-budget-gib auto
+```
+
 ## 3. Equivalence tests
 
 The engine's form is selected by environment variables read by every test

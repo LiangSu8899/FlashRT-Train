@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define FRT_TRAIN_ABI_VERSION 7
+#define FRT_TRAIN_ABI_VERSION 8
 
 typedef struct frt_trainer frt_trainer;
 
@@ -57,6 +57,14 @@ typedef struct frt_trainer_config {
   const char* attention_logits; /* "bf16" | "fp32": the joint attention's scores rounded to bf16 before the softmax (the
                                   host's eager attention) or kept in fp32 (its fused SDPA kernels). A Tier-2 choice;
                                   NULL: FRT_TRAIN_ATTENTION_LOGITS, else bf16 */
+  /* Partial-parameter forms. The step computes no gradient and keeps no optimizer state for a frozen parameter, and
+     leaves out every part of the backward that only frozen parameters would need (a frozen vision tower: no tower
+     backward; a frozen PaliGemma: no VLM backward, the attention backward over the action tokens' rows only). */
+  const char* frozen;          /* comma-separated name fragments; a parameter whose name contains one is frozen (the host's
+                                  requires_grad=False sets: "vision_tower", "paligemma." ...); NULL: none */
+  const char* adapter;         /* a PEFT LoRA adapter directory (adapter_config.json + adapter_model.safetensors): its low-rank
+                                  pairs become trainable fp32 parameters "<linear>.lora_A.weight" / "<linear>.lora_B.weight" and
+                                  every base parameter is frozen, as PEFT does; NULL: none */
 } frt_trainer_config;
 
 /* Fills every field with its default (no checkpoint, flow_matching, openpi_bf16, foreach, openpi hyper-parameters). */
@@ -91,7 +99,8 @@ typedef struct frt_param_info {
   int64_t shape[8];
   int64_t numel;
   void* data;            /* device pointer to the parameter */
-  void* grad;            /* device pointer to its gradient (same dtype), NULL for a parameter outside the training graph */
+  void* grad;            /* device pointer to its gradient (same dtype), NULL for a parameter outside the training graph (frozen,
+                            or one the step never reaches) */
   void* exp_avg;         /* AdamW first moment (NULL without the optimizer or outside the graph) */
   void* exp_avg_sq;      /* AdamW second moment */
   int state_dtype;       /* frt_dtype of the moments: the parameter's, or FRT_F32 under "fused_fp32_master" */

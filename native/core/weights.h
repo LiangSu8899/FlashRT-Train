@@ -39,8 +39,10 @@ using ShadowFn = std::function<bool(const std::string& name)>;
 // optimizer-state buffer of the same layout serve every parameter, so the clip and the optimizer run as a few launches.
 class ModelWeights {
  public:
+  // `adapters`: further safetensors files whose tensors follow the checkpoint's in the layout (a PEFT LoRA adapter's
+  // low-rank pairs), under their engine names (core/adapter.h adapter_param_name).
   static ModelWeights load(const std::string& safetensors_path, const OutOfGraphFn& out_of_graph = {}, const ParamDTypeFn& dtype_for = {},
-                           size_t alignment = 64, const ShadowFn& shadow_for = {});
+                           size_t alignment = 64, const ShadowFn& shadow_for = {}, const std::vector<std::string>& adapters = {});
 
   const ParamView& get(const std::string& name) const;  // resolves checkpoint aliases
   bool contains(const std::string& name) const;

@@ -183,7 +183,7 @@ int main(int argc, char** argv) {
   const HostForm form = HostForm::from_env();
   const auto objective_ptr = form.make_objective();
   const Objective& objective = *objective_ptr;
-  auto weights = ModelWeights::load(argv[1], HostForm::out_of_graph_fn(objective), param_dtype_fn(config.profile), 64, shadow_fn(config.profile));
+  auto weights = form.load_weights(argv[1], objective);
   SafetensorsFile inputs(ref_dir + "/inputs.safetensors");
   Reference inter(ref_dir + "/intermediates.safetensors");
 
