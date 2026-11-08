@@ -19,6 +19,69 @@ from itself under a one-code perturbation
 (see [docs/EQUIVALENCE.md](docs/EQUIVALENCE.md)). Speed is reported only from
 same-window, interleaved A/B runs.
 
+## Quick start
+
+```bash
+git clone https://github.com/LiangSu8899/FlashRT-Train.git && cd FlashRT-Train
+cmake -S native -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=80   # 80: A100/A800, 90: H100/H800
+cmake --build build -j 2 && pip install -e .
+export FRT_TRAIN_LIB=$PWD/build/libflashrt_train.so
+# the public π0.5 base checkpoint (lerobot/pi05_base, safetensors) as $CKPT; the openpi form of the engine:
+export FRT_TRAIN_OBJECTIVE=flow_matching FRT_TRAIN_PROFILE=openpi_bf16 FRT_TRAIN_ADAMW=foreach FRT_TRAIN_TEXT_TOKENS=200 FRT_TRAIN_MAX_GRAD_NORM=1
+build/tests/step_digest $CKPT 1 2                                 # two training steps, digests of grads / params / moments
+build/tests/bench_step $CKPT 8 6 2 --activation-budget-gib auto   # step time at batch 8
+```
+
+From Python, one call per step:
+
+```python
+from flashrt_train.native import Trainer
+trainer = Trainer(ckpt, device=0, profile="openpi_bf16", objective="flow_matching", adamw="foreach", text_tokens=200, max_grad_norm=1.0)
+result = trainer.step(images, lang_tokens, lang_masks, actions, noise, lr=lr, time=times)   # loss and clip statistics
+```
+
+Building, the two openpi hosts (PyTorch and JAX), the reference dumps, every
+test and benchmark command: **[docs/USAGE.md](docs/USAGE.md)**. How a result
+is judged: **[docs/EQUIVALENCE.md](docs/EQUIVALENCE.md)**. The numbers below
+with their method and machine state: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
+
+## Speed
+
+Same GPU, same window, host and engine interleaved; medians over the timed
+steps. A800 80 GB, one GPU, the openpi PyTorch host in its training form (TF32
+on, gradient checkpointing on, foreach AdamW) and without checkpointing; the
+engine in the openpi profile with its automatic activation budget.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/openpi_torch_step_dark.svg">
+  <img alt="π0.5 training step time, openpi PyTorch host vs FlashRT-Train, batch 1/4/8 on one A800" src="docs/assets/openpi_torch_step_light.svg" width="820">
+</picture>
+
+| batch per GPU | host, checkpointing on | host, checkpointing off | engine | engine vs host (on / off) |
+|---|---|---|---|---|
+| 1 | 574 ms | 433 ms | **133 ms** | **4.3× / 3.3×** |
+| 4 | 837 ms | 655 ms | **344 ms** | **2.4× / 1.9×** |
+| 8 | 1341 ms | 1071 ms | **624 ms** | **2.15× / 1.7×** |
+
+Against openpi's JAX implementation in its training form (`train_step` under
+`jax.jit`, rematerialized blocks, optax AdamW on fp32 parameters), same window:
+292 / 668–683 / 1158 ms at batch 1 / 4 / 8, so the engine is **2.2× / 1.9× /
+1.86×** faster than the JAX host.
+
+Where the time goes, by sub-structure (the host's time from CUDA events at its
+module boundaries, the engine's from its profiled ranges):
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/openpi_torch_parts_dark.svg">
+  <img alt="π0.5 training step by sub-structure at batch 8: SigLIP, joint transformer, recompute, clip, AdamW" src="docs/assets/openpi_torch_parts_light.svg" width="900">
+</picture>
+
+The gradients behind these times are the host's: bitwise where the arithmetic
+is the same, and within the host's own one-code noise where only the
+accumulation order differs ([docs/EQUIVALENCE.md](docs/EQUIVALENCE.md)). The
+full tables, the per-batch breakdowns, the JAX host and the machine state of
+every run are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
 ## Status
 
 Pre-alpha. The native π0.5 training step (`native/`) runs on sm80 and is tested
@@ -39,7 +102,7 @@ yet; see [docs/ROADMAP.md](docs/ROADMAP.md) for the order of work and
 | Shown equivalent to the host on every target, bitwise or against the host's own noise | "Faster" without a numerical account |
 | Built for the training hardware people actually use: NVIDIA A/H-class GPUs, Hygon DCUs, then others | A single-vendor library |
 
-## Using the engine from a host
+## The engine from a host
 
 The engine is one shared library behind a C ABI
 ([native/api/flashrt_train.h](native/api/flashrt_train.h)): a trainer loads a
@@ -49,12 +112,6 @@ and times, and returns the loss and the clip statistics; parameters, gradients
 and optimizer states stay in the trainer and are read or written per parameter.
 [flashrt_train/native.py](flashrt_train/native.py) wraps it with ctypes for
 PyTorch tensors (`data_ptr()`) or anything with a CUDA array interface:
-
-```python
-from flashrt_train.native import Trainer  # FRT_TRAIN_LIB=/path/to/libflashrt_train.so
-trainer = Trainer("pi05.safetensors", profile="openpi_bf16", objective="flow_matching", text_tokens=200)
-result = trainer.step(images, lang_tokens, lang_masks, actions, noise, lr=lr, time=times)
-```
 
 `tests/native/test_c_abi` checks that a step through the library and the same
 step through the engine's C++ interface are bit for bit the same.
@@ -112,7 +169,7 @@ native/        C++/CUDA engine: shared semantic contract, per-target bundles, C 
 flashrt_train/ Python package: frontends (torch, jax)
 tests/         kernel-level and step-level tests against the host reference
 tools/         host reference dumps and the sigma-level assessment
-benchmarks/    same-window A/B timing
+benchmarks/    same-window A/B receipts (data) and the figure script
 docs/          architecture, equivalence, roadmap
 ```
 

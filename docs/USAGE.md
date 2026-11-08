@@ -1,0 +1,159 @@
+# Usage
+
+How to build the engine, run it against a host, run the equivalence tests and
+time it. The commands are the ones the receipts in
+[BENCHMARKS.md](BENCHMARKS.md) and [EQUIVALENCE.md](EQUIVALENCE.md) were made
+with. Paths are relative to the repository root; `$CKPT` is
+`model.safetensors` of the public π0.5 base checkpoint
+(`lerobot/pi05_base`, fp32, safetensors), `$REF` a reference dump directory.
+
+## 1. Build
+
+Requirements: CUDA 12.x toolkit, CMake ≥ 3.24, a C++20 compiler, cuBLASLt and
+NCCL (both ship with the toolkit / the CUDA packages), Python ≥ 3.10 with
+`numpy` for the ctypes binding. The engine has no Python build dependency and
+links no framework.
+
+```bash
+git clone https://github.com/LiangSu8899/FlashRT-Train.git
+cd FlashRT-Train
+cmake -S native -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=80   # 80: A100/A800; 90: H100/H800
+cmake --build build -j 2                      # the library and every test / benchmark binary (-j 2 on shared machines)
+export FRT_TRAIN_LIB=$PWD/build/libflashrt_train.so
+pip install -e .                              # the `flashrt_train` package (ctypes binding only)
+```
+
+Build products: `build/libflashrt_train.so` (the C ABI,
+[native/api/flashrt_train.h](../native/api/flashrt_train.h)) and the binaries
+under `build/tests/`. `-DFRT_TRAIN_BUILD_TESTS=OFF` builds the library alone.
+
+## 2. Hosts
+
+The engine is tested against two public hosts of the same model, both from
+[openpi](https://github.com/Physical-Intelligence/openpi): its PyTorch port
+(`PI0Pytorch`) and its original JAX implementation. The host supplies the
+reference: a *dump* of one training step (inputs, intermediate boundaries,
+every parameter gradient, the parameters after one optimizer step, a second
+forward) that the tests read.
+
+### 2.1 openpi PyTorch
+
+An environment with openpi's PyTorch dependencies (`torch`, `transformers
+4.53.2` with openpi's `transformers_replace` copied in, as openpi's README
+describes) and openpi's `src/` on `PYTHONPATH`.
+
+```bash
+# the reference dump: forward, backward, clip, one AdamW step, a second forward (about 25 GB at batch 1)
+python tools/dump_reference_openpi.py --checkpoint $CKPT --out $REF --batch 1 --seed 1234
+# the host's own noise: the same step with the one-code perturbation (tools/sigma_assess.py reads these as the control)
+python tools/dump_reference_openpi.py --checkpoint $CKPT --out ${REF}_hp1 --batch 1 --seed 1234 --perturb-seed 12345
+# the host's second run of the same samples (the batch doubled): the yardstick of the scalar readings
+python tools/dump_reference_openpi.py --checkpoint $CKPT --out ${REF}_dup --batch 1 --seed 1234 --duplicate-batch
+```
+
+The dump runs the host in its reference arithmetic (TF32 off after
+construction, so the fp32 layers are exact); the host's production form for
+timing is the one `scripts/train_pytorch.py` runs (TF32 on, gradient
+checkpointing as configured, foreach AdamW).
+
+### 2.2 openpi JAX
+
+An environment with openpi's JAX dependencies (`jax[cuda12] 0.5.3`, `flax`,
+`optax`, `augmax`) and openpi's `src/` on `PYTHONPATH`. The JAX model is built
+from the same safetensors checkpoint: [tools/openpi_jax.py](../tools/openpi_jax.py)
+inverts openpi's JAX→PyTorch conversion, so the two hosts start from identical
+fp32 weights.
+
+```bash
+XLA_PYTHON_CLIENT_MEM_FRACTION=0.95 python tools/bench_host_openpi_jax.py --checkpoint $CKPT --batch 1 4 8   # step time (section 4)
+```
+
+(The fp32 train state is 43.5 GB and the jitted step donates it; XLA's
+default 75% preallocation is not enough for batch 8 on an 80 GB device. The
+first step at each batch size compiles, 70–100 s.)
+
+The JAX reference dump and the engine's frontend for JAX arrays are the next
+items on the [roadmap](ROADMAP.md); until they land, the JAX host is a timing
+baseline, not an equivalence target.
+
+## 3. Equivalence tests
+
+The engine's form is selected by environment variables read by every test
+binary: the objective, the precision profile, the optimizer implementation,
+the text length, clipping (the openpi host's form below; a production host's
+form is documented with its reference).
+
+```bash
+export FRT_TRAIN_OBJECTIVE=flow_matching FRT_TRAIN_PROFILE=openpi_bf16 FRT_TRAIN_ADAMW=foreach \
+       FRT_TRAIN_TEXT_TOKENS=200 FRT_TRAIN_MAX_GRAD_NORM=1
+build/tests/test_m0_load      $CKPT                 # every parameter found, dtype per profile, nothing left over
+build/tests/test_m1_forward   $CKPT $REF            # masks and positions exact; every boundary against the one-code drift
+build/tests/test_m2_backward  $CKPT $REF ${REF}_dup # every parameter gradient: distance next to the engine's own yardsticks
+build/tests/test_m3_step      $CKPT $REF ${REF}_dup # step-1 update, total norm, step-2 loss; optimizer state exact checks
+build/tests/test_c_abi        $CKPT                 # the library's step bit for bit the engine's
+build/tests/step_digest       $CKPT 1 2             # the Tier-1 anchor: digests of grads / params / moments after two steps
+```
+
+`test_m1_kernels`, `test_m2_kernels`, `test_attention`, `test_reduction_order`,
+`test_activation_policy`, `test_adamw_torch` are the kernel-level tests (no
+dump needed; `test_adamw_torch` reads `tools/dump_adamw_reference.py`'s
+output). What each line of output means, and how a `[beyond]` reading is
+judged against the host's own draws, is in [EQUIVALENCE.md](EQUIVALENCE.md);
+`tools/sigma_assess.py` does that judgement from the tests' CSVs
+(`FRT_TRAIN_GATE_CSV=<path>`).
+
+## 4. Timing
+
+Speed is reported only from same-window, interleaved runs: host, engine, host,
+engine on the same GPU within minutes of each other, medians over the timed
+steps, both of the host's forms where it has two. The scripts:
+
+```bash
+# engine: one step = forward, backward, clip, AdamW; synthetic inputs of the host's shapes
+build/tests/bench_step $CKPT 8 6 2 --activation-budget-gib auto            # batch 8, 6 timed steps after 2 warm-up
+FRT_TRAIN_SYNC_PROFILE=1 build/tests/bench_step $CKPT 8 4 2 --activation-budget-gib auto   # per-range breakdown
+# openpi PyTorch host, production form (TF32 on, checkpointing on, foreach AdamW) and without checkpointing
+python tools/bench_host_openpi.py --checkpoint $CKPT --batch 1 4 8 --steps 6 --warmup 2
+python tools/bench_host_openpi.py --checkpoint $CKPT --batch 1 4 8 --steps 6 --warmup 2 --no-gradient-checkpointing
+python tools/profile_host_openpi.py --checkpoint $CKPT --batch 1 4 8          # the host's time by sub-structure
+# openpi JAX host
+python tools/bench_host_openpi_jax.py --checkpoint $CKPT --batch 1 4 8
+```
+
+`--activation-budget-gib auto` is the engine's default policy (keep as many
+layer activations as the arena has room for; recompute the rest; the
+gradients are the same bits either way). The results and the exact machine
+state they were taken in are in [BENCHMARKS.md](BENCHMARKS.md).
+
+## 5. Driving the engine from a host
+
+[flashrt_train/native.py](../flashrt_train/native.py) wraps the C ABI for
+anything that gives a device pointer (PyTorch tensors, CUDA array interface
+objects); masks and times are host arrays. The trainer owns the parameters,
+the gradients and the optimizer state; the host owns everything else.
+
+```python
+import os
+os.environ["FRT_TRAIN_LIB"] = "/path/to/libflashrt_train.so"
+from flashrt_train.native import Trainer
+
+trainer = Trainer("pi05.safetensors", device=0, profile="openpi_bf16", objective="flow_matching",
+                  adamw="foreach", text_tokens=200, max_grad_norm=1.0)
+for step, batch in enumerate(loader):
+    lr = schedule(step)                                   # the host's schedule, the host's value
+    r = trainer.step(images, lang_tokens, lang_masks, actions, noise, lr=lr, time=times)
+    print(r.loss_mean, r.grad_total_norm)                 # the clip statistics come back with the loss
+for p in trainer.params():                                # names and shapes as in the checkpoint
+    trainer.read_param(p.index, host_tensor_for(p))       # weights out, e.g. to save in the host's format
+trainer.close()
+```
+
+What a step takes beyond the base inputs (`loss_mask`, `soft_prompt_tokens` +
+`dataset_id`, `image_frames`), the three accumulation-order choices
+(`gemm_algo`, `mlp_gate_up`, `key_pitch`, `attention_logits`) and
+data-parallel training (`comm_unique_id`, `set_comm`, `shard_optimizer`) are
+described in the README's engine section; each is a `Trainer` argument or the
+`FRT_TRAIN_*` variable of the same name. The C ABI itself is
+[native/api/flashrt_train.h](../native/api/flashrt_train.h): one `frt_trainer_config`
+struct, `frt_trainer_step`, per-parameter read/write, and `frt_abi_version()`
+(hosts should check it; the field set grows with the version).

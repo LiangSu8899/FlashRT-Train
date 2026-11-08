@@ -1,0 +1,76 @@
+{
+  "title": "π0.5 training step, A800 80GB, one GPU: openpi PyTorch host vs FlashRT-Train",
+  "subtitle": "same window, interleaved, medians of 6 steps; host TF32 on, foreach AdamW; engine openpi_bf16 profile, auto activation budget",
+  "labels": {
+    "host_ckpt": "openpi PyTorch, gradient checkpointing on (its training form)",
+    "host_nockpt": "openpi PyTorch, gradient checkpointing off",
+    "engine": "FlashRT-Train"
+  },
+  "step": {
+    "batch": [
+      1,
+      4,
+      8
+    ],
+    "host_ckpt": [
+      573.8,
+      836.6,
+      1340.9
+    ],
+    "host_nockpt": [
+      432.9,
+      655.3,
+      1070.7
+    ],
+    "engine": [
+      132.7,
+      344.1,
+      624.1
+    ]
+  },
+  "parts": {
+    "batch": 8,
+    "title": "Where the step goes, batch 8",
+    "subtitle": "host: CUDA events at module boundaries; engine: profiled ranges scaled to the unprofiled step (BENCHMARKS.md § 3)",
+    "names": [
+      "SigLIP fwd",
+      "SigLIP bwd",
+      "joint fwd",
+      "joint bwd",
+      "recompute",
+      "grad clip",
+      "AdamW",
+      "other"
+    ],
+    "host_ckpt": [
+      60.2,
+      97.1,
+      209.4,
+      369.3,
+      471.4,
+      31.1,
+      95.2,
+      6.2
+    ],
+    "host_nockpt": [
+      52.5,
+      96.4,
+      209.6,
+      369.6,
+      210.9,
+      31.2,
+      95.2,
+      6.0
+    ],
+    "engine": [
+      38.0,
+      84.8,
+      148.8,
+      288.7,
+      0.0,
+      3.7,
+      27.9,
+      32.3
+    ]
+  }
+}

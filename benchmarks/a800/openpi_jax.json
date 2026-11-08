@@ -1,0 +1,54 @@
+{
+  "title": "π0.5 training step, A800 80GB, one GPU: openpi JAX host vs FlashRT-Train",
+  "receipt": "S31b, 2026-11-08, engine 62e3fdc; JAX 0.5.3, openpi 215abfb; two rounds JAX -> engine; then JAX without augmentation",
+  "step": {
+    "batch": [
+      1,
+      4,
+      8
+    ],
+    "jax_train": [
+      [
+        292.2,
+        292.3
+      ],
+      [
+        683.0,
+        668.1
+      ],
+      [
+        1160.2,
+        1158.0
+      ]
+    ],
+    "jax_no_augmentation": [
+      291.5,
+      677.2,
+      1157.4
+    ],
+    "engine": [
+      [
+        132.9,
+        132.7
+      ],
+      [
+        344.4,
+        345.4
+      ],
+      [
+        623.9,
+        623.9
+      ]
+    ],
+    "jax_peak_gib": [
+      53.68,
+      53.81,
+      54.05
+    ],
+    "jax_compile_s": [
+      72,
+      86,
+      95
+    ]
+  }
+}
