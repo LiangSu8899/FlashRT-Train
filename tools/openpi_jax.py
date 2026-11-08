@@ -227,6 +227,83 @@ def torch_state_to_jax_params(state, *, strip_prefix="model."):
     }
 
 
+def jax_params_to_torch_state(tree):
+    """The JAX parameter tree (or a gradient / moment tree of the same shape) -> openpi PyTorch module names, fp32
+    numpy arrays: openpi's conversion (examples/convert_jax_model_to_pytorch.py), applied to one stacked array at a
+    time. The tied embedding is reported under the language model's `embed_tokens.weight`, as the PyTorch host names
+    it."""
+    out = {}
+    img = tree["PaliGemma"]["img"]
+    llm = tree["PaliGemma"]["llm"]
+    A = lambda a: np.asarray(a, dtype=np.float32)  # noqa: E731
+
+    out[f"{VISION}embeddings.patch_embedding.weight"] = A(img["embedding"]["kernel"]).transpose(3, 2, 0, 1)
+    out[f"{VISION}embeddings.patch_embedding.bias"] = A(img["embedding"]["bias"])
+    out[f"{VISION}embeddings.position_embedding.weight"] = A(img["pos_embedding"])[0]
+    blk = img["Transformer"]["encoderblock"]
+    n_vis = A(blk["LayerNorm_0"]["scale"]).shape[0]
+    width = A(img["embedding"]["bias"]).shape[0]
+    for i in range(n_vis):
+        v = f"{VISION}encoder.layers.{i}."
+        out[v + "layer_norm1.weight"] = A(blk["LayerNorm_0"]["scale"])[i]
+        out[v + "layer_norm1.bias"] = A(blk["LayerNorm_0"]["bias"])[i]
+        out[v + "layer_norm2.weight"] = A(blk["LayerNorm_1"]["scale"])[i]
+        out[v + "layer_norm2.bias"] = A(blk["LayerNorm_1"]["bias"])[i]
+        out[v + "mlp.fc1.weight"] = A(blk["MlpBlock_0"]["Dense_0"]["kernel"])[i].T
+        out[v + "mlp.fc1.bias"] = A(blk["MlpBlock_0"]["Dense_0"]["bias"])[i]
+        out[v + "mlp.fc2.weight"] = A(blk["MlpBlock_0"]["Dense_1"]["kernel"])[i].T
+        out[v + "mlp.fc2.bias"] = A(blk["MlpBlock_0"]["Dense_1"]["bias"])[i]
+        attn = blk["MultiHeadDotProductAttention_0"]
+        for name, proj in (("query", "q_proj"), ("key", "k_proj"), ("value", "v_proj")):
+            out[v + f"self_attn.{proj}.weight"] = A(attn[name]["kernel"])[i].reshape(width, -1).T
+            out[v + f"self_attn.{proj}.bias"] = A(attn[name]["bias"])[i].reshape(-1)
+        out[v + "self_attn.out_proj.weight"] = A(attn["out"]["kernel"])[i].reshape(-1, width).T
+        out[v + "self_attn.out_proj.bias"] = A(attn["out"]["bias"])[i]
+    out[f"{VISION}post_layernorm.weight"] = A(img["Transformer"]["encoder_norm"]["scale"])
+    out[f"{VISION}post_layernorm.bias"] = A(img["Transformer"]["encoder_norm"]["bias"])
+    out[f"{PROJECTOR}weight"] = A(img["head"]["kernel"]).T
+    out[f"{PROJECTOR}bias"] = A(img["head"]["bias"])
+    out[EMBED] = A(llm["embedder"]["input_embedding"])
+
+    layers = llm["layers"]
+    for prefix, suffix, adarms in ((LM, "", False), (EXPERT, "_1", True)):
+        q = A(layers["attn"][f"q_einsum{suffix}"]["w"])  # [L, heads, D, hd]
+        kv = A(layers["attn"][f"kv_einsum{suffix}"]["w"])  # [L, 2, 1, D, hd]
+        o = A(layers["attn"][f"attn_vec_einsum{suffix}"]["w"])  # [L, heads, hd, D]
+        gating = A(layers[f"mlp{suffix}"]["gating_einsum"])  # [L, 2, D, F]
+        linear = A(layers[f"mlp{suffix}"]["linear"])  # [L, F, D]
+        n, heads, d, hd = q.shape
+        for i in range(n):
+            p = f"{prefix}layers.{i}."
+            out[p + "self_attn.q_proj.weight"] = q[i].transpose(0, 2, 1).reshape(heads * hd, d)
+            out[p + "self_attn.k_proj.weight"] = kv[i, 0, 0].T
+            out[p + "self_attn.v_proj.weight"] = kv[i, 1, 0].T
+            out[p + "self_attn.o_proj.weight"] = o[i].reshape(heads * hd, d).T
+            out[p + "mlp.gate_proj.weight"] = gating[i, 0].T
+            out[p + "mlp.up_proj.weight"] = gating[i, 1].T
+            out[p + "mlp.down_proj.weight"] = linear[i].T
+            for jax_name, torch_name in (
+                ("pre_attention_norm", "input_layernorm"),
+                ("pre_ffw_norm", "post_attention_layernorm"),
+            ):
+                node = layers[f"{jax_name}{suffix}"]
+                if adarms:
+                    out[p + f"{torch_name}.dense.weight"] = A(node["Dense_0"]["kernel"])[i].T
+                    out[p + f"{torch_name}.dense.bias"] = A(node["Dense_0"]["bias"])[i]
+                else:
+                    out[p + f"{torch_name}.weight"] = A(node["scale"])[i]
+        final = llm[f"final_norm{suffix}"]
+        if adarms:
+            out[f"{prefix}norm.dense.weight"] = A(final["Dense_0"]["kernel"]).T
+            out[f"{prefix}norm.dense.bias"] = A(final["Dense_0"]["bias"])
+        else:
+            out[f"{prefix}norm.weight"] = A(final["scale"])
+    for name in ("action_in_proj", "action_out_proj", "time_mlp_in", "time_mlp_out"):
+        out[f"{name}.weight"] = A(tree[name]["kernel"]).T
+        out[f"{name}.bias"] = A(tree[name]["bias"])
+    return out
+
+
 def build_model(checkpoint, config=None):
     """The JAX model with the checkpoint's parameters (fp32), and its config."""
     from openpi.models import pi0_config

@@ -72,9 +72,29 @@ XLA_PYTHON_CLIENT_MEM_FRACTION=0.95 python tools/bench_host_openpi_jax.py --chec
 default 75% preallocation is not enough for batch 8 on an 80 GB device. The
 first step at each batch size compiles, 70–100 s.)
 
-The JAX reference dump and the engine's frontend for JAX arrays are the next
-items on the [roadmap](ROADMAP.md); until they land, the JAX host is a timing
-baseline, not an equivalence target.
+The JAX reference dump writes the same layout as the PyTorch one, so the same
+tests read it:
+
+```bash
+# the PyTorch dump's inputs, so both hosts and the engine see one batch (about 70 GB: fp32 gradients and masters)
+XLA_PYTHON_CLIENT_MEM_FRACTION=0.95 python tools/dump_reference_openpi_jax.py --checkpoint $CKPT --out $REF_JAX \
+    --inputs $REF/inputs.safetensors
+# the host's second run of the same samples (the batch doubled): the host pair the tests read scalars against
+XLA_PYTHON_CLIENT_MEM_FRACTION=0.95 python tools/dump_reference_openpi_jax.py --checkpoint $CKPT --out ${REF_JAX}_dup \
+    --inputs $REF/inputs.safetensors --duplicate-batch
+```
+
+The dump re-expresses the forward with the model's own modules, checks the
+loss against openpi's `compute_loss` (equal up to XLA's fusion choices; the
+gap is recorded in `meta.json`), runs the f32 matmuls at `highest` precision
+(the reference arithmetic; the host trains under XLA's default, TF32 on
+Ampere, and at that setting its step is not bit-reproducible between
+processes), and writes gradients and updated parameters under the PyTorch
+host's names and in its dtypes (the JAX host holds fp32 parameters and casts
+to bf16 at use; `master_step1` carries the fp32 values).
+Its form against the engine's profiles is read in [BENCHMARKS.md](BENCHMARKS.md)
+§ 4 and [EQUIVALENCE.md](EQUIVALENCE.md); the engine's frontend for JAX arrays
+is the next item on the [roadmap](ROADMAP.md).
 
 ## 3. Equivalence tests
 
@@ -86,18 +106,20 @@ form is documented with its reference).
 ```bash
 export FRT_TRAIN_OBJECTIVE=flow_matching FRT_TRAIN_PROFILE=openpi_bf16 FRT_TRAIN_ADAMW=foreach \
        FRT_TRAIN_TEXT_TOKENS=200 FRT_TRAIN_MAX_GRAD_NORM=1
-build/tests/test_m0_load      $CKPT                 # every parameter found, dtype per profile, nothing left over
-build/tests/test_m1_forward   $CKPT $REF            # masks and positions exact; every boundary against the one-code drift
-build/tests/test_m2_backward  $CKPT $REF ${REF}_dup # every parameter gradient: distance next to the engine's own yardsticks
-build/tests/test_m3_step      $CKPT $REF ${REF}_dup # step-1 update, total norm, step-2 loss; optimizer state exact checks
-build/tests/test_c_abi        $CKPT                 # the library's step bit for bit the engine's
-build/tests/step_digest       $CKPT 1 2             # the Tier-1 anchor: digests of grads / params / moments after two steps
+build/tests/test_weights_load       $CKPT                 # m0: every parameter found, dtype per profile, nothing left over
+build/tests/test_forward_reference  $CKPT $REF            # m1: masks and positions exact; every boundary against the one-code drift
+build/tests/test_backward_reference $CKPT $REF ${REF}_dup # m2: every parameter gradient next to the engine's own yardsticks
+build/tests/test_step_reference     $CKPT $REF ${REF}_dup # m3: step-1 update, total norm, step-2 loss; optimizer exact checks
+build/tests/test_c_abi              $CKPT                 # the library's step bit for bit the engine's
+build/tests/step_digest             $CKPT 1 2             # the Tier-1 anchor: digests of grads / params / moments after two steps
 ```
 
-`test_m1_kernels`, `test_m2_kernels`, `test_attention`, `test_reduction_order`,
-`test_activation_policy`, `test_adamw_torch` are the kernel-level tests (no
-dump needed; `test_adamw_torch` reads `tools/dump_adamw_reference.py`'s
-output). What each line of output means, and how a `[beyond]` reading is
+`test_kernels_forward`, `test_kernels_backward`, `test_attention`,
+`test_reduction_order`, `test_activation_policy`, `test_dynamic_text`,
+`test_adamw_torch` are the kernel- and policy-level tests (no dump needed;
+`test_adamw_torch` reads `tools/dump_adamw_reference.py`'s output). The
+sources are `tests/native/test_m{0,1,2,3}_*.cpp`; the binaries carry the names
+above. What each line of output means, and how a `[beyond]` reading is
 judged against the host's own draws, is in [EQUIVALENCE.md](EQUIVALENCE.md);
 `tools/sigma_assess.py` does that judgement from the tests' CSVs
 (`FRT_TRAIN_GATE_CSV=<path>`).

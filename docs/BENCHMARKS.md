@@ -154,12 +154,36 @@ host's 464 + 110·B with checkpointing and 340 + 91·B without): no eager
 dispatch, and its optimizer and clipping are compiled into the step. The
 engine's per-sample cost (70 ms) is what remains below it.
 
-The JAX host here is a timing baseline. Its arithmetic differs from the
-PyTorch host's (fp32 parameters cast to bf16 at use, all residual streams
-bf16, the projections in fp32) and from every profile the engine currently
-has, so the JAX reference dump, the JAX one-code draws and the engine's
-profile for this form are the next milestone ([ROADMAP.md](ROADMAP.md), M5),
-not something these numbers claim.
+### 4.1 The engine against the JAX host's gradients
+
+`tools/dump_reference_openpi_jax.py` writes the JAX host's step in the
+PyTorch dump's layout (the PyTorch dump's inputs, so all three see one batch;
+f32 matmuls at `highest` precision, the reference arithmetic, under which the
+JAX step is bit-reproducible between processes; gradients and updated
+parameters in the PyTorch host's dtypes). The engine in the openpi profile
+against it (S34–S36, 2026-11-08):
+
+| test | reading |
+|---|---|
+| m1, forward | masks and positions exact; the action projection's bf16 codes equal the host's RNE codes except 1 of 51200 (an accumulation tie); every boundary within 2σ of its one-code drift; loss 1.95162 vs 1.95185 (rel 1.2e-4 with fp32 attention scores, 1.1e-4 with bf16) |
+| m2, gradients | 805 parameters (the 6 the loss does not reach left out, as the PyTorch host leaves them); yardstick = max(engine one-code, host doubled batch): 0 beyond 2σ; well-conditioned median 0.63, p90 1.01; the host's doubled-batch run is itself beyond 1σ of the engine's yardsticks on 725 of 805 (the JAX host's accumulation-order noise is large); 27 `k_proj.bias` noise-dominated, to which the softmax is invariant |
+| m3, step | step-1 update median 0.49σ, p99 0.98, 0 of 805 beyond 2σ (host pair: 795 of 805 beyond 1σ of the engine's one-code yardstick); total gradient norm within (engine 6.2805 fp64 vs host 6.2711; the host's doubled batch 6.1637); step-2 loss rel 2.4e-3 against the host pair's 6.1e-3, within; the optimizer-state dtype checks fail by construction (below) |
+
+Two things these readings are not. They are not the full sigma-level
+assessment of [EQUIVALENCE.md](EQUIVALENCE.md): that needs the host's own
+one-code draws, which the JAX dump does not produce yet (the per-layer
+boundaries are inside openpi's scanned blocks); the doubled-batch run is the
+host control here, and on this host it is a wide one (its step-1 loss moves
+by 7.6e-4 and its gradient norm by 1.7% between the single and the doubled
+batch, against 1e-4-level moves for the PyTorch host). And the optimizer is not the same form: the JAX host updates
+fp32 masters for every parameter and the engine's openpi profile updates the
+bf16 parameters directly (`foreach`, as the PyTorch host does), so after one
+step 99.0% of the parameters are identical against 99.998% for the PyTorch
+host; the engine's fp32-master implementation currently requires every
+parameter in bf16, and extending it to the openpi profile's 122 fp32
+parameters, with optax's clipping formula, is what a JAX-form step needs.
+The two attention-score roundings read the same against this host within the
+noise of one batch.
 
 ## 5. Method notes
 

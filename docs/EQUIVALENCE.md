@@ -341,6 +341,18 @@ doubled-batch run (`--duplicate-batch`) and its one-code draws
 All run from the command line, so that any claim about this engine, or about
 another training accelerator, can be checked with the same instrument.
 
+`dump_reference_openpi_jax.py` writes the same layout for openpi's JAX
+implementation of the model (the same checkpoint; the PyTorch dump's inputs
+with `--inputs`; the doubled batch with `--duplicate-batch`), so the three
+tests read a JAX reference unchanged. Its conventions: f32 matmuls at
+`highest` precision (the reference arithmetic, under which the JAX step is
+bit-reproducible); gradients and updated parameters in the PyTorch host's
+dtypes, the fp32 values the JAX host actually holds in `master_step1`; the
+parameters the loss does not reach left out, as PyTorch leaves their `.grad`
+None. What that host's readings mean, and what is not yet assessed against it
+(its one-code draws; its fp32-master optimizer against the openpi profile's
+direct bf16 update), is in [BENCHMARKS.md](BENCHMARKS.md) § 4.1.
+
 An assessment of one batch on the public path, with openpi installed and the
 public π0.5 base checkpoint converted to safetensors (see the header of
 `tools/dump_reference_openpi.py`):
