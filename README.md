@@ -116,18 +116,25 @@ and how to read the LeRobot rows (its bf16 form keeps the vision tower in fp32):
 
 A step this fast can be fed slower than it runs: LeRobot datasets store the
 cameras as AV1 video and every training sample decodes one frame per camera
-on the CPU, 55–120 ms each in a single process. `flashrt_train.data` is the
-feed that keeps up: the dataset's videos decoded once, sequentially, into a
-flat uint8 frame cache on the local disk (bit-identical to what
-`LeRobotDataset` returns, checked), the augmentation on the GPU, the next
-batch uploaded while the step runs. From the cache a four-worker loader
-serves over 1400 samples/s; fed this way the engine's step at batch 8 costs
-6 ms (1%) more than on synthetic inputs. Whether that matters depends on the
-cores per device and the recordings: with 480×640 cameras on four cores per
-device the hosts' own feed holds the LoRA step to 17 samples/s and the cache
-gives it back its 37, 2.2× end to end; with 224×224 cameras the hosts' feed
-keeps up and the cache only frees the CPU
-([docs/BENCHMARKS.md](docs/BENCHMARKS.md) § 6, [docs/USAGE.md](docs/USAGE.md) § 5).
+on the CPU. `flashrt_train.data` is an opt-in feed for that case: the videos
+decoded once into a frame cache on the local disk (bit-identical to what
+`LeRobotDataset` returns), augmentation on the GPU, the next batch uploaded
+while the step runs. In the host loop it is one swap, `CachedLeRobotDataset`
+for `LeRobotDataset`; the engine does not change. When it pays, measured on
+the A800 node at batch 8 (end-to-end samples/s, hosts' feed → cache):
+
+| recordings | step | cores per device | hosts' feed → cache | gain |
+|---|---|---|---|---|
+| 480×640 | LoRA, 212 ms | 4 | 16.9 → 36.9 | **2.2×** |
+| 480×640 | LoRA, 212 ms | 8 / 16 | 33.5 → 37.0 / 25.9 → 37.0 | 1.1× / 1.4× |
+| 224×224 | LoRA, 212 ms | 4 / 8 | 36.5 → 37.0 | none |
+| any | full step, 624 ms | 4–128 | ≈ equal | none |
+
+Rule: the cache pays when the step needs more samples per second than the
+hosts' feed delivers on your core budget; `tools/bench_data_path.py
+--host-feed` under `taskset` measures both in one run. Details in
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md) § 6, usage in
+[docs/USAGE.md](docs/USAGE.md) § 5.
 
 ## Status
 
