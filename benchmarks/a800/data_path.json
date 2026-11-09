@@ -1,0 +1,111 @@
+{
+  "title": "π0.5 data path on the A800 node (128 cores, shared): LeRobotDataset video decode vs the FlashRT-Train frame cache, and the engine step fed by the cache",
+  "receipt": "S48/S49/S49b, 2026-11-09; synthetic LeRobot v3 datasets (3 cameras, fps 10, 50-step action window), batch 8; LeRobot default decoder on this machine = pyav (torchcodec unloadable), libaom for AV1; engine at the public tree (openpi_bf16, batch 8, 624 ms step = 12.8 samples/s per GPU)",
+  "lerobot_dataset_samples_per_s": {
+    "workers": [
+      0,
+      1,
+      4,
+      8,
+      16,
+      32
+    ],
+    "av1_224_gop2": [
+      19.9,
+      22.0,
+      70.2,
+      122.3,
+      143.8,
+      71.4
+    ],
+    "av1_224_gop2_cpu_transforms": [
+      17.0,
+      null,
+      null,
+      104.8,
+      null,
+      79.6
+    ],
+    "h264_224_gop2_crf23": [
+      14.7,
+      null,
+      95.1,
+      null,
+      250.7,
+      null
+    ],
+    "av1_480x640_gop2": [
+      12.0,
+      null,
+      63.9,
+      null,
+      46.7,
+      null
+    ],
+    "single_process_ms_per_frame": {
+      "av1_224_gop2": 75,
+      "av1_224_gop2_cpu_transforms": 41,
+      "h264_224_gop2_crf23": 73,
+      "av1_480x640_gop2": 121
+    }
+  },
+  "frame_cache": {
+    "av1_224": {
+      "frames": 18000,
+      "build_seconds": 3.0,
+      "workers": 16,
+      "decode_frames_per_s_per_worker": 581,
+      "size_gib": 2.5,
+      "bit_check": "PASS, 128 items"
+    },
+    "av1_480x640_to_224": {
+      "frames": 9000,
+      "build_seconds": 9.0,
+      "workers": 16,
+      "decode_frames_per_s_per_worker": 82,
+      "size_gib": 1.3
+    },
+    "random_150kb_reads_per_s": {
+      "local_disk": 32440,
+      "network_share": 256
+    }
+  },
+  "cached_vs_lerobot_samples_per_s": {
+    "workers": [
+      0,
+      4,
+      8
+    ],
+    "av1_224": {
+      "lerobot": [
+        15.6,
+        72.0,
+        136.1
+      ],
+      "cached": [
+        618.6,
+        1432.5,
+        986.8
+      ]
+    },
+    "av1_480x640_via_224_cache": {
+      "lerobot": [
+        9.4,
+        45.2,
+        87.4
+      ],
+      "cached": [
+        454.1,
+        1182.9,
+        979.4
+      ]
+    }
+  },
+  "engine_step_batch_8_ms": {
+    "alone_median": 626.2,
+    "fed_by_cache_median": 632.2,
+    "fed_by_cache_max": 633.9,
+    "data_path_cost_per_step": 6.0,
+    "end_to_end_samples_per_s": 12.7
+  }
+}

@@ -230,7 +230,43 @@ layer activations as the arena has room for; recompute the rest; the
 gradients are the same bits either way). The results and the exact machine
 state they were taken in are in [BENCHMARKS.md](BENCHMARKS.md).
 
-## 5. Driving the engine from a host
+## 5. The data path
+
+The speed numbers of § 4 feed the step synthetic inputs; a real run feeds it
+from a LeRobot dataset (openpi's PyTorch trainer and LeRobot's both do), where
+every sample decodes one video frame per camera on the CPU inside a DataLoader
+worker. `flashrt_train.data` is the path that keeps up with the step:
+
+- `build_frame_cache` / `tools/build_frame_cache.py`: decode every camera of
+  the dataset once, sequentially (the cheap order), into one flat
+  `uint8 [total_frames, H, W, 3]` file per camera, optionally resized to the
+  model's input size on the way. 224×224 frames are 150 KB each. Frames are
+  written and read with positional I/O, never memory-mapped. Put the cache on
+  a local disk: random 150 KB reads from a network share run two orders of
+  magnitude slower than from a local NVMe, and mmap writeback on a FUSE share
+  stalls outright.
+- `CachedLeRobotDataset`: the items `LeRobotDataset` returns (frames, action
+  windows with their `_is_pad` masks, the scalar columns, the task string),
+  frames read from the cache instead of decoded. `tools/check_frame_cache.py`
+  compares it with `LeRobotDataset` on random items bit for bit.
+- `GpuImageAugment`: crop, rotation and color jitter on the device on the
+  uint8 batch, output the engine's bf16 images in [-1, 1].
+- `DevicePrefetcher`: the next batch uploaded on a side stream while the step
+  runs.
+
+```bash
+export PYTHONPATH=$PWD:<lerobot>/src
+python tools/make_lerobot_synthetic.py --root $DATA/synth --episodes 30 --frames 200 --cameras 3   # a dataset without anyone's recordings
+python tools/bench_dataloader_lerobot.py --root $DATA/synth --repo-id synthetic/pi05_cams --batch 8 --workers 0 4 16 --engine-step-ms 624
+python tools/build_frame_cache.py --root $DATA/synth --repo-id synthetic/pi05_cams --cache $DATA/synth_cache --workers 16 [--size 224 224]
+python tools/check_frame_cache.py --root $DATA/synth --repo-id synthetic/pi05_cams --cache $DATA/synth_cache
+FRT_TRAIN_LIB=build/libflashrt_train.so python tools/bench_data_path.py --root $DATA/synth --repo-id synthetic/pi05_cams \
+    --cache $DATA/synth_cache --batch 8 --workers 0 4 8 --checkpoint $CKPT        # loader rates, and the step fed by the cache vs alone
+```
+
+The results are in [BENCHMARKS.md](BENCHMARKS.md) § 6.
+
+## 6. Driving the engine from a host
 
 [flashrt_train/native.py](../flashrt_train/native.py) wraps the C ABI for
 anything that gives a device pointer (PyTorch tensors, CUDA array interface

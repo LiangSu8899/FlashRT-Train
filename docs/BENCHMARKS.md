@@ -360,10 +360,119 @@ engine 16 / 46 / 81 ms of backward at batch 1 / 4 / 8 and 3.6 ms of optimizer.
   in the local Hugging Face cache (`HF_HUB_OFFLINE=1`); the machine was
   otherwise as in § 1.
 
-## 6. Method notes
+## 6. The data path
+
+Every step above takes synthetic inputs. A real run feeds the step from a
+LeRobot dataset, and there every sample decodes one video frame per camera on
+the CPU in a DataLoader worker: LeRobot stores cameras as AV1 video with a
+keyframe every two frames, and openpi's PyTorch trainer and LeRobot's both
+sample frames at random across episodes. This section measures that feed on
+the machine of § 1 (128 cores, two tenants' loads on the box at the time, load
+average 8–16) with synthetic LeRobot v3 datasets written by
+`tools/make_lerobot_synthetic.py` through LeRobot's own writer (no one's
+recordings), and the cache that `flashrt_train.data` puts under it. Commands in
+[USAGE.md](USAGE.md) § 5; the logs are `s48.log`, `s49.log`, `s49b.log`, the
+JSON beside them is summarized in `benchmarks/a800/data_path.json`.
+
+The engine's step at batch 8 is 624 ms, so one GPU consumes **12.8 samples/s**;
+that is the rate the loader has to hold per device.
+
+### 6.1 LeRobotDataset as the hosts use it
+
+`LeRobotDataset` with the hosts' `delta_timestamps` (50-step action window),
+three cameras, batch 8, LeRobot's default decoder as installed on this machine
+(torchcodec present but unloadable, so its `pyav` fallback with libaom for
+AV1), no image transforms unless stated. Samples per second through a
+DataLoader, by worker count:
+
+| dataset | single process, one frame | 0 workers | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| AV1, 224×224, GOP 2 (LeRobot's default encoding) | 75 ms | 19.9 | 70.2 | 122.3 | **143.8** | 71.4 |
+| the same, with LeRobot's CPU image transforms | 41 ms + 12 ms transforms | 17.0 | — | 104.8 | — | 79.6 |
+| H.264, 224×224, GOP 2, crf 23 | 73 ms | 14.7 | 95.1 | — | **250.7** | — |
+| AV1, 480×640, GOP 2 | 121 ms | 12.0 | **63.9** | — | 46.7 | — |
+
+Reading:
+
+- The cost is the software decode, not the seek: with a keyframe every two
+  frames a random access decodes at most two frames, and a 224×224 AV1 frame
+  still costs 55–75 ms in one process (the same decoder runs ~500 frames/s
+  sequentially, § 6.2). The single-process figures drift with the other
+  tenants' load (75 and 41 ms for the same file on two runs); the sweeps are
+  the reading.
+- At 224×224 on 128 cores the feed is not the bottleneck: 16 workers hold
+  11 A800s at batch 8 on AV1 and 19 on H.264. Past 16 workers the rate falls
+  (32 workers: 71 samples/s, worst batch 2.5 s): libaom decodes with its own
+  threads and the processes oversubscribe the box.
+- At 480×640, the resolution of the common camera recordings, the feed holds
+  five GPUs with 4 workers and *fewer* with 16 (worst batch 2.7 s), and the
+  per-sample CPU cost scales with the pixels while the step's does not (the
+  model resizes to 224×224). This is where the data path gates the step on
+  smaller machines, on a node with 8 GPUs and 32–64 cores, or with CPU
+  augmentation on (−15% here).
+
+### 6.2 The frame cache
+
+`build_frame_cache` decodes every video once, sequentially, into one flat
+uint8 `[total_frames, H, W, 3]` file per camera (150 KB per 224×224 frame),
+optionally resizing on the way; `CachedLeRobotDataset` serves the items
+`LeRobotDataset` serves, frames read with `pread` from the cache. The cache
+lives on the local disk.
+
+| | AV1 224×224 (30 episodes, 6000 frames × 3 cameras) | AV1 480×640 → 224×224 in the cache (15 episodes, 3000 × 3) |
+|---|---|---|
+| build, 16 workers | 18 000 frames in 3.0 s; 581 frames/s per worker | 9 000 frames in 9.0 s; 82 frames/s per worker (decode at 480×640 plus the resize) |
+| size | 2.5 GiB | 1.3 GiB |
+| bit check against `LeRobotDataset` | 128 random items, 3 cameras, horizon 50: every value bit-identical (`FRAME_CACHE_CHECK PASS`) | — |
+
+A million frames per camera build in about 30 minutes on 16 cores at this rate
+and take 150 GB per camera; the sequential decode is 7–8× cheaper per frame
+than the random access the loader pays, and it is paid once.
+
+Samples per second, batch 8, the same items from `LeRobotDataset` and from the
+cache:
+
+| workers | AV1 224×224: LeRobotDataset | cached | AV1 480×640: LeRobotDataset | cached (224 cache) |
+|---|---|---|---|---|
+| 0 | 15.6 | 618.6 (39.6×) | 9.4 | 454.1 (48×) |
+| 4 | 72.0 | **1432.5** (19.9×) | 45.2 | **1182.9** (26×) |
+| 8 | 136.1 | 986.8 (7.2×) | 87.4 | 979.4 (11×) |
+
+From the cache the loader holds 100 GPUs with four workers; what remains is
+the DataLoader's own collation and inter-process copies (more workers than
+four cost rate here, not add it). The 480×640 source costs the same as the
+224×224 one once the resize is in the cache.
+
+Where the cache lives matters more than how it is read: random 150 KB reads
+of the cache file ran at 32 440 frames/s from the node's local disk and at
+256 frames/s from the network share the datasets are on (page cache warm,
+both); the files are written and read with positional I/O because the first
+build, memory-mapped onto that share, sat in FUSE writeback for over an hour
+and wrote nothing.
+
+### 6.3 The step fed by the cache
+
+`tools/bench_data_path.py` runs the engine step at batch 8 on synthetic
+inputs, then the same step fed by `CachedLeRobotDataset` through a DataLoader
+(8 workers), `DevicePrefetcher` (the next batch uploaded on a side stream) and
+`GpuImageAugment` (random crop, ±5° rotation, color jitter on the device,
+output bf16 in [−1, 1]), in one process, one after the other:
+
+| | step, median of 20 | max |
+|---|---|---|
+| engine alone, synthetic inputs | 626.2 ms | — |
+| engine fed by the cached data path, GPU augmentation on | 632.2 ms | 633.9 ms |
+
+The data path costs **+6.0 ms per step (1%)**, 12.7 samples/s end to end
+against the 12.8 of the step alone, with no step waiting on data (the max is
+1.7 ms above the median). The six milliseconds are the augmentation and the
+host-side bookkeeping of the batch on the compute stream; the upload and the
+reads are hidden.
+
+## 7. Method notes
 
 - Interleaving order and timestamps are in the logs named by each receipt
-  (`s29.log`, `s30.log`, `s31.log`, `s46.log`, `s47a.log`–`s47c.log`; the host JSON lines beside them). A run
+  (`s29.log`, `s30.log`, `s31.log`, `s46.log`, `s47a.log`–`s47c.log`, `s48.log`, `s49.log`, `s49b.log`; the host JSON lines beside them). A run
   during which another tenant's load reached the GPU is discarded, not
   averaged.
 - Host and engine take the same synthetic inputs; the host's data

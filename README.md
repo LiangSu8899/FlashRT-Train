@@ -114,6 +114,17 @@ Milliseconds behind every multiple, per-batch breakdowns, every host form
 and how to read the LeRobot rows (its bf16 form keeps the vision tower in fp32):
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
+A step this fast can be fed slower than it runs: LeRobot datasets store the
+cameras as AV1 video and every training sample decodes one frame per camera
+on the CPU, 55–120 ms each in a single process. `flashrt_train.data` is the
+feed that keeps up: the dataset's videos decoded once, sequentially, into a
+flat uint8 frame cache on the local disk (bit-identical to what
+`LeRobotDataset` returns, checked), the augmentation on the GPU, the next
+batch uploaded while the step runs. From the cache a four-worker loader
+serves over 1400 samples/s; fed this way the engine's step at batch 8 costs
+6 ms (1%) more than on synthetic inputs ([docs/BENCHMARKS.md](docs/BENCHMARKS.md) § 6,
+[docs/USAGE.md](docs/USAGE.md) § 5).
+
 ## Status
 
 Pre-alpha. The native π0.5 training step (`native/`) runs on sm80 and is tested
@@ -134,7 +145,7 @@ yet; see [docs/ROADMAP.md](docs/ROADMAP.md) for the order of work and
 | FlashRT-Train is | FlashRT-Train is not |
 |---|---|
 | A step-execution engine for embodied models: native forward + backward + gradient path + optimizer per `(model, target)` | A trainer or a training framework |
-| Framework-independent: the same library under PyTorch, JAX or a native loop, through a C ABI | A replacement for the host's data pipeline, logging or checkpointing |
+| Framework-independent: the same library under PyTorch, JAX or a native loop, through a C ABI | A replacement for the host's training loop, logging or checkpointing; its data module is a frame cache and a device-side feed under the host's own dataset, not a data framework |
 | Shown equivalent to the host on every target, bitwise or against the host's own noise; one kernel set for training and inference on the roadmap | "Faster" without a numerical account; a lower-precision shortcut |
 | Built for the training hardware people actually use: NVIDIA A/H-class GPUs, Hygon DCUs, then others | A single-vendor library |
 
@@ -214,7 +225,7 @@ updating everything after an all-reduce.
 
 ```
 native/        C++/CUDA engine: shared semantic contract, per-target bundles, C ABI
-flashrt_train/ Python package: frontends (torch, jax)
+flashrt_train/ Python package: frontends (torch, jax); data/ = frame cache, GPU augmentation, prefetch
 tests/         kernel-level and step-level tests against the host reference
 tools/         host reference dumps and the sigma-level assessment
 benchmarks/    same-window A/B receipts (data) and the figure script
