@@ -469,10 +469,76 @@ against the 12.8 of the step alone, with no step waiting on data (the max is
 host-side bookkeeping of the batch on the compute stream; the upload and the
 reads are hidden.
 
+### 6.4 Where the feed decides the training rate
+
+The speedup a faster step buys is paid out only while the feed keeps up, so
+the question is at which core budget per device the hosts' feed falls behind
+and the cache does not. `tools/bench_data_path.py --host-feed` runs the same
+engine step three ways in one process, under `taskset` to a core budget:
+alone on a fixed batch; fed the hosts' way (`LeRobotDataset` decoding video in
+its workers, LeRobot's CPU image transforms, the resize to 224×224 on the
+device as the host model does it); fed from the frame cache with the
+augmentation on the GPU. Batch 8, median of 20 steps, the other tenants' load
+on the box as in § 6.1 (`s50b.log`):
+
+| source | cores per device (workers) | step alone | fed by LeRobotDataset + CPU transforms | fed by the cache |
+|---|---|---|---|---|
+| AV1 224×224 | 8 (6) | 625.9 ms | 629.8 ms (+3.9), max 641 | 631.4 ms (+5.5), max 638 |
+| AV1 224×224 | 16 (14) | 627.2 ms | 631.8 ms (+4.7), max 646 | 633.7 ms (+6.5), max 636 |
+| AV1 480×640 | 8 (6) | 628.5 ms | 640.4 ms (+11.8), max 838 | 634.0 ms (+5.5), max 636 |
+| AV1 480×640 | 16 (14) | 628.2 ms | 658.8 ms (+30.5), max 823 | 633.4 ms (+5.2), max 643 |
+| AV1 480×640 | 128 (16) | 627.4 ms | 696.3 ms (+68.9), max 895 | 632.8 ms (+5.4), max 650 |
+
+Reading:
+
+- At 224×224 with the full step (624 ms, 12.8 samples/s per device) the
+  hosts' feed keeps up on eight cores; the cache buys nothing here, and its
+  GPU augmentation is a few milliseconds the CPU transforms are not. The data
+  path is not where this step's time goes.
+- At 480×640 the hosts' feed costs the step 2–11% and the worst steps run
+  200–270 ms long (a batch arriving late); more workers made it worse, not
+  better (libaom's own threads and the workers oversubscribe the cores and
+  contend with the process that launches the step). The cache holds the step
+  at +5 ms whatever the budget.
+- The feed decides the rate when the step needs more samples per second
+  than the budget's decode delivers: faster forms (the LoRA and
+  frozen-PaliGemma steps of § 5.3 need 37–38 samples/s per device at batch 8),
+  smaller core budgets, larger frames.
+
+The LoRA form (the adapter of § 5.3, 212 ms per step at batch 8, 37.7
+samples/s per device) at small core budgets, 30 steps each (`s50c.log`). The
+headline is the end-to-end rate, not the median step: a late batch stalls one
+step by a second and leaves the median almost untouched.
+
+| source | cores per device (workers) | step alone | fed by LeRobotDataset + CPU transforms | fed by the cache | end to end, host feed → cache |
+|---|---|---|---|---|---|
+| AV1 480×640 | 4 (3) | 212.4 ms | 227.8 ms median, max 1118 | 216.3 ms, max 225 | 16.9 → 36.9 samples/s (**2.2×**) |
+| AV1 480×640 | 8 (6) | 212.4 ms | 229.5 ms, max 360 | 215.7 ms, max 222 | 33.5 → 37.0 samples/s (1.10×) |
+| AV1 480×640 | 16 (14) | 212.4 ms | 302.0 ms, max 415 | 215.9 ms, max 227 | 25.9 → 37.0 samples/s (1.43×) |
+| AV1 224×224 | 4 (3) | 212.4 ms | 214.6 ms, max 259 | 215.7 ms, max 225 | 36.5 → 37.0 samples/s (1.01×) |
+| AV1 224×224 | 8 (6) | 212.3 ms | 214.4 ms, max 253 | 216.3 ms, max 223 | 36.4 → 37.0 samples/s (1.02×) |
+| full step, AV1 480×640 | 4 (3) | 626.7 ms | 640.7 ms, max 696 | 633.2 ms, max 643 | 12.4 → 12.6 samples/s (1.02×) |
+
+Reading:
+
+- With 480×640 recordings and a fast form, the hosts' feed is the training
+  rate: on four cores per device it delivers 17 samples/s against the step's
+  38, and the cache restores the step's own rate, 2.2× end to end. On eight
+  cores the feed almost keeps up (1.10×); on sixteen it falls behind again
+  (1.43×) because fourteen workers' libaom threads oversubscribe the budget,
+  so the host's remedy, more workers, is not one here. An eight-GPU node with
+  32–64 cores is the four-to-eight-cores-per-device row.
+- At 224×224 the hosts' feed holds even the LoRA step on four cores; the
+  cache's value there is only the CPU it frees (the decode is 95% of the
+  worker's time) and the stall-free maximum.
+- The cache's own cost is 3–6 ms per step everywhere: the GPU augmentation
+  and the batch's bookkeeping on the compute stream; the reads and the upload
+  are hidden behind the step.
+
 ## 7. Method notes
 
 - Interleaving order and timestamps are in the logs named by each receipt
-  (`s29.log`, `s30.log`, `s31.log`, `s46.log`, `s47a.log`–`s47c.log`, `s48.log`, `s49.log`, `s49b.log`; the host JSON lines beside them). A run
+  (`s29.log`, `s30.log`, `s31.log`, `s46.log`, `s47a.log`–`s47c.log`, `s48.log`, `s49.log`, `s49b.log`, `s50b.log`, `s50c.log`; the host JSON lines beside them). A run
   during which another tenant's load reached the GPU is discarded, not
   averaged.
 - Host and engine take the same synthetic inputs; the host's data

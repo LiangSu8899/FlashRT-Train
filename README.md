@@ -122,8 +122,12 @@ flat uint8 frame cache on the local disk (bit-identical to what
 `LeRobotDataset` returns, checked), the augmentation on the GPU, the next
 batch uploaded while the step runs. From the cache a four-worker loader
 serves over 1400 samples/s; fed this way the engine's step at batch 8 costs
-6 ms (1%) more than on synthetic inputs ([docs/BENCHMARKS.md](docs/BENCHMARKS.md) § 6,
-[docs/USAGE.md](docs/USAGE.md) § 5).
+6 ms (1%) more than on synthetic inputs. Whether that matters depends on the
+cores per device and the recordings: with 480×640 cameras on four cores per
+device the hosts' own feed holds the LoRA step to 17 samples/s and the cache
+gives it back its 37, 2.2× end to end; with 224×224 cameras the hosts' feed
+keeps up and the cache only frees the CPU
+([docs/BENCHMARKS.md](docs/BENCHMARKS.md) § 6, [docs/USAGE.md](docs/USAGE.md) § 5).
 
 ## Status
 

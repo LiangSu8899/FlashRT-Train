@@ -262,6 +262,9 @@ python tools/build_frame_cache.py --root $DATA/synth --repo-id synthetic/pi05_ca
 python tools/check_frame_cache.py --root $DATA/synth --repo-id synthetic/pi05_cams --cache $DATA/synth_cache
 FRT_TRAIN_LIB=build/libflashrt_train.so python tools/bench_data_path.py --root $DATA/synth --repo-id synthetic/pi05_cams \
     --cache $DATA/synth_cache --batch 8 --workers 0 4 8 --checkpoint $CKPT        # loader rates, and the step fed by the cache vs alone
+taskset -c 0-7 env FRT_TRAIN_LIB=build/libflashrt_train.so python tools/bench_data_path.py --root $DATA/synth --repo-id synthetic/pi05_cams \
+    --cache $DATA/synth_cache --batch 8 --skip-loader --host-feed --checkpoint $CKPT --engine-workers 6 [--adapter <peft dir>]
+    # at a core budget: the step alone, fed the hosts' way (LeRobotDataset + CPU transforms), fed from the cache
 ```
 
 The results are in [BENCHMARKS.md](BENCHMARKS.md) § 6.

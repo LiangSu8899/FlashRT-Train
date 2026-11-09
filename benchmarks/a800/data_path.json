@@ -1,6 +1,6 @@
 {
   "title": "π0.5 data path on the A800 node (128 cores, shared): LeRobotDataset video decode vs the FlashRT-Train frame cache, and the engine step fed by the cache",
-  "receipt": "S48/S49/S49b, 2026-11-09; synthetic LeRobot v3 datasets (3 cameras, fps 10, 50-step action window), batch 8; LeRobot default decoder on this machine = pyav (torchcodec unloadable), libaom for AV1; engine at the public tree (openpi_bf16, batch 8, 624 ms step = 12.8 samples/s per GPU)",
+  "receipt": "S48/S49/S49b, 2026-11-09; synthetic LeRobot v3 datasets (3 cameras, fps 10, 50-step action window), batch 8; LeRobot default decoder on this machine = pyav (torchcodec unloadable), libaom for AV1; engine at the public tree (openpi_bf16, batch 8, 624 ms step = 12.8 samples/s per GPU); S50b/S50c, 2026-11-09: the step fed the hosts' way vs from the cache under taskset core budgets",
   "lerobot_dataset_samples_per_s": {
     "workers": [
       0,
@@ -107,5 +107,156 @@
     "fed_by_cache_max": 633.9,
     "data_path_cost_per_step": 6.0,
     "end_to_end_samples_per_s": 12.7
+  },
+  "engine_fed_at_core_budget": {
+    "note": "batch 8; median step ms (alone / fed by LeRobotDataset + LeRobot CPU image transforms / fed by the cache with GPU augmentation) and end-to-end samples/s (host feed -> cache); workers = cores - 2",
+    "full_step": [
+      {
+        "source": "av1_224",
+        "cores": 8,
+        "alone_ms": 625.9,
+        "host_fed_ms": 629.8,
+        "host_fed_max_ms": 641.3,
+        "cache_fed_ms": 631.4,
+        "cache_fed_max_ms": 637.9,
+        "end_to_end": [
+          12.7,
+          12.7
+        ]
+      },
+      {
+        "source": "av1_224",
+        "cores": 16,
+        "alone_ms": 627.2,
+        "host_fed_ms": 631.8,
+        "host_fed_max_ms": 646.1,
+        "cache_fed_ms": 633.7,
+        "cache_fed_max_ms": 636.2,
+        "end_to_end": [
+          12.6,
+          12.6
+        ]
+      },
+      {
+        "source": "av1_480x640",
+        "cores": 4,
+        "alone_ms": 626.7,
+        "host_fed_ms": 640.7,
+        "host_fed_max_ms": 696.1,
+        "cache_fed_ms": 633.2,
+        "cache_fed_max_ms": 643.3,
+        "end_to_end": [
+          12.4,
+          12.6
+        ]
+      },
+      {
+        "source": "av1_480x640",
+        "cores": 8,
+        "alone_ms": 628.5,
+        "host_fed_ms": 640.4,
+        "host_fed_max_ms": 837.8,
+        "cache_fed_ms": 634.0,
+        "cache_fed_max_ms": 636.2,
+        "end_to_end": [
+          12.1,
+          12.6
+        ]
+      },
+      {
+        "source": "av1_480x640",
+        "cores": 16,
+        "alone_ms": 628.2,
+        "host_fed_ms": 658.8,
+        "host_fed_max_ms": 822.9,
+        "cache_fed_ms": 633.4,
+        "cache_fed_max_ms": 643.1,
+        "end_to_end": [
+          11.9,
+          12.6
+        ]
+      },
+      {
+        "source": "av1_480x640",
+        "cores": 128,
+        "workers": 16,
+        "alone_ms": 627.4,
+        "host_fed_ms": 696.3,
+        "host_fed_max_ms": 894.9,
+        "cache_fed_ms": 632.8,
+        "cache_fed_max_ms": 649.6,
+        "end_to_end": [
+          11.4,
+          12.6
+        ]
+      }
+    ],
+    "lora_step": [
+      {
+        "source": "av1_480x640",
+        "cores": 4,
+        "alone_ms": 212.4,
+        "host_fed_ms": 227.8,
+        "host_fed_max_ms": 1118.1,
+        "cache_fed_ms": 216.3,
+        "cache_fed_max_ms": 224.5,
+        "end_to_end": [
+          16.9,
+          36.9
+        ]
+      },
+      {
+        "source": "av1_480x640",
+        "cores": 8,
+        "alone_ms": 212.4,
+        "host_fed_ms": 229.5,
+        "host_fed_max_ms": 360.1,
+        "cache_fed_ms": 215.7,
+        "cache_fed_max_ms": 222.1,
+        "end_to_end": [
+          33.5,
+          37.0
+        ]
+      },
+      {
+        "source": "av1_480x640",
+        "cores": 16,
+        "alone_ms": 212.4,
+        "host_fed_ms": 302.0,
+        "host_fed_max_ms": 414.8,
+        "cache_fed_ms": 215.9,
+        "cache_fed_max_ms": 227.4,
+        "end_to_end": [
+          25.9,
+          37.0
+        ]
+      },
+      {
+        "source": "av1_224",
+        "cores": 4,
+        "alone_ms": 212.4,
+        "host_fed_ms": 214.6,
+        "host_fed_max_ms": 259.3,
+        "cache_fed_ms": 215.7,
+        "cache_fed_max_ms": 225.2,
+        "end_to_end": [
+          36.5,
+          37.0
+        ]
+      },
+      {
+        "source": "av1_224",
+        "cores": 8,
+        "alone_ms": 212.3,
+        "host_fed_ms": 214.4,
+        "host_fed_max_ms": 252.8,
+        "cache_fed_ms": 216.3,
+        "cache_fed_max_ms": 222.8,
+        "end_to_end": [
+          36.4,
+          37.0
+        ]
+      }
+    ]
   }
 }
