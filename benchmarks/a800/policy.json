@@ -1,6 +1,6 @@
 {
   "title": "π0.5 policy schedule on the A800: rollout, replay and on-policy update, FlashRT-Train vs the same loop over openpi's PyTorch model",
-  "receipt": "S51-S58, 2026-11-09/10; engine at the working tree (openpi_bf16, objective policy, gemm_algo invariant, reference 2048 rows / batch 8); openpi 215abfb, torch 2.7.1+cu126, TF32 as the host constructor leaves it; synthetic observations, ten steps, sigma 0.1; the action expert training (frozen paligemma.) unless stated",
+  "receipt": "S51-S65, 2026-11-09/10; engine at branch policy-loop (openpi_bf16, objective policy, gemm_algo invariant, reference width 8 samples); openpi 215abfb, torch 2.7.1+cu126, TF32 as the host constructor leaves it; synthetic observations, ten steps, sigma 0.1; the action expert training (frozen paligemma.) unless stated",
   "host_rollout_mismatch_width_8": {
     "note": "host rollout vs its own recomputation: fraction of velocity elements differing, relative rms, chain log-probability shift rms at sigma 0.2/0.1/0.05/0.02/0.01",
     "repeat": [
@@ -71,13 +71,13 @@
     ],
     "engine_vs_host": [
       1.0,
-      0.00313,
+      0.00298,
       [
-        0.186,
-        0.376,
-        0.798,
-        2.73,
-        9.02
+        0.17,
+        0.334,
+        0.666,
+        2.12,
+        7.32
       ]
     ],
     "engine_width_8_vs_single": [
@@ -92,7 +92,7 @@
       ]
     ],
     "ten_step_actions_relative_rms": {
-      "engine_vs_host": 0.01218,
+      "engine_vs_host": 0.01258,
       "host_single_vs_host": 0.0227
     }
   },
@@ -104,44 +104,52 @@
       32,
       64
     ],
+    "reference": "width 8 samples (rows floor 32); batched products 2048 rows, batch 8",
     "prefix_ms": [
-      32.3,
-      53.6,
-      187.4,
-      740.2,
-      1485.5
+      36.4,
+      59.7,
+      185.2,
+      730.1,
+      1463.4
     ],
     "velocity_ms_per_step": [
-      9.6,
-      9.72,
-      10.94,
-      16.69,
-      25.64
+      6.01,
+      6.13,
+      7.24,
+      14.03,
+      25.21
     ],
     "rollout_ms_per_sample": [
-      128.34,
-      75.4,
-      37.1,
-      28.35,
-      27.22
+      96.48,
+      60.47,
+      32.19,
+      27.2,
+      26.8
     ],
     "heuristic_rollout_ms_per_sample": [
-      63.76,
-      47.28,
-      32.24,
-      27.44,
-      27.0
+      68.31,
+      47.29,
+      32.19,
+      27.37,
+      26.87
+    ],
+    "fixed_reference_rollout_ms_per_sample": [
+      129.56,
+      75.46,
+      36.97,
+      28.28,
+      27.12
     ],
     "kept_prefix_update_ms_per_transition": {
-      "4": 11.1,
-      "8": 6.09,
-      "32": 2.22,
-      "64": 1.65
+      "4": 10.01,
+      "8": 5.53,
+      "32": 2.13,
+      "64": 1.63
     },
     "lora_kept_prefix_update_ms_per_transition": {
-      "8": 7.11,
-      "32": 2.41,
-      "64": 1.71
+      "8": 6.66,
+      "32": 2.32,
+      "64": 1.7
     }
   },
   "gates": {
@@ -176,147 +184,234 @@
     "heuristic_width_cells_differing": [
       32,
       32
-    ]
+    ],
+    "mlp_chunk_2_samples": "the schedule, width, replay and update gates and the training forward's width gate again with FRT_TRAIN_MLP_CHUNK_SAMPLES=2: 0 elements differ"
   },
   "loop": [
     {
       "width": 8,
       "minibatch": 4,
       "engine": {
-        "rollout_ms_per_sample": 37.0,
-        "replay_differing": 0,
+        "rollout_ms_per_sample": [
+          32.08,
+          32.23
+        ],
+        "replay_differing": [
+          0,
+          0
+        ],
         "elements": 115200,
-        "log_ratio_rms": 0,
-        "update_kept_ms": 51.8,
-        "update_recomputed_ms": 147.9
-      },
-      "host": {
-        "rollout_ms_per_sample": 57.8,
-        "replay_differing": 115198,
         "log_ratio_rms": [
-          0.097,
-          0.106
+          0.0,
+          0.0
         ],
         "ratio_range": [
-          0.8,
-          1.28
+          1.0,
+          1.0
         ],
-        "update_kept_ms": 96.6,
-        "update_recomputed_ms": 242.6
+        "update_kept_ms": 48.0,
+        "update_recomputed_ms": 146.4
+      },
+      "host": {
+        "rollout_ms_per_sample": [
+          56.36,
+          56.76
+        ],
+        "replay_differing": [
+          115198,
+          115198
+        ],
+        "elements": 115200,
+        "log_ratio_rms": [
+          0.09736,
+          0.1064
+        ],
+        "ratio_range": [
+          0.8026,
+          1.2813
+        ],
+        "update_kept_ms": 87.0,
+        "update_recomputed_ms": 223.4
       }
     },
     {
       "width": 32,
       "minibatch": 8,
       "engine": {
-        "rollout_ms_per_sample": 28.4,
-        "replay_differing": 0,
+        "rollout_ms_per_sample": [
+          27.46,
+          27.08
+        ],
+        "replay_differing": [
+          0,
+          0
+        ],
         "elements": 460800,
-        "log_ratio_rms": 0,
-        "update_kept_ms": 56.4,
-        "update_recomputed_ms": 242.4
-      },
-      "host": {
-        "rollout_ms_per_sample": 41.4,
-        "replay_differing": 268265,
         "log_ratio_rms": [
-          0.02,
-          0.029
+          0.0,
+          0.0
         ],
         "ratio_range": [
-          0.86,
-          1.28
+          1.0,
+          1.0
         ],
-        "update_kept_ms": 95.4,
-        "update_recomputed_ms": 357.9
+        "update_kept_ms": 52.3,
+        "update_recomputed_ms": 237.2
+      },
+      "host": {
+        "rollout_ms_per_sample": [
+          41.58,
+          41.35
+        ],
+        "replay_differing": [
+          268265,
+          270868
+        ],
+        "elements": 460800,
+        "log_ratio_rms": [
+          0.02946,
+          0.02012
+        ],
+        "ratio_range": [
+          0.8583,
+          1.2754
+        ],
+        "update_kept_ms": 94.1,
+        "update_recomputed_ms": 348.3
       }
     },
     {
       "width": 32,
       "minibatch": 32,
       "engine": {
-        "rollout_ms_per_sample": 28.2,
-        "replay_differing": 0,
-        "elements": 460800,
-        "log_ratio_rms": 0,
-        "update_kept_ms": 82.6,
-        "update_recomputed_ms": 876.4
-      },
-      "host": {
-        "rollout_ms_per_sample": 41.4,
-        "replay_differing": 0,
-        "log_ratio_rms": [
+        "rollout_ms_per_sample": [
+          27.08,
+          27.09
+        ],
+        "replay_differing": [
           0,
           0
         ],
-        "ratio_range": [
-          1,
-          1
+        "elements": 460800,
+        "log_ratio_rms": [
+          0.0,
+          0.0
         ],
-        "update_kept_ms": 132.3,
-        "update_recomputed_ms": 1049.1
+        "ratio_range": [
+          1.0,
+          1.0
+        ],
+        "update_kept_ms": 80.3,
+        "update_recomputed_ms": 831.2
+      },
+      "host": {
+        "rollout_ms_per_sample": [
+          41.48,
+          42.22
+        ],
+        "replay_differing": [
+          0,
+          0
+        ],
+        "elements": 460800,
+        "log_ratio_rms": [
+          0.0,
+          0.0
+        ],
+        "ratio_range": [
+          1.0,
+          1.0
+        ],
+        "update_kept_ms": 133.3,
+        "update_recomputed_ms": 1057.1
       }
     },
     {
       "width": 64,
       "minibatch": 64,
       "engine": {
-        "rollout_ms_per_sample": 27.2,
-        "replay_differing": 0,
-        "elements": 921600,
-        "log_ratio_rms": 0,
-        "update_kept_ms": 122.7,
-        "update_recomputed_ms": 2099.1
-      },
-      "host": {
-        "rollout_ms_per_sample": 40.3,
-        "replay_differing": 0,
-        "log_ratio_rms": [
+        "rollout_ms_per_sample": [
+          26.79,
+          26.85
+        ],
+        "replay_differing": [
           0,
           0
         ],
-        "ratio_range": [
-          1,
-          1
+        "elements": 921600,
+        "log_ratio_rms": [
+          0.0,
+          0.0
         ],
-        "update_kept_ms": 228.1,
-        "update_recomputed_ms": 2045.9
-      }
+        "ratio_range": [
+          1.0,
+          1.0
+        ],
+        "update_kept_ms": 121.1,
+        "update_recomputed_ms": 2170.4
+      },
+      "host": {
+        "rollout_ms_per_sample": [
+          40.26,
+          40.28
+        ],
+        "replay_differing": [
+          0,
+          0
+        ],
+        "elements": 921600,
+        "log_ratio_rms": [
+          0.0,
+          0.0
+        ],
+        "ratio_range": [
+          1.0,
+          1.0
+        ],
+        "update_kept_ms": 227.3,
+        "update_recomputed_ms": 2053.1
+      },
+      "note": "re-read in its own window (S65): the S64 window's engine arm was disturbed (kept update 155.8 ms, rollout 27.7 ms per sample)"
     },
     {
       "width": 32,
       "minibatch": 32,
       "form": "lora",
       "engine": {
-        "rollout_ms_per_sample": 29.0,
-        "replay_differing": 0,
+        "rollout_ms_per_sample": [
+          27.81,
+          27.81
+        ],
+        "replay_differing": [
+          0,
+          0
+        ],
         "elements": 460800,
-        "log_ratio_rms": 0,
-        "update_kept_ms": 83.3,
-        "update_recomputed_ms": 855.8
+        "update_kept_ms": 80.4,
+        "update_recomputed_ms": 872.1
       }
     }
   ],
   "gradient_cosine_engine_vs_host_autograd": {
     "action_out_proj.weight": [
       0.999986,
-      0.999987
+      0.999988
     ],
     "time_mlp_out.weight": [
-      0.998361,
-      0.999701
+      0.997956,
+      0.999532
     ],
-    "layers.0.self_attn.q_proj.weight": [
-      0.999785,
-      0.999892
+    "self_attn.q_proj": [
+      0.99975,
+      0.999898
     ],
-    "layers.9.mlp.down_proj.weight": [
-      0.999779,
-      0.999801
+    "mlp.down_proj": [
+      0.999794,
+      0.999803
     ],
-    "layers.17.mlp.gate_proj.weight": [
-      0.999908,
-      0.999945
+    "mlp.gate_proj": [
+      0.9999,
+      0.999938
     ]
   }
 }

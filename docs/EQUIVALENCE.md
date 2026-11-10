@@ -333,10 +333,14 @@ element, in the host and in the engine alike
 --heuristic`). Three statements replace that, all Tier 1:
 
 - **Width (Tier 1).** With `gemm_algo = "invariant"` every row-wise product
-  (a linear, a product whose first operand is not transposed) runs the
-  algorithm the heuristic picks for its operator at one reference width,
-  whatever the call's own row count and batch; a call the reference algorithm
-  cannot run is an error, never a fallback. One algorithm computes a row the
+  (a linear, a product whose first operand is not transposed) runs one
+  algorithm per operator, whatever the call's own row count and batch: the
+  one the heuristic picks at a reference (a linear's rows per sample times
+  `gemm_reference_width` samples, 8 by default; one fixed layout for the
+  attention products). A call the reference algorithm cannot run is an
+  error, never a fallback. Any reference gives width-invariant bits; two
+  references are two sets of algorithms and so two arithmetics, and a
+  rollout and its trainer must share one. One algorithm computes a row the
   same way in any GEMM (`probe_row_invariance`: every linear and attention
   shape of the step, 1 to 32 samples, first and last position). The other
   kernels of the forward reduce in a fixed order per row. So a sample's

@@ -5,6 +5,7 @@
 #include <map>
 #include <memory>
 #include <tuple>
+#include <utility>
 
 #include "core/cuda_buffer.h"
 #include "core/tensor.h"
@@ -78,6 +79,35 @@ class Blas {
   void set_invariant(bool on, int64_t reference_rows = kReferenceRows, int64_t reference_batch = kReferenceBatch);
   bool invariant() const { return invariant_; }
   static constexpr int64_t kReferenceRows = 2048, kReferenceBatch = 8;
+  static constexpr int64_t kReferenceWidth = 8;    // samples
+  static constexpr int64_t kMinReferenceRows = 32;  // under a reference width: algorithms picked for fewer rows are
+                                                   // special cases that do not run other row counts
+  // The reference as a width in samples. With a reference width W and the sample count of the running step known
+  // (set_samples), a linear over r rows per sample is pinned at r * W rows: the time conditioning (one row per
+  // sample), the action expert (the action tokens) and the language model (the prefix) each get the algorithm of
+  // their own row count at W samples instead of one fixed row count for all. A batched product keeps the fixed
+  // reference: its row count is not one number per operator (a joint attention and its two halves are the same
+  // operator and must stay one family). The rule assumes what holds for a model's forward: a linear's row count is
+  // its rows per sample times the samples (a row count the sample count does not divide falls back to the fixed
+  // reference). W = 0 is the fixed reference everywhere; the default is kReferenceWidth, and
+  // FRT_TRAIN_GEMM_REFERENCE_WIDTH sets W at construction.
+  void set_reference_width(int64_t samples);
+  int64_t reference_width() const { return reference_width_; }
+  // The number of samples the calls that follow compute (a step sets it on entry; 0: unknown).
+  void set_samples(int64_t samples) { samples_ = samples; }
+  // The sample count of the calls inside a scope, restored on exit: a loop that runs a product over a few samples at a
+  // time declares each chunk's count, or the chunk's rows would be read as a batch's.
+  class SampleScope {
+   public:
+    SampleScope(Blas& blas, int64_t samples) : blas_(blas), saved_(blas.samples_) { blas.samples_ = samples; }
+    ~SampleScope() { blas_.samples_ = saved_; }
+    SampleScope(const SampleScope&) = delete;
+    SampleScope& operator=(const SampleScope&) = delete;
+
+   private:
+    Blas& blas_;
+    int64_t saved_;
+  };
 
  private:
   struct Plan;
@@ -91,19 +121,23 @@ class Blas {
   // The plan after its first-call autotune (a no-op unless autotune is on): times the candidates with these operands.
   Plan& tuned(Plan& p, const void* first, const void* second, void* out, const float* alpha, const float* beta);
 
-  // The reference algorithm of a plan's operator family (the plan's key with the width fields cleared).
-  void pin_reference(Plan& p, const PlanKey& key);
+  // The reference algorithm of a plan's operator family (the plan's key with the width fields cleared, and a linear's
+  // rows per sample under a reference width).
+  void pin_reference(Plan& p, const PlanKey& key, int64_t unit);
+  int64_t width_unit(const PlanKey& key) const;
 
   cublasLtContext* handle_ = nullptr;
   int algo_rank_ = 0;
   bool autotune_ = false, autotune_log_ = false;
   bool invariant_ = false;
   int64_t reference_rows_ = kReferenceRows, reference_batch_ = kReferenceBatch;
+  int64_t reference_width_ = kReferenceWidth, samples_ = 0;
+  int64_t min_reference_rows_ = kMinReferenceRows;
   struct Family;
   std::map<PlanKey, std::unique_ptr<Family>> families_;
   DeviceBuffer workspace_;
   DeviceBuffer tune_out_;  // autotune: scratch output when the call accumulates into its output
-  std::map<PlanKey, std::unique_ptr<Plan>> plans_;
+  std::map<std::pair<PlanKey, int64_t>, std::unique_ptr<Plan>> plans_;  // by call shape and rows per sample
 };
 
 }  // namespace flashrt_train

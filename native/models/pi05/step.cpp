@@ -1130,6 +1130,7 @@ void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTens
     }
     for (int64_t s0 = 0; outputs && s0 < B; s0 += kMlpChunkSamples) {
       const int64_t n = std::min(kMlpChunkSamples, B - s0);
+      const Blas::SampleScope chunk_samples(blas_, n);
       const size_t mark = arena_.mark();
       const DTensor x = view(c.hn2_p, s0 * P * DV, {n, P, DV});
       // Same GEMM calls (and chunks) as the backward's recompute, into kept tensors or scratch.
@@ -1247,6 +1248,7 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
     const bool fused = fused_gate_up(gate_w, up_w) && sd == DType::BF16;
     for (int64_t s0 = 0; s0 < B; s0 += kMlpChunkSamples) {
       const int64_t n = std::min(kMlpChunkSamples, B - s0);
+      const Blas::SampleScope chunk_samples(blas_, n);
       const size_t mark = arena_.mark();
       const DTensor x = view(c.hn2_p, s0 * P * DV, {n, P, DV});
       const DTensor dy = as_dtype(view(d_prefix, s0 * P * DV, {n, P, DV}), DType::BF16);  // down_proj's output is bf16
@@ -1808,6 +1810,7 @@ DTensor Step::embed_prefix(const StepInputs& in, StepState& st, const Activation
 StepOutputs Step::forward(const StepInputs& in, StepState& st, const CaptureFn& capture, const ForwardHooks& hooks) {
   const int64_t B = in.batch, S = config_.suffix_len, DE = kExpertDim;
   const int64_t A = in.actions.shape[2];
+  blas_.set_samples(B);
   if (!st.prepared) prepare(in, st, false);
   if (activation_budget_ == kAutoBudget && B != auto_budget_batch_) {  // calibrate: recompute everything, measure the peak
     calibrating_budget_ = true;
@@ -1941,6 +1944,7 @@ void Step::backward(const StepInputs& in, const StepState& st, DeviceBuffer& gra
   }
   grads_ = static_cast<uint16_t*>(grads.data());
   grads_written_.clear();
+  blas_.set_samples(B);
   const SavedActivations* saved = static_cast<SavedActivations*>(st.saved.get());
   const size_t backward_mark = arena_.mark();
   NvtxRange backward_range("backward");
@@ -2247,6 +2251,7 @@ void Step::policy_vlm_layer(const DTensor& prefix_in, DTensor& prefix_out, int64
   const bool fused = fused_gate_up(gate_w, up_w);
   for (int64_t s0 = 0; s0 < B; s0 += kMlpChunkSamples) {  // the same GEMM calls and chunks as joint_layer
     const int64_t n = std::min(kMlpChunkSamples, B - s0);
+    const Blas::SampleScope chunk_samples(blas_, n);
     const size_t mark = arena_.mark();
     const DTensor x = view(hn2, s0 * P * DV, {n, P, DV});
     DTensor prod;
@@ -2426,6 +2431,7 @@ void Step::policy_prefix(const StepInputs& in, PolicyState& ps) {
   const int64_t P = prefix_len(), S = config_.suffix_len, HD = kHeadDim, DV = kVlmDim, K_A = P + S, K_P = key_pitch();
   if (static_cast<int64_t>(in.lang_masks.size()) != B * config_.text_tokens) throw std::runtime_error("policy schedule: lang_masks must be [batch, text_tokens]");
   NvtxRange range("policy.prefix");
+  blas_.set_samples(B);
   policy_allocate(B, ps);
   const size_t mark = arena_.mark();
 
@@ -2497,6 +2503,7 @@ void Step::policy_velocity(PolicyState& ps, const DTensor& x, const std::vector<
   text_len_ = ps.text_len;
   const int64_t P = prefix_len();
   NvtxRange range("policy.velocity");
+  blas_.set_samples(B);
   const size_t mark = arena_.mark();
   // the time embedding and its MLP, the action projection: the training forward's calls and cast points
   const DType time_dtype = compute_dtype("model.time_mlp_in");

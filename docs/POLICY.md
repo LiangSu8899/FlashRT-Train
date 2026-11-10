@@ -59,15 +59,27 @@ against them. Each half issues the calls `joint_layer` issues for its rows,
 on the same operand layouts.
 
 **Width-invariant GEMM algorithms.** `gemm_algo = "invariant"` runs every
-row-wise product on the algorithm cuBLASLt's heuristic picks for its operator
-at one reference width (2048 rows; batch 8 for batched products), whatever
-the call's own row count. `probe_row_invariance` measures the premise on
-every linear and attention shape of the step, from one sample's rows to
-thirty-two samples', first and last position: with the heuristic's own
-choice the rows differ at most widths (27 of 60 linear cells); on one
-algorithm, the unit's or the widest GEMM's, no row differs in any cell. A
-call the reference algorithm cannot run is an error, not a fallback. Every
-other kernel of the forward reduces in a fixed order per row.
+row-wise product on one algorithm per operator, whatever the call's own row
+count. `probe_row_invariance` measures the premise on every linear and
+attention shape of the step, from one sample's rows to thirty-two samples',
+first and last position: with the heuristic's own choice the rows differ at
+most widths (27 of 60 linear cells); on one algorithm no row differs in any
+cell. A call the pinned algorithm cannot run is an error, not a fallback.
+Every other kernel of the forward reduces in a fixed order per row.
+
+Which algorithm is pinned is a choice of speed, not of correctness, and it is
+made per operator at a **reference width** in samples (8 by default,
+`gemm_reference_width`): a linear over r rows per sample runs the algorithm
+cuBLASLt's heuristic picks for r × 8 rows. The time conditioning (one row
+per sample), the action expert (the action tokens) and the language model
+(the prefix) each get the algorithm of their own row count at that width, so
+a rollout or an update at the reference width runs exactly what the
+heuristic would have picked and the other widths pay for running its choice.
+The attention products keep one fixed reference (2048 query rows, batch 8):
+a joint attention and its two halves are the same operator on different row
+counts and must stay one family. Reference rows below 32 are raised to 32;
+algorithms picked for fewer rows are special cases that refuse other row
+counts.
 
 **The update on the rollout's prefix.** For the forms that freeze the prefix
 (the action expert trains, or adapters over it), a taped evaluation lays its
@@ -91,13 +103,14 @@ training forward itself); every row is "0 elements differ" on the A800:
 | replay | a ten-step rollout at width 4, its transitions in shuffled minibatches of 3 through the policy schedule, and through the training forward | 64 000 each |
 | update | gradients of the kept-prefix update (prefix exported at width 4 in another order, imported at 3) vs the training step's backward | 548 769 856 (action expert); 1 352 704 (LoRA adapter) |
 | loop, through the C ABI | `tools/policy_loop.py`: rollout at width W, every stochastic transition recomputed in minibatches of another size, prefix kept and recomputed | 115 200 (W 8) to 921 600 (W 64) |
+| chunks | the schedule, width, replay and update gates and the training forward's width gate again with the language model's MLP run two samples at a time (`FRT_TRAIN_MLP_CHUNK_SAMPLES=2`): a chunk of a batch must read as its own samples, not as the batch | the same counts |
 
 The training step's own digests are unchanged by the refactor that shares
 the prefix embedding and the rotary tables between the two schedules.
 
 ## 4. The API
 
-C ABI 9 (`native/api/flashrt_train.h`), wrapped by `flashrt_train.native.Trainer`:
+C ABI 10 (`native/api/flashrt_train.h`), wrapped by `flashrt_train.native.Trainer`:
 
 | call | what it does |
 |---|---|
@@ -117,47 +130,56 @@ rollout and update share the parameters, nothing is copied or reloaded.
 ## 5. Readings
 
 A800, one GPU, π0.5 base checkpoint, synthetic observations, ten steps;
-engine with invariant GEMMs; medians; the data is in
-`benchmarks/a800/policy.json`, the commands in [USAGE.md](USAGE.md) § 6.
+engine with invariant GEMMs at the default reference width of 8 samples;
+medians; the data is in `benchmarks/a800/policy.json`, the commands in
+[USAGE.md](USAGE.md) § 6.
 
 Rollout by width (`test_policy_rollout`; the heuristic column is the same
-schedule without width invariance):
+schedule without width invariance, the fixed-reference column pins every
+operator at 2048 rows, `gemm_reference_width = 0`):
 
-| width | prefix | velocity, per step | rollout per sample | samples/s | per sample with the heuristic | cost of invariance | kept-prefix update, per transition |
-|---|---|---|---|---|---|---|---|
-| 1 | 32.3 ms | 9.60 ms | 128.3 ms | 7.8 | 63.8 ms | 2.0× | |
-| 2 | 53.6 ms | 9.72 ms | 75.4 ms | 13.3 | 47.3 ms | 1.6× | |
-| 8 | 187.4 ms | 10.94 ms | 37.1 ms | 27.0 | 32.2 ms | 1.15× | 6.1 ms |
-| 32 | 740.2 ms | 16.69 ms | 28.4 ms | 35.3 | 27.4 ms | 1.03× | 2.2 ms |
-| 64 | 1485.5 ms | 25.64 ms | 27.2 ms | 36.7 | 27.0 ms | 1.01× | 1.65 ms |
+| width | prefix | velocity, per step | rollout per sample | samples/s | per sample with the heuristic | cost of invariance | per sample at the fixed reference | kept-prefix update, per transition |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 36.4 ms | 6.01 ms | 96.5 ms | 10.4 | 68.3 ms | 1.41× | 129.6 ms |  |
+| 2 | 59.7 ms | 6.13 ms | 60.5 ms | 16.5 | 47.3 ms | 1.28× | 75.5 ms |  |
+| 8 | 185.2 ms | 7.24 ms | 32.2 ms | 31.1 | 32.2 ms | 1.00× | 37.0 ms | 5.53 ms |
+| 32 | 730.1 ms | 14.03 ms | 27.2 ms | 36.8 | 27.4 ms | 0.99× | 28.3 ms | 2.13 ms |
+| 64 | 1463.4 ms | 25.21 ms | 26.8 ms | 37.3 | 26.9 ms | 1.00× | 27.1 ms | 1.63 ms |
 
 The update column is a taped evaluation and its backward for as many
-transitions as the width, the action expert training (`FRT_TRAIN_FROZEN=paligemma.`).
-Ten training forwards, the rollout without the schedule, take 6.7× the
-rollout at width 8.
+transitions as the width, the action expert training
+(`FRT_TRAIN_FROZEN=paligemma.`; 10.0 ms per transition at width 4). With a
+LoRA adapter over the action expert the rollout is 33.5 / 27.9 / 27.4 ms
+per sample at widths 8 / 32 / 64 and the kept-prefix update 6.66 / 2.32 / 1.70 ms
+per transition. Ten training forwards, the rollout without the schedule,
+take 7.5× the rollout at width 8.
 
 The loop, same process and window, the action expert training
 (`tools/policy_loop.py --host`; sigma 0.1; the loop around the host's model
-is the tool's, openpi ships no on-policy trainer):
+is the tool's, openpi ships no on-policy trainer; a side's rollout is the
+lower of its two arms' medians):
 
 | rollout width / minibatch | | rollout per sample | replay: elements that differ | log-ratio of a transition before any update, rms (ratio range) | update, prefix kept | update, prefix recomputed |
 |---|---|---|---|---|---|---|
-| 8 / 4 | engine | 37.0 ms | 0 of 115 200 | 0 (1, 1) | 51.8 ms | 147.9 ms |
-| | host | 57.8 ms | 115 198 | 0.097–0.106 (0.80, 1.28) | 96.6 ms | 242.6 ms |
-| | engine vs host | 1.56× | | | 1.87× | 1.64× |
-| 32 / 8 | engine | 28.4 ms | 0 of 460 800 | 0 (1, 1) | 56.4 ms | 242.4 ms |
-| | host | 41.4 ms | 268 265 | 0.020–0.029 (0.86, 1.28) | 95.4 ms | 357.9 ms |
-| | engine vs host | 1.46× | | | 1.69× | 1.48× |
-| 32 / 32 | engine | 28.2 ms | 0 of 460 800 | 0 (1, 1) | 82.6 ms | 876.4 ms |
-| | host | 41.4 ms | 0 | 0 (1, 1) | 132.3 ms | 1049.1 ms |
-| | engine vs host | 1.47× | | | 1.60× | 1.20× |
-| 64 / 64 | engine | 27.2 ms | 0 of 921 600 | 0 (1, 1) | 122.7 ms | 2099.1 ms |
-| | host | 40.3 ms | 0 | 0 (1, 1) | 228.1 ms | 2045.9 ms |
-| | engine vs host | 1.48× | | | 1.86× | 0.97× |
+| 8 / 4 | engine | 32.1 ms | 0 of 115 200 | 0 (1, 1) | 48.0 ms | 146.4 ms |
+| | host | 56.4 ms | 115 198 | 0.097–0.106 (0.80, 1.28) | 87.0 ms | 223.4 ms |
+| | engine vs host | 1.76× | | | 1.81× | 1.53× |
+| 32 / 8 | engine | 27.1 ms | 0 of 460 800 | 0 (1, 1) | 52.3 ms | 237.2 ms |
+| | host | 41.4 ms | 268 265–270 868 | 0.020–0.029 (0.86, 1.28) | 94.1 ms | 348.3 ms |
+| | engine vs host | 1.53× | | | 1.80× | 1.47× |
+| 32 / 32 | engine | 27.1 ms | 0 of 460 800 | 0 (1, 1) | 80.3 ms | 831.2 ms |
+| | host | 41.5 ms | 0 | 0 (1, 1) | 133.3 ms | 1057.1 ms |
+| | engine vs host | 1.53× | | | 1.66× | 1.27× |
+| 64 / 64 | engine | 26.8 ms | 0 of 921 600 | 0 (1, 1) | 121.1 ms | 2170.4 ms |
+| | host | 40.3 ms | 0 | 0 (1, 1) | 227.3 ms | 2053.1 ms |
+| | engine vs host | 1.50× | | | 1.88× | 0.95× |
 
-With a LoRA adapter over the action expert (engine, 32 / 32): rollout 29.0 ms
-per sample, replay 0 of 460 800, update 83.3 ms with the prefix kept and
-855.8 ms recomputed.
+The 64 / 64 row was read again in a window of its own; the first window's
+engine arm was disturbed (kept-prefix update 155.8 ms).
+
+With a LoRA adapter over the action expert (engine, 32 / 32): rollout 27.8 ms
+per sample, replay 0 of 460 800, update 80.4 ms with the prefix kept and
+872.1 ms recomputed.
 
 Reading:
 
@@ -166,33 +188,62 @@ Reading:
   otherwise (rms 0.10 per transition from width 8 to minibatches of 4, 0.02
   to 0.03 from 32 to 8, ratios out to 0.80 and 1.28), with its own key/value
   cache or without it.
-- **Rollout.** 1.5–1.6× the host. A rollout is 85% prefix at width 32, and
-  the prefix is the training forward's language-model half: its MLP GEMMs
-  run at 82% of the device's bf16 peak, the same library in both engines, so
-  what the engine gains is the rest (fused attention in the tower, fused
-  norms and activations, no framework between kernels, the ten velocity
-  steps). Against the per-shape heuristic, invariance costs 1–3% from width
-  32 and more below it (the action expert's small GEMMs run an algorithm
-  chosen for a wider call): 15% at 8, 2× for a single sample.
+- **Rollout.** 1.5× the host at widths 32 and 64 and more at 8. A rollout
+  is 85% prefix at width 32, and the prefix is the training forward's
+  language-model half: its MLP GEMMs run at 82% of the device's bf16 peak,
+  the same library in both engines, so what the engine gains is the rest
+  (fused attention in the tower, fused norms and activations, no framework
+  between kernels, the ten velocity steps).
+- **The cost of invariance.** None from the reference width up: at 8, 32
+  and 64 samples the pinned algorithms are the heuristic's own or as fast.
+  Below it the action expert's 50-row GEMMs and the attention products run
+  an algorithm chosen for a wider call: 1.3× at two samples, 1.4× at one.
+  With one fixed row count for every operator, the first form of this
+  schedule, the cost was 1.15× at width 8 and 1.9× for a single sample; in
+  a synchronized profile its largest line was the time conditioning, one
+  row per sample on an algorithm picked for 2048.
 - **Update.** With the prefix kept an update is the action expert alone:
-  1.65 ms per transition at 64, 1.6–1.9× the host given the same structure,
-  and 8 to 17 times less than recomputing the prefix in either engine.
-  Recomputing it, the engine is 1.5–1.6× the host at small minibatches and
-  level with it at 64 (0.97×): that update is the joint training forward,
+  1.63 ms per transition at 64, 1.7–1.9× the host given the same structure,
+  and 3× (minibatches of 4) to 18× (64) less than recomputing the prefix.
+  Recomputing it, the engine is 1.5× the host at small minibatches, 1.3× at
+  32 and level with it at 64: that update is the joint training forward,
   whose cost at this size is the same GEMMs in both.
 - **Against the host (sigma-level).** At a host rollout's (x, t) the engine's
-  velocity is 3.1e-3 from the host's in relative rms, where the host is
-  3.0e-3 from itself with every sample alone and 1.9e-3 on its training
-  schedule; after ten steps the engine's actions are 1.2% from the host's
+  velocity is 3.0e-03 from the host's in relative rms, where the host is
+  2.9e-03 from itself with every sample alone and 1.9e-03 on its training
+  schedule; after ten steps the engine's actions are 1.3% from the host's
   rollout and the host's own single-sample actions 2.3%. The engine's
-  gradients for the same cotangent have cosine 0.9984–0.99999 with the
+  gradients for the same cotangent have cosine 0.9980–0.99999 with the
   host's autograd (the lowest is the time MLP, which the host computes with
   TF32 and the engine in fp32).
 
-## 6. Scope
+## 6. Behind FlashRT's Pi0.5 frontend
+
+[FlashRT](https://github.com/flashrt-project/FlashRT) (branch
+`feat/pi05-sm80-train-isomorphism`) serves this schedule as
+`Pi05TorchFrontendIsomorphic`: prompts and camera frames in, actions and the
+denoise trace out, the trainer attached. Its own BF16 pipeline runs on the
+same A800 next to it (three views, horizon 50, ten steps; per sample):
+
+| batch | FlashRT native BF16 | this schedule through the frontend |
+|---|---|---|
+| 1 | 39.5 ms | 96.2 ms |
+| 8 | 26.5 ms | 30.2 ms |
+| 32 | 26.7 ms | 25.6 ms |
+
+The native pipeline is the faster one for a single sample (one captured
+graph, fused kernels, time conditioning precomputed) and owns its
+arithmetic: this forward at a native rollout's recorded states differs from
+it in every element, 0.56–0.60% in relative rms, a log-ratio of rms
+0.11–0.24 per transition at sigma 0.1 and ratios from 0.49 to 1.83 before
+any update. Through the isomorphic frontend no element differs at widths 1,
+8 and 32, and four processes give one digest. FlashRT's
+`docs/pi05_isomorphic.md` has the check.
+
+## 7. Scope
 
 - One device model and one cuBLAS release: the reference algorithm is the
-  heuristic's answer for a fixed shape. Rollout and update in different
+  heuristic's answer for a fixed shape, and one `gemm_reference_width`. Rollout and update in different
   processes are the same bits on the same library; across devices nothing is
   claimed (the cross-device gate of [EQUIVALENCE.md](EQUIVALENCE.md) applies).
 - The plain tower (one frame), no soft prompt, bf16 streams, the full text
@@ -202,7 +253,13 @@ Reading:
   `policy_forward` and recompute the prefix.
 - The host arm is this tool's loop over openpi's model, at the host's default
   settings (eager attention, TF32 as its constructor leaves it).
-- Not done: graph capture of the rollout, kernels for the action expert's
-  small GEMMs (the cost of invariance at small widths), data-parallel
-  rollouts, the deployment precisions of FlashRT's inference pipelines (the
-  next target's work, see [ROADMAP.md](ROADMAP.md)).
+- A linear's reference follows its rows per sample, which the step declares
+  (its batch on entry, a chunk's samples inside a chunked loop). A forward
+  that runs a product over part of a batch without declaring it would pin
+  the wrong algorithm for that width; the chunk gate and the loop at a
+  width above the chunk (32 / 8) are what catch it.
+- Not done: graph capture of the rollout (about 500 kernel launches per
+  velocity step, most of a single sample's cost), a cache of the time
+  conditioning across rollouts, kernels for the action expert's small GEMMs,
+  data-parallel rollouts, the deployment precisions of FlashRT's inference
+  pipelines (the next target's work, see [ROADMAP.md](ROADMAP.md)).

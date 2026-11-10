@@ -93,6 +93,14 @@ Blas::Blas(size_t workspace_bytes) : workspace_(workspace_bytes) {
     }
   }
   if (const char* log = std::getenv("FRT_TRAIN_GEMM_ALGO_LOG")) autotune_log_ = std::atoi(log) != 0;
+  if (const char* width = std::getenv("FRT_TRAIN_GEMM_REFERENCE_WIDTH")) {
+    reference_width_ = std::atoll(width);
+    if (reference_width_ < 0) throw std::runtime_error("FRT_TRAIN_GEMM_REFERENCE_WIDTH must not be negative");
+  }
+  if (const char* rows = std::getenv("FRT_TRAIN_GEMM_MIN_REFERENCE_ROWS")) {
+    min_reference_rows_ = std::atoll(rows);
+    if (min_reference_rows_ <= 0) throw std::runtime_error("FRT_TRAIN_GEMM_MIN_REFERENCE_ROWS must be positive");
+  }
 }
 
 Blas::~Blas() {
@@ -111,23 +119,47 @@ void Blas::set_invariant(bool on, int64_t reference_rows, int64_t reference_batc
   families_.clear();
 }
 
-// The plan's algorithm becomes its family's: the heuristic's choice for the same operator with `reference_rows_` rows
-// (the column count of the second operand and of the output in cuBLAS's column-major terms: a linear's rows, a batched
-// product's query rows) and, for a batched product, `reference_batch_` elements on packed strides.
-void Blas::pin_reference(Plan& p, const PlanKey& key) {
+void Blas::set_reference_width(int64_t samples) {
+  if (samples < 0) throw std::runtime_error("Blas::set_reference_width: the width must not be negative");
+  if (samples == reference_width_) return;
+  reference_width_ = samples;
+  plans_.clear();
+  families_.clear();
+}
+
+// A linear's rows per sample under a reference width; 0: the fixed reference (not invariant, no reference width, a
+// batched product, the sample count unknown or not dividing the rows).
+int64_t Blas::width_unit(const PlanKey& key) const {
+  if (!invariant_ || reference_width_ <= 0 || samples_ <= 0 || std::get<0>(key) != 0) return 0;
+  const int64_t rows = std::get<9>(key);
+  return rows % samples_ == 0 ? rows / samples_ : 0;
+}
+
+// The plan's algorithm becomes its family's: the heuristic's choice for the same operator at the reference. For a
+// linear with a unit that is its own layout at `reference_width_` samples (unit * width rows); else `reference_rows_`
+// rows (the column count of the second operand and of the output in cuBLAS's column-major terms: a linear's rows, a
+// batched product's query rows) and, for a batched product, `reference_batch_` elements on packed strides.
+void Blas::pin_reference(Plan& p, const PlanKey& key, int64_t unit) {
   const auto [kind, dtype_code, transpose_first, transpose_second, first_rows, first_cols, second_rows, second_cols, out_rows, out_cols,
               batch, has_bias, first_ld, second_ld, out_ld, first_stride, second_stride, out_stride] = key;
-  (void)transpose_first, (void)transpose_second, (void)second_cols, (void)out_cols, (void)batch, (void)first_stride, (void)second_stride, (void)out_stride;
-  const PlanKey family_key{kind, dtype_code, transpose_first, transpose_second, first_rows, first_cols, second_rows, 0, out_rows, 0,
+  (void)transpose_first, (void)transpose_second;
+  // the family: the operator, that is the call without its width (row count, batch, strides), and a linear's unit (one
+  // weight shape can serve two row structures, e.g. one row per sample and the action tokens: two families)
+  const PlanKey family_key{kind, dtype_code, transpose_first, transpose_second, first_rows, first_cols, second_rows, unit, out_rows, 0,
                            0, has_bias, first_ld, second_ld, out_ld, 0, 0, 0};
+  (void)second_cols, (void)first_stride, (void)second_stride, (void)out_stride;
   auto it = families_.find(family_key);
   if (it == families_.end()) {
     const DType dtype = static_cast<DType>(dtype_code & kDTypeMask);
     const DType out_dtype = (dtype_code & kOutF32Flag) ? DType::F32 : dtype;
+    // a linear under the unit rule: its own layout at the reference width; else the fixed reference rows (and, for a
+    // batched product, the fixed reference batch: its row count is not one number per operator, a joint attention
+    // and its two halves are the same operator)
+    const int64_t ref_rows = unit > 0 ? std::max(unit * reference_width_, min_reference_rows_) : reference_rows_;
     const int64_t ref_batch = kind == 0 ? 1 : reference_batch_;
     cublasLtMatrixLayoutOpaque_t* first = make_layout(dtype, first_rows, first_cols, first_ld, first_ld * first_cols, ref_batch);
-    cublasLtMatrixLayoutOpaque_t* second = make_layout(dtype, second_rows, reference_rows_, second_ld, second_ld * reference_rows_, ref_batch);
-    cublasLtMatrixLayoutOpaque_t* out = make_layout(out_dtype, out_rows, reference_rows_, out_ld, out_ld * reference_rows_, ref_batch);
+    cublasLtMatrixLayoutOpaque_t* second = make_layout(dtype, second_rows, ref_rows, second_ld, second_ld * ref_rows, ref_batch);
+    cublasLtMatrixLayoutOpaque_t* out = make_layout(out_dtype, out_rows, ref_rows, out_ld, out_ld * ref_rows, ref_batch);
     cublasLtMatmulPreferenceOpaque_t* preference = nullptr;
     check_cublas(cublasLtMatmulPreferenceCreate(&preference), "cublasLtMatmulPreferenceCreate");
     const size_t workspace_bytes = workspace_.nbytes();
@@ -152,7 +184,8 @@ void Blas::pin_reference(Plan& p, const PlanKey& key) {
   if (status != CUBLAS_STATUS_SUCCESS || check.workspaceSize > workspace_.nbytes()) {
     throw std::runtime_error("invariant GEMM: the reference algorithm cannot run a call of " + std::to_string(out_cols) + " rows, batch " +
                              std::to_string(batch) + " (" + std::to_string(out_rows) + " outputs per row, cublas status " +
-                             std::to_string(static_cast<int>(status)) + "); no fallback");
+                             std::to_string(static_cast<int>(status)) + ", workspace " + std::to_string(check.workspaceSize) + " of " +
+                             std::to_string(workspace_.nbytes()) + " bytes); no fallback");
   }
   p.algo = it->second->algo;
   p.candidates.clear();
@@ -160,7 +193,10 @@ void Blas::pin_reference(Plan& p, const PlanKey& key) {
 }
 
 Blas::Plan& Blas::plan(const PlanKey& key) {
-  auto it = plans_.find(key);
+  // a plan belongs to its call shape and, under a reference width, to its rows per sample: one shape can be two row
+  // structures (r rows of one sample each, or one sample's r rows), and they are different families
+  const int64_t unit = width_unit(key);
+  auto it = plans_.find({key, unit});
   if (it != plans_.end()) return *it->second;
   const auto [kind, dtype_code, transpose_first, transpose_second, first_rows, first_cols, second_rows, second_cols, out_rows, out_cols,
               batch, has_bias, first_ld, second_ld, out_ld, first_stride, second_stride, out_stride] = key;
@@ -197,9 +233,9 @@ Blas::Plan& Blas::plan(const PlanKey& key) {
   // key/value gradients) contracts the rows instead; its result is a batch's by nature and it keeps its own choice.
   if (invariant_ && !(kind == 1 && transpose_second)) {
     if (autotune_) throw std::runtime_error("Blas: invariant and autotune are exclusive (autotune picks per shape and per process)");
-    pin_reference(*plan, key);
+    pin_reference(*plan, key, unit);
     auto& pinned = *plan;
-    plans_.emplace(key, std::move(plan));
+    plans_.emplace(std::make_pair(key, unit), std::move(plan));
     return pinned;
   }
   constexpr int kAutotuneCandidates = 8;
@@ -224,7 +260,7 @@ Blas::Plan& Blas::plan(const PlanKey& key) {
     plan->tuned = true;
   }
   auto& ref = *plan;
-  plans_.emplace(key, std::move(plan));
+  plans_.emplace(std::make_pair(key, unit), std::move(plan));
   return ref;
 }
 

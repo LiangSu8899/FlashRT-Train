@@ -40,11 +40,13 @@ int main(int argc, char** argv) {
   }
   bool heuristic = false;
   int64_t reference_rows = Blas::kReferenceRows, reference_batch = Blas::kReferenceBatch, count = 8;
+  int64_t reference_width = -1;  // -1: the library's (FRT_TRAIN_GEMM_REFERENCE_WIDTH, else the fixed reference)
   for (int i = 2; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--heuristic") heuristic = true;
     if (arg == "--reference-rows" && i + 1 < argc) reference_rows = std::atoll(argv[++i]);
     if (arg == "--reference-batch" && i + 1 < argc) reference_batch = std::atoll(argv[++i]);
+    if (arg == "--reference-width" && i + 1 < argc) reference_width = std::atoll(argv[++i]);
     if (arg == "--samples" && i + 1 < argc) count = std::atoll(argv[++i]);
   }
   const HostForm form = HostForm::from_env();
@@ -62,6 +64,7 @@ int main(int argc, char** argv) {
 
   Blas blas;
   blas.set_invariant(!heuristic, reference_rows, reference_batch);
+  if (reference_width >= 0) blas.set_reference_width(reference_width);
   Arena arena(cuda_free_bytes() - (static_cast<size_t>(1024) << 20));
   Forward forward(weights, blas, arena, config, objective);
   const std::vector<std::string> names = {"prefix_embs", "joint.8.prefix_out", "joint.8.suffix_out", "action_out.0"};
@@ -91,7 +94,11 @@ int main(int argc, char** argv) {
   };
 
   std::printf("%s; GEMM algorithms: %s", form.describe().c_str(), heuristic ? "heuristic (per shape)" : "invariant");
-  if (!heuristic) std::printf(" (reference %lld rows, batch %lld)", static_cast<long long>(reference_rows), static_cast<long long>(reference_batch));
+  if (!heuristic && blas.reference_width() > 0) {
+    std::printf(" (reference width %lld samples)", static_cast<long long>(blas.reference_width()));
+  } else if (!heuristic) {
+    std::printf(" (reference %lld rows, batch %lld)", static_cast<long long>(reference_rows), static_cast<long long>(reference_batch));
+  }
   std::printf("\n");
   std::vector<Captured> alone;
   double alone_ms = 0.0;

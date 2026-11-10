@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define FRT_TRAIN_ABI_VERSION 9
+#define FRT_TRAIN_ABI_VERSION 10
 
 typedef struct frt_trainer frt_trainer;
 
@@ -68,6 +68,11 @@ typedef struct frt_trainer_config {
   const char* adapter;         /* a PEFT LoRA adapter directory (adapter_config.json + adapter_model.safetensors): its low-rank
                                   pairs become trainable fp32 parameters "<linear>.lora_A.weight" / "<linear>.lora_B.weight" and
                                   every base parameter is frozen, as PEFT does; NULL: none */
+  int64_t gemm_reference_width; /* with gemm_algo "invariant": the width, in samples, whose algorithms every width runs. A
+                                  linear over r rows per sample runs the algorithm cuBLASLt picks for r times this many
+                                  rows; that width costs nothing over the heuristic and the others pay for running its
+                                  choice. 0: one fixed row count for every operator. -1 (default):
+                                  FRT_TRAIN_GEMM_REFERENCE_WIDTH, else 8 */
 } frt_trainer_config;
 
 /* Fills every field with its default (no checkpoint, flow_matching, openpi_bf16, foreach, openpi hyper-parameters). */

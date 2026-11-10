@@ -54,6 +54,7 @@ int main(int argc, char** argv) {
   }
   bool heuristic = false, time_only = false;
   int64_t reference_rows = Blas::kReferenceRows, reference_batch = Blas::kReferenceBatch;
+  int64_t reference_width = -1;  // -1: the library's (FRT_TRAIN_GEMM_REFERENCE_WIDTH, else the fixed reference)
   int steps = 10;
   std::vector<int64_t> widths = {1, 8, 32};
   for (int i = 2; i < argc; ++i) {
@@ -62,6 +63,7 @@ int main(int argc, char** argv) {
     if (arg == "--steps" && i + 1 < argc) steps = std::atoi(argv[++i]);
     if (arg == "--reference-rows" && i + 1 < argc) reference_rows = std::atoll(argv[++i]);
     if (arg == "--reference-batch" && i + 1 < argc) reference_batch = std::atoll(argv[++i]);
+    if (arg == "--reference-width" && i + 1 < argc) reference_width = std::atoll(argv[++i]);
     if (arg == "--time-only") time_only = true;
     if (arg == "--widths") {
       widths.clear();
@@ -81,10 +83,15 @@ int main(int argc, char** argv) {
 
   Blas blas;
   blas.set_invariant(!heuristic, reference_rows, reference_batch);
+  if (reference_width >= 0) blas.set_reference_width(reference_width);
   Arena arena(cuda_free_bytes() - (static_cast<size_t>(8) << 30));  // room for the test's own gradient buffers and records
   Step step(weights, blas, arena, config, objective);
   std::printf("%s; GEMM algorithms: %s", form.describe().c_str(), heuristic ? "heuristic (per shape)" : "invariant");
-  if (!heuristic) std::printf(" (reference %lld rows, batch %lld)", static_cast<long long>(reference_rows), static_cast<long long>(reference_batch));
+  if (!heuristic && blas.reference_width() > 0) {
+    std::printf(" (reference width %lld samples)", static_cast<long long>(blas.reference_width()));
+  } else if (!heuristic) {
+    std::printf(" (reference %lld rows, batch %lld)", static_cast<long long>(reference_rows), static_cast<long long>(reference_batch));
+  }
   std::printf("\n");
   int failures = 0;
   auto gate = [&](const char* name, size_t differ, size_t total) {

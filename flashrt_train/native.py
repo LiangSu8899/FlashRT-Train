@@ -15,7 +15,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
-ABI_VERSION = 9
+ABI_VERSION = 10
 BF16, F32, I64 = 0, 1, 2
 _DTYPE_NAMES = {BF16: "bf16", F32: "f32", I64: "i64"}
 
@@ -51,6 +51,7 @@ class _Config(ctypes.Structure):
         ("attention_logits", ctypes.c_char_p),
         ("frozen", ctypes.c_char_p),
         ("adapter", ctypes.c_char_p),
+        ("gemm_reference_width", ctypes.c_int64),
     ]
 
 
@@ -240,9 +241,12 @@ class Trainer:
                  text_bucket: int = 1, optimizer: bool = True, device: int = -1, shard_optimizer: bool = True,
                  gemm_algo: str | None = None, mlp_gate_up: str | None = None, key_pitch: str | None = None, soft_prompt_tokens: int = 0,
                  image_frames: int = 1, mem_attention_every: int = 4, mem_drop_after: int = 0,
-                 attention_logits: str | None = None, frozen: Sequence[str] | None = None, adapter: str | None = None):
+                 attention_logits: str | None = None, frozen: Sequence[str] | None = None, adapter: str | None = None,
+                 gemm_reference_width: int | None = None):
         """gemm_algo ("heuristic" | "autotune" | "invariant": one algorithm per operator whatever the row count, so a
-        sample's result does not depend on its batch; rollouts and on-policy updates then share their bits), mlp_gate_up ("fused" | "split"), key_pitch ("aligned" | "packed") and
+        sample's result does not depend on its batch; rollouts and on-policy updates then share their bits;
+        gemm_reference_width is the width, in samples, whose algorithms every width then runs: 8 unless given, 0 for one
+        fixed row count per operator), mlp_gate_up ("fused" | "split"), key_pitch ("aligned" | "packed") and
         attention_logits ("bf16" | "fp32": the joint attention's scores rounded to bf16 before the softmax as in the host's
         eager attention, or kept in fp32 as in its fused SDPA kernels) are Tier-2 choices (docs/EQUIVALENCE.md); None leaves
         them to the FRT_TRAIN_* environment variables, else the defaults.
@@ -262,6 +266,8 @@ class Trainer:
             if value is not None:
                 self._strings.append(value.encode())
                 setattr(c, field, self._strings[-1])
+        if gemm_reference_width is not None:
+            c.gemm_reference_width = int(gemm_reference_width)
         c.soft_prompt_tokens = int(soft_prompt_tokens)  # learned prompt tokens after the text (0: none); steps then need dataset_id
         # image history (MEM): frames per camera (images [B, frames, 3, 224, 224], oldest to current), the host's
         # image_history_length / mem_st_attn_every / mem_drop_past_after (0: two thirds of the tower)

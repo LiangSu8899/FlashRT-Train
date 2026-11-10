@@ -433,6 +433,7 @@ void frt_trainer_config_default(frt_trainer_config* c) {
   c->optimizer = 1;
   c->device = -1;
   c->shard_optimizer = 1;
+  c->gemm_reference_width = -1;
 }
 
 int frt_trainer_create(const frt_trainer_config* config, frt_trainer** out) {
@@ -517,6 +518,7 @@ int frt_trainer_create(const frt_trainer_config* config, frt_trainer** out) {
         throw std::runtime_error("gemm_algo must be heuristic, autotune or invariant");
       }
     }
+    if (config->gemm_reference_width >= 0) t->blas->set_reference_width(config->gemm_reference_width);
     size_t arena_bytes = config->arena_bytes;
     if (arena_bytes == 0) {
       const size_t margin = config->arena_margin_bytes ? config->arena_margin_bytes : (static_cast<size_t>(1) << 30);

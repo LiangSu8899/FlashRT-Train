@@ -281,6 +281,10 @@ build/tests/test_width_invariance $CKPT [--heuristic]
 # schedule / width / replay gates, the kept-prefix update's gradients (frozen prefix forms), rollout time by width
 build/tests/test_policy_rollout $CKPT --widths 1 8 32 64
 FRT_TRAIN_FROZEN=paligemma. build/tests/test_policy_rollout $CKPT --widths 8 32 64
+# the gates with the language model's MLP run two samples at a time (a chunk of a batch reads as its own samples)
+FRT_TRAIN_MLP_CHUNK_SAMPLES=2 build/tests/test_policy_rollout $CKPT --widths 4
+# timing at another reference: 0 pins one fixed row count for every operator, N the algorithms of N samples
+build/tests/test_policy_rollout $CKPT --time-only --reference-width 0 --widths 1 8 32 64
 FRT_TRAIN_SYNC_PROFILE=1 build/tests/test_policy_rollout $CKPT --time-only --widths 32      # where a rollout's time goes
 
 # the host's own rollout against its own recomputation (and, with --engine, the engine next to it)
@@ -312,6 +316,17 @@ policy.policy_backward(v_leaf.grad.contiguous()); policy.optimizer_step(lr)
 `policy_forward(images, lang_tokens, lang_masks, x, t, v)` is the update's
 forward from the observation itself (the whole forward again): the way for
 forms that train prefix parameters, whose kept keys and values would be stale.
+
+`gemm_reference_width` (8 unless given) is the width, in samples, at which
+`"invariant"` picks its algorithms: rollouts and updates at that width cost
+what the per-shape heuristic costs, other widths pay for running its choice
+([POLICY.md](POLICY.md) § 5). The rollout and the trainer must use the same
+value; inside one `Trainer` they do.
+
+[FlashRT](https://github.com/flashrt-project/FlashRT) serves this schedule
+behind its Pi0.5 frontend surface (`Pi05TorchFrontendIsomorphic`, branch
+`feat/pi05-sm80-train-isomorphism`): prompts and frames in, actions and the
+trace out, the trainer attached.
 
 ## 7. Driving the engine from a host
 
