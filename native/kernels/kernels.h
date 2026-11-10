@@ -59,6 +59,10 @@ void add_rounded_f32_into_bf16(const float* src, uint16_t* dst, int64_t n);     
 // transition of mean x + dt * v). Every product and sum is rounded on its own (no fused multiply-add), as the host's
 // tensor expression x + dt * v evaluates; out may alias x.
 void policy_step_f32(const float* x, const float* v, const float* eps, float dt, float sigma, float* out, int64_t n);
+// out = (a x + b v) + sigma eps (eps may be null: the mean alone), every product and sum rounded on its own.
+void policy_step_affine_f32(const float* x, const float* v, const float* eps, float a, float b, float sigma, float* out, int64_t n);
+// out f32 [batch, dim] = the mean of bf16 x [batch, tokens, dim] over the tokens with valid [batch, tokens], in token order.
+void masked_mean_tokens_bf16(const uint16_t* x, const uint8_t* valid, float* out, int64_t batch, int64_t tokens, int64_t dim);
 // The same step with sigma read from one device float (eps required): for a sampler captured as a device graph.
 void policy_step_sigma_f32(const float* x, const float* v, const float* eps, float dt, const float* sigma, float* out, int64_t n);
 void row_inv_rms_f32(const float* x, float* inv, float eps, int64_t rows, int64_t dim);

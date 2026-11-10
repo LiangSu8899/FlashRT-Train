@@ -15,7 +15,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
-ABI_VERSION = 12
+ABI_VERSION = 13
 BF16, F32, I64 = 0, 1, 2
 _DTYPE_NAMES = {BF16: "bf16", F32: "f32", I64: "i64"}
 
@@ -151,6 +151,10 @@ def _load():
                                       ctypes.c_void_p, ctypes.c_void_p]
     lib.frt_policy_release.argtypes = [ctypes.c_void_p]
     lib.frt_policy_set_graph.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.frt_policy_sample_schedule.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int] + [ctypes.c_void_p] * 8
+    lib.frt_policy_prefix_features.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.frt_policy_feature_dim.argtypes = [ctypes.c_void_p]
+    lib.frt_policy_feature_dim.restype = ctypes.c_int64
     lib.frt_policy_record_bytes.argtypes = [ctypes.c_void_p]
     lib.frt_policy_record_bytes.restype = ctypes.c_int64
     lib.frt_policy_export_prefix.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
@@ -472,6 +476,42 @@ class Trainer:
         self._check(self._lib.frt_policy_sample(self._h, ptr(noise), int(steps), sig.ctypes.data if sig is not None else None, ptr(step_noise),
                                                 ptr(actions), ptr(trace_x), ptr(trace_v)))
         return actions
+
+    def policy_sample_schedule(self, noise: Any, actions: Any, *, times: Any, a: Any, b: Any, sigma: Any | None = None,
+                               step_noise: Any | None = None, trace_x: Any | None = None, trace_v: Any | None = None) -> Any:
+        """A rollout on the host's schedule: step s evaluates v at (x, times[s]) and sets x <- (a[s] x + b[s] v) +
+        sigma[s] step_noise[s], each product and sum rounded on its own in fp32 (a * x + b * v in fp32 on the host is the
+        mean's bits). times, a, b: host [steps]; sigma (host [steps]) and step_noise (device f32 [steps, batch, suffix_len,
+        action_dim]) together or not at all. The flow-SDE transitions of on-policy methods have this form."""
+        ts, aa, bb = (_host_array(t, np.float32) for t in (times, a, b))
+        steps = int(ts.shape[0])
+        if ts.ndim != 1 or aa.shape != (steps,) or bb.shape != (steps,):
+            raise ValueError("times, a and b must be [steps]")
+        if (sigma is None) != (step_noise is None):
+            raise ValueError("sigma and step_noise come together")
+        sig = None
+        if sigma is not None:
+            sig = _host_array(sigma, np.float32)
+            if sig.shape != (steps,):
+                raise ValueError("sigma must be [steps]")
+
+        def ptr(t):
+            return ctypes.c_void_p(_device_ptr(t)) if t is not None else None
+
+        self._check(self._lib.frt_policy_sample_schedule(self._h, ptr(noise), steps, ts.ctypes.data, aa.ctypes.data, bb.ctypes.data,
+                                                         sig.ctypes.data if sig is not None else None, ptr(step_noise), ptr(actions),
+                                                         ptr(trace_x), ptr(trace_v)))
+        return actions
+
+    def policy_feature_dim(self) -> int:
+        return int(self._lib.frt_policy_feature_dim(self._h))
+
+    def policy_prefix_features(self, out: Any) -> Any:
+        """out (device f32 [batch, policy_feature_dim()]) = the kept prefix's feature per observation: the mean over its
+        real tokens of the last hidden state the schedule computes. A value function's input; available after
+        `policy_prefix`, not after `policy_import`."""
+        self._check(self._lib.frt_policy_prefix_features(self._h, ctypes.c_void_p(_device_ptr(out))))
+        return out
 
     def set_policy_graph(self, on: bool = True) -> None:
         """Run `policy_sample`'s steps as one device graph: captured on the second rollout at a layout (batch, steps,

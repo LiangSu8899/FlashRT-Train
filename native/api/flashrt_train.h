@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define FRT_TRAIN_ABI_VERSION 12
+#define FRT_TRAIN_ABI_VERSION 13
 
 typedef struct frt_trainer frt_trainer;
 
@@ -186,6 +186,21 @@ int frt_policy_velocity(frt_trainer* trainer, const float* x, const float* time,
    [B, suffix_len, A]) the final x. */
 int frt_policy_sample(frt_trainer* trainer, const float* noise, int steps, const float* sigma, const float* step_noise, float* actions,
                       float* trace_x, float* trace_v);
+/* A rollout on a schedule the host gives: step s evaluates v at (x, times[s]) and sets
+   x <- (a[s] * x + b[s] * v) + sigma[s] * step_noise[s], every product and sum rounded on its own in fp32 (a host that
+   forms a * x + b * v in fp32 has the mean's bits). times, a, b (HOST f32 [steps]) are required; sigma (HOST f32
+   [steps]) and step_noise (device f32 [steps, B, suffix_len, A]) are both NULL for a deterministic schedule. The
+   flow-SDE transitions of on-policy methods are of this form (the mean mixes the denoised and the noise predictions);
+   frt_policy_sample is the case times = 1, 1 - 1/steps, ..., a = 1, b = -1/steps. The trace and actions are as there.
+   Runs eagerly (the sampler graph covers frt_policy_sample). */
+int frt_policy_sample_schedule(frt_trainer* trainer, const float* noise, int steps, const float* times, const float* a, const float* b,
+                               const float* sigma, const float* step_noise, float* actions, float* trace_x, float* trace_v);
+/* The kept prefix's feature: for every observation of the last frt_policy_prefix, the mean over its real prefix tokens
+   (present cameras, valid text) of the last hidden state the schedule computes (the last language-model layer's input),
+   into out (device f32 [B, frt_policy_feature_dim()]). What a value function reads; with the prefix frozen it carries
+   no gradient. Not available after frt_policy_import_prefix (records hold keys and values only). */
+int64_t frt_policy_feature_dim(const frt_trainer* trainer);
+int frt_policy_prefix_features(frt_trainer* trainer, float* out);
 /* Runs frt_policy_sample's steps as one device graph (on != 0). The first rollout at a layout (batch, steps, sampler,
    trace) runs as before, the second captures its velocity steps, the following replay them: the same kernels on the
    same operands, so the same bits, without the per-launch cost that dominates a rollout at low width. A new prefix of

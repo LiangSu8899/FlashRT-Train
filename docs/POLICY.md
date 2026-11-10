@@ -110,13 +110,15 @@ the prefix embedding and the rotary tables between the two schedules.
 
 ## 4. The API
 
-C ABI 12 (`native/api/flashrt_train.h`), wrapped by `flashrt_train.native.Trainer`:
+C ABI 13 (`native/api/flashrt_train.h`), wrapped by `flashrt_train.native.Trainer`:
 
 | call | what it does |
 |---|---|
 | `policy_prefix(images, lang_tokens, lang_masks)` | the observation's prefix once; keys and values stay in the trainer |
 | `policy_velocity(x, t, out)` | the velocity at any (x, t) against the kept prefix |
 | `policy_sample(noise, actions, steps, sigma, step_noise, trace_x, trace_v)` | a rollout: Euler steps from t = 1, optionally the flow-SDE transition x + dt v + sigma eps, with every step's input and velocity recorded |
+| `policy_sample_schedule(noise, actions, times, a, b, sigma, step_noise, trace_x, trace_v)` | a rollout on the host's schedule: x ← (a·x + b·v) + sigma·eps per step, each product and sum rounded on its own, so `a * x + b * v` in fp32 on the host is the mean's bits. The flow-SDE transitions of on-policy methods have this form |
+| `policy_prefix_features(out)` | per observation, the mean over its real prefix tokens of the last hidden state the schedule computes: a value function's input (no gradient with the prefix frozen) |
 | `set_policy_graph(on)` | `policy_sample`'s steps as one device graph, captured on the second rollout at a layout and replayed after that: the same bits |
 | `policy_export(records)` / `policy_import(records)` | the kept prefix out as records; records of any batch and order in |
 | `policy_forward_kept(x, t, v)` | the update's forward against the kept prefix (objective "policy", frozen prefix forms) |

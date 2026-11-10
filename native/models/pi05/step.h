@@ -73,6 +73,10 @@ struct PolicyState {
   DTensor mask_s;                  // u8 [B, S, key pitch]: what the action tokens attend (the valid prefix and each other)
   DTensor rope_cos, rope_sin;      // bf16 [B, prefix + suffix, 256]: every token's rotary tables (the backward's layout)
   DTensor rope_cos_s, rope_sin_s;  // bf16 [B, S, 256]: the action tokens' rows of them, contiguous
+  DTensor feature;                 // f32 [B, language model width]: the mean over the valid prefix tokens of the last
+                                   // hidden state the schedule computes (the last layer's input; that layer only gives
+                                   // keys and values). A value function's input; set by policy_prefix, not by policy_import.
+  bool has_feature = false;
 };
 
 // The native π0.5 training step: forward, backward and the host part of a step, on weights held in a ModelWeights

@@ -3,7 +3,9 @@
 `Trainer.set_policy_graph(True)` captures the velocity steps of `policy_sample` once per layout and replays them. This
 tool checks that a replayed rollout is the eager rollout bit for bit (actions and trace; the ODE and the stochastic
 sampler; the first replay and a later one; after an optimizer step, which the graph must see through the parameter
-buffers it reads; on a new observation of the same batch), then times the two at each width.
+buffers it reads; on a new observation of the same batch), then times the two at each width. It also gates the
+scheduled sampler (`policy_sample_schedule`: equal to `policy_sample` on its schedule, and its mean equal to the host's
+a * x + b * v) and the prefix feature's independence of the batch.
 
     PYTHONPATH=<repo> FRT_TRAIN_LIB=build/libflashrt_train.so python tools/policy_sampler_graph.py \
         --checkpoint model.safetensors --widths 1 2 8 32 [--json out.jsonl]
@@ -117,6 +119,42 @@ def main():
         if moved == 0.0:
             failures += 1
             print(f"[FAIL] width {W}: the optimizer step did not move the actions", flush=True)
+
+        # the scheduled sampler: with a = 1, b = dt on policy_sample's own times it is policy_sample; with other
+        # coefficients its deterministic steps are a * x + b * v as the host forms it in fp32
+        trainer.set_policy_graph(False)
+        dt = np.float32(-1.0) / np.float32(args.steps)
+        ts, t = [], np.float32(1.0)
+        for _ in range(args.steps):
+            ts.append(t)
+            t = np.float32(t + dt)
+        ts = np.asarray(ts, dtype=np.float32)
+        ones, dts = np.ones(args.steps, dtype=np.float32), np.full(args.steps, dt, dtype=np.float32)
+        plain = rollout(noise, eps, True)
+        acts = torch.empty_like(noise)
+        tx, tv = torch.empty_like(plain[1]), torch.empty_like(plain[2])
+        trainer.policy_sample_schedule(noise, acts, times=ts, a=ones, b=dts, sigma=sigma, step_noise=eps, trace_x=tx, trace_v=tv)
+        gate(f"width {W}: the scheduled sampler at a = 1, b = dt vs policy_sample", (acts, tx, tv), plain)
+        lin = np.linspace(1.0, 1.0 / args.steps, args.steps, dtype=np.float32)   # a mixing schedule on linspace times
+        ca = (1.0 - 0.3 / args.steps * np.arange(1, args.steps + 1)).astype(np.float32)
+        cb = (-0.9 / args.steps * np.ones(args.steps)).astype(np.float32)
+        trainer.policy_sample_schedule(noise, acts, times=lin, a=ca, b=cb, trace_x=tx, trace_v=tv)
+        host_next = torch.stack([float(ca[k]) * tx[k] + float(cb[k]) * tv[k] for k in range(args.steps)])
+        engine_next = torch.cat([tx[1:], acts[None]])
+        gate(f"width {W}: the scheduled step's mean vs a * x + b * v formed on the host", (engine_next,), (host_next,))
+        # the prefix feature: a sample's feature alone is its feature in the batch
+        feat = torch.empty(W, trainer.policy_feature_dim(), device=device)
+        trainer.policy_prefix_features(feat)
+        if W > 1:
+            alone = torch.empty(1, trainer.policy_feature_dim(), device=device)
+            last = W - 1
+            trainer.policy_prefix([img[last:last + 1].contiguous() for img in obs_b[0]], obs_b[1][last:last + 1].contiguous(), obs_b[2][last:last + 1])
+            trainer.policy_prefix_features(alone)
+            gate(f"width {W}: the prefix feature of a sample alone vs in the batch", (alone,), (feat[last:last + 1],))
+            trainer.policy_prefix(*obs_b)
+        if not bool(torch.isfinite(feat).all()) or float(feat.abs().max()) == 0.0:
+            failures += 1
+            print(f"[FAIL] width {W}: the prefix feature is not finite or is zero", flush=True)
 
         def timed(graph):
             trainer.set_policy_graph(graph)

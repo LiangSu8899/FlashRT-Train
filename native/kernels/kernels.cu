@@ -302,6 +302,29 @@ __global__ void k_policy_step_f32(const float* x, const float* v, const float* e
   const float mean = __fadd_rn(x[i], __fmul_rn(dt, v[i]));
   out[i] = eps ? __fadd_rn(mean, __fmul_rn(sigma, eps[i])) : mean;
 }
+// A sampler's step with the mean affine in the state and the velocity: out = (a x + b v) + sigma eps. The flow-SDE
+// transitions of on-policy methods are of this form with per-step coefficients; the products and sums are rounded one
+// by one, so a host that forms a * x + b * v in fp32 gets the mean's bits.
+__global__ void k_policy_step_affine_f32(const float* x, const float* v, const float* eps, float a, float b, float sigma, float* out, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const float mean = __fadd_rn(__fmul_rn(a, x[i]), __fmul_rn(b, v[i]));
+  out[i] = eps ? __fadd_rn(mean, __fmul_rn(sigma, eps[i])) : mean;
+}
+// out[b, d] = the mean of x[b, t, d] over the tokens t with valid[b, t], summed in token order in fp32 (0 without any).
+__global__ void k_masked_mean_tokens(const uint16_t* x, const uint8_t* valid, float* out, int64_t tokens, int64_t dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t b = i / dim, d = i % dim;
+  float sum = 0.0f;
+  int64_t count = 0;
+  for (int64_t t = 0; t < tokens; ++t) {
+    if (!valid[b * tokens + t]) continue;
+    sum = __fadd_rn(sum, bf16_load(x[(b * tokens + t) * dim + d]));
+    ++count;
+  }
+  out[i] = count ? sum / static_cast<float>(count) : 0.0f;
+}
 // The same step with sigma read from the device (a captured sampler: the graph holds the pointer, not the value).
 __global__ void k_policy_step_sigma_f32(const float* x, const float* v, const float* eps, float dt, const float* sigma, float* out, int64_t n) {
   const int64_t i = FRT_INDEX();
@@ -2524,6 +2547,12 @@ void add_scaled_f32(const float* src, float scale, float* dst, int64_t n) { FRT_
 void add_rounded_f32_into_bf16(const float* src, uint16_t* dst, int64_t n) { FRT_LAUNCH(k_add_rounded_f32_into_bf16, n, src, dst); }
 void policy_step_f32(const float* x, const float* v, const float* eps, float dt, float sigma, float* out, int64_t n) {
   FRT_LAUNCH(k_policy_step_f32, n, x, v, eps, dt, sigma, out);
+}
+void policy_step_affine_f32(const float* x, const float* v, const float* eps, float a, float b, float sigma, float* out, int64_t n) {
+  FRT_LAUNCH(k_policy_step_affine_f32, n, x, v, eps, a, b, sigma, out);
+}
+void masked_mean_tokens_bf16(const uint16_t* x, const uint8_t* valid, float* out, int64_t batch, int64_t tokens, int64_t dim) {
+  FRT_LAUNCH(k_masked_mean_tokens, batch * dim, x, valid, out, tokens, dim);
 }
 void policy_step_sigma_f32(const float* x, const float* v, const float* eps, float dt, const float* sigma, float* out, int64_t n) {
   FRT_LAUNCH(k_policy_step_sigma_f32, n, x, v, eps, dt, sigma, out);

@@ -2370,6 +2370,7 @@ void Step::policy_allocate(int64_t B, PolicyState& ps) {
   ps.rope_sin = alloc(DType::BF16, {B, K_A, HD});
   ps.rope_cos_s = alloc(DType::BF16, {B, S, HD});
   ps.rope_sin_s = alloc(DType::BF16, {B, S, HD});
+  ps.feature = alloc(DType::F32, {B, kVlmDim});
 }
 
 // A record: every layer's keys then values ([prefix + suffix, 256] bf16 each, the action rows as the last evaluation
@@ -2441,6 +2442,7 @@ void Step::policy_prefix(const StepInputs& in, PolicyState& ps) {
   // The tower and the embeddings are queued first; the masks and rotary tables (the training step's, one suffix block,
   // split into the prefix rows and the action rows) are built on the host while the device runs them.
   DTensor mask_p = alloc(DType::U8, {B, P, K_P}), cos_p = alloc(DType::BF16, {B, P, HD}), sin_p = alloc(DType::BF16, {B, P, HD});
+  DTensor valid_p = alloc(DType::U8, {B, P});  // the real prefix tokens (present cameras, valid text): the feature's mean runs over them
   StepState st;
   st.batch = B;
   st.text_len = text_len_;
@@ -2450,8 +2452,10 @@ void Step::policy_prefix(const StepInputs& in, PolicyState& ps) {
     const auto allowed = build_attention_allowed(in.lang_masks, B, config_, text_len_, 1, 0, in.image_masks);  // [B, K_A, K_A]
     const auto positions = build_position_ids(in.lang_masks, B, config_, text_len_, 1, 0, in.image_masks);     // [B, K_A]
     std::vector<uint8_t> host_p(static_cast<size_t>(B * P * K_P), 0), host_s(static_cast<size_t>(B * S * K_P), 0);
+    std::vector<uint8_t> host_valid(static_cast<size_t>(B * P), 0);
     for (int64_t b = 0; b < B; ++b) {
       const uint8_t* rows = allowed.data() + b * K_A * K_A;
+      for (int64_t q = 0; q < P; ++q) host_valid[static_cast<size_t>(b * P + q)] = rows[q * K_A + q];  // a real token attends itself
       for (int64_t q = 0; q < P; ++q) std::copy_n(rows + q * K_A, K_A, host_p.data() + (b * P + q) * K_P);
       for (int64_t q = 0; q < S; ++q) std::copy_n(rows + (P + q) * K_A, K_A, host_s.data() + (b * S + q) * K_P);
     }
@@ -2473,6 +2477,7 @@ void Step::policy_prefix(const StepInputs& in, PolicyState& ps) {
       }
     }
     copy_host_to_device(mask_p.data, host_p.data(), host_p.size());
+    copy_host_to_device(valid_p.data, host_valid.data(), host_valid.size());
     copy_host_to_device(ps.mask_s.data, host_s.data(), host_s.size());
     copy_host_to_device(ps.rope_cos.data, cos_host.data(), cos_host.size() * 2);
     copy_host_to_device(ps.rope_sin.data, sin_host.data(), sin_host.size() * 2);
@@ -2486,6 +2491,10 @@ void Step::policy_prefix(const StepInputs& in, PolicyState& ps) {
   for (int64_t layer = 0; layer < kLayers; ++layer) {
     NvtxRange layer_range("policy.vlm." + std::to_string(layer));
     const size_t layer_mark = arena_.mark();
+    if (layer == kLayers - 1) {  // the last hidden state of the prefix: its mean over the real tokens, for a value function
+      kernels::masked_mean_tokens_bf16(u16(prefix), valid_p.as<uint8_t>(), f32(ps.feature), B, P, DV);
+      ps.has_feature = true;
+    }
     policy_vlm_layer(prefix, other, layer, mask_p, cos_p, sin_p, ps);
     arena_.release(layer_mark);
     std::swap(prefix, other);

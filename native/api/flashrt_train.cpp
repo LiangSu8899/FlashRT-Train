@@ -1027,6 +1027,61 @@ int frt_policy_sample(frt_trainer* trainer, const float* noise, int steps, const
   }
 }
 
+int frt_policy_sample_schedule(frt_trainer* trainer, const float* noise, int steps, const float* times, const float* a, const float* b,
+                               const float* sigma, const float* step_noise, float* actions, float* trace_x, float* trace_v) {
+  if (!trainer || !noise || !actions || !times || !a || !b) return fail("trainer, noise, actions, times, a and b are required");
+  try {
+    trainer->make_current();
+    if (!trainer->policy_active) throw std::runtime_error("no prefix: frt_policy_prefix first");
+    if (steps <= 0) throw std::runtime_error("steps must be positive");
+    if ((sigma == nullptr) != (step_noise == nullptr)) throw std::runtime_error("sigma and step_noise come together (both, or neither)");
+    const int64_t B = trainer->policy.batch, S = trainer->model_config.suffix_len;
+    const int64_t A = trainer->weights->get("model.action_out_proj.weight").shape[0], n = B * S * A, nbytes = n * static_cast<int64_t>(sizeof(float));
+    for (int s = 0; sigma && s < steps; ++s) {
+      if (!(sigma[s] >= 0.0f)) throw std::runtime_error("sigma must be non-negative");
+    }
+    if (actions != noise) kernels::copy_rows(actions, nbytes, noise, nbytes, nbytes, 1);
+    const size_t mark = trainer->arena->mark();
+    try {
+      const DTensor x{actions, {B, S, A}, DType::F32};
+      const DTensor v{trainer->arena->alloc(static_cast<size_t>(nbytes)), {B, S, A}, DType::F32};
+      for (int s = 0; s < steps; ++s) {
+        trainer->step->policy_velocity(trainer->policy, x, std::vector<float>(static_cast<size_t>(B), times[s]), v);
+        if (trace_x) kernels::copy_rows(trace_x + static_cast<int64_t>(s) * n, nbytes, actions, nbytes, nbytes, 1);
+        if (trace_v) kernels::copy_rows(trace_v + static_cast<int64_t>(s) * n, nbytes, v.data, nbytes, nbytes, 1);
+        kernels::policy_step_affine_f32(actions, v.as<float>(), step_noise ? step_noise + static_cast<int64_t>(s) * n : nullptr, a[s], b[s],
+                                        sigma ? sigma[s] : 0.0f, actions, n);
+      }
+    } catch (...) {
+      trainer->arena->release(mark);
+      throw;
+    }
+    trainer->arena->release(mark);
+    trainer->finish();
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+int64_t frt_policy_feature_dim(const frt_trainer* trainer) { return trainer ? arch::kVlmDim : 0; }
+
+int frt_policy_prefix_features(frt_trainer* trainer, float* out) {
+  if (!trainer || !out) return fail("trainer and out are required");
+  try {
+    trainer->make_current();
+    if (!trainer->policy_active || !trainer->policy.has_feature) {
+      throw std::runtime_error("no prefix feature: frt_policy_prefix first (imported records carry none)");
+    }
+    const int64_t nbytes = static_cast<int64_t>(trainer->policy.feature.nbytes());
+    kernels::copy_rows(out, nbytes, trainer->policy.feature.data, nbytes, nbytes, 1);
+    trainer->finish();
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
 int frt_policy_set_graph(frt_trainer* trainer, int on) {
   if (!trainer) return fail("trainer is required");
   try {
