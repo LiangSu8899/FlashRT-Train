@@ -269,7 +269,51 @@ taskset -c 0-7 env FRT_TRAIN_LIB=build/libflashrt_train.so python tools/bench_da
 
 The results are in [BENCHMARKS.md](BENCHMARKS.md) § 6.
 
-## 6. Driving the engine from a host
+## 6. Rollouts and on-policy updates
+
+The policy schedule and its gates ([POLICY.md](POLICY.md)):
+
+```bash
+# does a row depend on its GEMM's row count? (cuBLASLt, every linear and attention shape of the step)
+build/tests/probe_row_invariance 32
+# a sample's forward alone vs in batches of other sizes and orders; --heuristic shows the per-shape algorithms
+build/tests/test_width_invariance $CKPT [--heuristic]
+# schedule / width / replay gates, the kept-prefix update's gradients (frozen prefix forms), rollout time by width
+build/tests/test_policy_rollout $CKPT --widths 1 8 32 64
+FRT_TRAIN_FROZEN=paligemma. build/tests/test_policy_rollout $CKPT --widths 8 32 64
+FRT_TRAIN_SYNC_PROFILE=1 build/tests/test_policy_rollout $CKPT --time-only --widths 32      # where a rollout's time goes
+
+# the host's own rollout against its own recomputation (and, with --engine, the engine next to it)
+PYTHONPATH=$PWD:$OPENPI/src FRT_TRAIN_LIB=build/libflashrt_train.so python tools/rollout_mismatch_openpi.py \
+    --checkpoint $CKPT --width 8 --engine
+# the loop: rollout, replay, update, rollout; engine and (--host) openpi's model, prefix kept and recomputed
+PYTHONPATH=$PWD:$OPENPI/src FRT_TRAIN_LIB=build/libflashrt_train.so python tools/policy_loop.py \
+    --checkpoint $CKPT --width 32 --minibatch 32 --host
+```
+
+From a host:
+
+```python
+from flashrt_train.native import Trainer
+
+policy = Trainer("pi05.safetensors", objective="policy", gemm_algo="invariant", frozen=["paligemma."], device=0)
+# rollout: the prefix once, then the sampler (sigma / step_noise: the flow-SDE transition; None: the ODE sampler)
+policy.policy_prefix(images, lang_tokens, lang_masks)                  # bf16 images, as for a step
+policy.policy_sample(noise, actions, steps=10, sigma=sigma, step_noise=eps, trace_x=xs, trace_v=vs)
+policy.policy_export(records)                                          # uint8 [W, policy.policy_record_bytes()]: the replay buffer's share
+# update: the records of a minibatch's transitions, any size and order
+policy.policy_import(records[idx].contiguous())
+policy.policy_forward_kept(x, t, v)                                    # v == the rollout's velocity of these transitions, bit for bit
+loss = host_loss(v_leaf := v.clone().requires_grad_(), ...); loss.backward()
+policy.policy_backward(v_leaf.grad.contiguous()); policy.optimizer_step(lr)
+# the next policy_prefix / policy_sample runs on the updated weights: nothing is copied or reloaded
+```
+
+`policy_forward(images, lang_tokens, lang_masks, x, t, v)` is the update's
+forward from the observation itself (the whole forward again): the way for
+forms that train prefix parameters, whose kept keys and values would be stale.
+
+## 7. Driving the engine from a host
 
 [flashrt_train/native.py](../flashrt_train/native.py) wraps the C ABI for
 anything that gives a device pointer (PyTorch tensors, CUDA array interface

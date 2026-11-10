@@ -318,6 +318,63 @@ whose parameters and inputs are all frozen is not walked. Two checks apply:
   under their own names (`<linear>.lora_A.weight`, `.lora_B.weight`, fp32,
   the PEFT arithmetic in fp32 with the sum rounded to the base output's dtype).
 
+## Width invariance and the policy schedule
+
+A rollout and an on-policy update compute the same function of the same
+weights: the velocity of a sample at some (x, t). The update divides the
+probability it recomputes for a rolled-out transition by the probability the
+rollout sampled it with, so the two must be the same number, and they are the
+same number only if a sample's result does not depend on the batch it is
+computed in. cuBLASLt's own first choice of algorithm changes with a GEMM's
+row count (tile, split-K), and with it the fp32 accumulation order of every
+row: a sample alone and the same sample in a batch of eight differ in every
+element, in the host and in the engine alike
+(`tools/rollout_mismatch_openpi.py`, `tests/native/test_width_invariance
+--heuristic`). Three statements replace that, all Tier 1:
+
+- **Width (Tier 1).** With `gemm_algo = "invariant"` every row-wise product
+  (a linear, a product whose first operand is not transposed) runs the
+  algorithm the heuristic picks for its operator at one reference width,
+  whatever the call's own row count and batch; a call the reference algorithm
+  cannot run is an error, never a fallback. One algorithm computes a row the
+  same way in any GEMM (`probe_row_invariance`: every linear and attention
+  shape of the step, 1 to 32 samples, first and last position). The other
+  kernels of the forward reduce in a fixed order per row. So a sample's
+  prefix embeddings, residual streams and velocity are the same bits alone
+  and in batches of other sizes and orders (`test_width_invariance`,
+  `test_policy_rollout` "width"). The backward's sums over rows (weight
+  gradients) are a batch's by nature and keep the per-shape choice.
+- **Schedule (Tier 1).** The policy schedule (`Step::policy_prefix`,
+  `policy_velocity`) is the training forward split along its rows: the
+  language model's half of every joint layer over the prefix rows once per
+  observation, the keys and values kept; the action expert's half over the
+  action rows per evaluation against them. Each half issues the calls
+  `joint_layer` issues for its rows on the same operand layouts, so its
+  velocity is the action head's output of the training forward at the same x
+  and t, bit for bit (`test_policy_rollout` "schedule").
+- **Replay and update (Tier 1).** A rollout's transitions recomputed in
+  shuffled minibatches of another size, through the policy schedule or
+  through the training forward, give the rollout's velocities bit for bit
+  ("replay"): the ratio of a transition's probability before any update is
+  exactly 1. The update's backward against a kept prefix (a taped evaluation
+  laid out as the training forward's state, then the step's own backward on
+  its frozen-prefix path) gives the gradients of the training step's backward,
+  bit for bit ("update"), through a prefix record exported at another width
+  and order.
+
+Against the host the policy schedule is read like the training forward (Tier
+2): the engine's velocity at a host rollout's (x, t) next to the host's own
+difference between two batch widths and between its two schedules
+(`tools/rollout_mismatch_openpi.py --engine`).
+
+The statements hold for one device model and one cuBLAS release (the
+reference algorithm is the heuristic's deterministic answer for a fixed
+shape), for the plain tower without a soft prompt, bf16 streams and the full
+text layout (cutting padded text columns changes the key extent of the
+attention products, another accumulation order). Their cost is that a small
+batch runs an algorithm chosen for a wider one. The numbers are in
+[POLICY.md](POLICY.md).
+
 ## Voting
 
 On hardware known to return occasional wrong results from otherwise

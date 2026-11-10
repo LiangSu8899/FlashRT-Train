@@ -551,5 +551,9 @@ Reading:
   the host. `profile_host_openpi.py` adds CUDA events only (no
   synchronization inside the step) and its step medians agree with
   `bench_host_openpi.py` within 2%.
+- Rollouts and on-policy updates (the policy schedule: the same forward on
+  the inference schedule, its width-invariance gates, and the loop next to
+  the same loop over the host's model) are read in [POLICY.md](POLICY.md);
+  logs `s51`–`s58`, data `benchmarks/a800/policy.json`.
 - Two-GPU data-parallel timings of the public form are not in this document
   yet; the production host's two-GPU receipts are private.

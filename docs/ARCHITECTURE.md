@@ -110,6 +110,17 @@ attention rounding point) and the cross-device gate certifies the pair. The
 reverse direction, on-policy fine-tuning inside the inference engine, uses
 the same contract and the same kernels.
 
+The first instance is on the training target itself. The step's forward runs
+on two schedules: the training schedule (prefix and action tokens through the
+joint layers in one pass, activations kept for the backward) and the policy
+schedule (the prefix once per observation with its keys and values kept, the
+action expert per evaluation), which is the same calls on a subset of the
+rows. With width-invariant GEMM algorithms the two are bit-identical for every
+sample at every batch width, so a rollout, its replay in a trainer's
+minibatch and the update's forward are one number, and the update's backward
+runs on the rollout's kept prefix. [POLICY.md](POLICY.md) describes it;
+[EQUIVALENCE.md](EQUIVALENCE.md) states the gates.
+
 ### Frontends and hosts
 
 A frontend hands the engine a batch and receives the loss; it loads weights
