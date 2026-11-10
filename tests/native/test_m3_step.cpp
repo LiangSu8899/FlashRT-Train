@@ -164,6 +164,12 @@ StepInputs load_inputs(const std::string& path, std::vector<DeviceBuffer>& keep)
   }
   const auto& mask_entry = *inputs.find("lang_masks");
   in.lang_masks.assign(inputs.data(mask_entry), inputs.data(mask_entry) + numel(mask_entry.shape));
+  in.image_masks.assign(static_cast<size_t>(in.batch) * 3, 1);  // the host's per-camera masks: [B, cameras]
+  for (int cam = 0; cam < 3; ++cam) {
+    if (const auto* m = inputs.find("image_mask_" + std::to_string(cam))) {
+      for (int64_t i = 0; i < numel(m->shape); ++i) in.image_masks[static_cast<size_t>(i) * 3 + cam] = inputs.data(*m)[i] ? 1 : 0;
+    }
+  }
   return in;
 }
 

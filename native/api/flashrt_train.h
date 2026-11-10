@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define FRT_TRAIN_ABI_VERSION 11
+#define FRT_TRAIN_ABI_VERSION 12
 
 typedef struct frt_trainer frt_trainer;
 
@@ -91,6 +91,7 @@ typedef struct frt_step_inputs {
                                  with it the loss is sum(loss * w) / max(bf16(sum(w)), 1) as the host forms it from a bf16 mask */
   int loss_mask_dtype;        /* FRT_BF16 or FRT_F32 */
   const int64_t* dataset_id;  /* HOST [B] dataset id per sample (soft prompt), or NULL without a soft prompt */
+  const uint8_t* image_masks; /* HOST [B, 3], 1 = the camera is present (the host's image_masks); NULL: all present */
 } frt_step_inputs;
 
 typedef struct frt_step_result {
@@ -168,6 +169,9 @@ typedef struct frt_policy_observation {
   const void* images[3];      /* device bf16 [B, 3, 224, 224], mapped to [-1, 1] */
   const int64_t* lang_tokens; /* device [B, text_tokens] */
   const uint8_t* lang_masks;  /* HOST [B, text_tokens], 1 = valid token */
+  const uint8_t* image_masks; /* HOST [B, 3], 1 = the camera is present (the host's image_masks); NULL: all present. An
+                                 absent camera's tokens are padding (not attended, not counted in the positions); its
+                                 image is still read, so pass any valid image */
 } frt_policy_observation;
 
 /* The observation's prefix, kept in the trainer until the next frt_policy_prefix or frt_policy_release. */

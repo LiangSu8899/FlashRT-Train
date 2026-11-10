@@ -282,6 +282,7 @@ struct frt_trainer {
     if (!in.lang_tokens || !in.lang_masks) throw std::runtime_error("lang_tokens and lang_masks are required");
     s.lang_tokens = {const_cast<int64_t*>(in.lang_tokens), {B, T}, DType::I64};
     s.lang_masks.assign(in.lang_masks, in.lang_masks + B * T);
+    if (in.image_masks) s.image_masks.assign(in.image_masks, in.image_masks + B * arch::kCameras);
     if (!in.actions || (need_noise && !in.noise)) throw std::runtime_error("actions and noise are required");
     if (in.actions_dtype != FRT_BF16 && in.actions_dtype != FRT_F32) throw std::runtime_error("actions_dtype must be FRT_BF16 or FRT_F32");
     s.actions = {const_cast<void*>(in.actions), {B, S, A}, in.actions_dtype == FRT_BF16 ? DType::BF16 : DType::F32};
@@ -965,6 +966,7 @@ int frt_policy_prefix(frt_trainer* trainer, const frt_policy_observation* obs) {
     if (!obs->lang_tokens || !obs->lang_masks) throw std::runtime_error("lang_tokens and lang_masks are required");
     s.lang_tokens = {const_cast<int64_t*>(obs->lang_tokens), {B, T}, DType::I64};
     s.lang_masks.assign(obs->lang_masks, obs->lang_masks + B * T);
+    if (obs->image_masks) s.image_masks.assign(obs->image_masks, obs->image_masks + B * arch::kCameras);
     trainer->policy_release();
     trainer->policy_mark = trainer->arena->mark();
     try {

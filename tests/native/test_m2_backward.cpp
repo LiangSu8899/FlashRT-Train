@@ -166,6 +166,12 @@ int main(int argc, char** argv) {
   }
   const auto& mask_entry = *inputs.find("lang_masks");
   in.lang_masks.assign(inputs.data(mask_entry), inputs.data(mask_entry) + numel(mask_entry.shape));
+  in.image_masks.assign(static_cast<size_t>(in.batch) * 3, 1);  // the host's per-camera masks: [B, cameras]
+  for (int cam = 0; cam < 3; ++cam) {
+    if (const auto* m = inputs.find("image_mask_" + std::to_string(cam))) {
+      for (int64_t i = 0; i < numel(m->shape); ++i) in.image_masks[static_cast<size_t>(i) * 3 + cam] = inputs.data(*m)[i] ? 1 : 0;
+    }
+  }
 
   Blas blas;
   Arena arena(static_cast<size_t>(12) << 30);
@@ -256,7 +262,7 @@ int main(int argc, char** argv) {
       const int64_t P = prefix.shape[1], D = prefix.shape[2];
       for (int64_t b = 0; b < prefix.shape[0]; ++b)
         for (int64_t t = 0; t < P; ++t) {
-          if (t >= 768 && !in.lang_masks[b * config.text_tokens + (t - 768)]) continue;
+          if (t >= 768 ? !in.lang_masks[b * config.text_tokens + (t - 768)] : !in.image_masks[b * 3 + t / 256]) continue;
           for (int64_t d = 0; d < D; ++d) {
             uint16_t& v = host[(b * P + t) * D + d];
             if ((v & 0x7fff) == 0 || (v & 0x7f80) == 0x7f80) continue;

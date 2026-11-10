@@ -56,6 +56,8 @@ def parse():
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--valid-tokens", type=int, default=160, help="valid prompt tokens of sample 0 (sample b has 17 fewer)")
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--absent-cameras", default="", help="comma-separated camera indices (0-2) the observation marks absent "
+                    "(image mask False, as a two-camera robot's third view): their tokens are padding in the host")
     ap.add_argument("--perturb-seed", type=int, default=0,
                     help="nonzero: the one-code perturbation of the native tests on the host's step-1 forward (see Perturb). "
                          "The dump is then a host one-code draw for tools/sigma_assess.py, not a reference")
@@ -135,7 +137,7 @@ def load_checkpoint(model, path):
 
 
 # ---- synthetic inputs -------------------------------------------------------------------------------------------------
-def make_observation(config, batch, seed, valid_tokens, device):
+def make_observation(config, batch, seed, valid_tokens, device, absent_cameras=()):
     from openpi.models import model as _model
 
     g = torch.Generator().manual_seed(seed)
@@ -145,7 +147,7 @@ def make_observation(config, batch, seed, valid_tokens, device):
         # [B, C, H, W] in [-1, 1], like the normalized observation openpi's data pipeline produces
         img = torch.randint(0, 256, (batch, 3, size, size), dtype=torch.uint8, generator=g).float() / 255.0 * 2.0 - 1.0
         images[key] = img.to(device)
-        image_masks[key] = torch.ones(batch, dtype=torch.bool, device=device)
+        image_masks[key] = torch.full((batch,), i not in absent_cameras, dtype=torch.bool, device=device)
     tokens = torch.randint(1, 257152, (batch, config.max_token_len), generator=g)
     mask = torch.zeros(batch, config.max_token_len, dtype=torch.bool)
     for b in range(batch):
@@ -419,7 +421,8 @@ def main():
     cap.meta["optimizer_defaults"] = {k: v for k, v in optimizer.defaults.items() if isinstance(v, (int, float, bool, tuple))}
 
     # ---- step 1: forward with capture, backward, grads, clip, optimizer step
-    obs, actions, noise, time = make_observation(config, args.batch, args.seed, args.valid_tokens, device)
+    absent = tuple(int(c) for c in args.absent_cameras.split(",") if c != "")
+    obs, actions, noise, time = make_observation(config, args.batch, args.seed, args.valid_tokens, device, absent)
     if args.duplicate_batch:
         from openpi.models import model as _model
 
@@ -477,7 +480,7 @@ def main():
     optimizer.zero_grad(set_to_none=True)
 
     # ---- step 2: a new sample and new noise through the updated weights (what the optimizer gate re-runs)
-    obs2, actions2, noise2, time2 = make_observation(config, args.batch, args.seed + 1, args.valid_tokens, device)
+    obs2, actions2, noise2, time2 = make_observation(config, args.batch, args.seed + 1, args.valid_tokens, device, absent)
     cap.counters = {k: 0 for k in cap.counters}
     inputs2 = {}
     cap.inputs = inputs2

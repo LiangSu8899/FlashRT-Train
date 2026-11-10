@@ -1620,8 +1620,8 @@ void fill_rope_tables(const std::vector<int64_t>& positions, int64_t B, int64_t 
 // Attention masks and RoPE tables into prepare()'s tensors, built on the host and queued as uploads.
 void Step::upload_tables(const StepInputs& in, StepState& st) {
   const int64_t B = st.batch, P = prefix_len(), S = config_.suffix_len, J = joint_len(), K_A = P + S;
-  const auto allowed = build_attention_allowed(in.lang_masks, B, config_, text_len_, blocks_, soft_len());
-  const auto positions = build_position_ids(in.lang_masks, B, config_, text_len_, blocks_, soft_len());
+  const auto allowed = build_attention_allowed(in.lang_masks, B, config_, text_len_, blocks_, soft_len(), in.image_masks);
+  const auto positions = build_position_ids(in.lang_masks, B, config_, text_len_, blocks_, soft_len(), in.image_masks);
   auto* const allowed_a = static_cast<uint8_t*>(staging(kStageMaskA, st.mask_a.nbytes()));
   auto* const allowed_b = blocks_ == 2 ? static_cast<uint8_t*>(staging(kStageMaskB, st.mask_b.nbytes())) : nullptr;
   auto* const allowed_s = st.mask_s.data ? static_cast<uint8_t*>(staging(kStageMaskS, st.mask_s.nbytes())) : nullptr;
@@ -2430,6 +2430,9 @@ void Step::policy_prefix(const StepInputs& in, PolicyState& ps) {
   text_len_ = config_.text_tokens;
   const int64_t P = prefix_len(), S = config_.suffix_len, HD = kHeadDim, DV = kVlmDim, K_A = P + S, K_P = key_pitch();
   if (static_cast<int64_t>(in.lang_masks.size()) != B * config_.text_tokens) throw std::runtime_error("policy schedule: lang_masks must be [batch, text_tokens]");
+  if (!in.image_masks.empty() && static_cast<int64_t>(in.image_masks.size()) != B * arch::kCameras) {
+    throw std::runtime_error("policy schedule: image_masks must be [batch, cameras]");
+  }
   NvtxRange range("policy.prefix");
   blas_.set_samples(B);
   policy_allocate(B, ps);
@@ -2444,8 +2447,8 @@ void Step::policy_prefix(const StepInputs& in, PolicyState& ps) {
   st.text_ids = {in.lang_tokens.data, {B * text_len_}, DType::I64};  // every text column is kept: the host's ids as they are
   DTensor prefix = embed_prefix(in, st, nullptr, nullptr, false, {}, {});
   {
-    const auto allowed = build_attention_allowed(in.lang_masks, B, config_, text_len_, 1, 0);  // [B, K_A, K_A]
-    const auto positions = build_position_ids(in.lang_masks, B, config_, text_len_, 1, 0);     // [B, K_A]
+    const auto allowed = build_attention_allowed(in.lang_masks, B, config_, text_len_, 1, 0, in.image_masks);  // [B, K_A, K_A]
+    const auto positions = build_position_ids(in.lang_masks, B, config_, text_len_, 1, 0, in.image_masks);     // [B, K_A]
     std::vector<uint8_t> host_p(static_cast<size_t>(B * P * K_P), 0), host_s(static_cast<size_t>(B * S * K_P), 0);
     for (int64_t b = 0; b < B; ++b) {
       const uint8_t* rows = allowed.data() + b * K_A * K_A;

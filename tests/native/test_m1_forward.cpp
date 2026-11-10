@@ -100,14 +100,14 @@ struct PrefixSplit {
 };
 
 PrefixSplit compare_prefix(const std::vector<double>& got, const std::vector<double>& ref, int64_t batch, int64_t tokens,
-                           int64_t dim, const std::vector<uint8_t>& lang_masks) {
+                           int64_t dim, const std::vector<uint8_t>& lang_masks, const std::vector<uint8_t>& image_masks = {}) {
   const int64_t img = 3 * 256, text = tokens - img;
   std::vector<double> gv, rv, gp, rp;
   gv.reserve(got.size());
   rv.reserve(got.size());
   for (int64_t b = 0; b < batch; ++b)
     for (int64_t t = 0; t < tokens; ++t) {
-      const bool valid = t < img || lang_masks[b * text + (t - img)];
+      const bool valid = t < img ? (image_masks.empty() || image_masks[b * 3 + t / 256]) : lang_masks[b * text + (t - img)] != 0;
       const size_t base = static_cast<size_t>((b * tokens + t) * dim);
       auto& g = valid ? gv : gp;
       auto& r = valid ? rv : rp;
@@ -217,22 +217,22 @@ int main(int argc, char** argv) {
   }
   const auto& mask_entry = *inputs.find("lang_masks");
   in.lang_masks.assign(inputs.data(mask_entry), inputs.data(mask_entry) + numel(mask_entry.shape));
+  in.image_masks.assign(static_cast<size_t>(in.batch) * 3, 1);  // the host's per-camera masks: [B, cameras]
   for (int cam = 0; cam < 3; ++cam) {
     const auto& m = *inputs.find("image_mask_" + std::to_string(cam));
-    for (int64_t i = 0; i < numel(m.shape); ++i)
-      if (!inputs.data(m)[i]) throw std::runtime_error("masked cameras are not supported in M1");
+    for (int64_t i = 0; i < numel(m.shape); ++i) in.image_masks[static_cast<size_t>(i) * 3 + cam] = inputs.data(m)[i] ? 1 : 0;
   }
   std::printf("batch %lld, images %s, actions %s\n", static_cast<long long>(in.batch), dtype_name(inputs.find("image_0")->dtype),
               dtype_name(in.actions.dtype));
 
   {
-    const auto allowed = build_attention_allowed(in.lang_masks, in.batch, config, config.text_tokens, objective.blocks(), config.soft_prompt_tokens);
+    const auto allowed = build_attention_allowed(in.lang_masks, in.batch, config, config.text_tokens, objective.blocks(), config.soft_prompt_tokens, in.image_masks);
     const auto ref_allowed = inter.values("attention_allowed");
     size_t mismatches = 0;
     for (size_t i = 0; i < allowed.size(); ++i) mismatches += (allowed[i] != 0) != (ref_allowed[i] != 0);
     std::printf("[%s] attention_allowed exact (%zu mismatches of %zu)\n", mismatches ? "FAIL" : "PASS", mismatches, allowed.size());
     failures += mismatches ? 1 : 0;
-    const auto positions = build_position_ids(in.lang_masks, in.batch, config, config.text_tokens, objective.blocks(), config.soft_prompt_tokens);
+    const auto positions = build_position_ids(in.lang_masks, in.batch, config, config.text_tokens, objective.blocks(), config.soft_prompt_tokens, in.image_masks);
     const auto ref_positions = inter.values("position_ids");
     size_t pos_mismatch = 0;
     for (size_t i = 0; i < positions.size(); ++i) pos_mismatch += static_cast<double>(positions[i]) != ref_positions[i];
@@ -274,7 +274,7 @@ int main(int argc, char** argv) {
 
     Metrics m;
     if (is_prefix_name(name)) {
-      const PrefixSplit split = compare_prefix(got, ref, value.shape[0], value.shape[1], value.shape[2], in.lang_masks);
+      const PrefixSplit split = compare_prefix(got, ref, value.shape[0], value.shape[1], value.shape[2], in.lang_masks, in.image_masks);
       m = split.valid;
       std::printf("       %-24s valid cos=%.8f rel_l2=%.3e | pad cos=%.8f rel_l2=%.3e\n", name.c_str(), split.valid.cosine,
                   split.valid.rel_l2, split.pad.cosine, split.pad.rel_l2);
@@ -339,7 +339,7 @@ int main(int argc, char** argv) {
       const int64_t P = prefix.shape[1], D = prefix.shape[2];
       for (int64_t b = 0; b < prefix.shape[0]; ++b)
         for (int64_t t = 0; t < P; ++t) {
-          if (t >= 768 && !in.lang_masks[b * config.text_tokens + (t - 768)]) continue;
+          if (t >= 768 ? !in.lang_masks[b * config.text_tokens + (t - 768)] : !in.image_masks[b * 3 + t / 256]) continue;
           for (int64_t d = 0; d < D; ++d) {
             uint16_t& v = host[(b * P + t) * D + d];
             if ((v & 0x7fff) == 0 || (v & 0x7f80) == 0x7f80) continue;
@@ -398,7 +398,7 @@ int main(int argc, char** argv) {
       if (!perturbed_gated.count(name) || !eager_metrics.count(name)) continue;
       const auto& e = inter.entry(name);
       const Metrics self = is_prefix_name(name)
-                               ? compare_prefix(perturbed_gated[name], clean, e.shape[0], e.shape[1], e.shape[2], in.lang_masks).valid
+                               ? compare_prefix(perturbed_gated[name], clean, e.shape[0], e.shape[1], e.shape[2], in.lang_masks, in.image_masks).valid
                                : compare(perturbed_gated[name], clean);
       const Metrics& eager = eager_metrics[name];
       const double bound = 2.0 * self.rel_l2 + 2e-3;

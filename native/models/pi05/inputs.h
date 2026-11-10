@@ -18,6 +18,9 @@ struct StepInputs {
   std::array<DTensor, arch::kCameras> images;  // bf16 [B, 3, 224, 224] or [B, frames, 3, 224, 224] (oldest to current), mapped to [-1, 1]
   DTensor lang_tokens;                         // int64 [B, text_tokens]
   std::vector<uint8_t> lang_masks;             // host [B, text_tokens], 1 = valid token
+  std::vector<uint8_t> image_masks;            // host [B, cameras], 1 = the camera is present (the host's image_masks); empty:
+                                               // all present. An absent camera's tokens are padding: no token attends them
+                                               // and they do not count in the positions.
   DTensor actions;                             // bf16 or f32 [B, S, A] (the dtype the host feeds its forward)
   DTensor noise;                               // f32 [B, S, A]
   // Flow-matching sample times, one per sample (host values; the step makes the device copy). Objectives that fix their
@@ -57,10 +60,12 @@ struct ForwardHooks {
 // the valid prefix and its own block (bidirectional inside the block, nothing across blocks). lang_masks is laid out with
 // `text_tokens` columns per sample; only its first `text_len` columns are in the prefix.
 std::vector<uint8_t> build_attention_allowed(const std::vector<uint8_t>& lang_masks, int64_t batch, const Config& config,
-                                             int64_t text_len, int blocks, int64_t soft_len = 0);
+                                             int64_t text_len, int blocks, int64_t soft_len = 0,
+                                             const std::vector<uint8_t>& image_masks = {});
 // positions[b, t]: prefix tokens count valid tokens from 0; every suffix block continues from the prefix's valid count.
 std::vector<int64_t> build_position_ids(const std::vector<uint8_t>& lang_masks, int64_t batch, const Config& config,
-                                        int64_t text_len, int blocks, int64_t soft_len = 0);
+                                        int64_t text_len, int blocks, int64_t soft_len = 0,
+                                        const std::vector<uint8_t>& image_masks = {});
 
 }  // namespace pi05
 }  // namespace flashrt_train

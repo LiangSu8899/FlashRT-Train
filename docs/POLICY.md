@@ -110,7 +110,7 @@ the prefix embedding and the rotary tables between the two schedules.
 
 ## 4. The API
 
-C ABI 11 (`native/api/flashrt_train.h`), wrapped by `flashrt_train.native.Trainer`:
+C ABI 12 (`native/api/flashrt_train.h`), wrapped by `flashrt_train.native.Trainer`:
 
 | call | what it does |
 |---|---|

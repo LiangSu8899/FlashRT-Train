@@ -338,6 +338,13 @@ anything that gives a device pointer (PyTorch tensors, CUDA array interface
 objects); masks and times are host arrays. The trainer owns the parameters,
 the gradients and the optimizer state; the host owns everything else.
 
+A robot with fewer than three cameras passes `image_masks` (host `[batch, 3]`,
+0 where a camera is absent) to `step`, `forward_backward`, `policy_prefix`
+and `policy_forward`, as the host's observation carries its image masks: the
+absent camera's tokens are padding, attended by nothing and left out of the
+positions. Any image stands in for it. The reference gates run on a dump made
+with `tools/dump_reference_openpi.py --absent-cameras 2`.
+
 ```python
 import os
 os.environ["FRT_TRAIN_LIB"] = "/path/to/libflashrt_train.so"

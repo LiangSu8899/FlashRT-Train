@@ -15,7 +15,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
-ABI_VERSION = 11
+ABI_VERSION = 12
 BF16, F32, I64 = 0, 1, 2
 _DTYPE_NAMES = {BF16: "bf16", F32: "f32", I64: "i64"}
 
@@ -68,6 +68,7 @@ class _Inputs(ctypes.Structure):
         ("loss_mask", ctypes.c_void_p),
         ("loss_mask_dtype", ctypes.c_int),
         ("dataset_id", ctypes.c_void_p),
+        ("image_masks", ctypes.c_void_p),
     ]
 
 
@@ -102,6 +103,7 @@ class _Observation(ctypes.Structure):
         ("images", ctypes.c_void_p * 3),
         ("lang_tokens", ctypes.c_void_p),
         ("lang_masks", ctypes.c_void_p),
+        ("image_masks", ctypes.c_void_p),
     ]
 
 
@@ -323,8 +325,18 @@ class Trainer:
         """Run on this CUDA stream (e.g. torch.cuda.current_stream().cuda_stream); None restores the trainer's own."""
         self._check(self._lib.frt_trainer_set_stream(self._h, ctypes.c_void_p(cuda_stream) if cuda_stream else None))
 
+    @staticmethod
+    def _image_masks(image_masks: Any | None, batch: int):
+        """Host uint8 [batch, 3] (1 = the camera is present), or None for all present."""
+        if image_masks is None:
+            return None
+        m = _host_array(image_masks, np.uint8)
+        if m.shape != (batch, 3):
+            raise ValueError(f"image_masks must be [batch, 3], got {m.shape}")
+        return m
+
     def _inputs(self, images: Sequence[Any], lang_tokens: Any, lang_masks: Any, actions: Any, actions_dtype: str, noise: Any,
-                time: Any | None, loss_mask: Any | None = None, dataset_id: Any | None = None):
+                time: Any | None, loss_mask: Any | None = None, dataset_id: Any | None = None, image_masks: Any | None = None):
         if len(images) != 3:
             raise ValueError("three camera images are required")
         batch = int(getattr(images[0], "shape")[0])
@@ -367,14 +379,19 @@ class Trainer:
             if ids.shape != (batch,):
                 raise ValueError("dataset_id must be [batch]")
             inp.dataset_id = ids.ctypes.data
-        return inp, (masks, times, ids)  # the arrays must outlive the call
+        cams = self._image_masks(image_masks, batch)
+        if cams is not None:
+            inp.image_masks = cams.ctypes.data
+        return inp, (masks, times, ids, cams)  # the arrays must outlive the call
 
     def step(self, images: Sequence[Any], lang_tokens: Any, lang_masks: Any, actions: Any, noise: Any, *, lr: float,
-             actions_dtype: str = "bf16", time: Any | None = None, loss_mask: Any | None = None, dataset_id: Any | None = None) -> StepResult:
+             actions_dtype: str = "bf16", time: Any | None = None, loss_mask: Any | None = None, dataset_id: Any | None = None,
+             image_masks: Any | None = None) -> StepResult:
         """Forward, backward, clip and AdamW at `lr`. Gradients stay in the trainer (ParamInfo.grad). `loss_mask`: per-element
         loss weights [batch, suffix_len, action_dim] (the host's padding mask), else every element weighs 1. `dataset_id`: host
-        int64 [batch], required with a soft prompt."""
-        inp, keep = self._inputs(images, lang_tokens, lang_masks, actions, actions_dtype, noise, time, loss_mask, dataset_id)
+        int64 [batch], required with a soft prompt. `image_masks`: host [batch, 3], 0 where a camera is absent (the host's
+        image_masks: its tokens are padding); None: all present."""
+        inp, keep = self._inputs(images, lang_tokens, lang_masks, actions, actions_dtype, noise, time, loss_mask, dataset_id, image_masks)
         r = _Result()
         self._check(self._lib.frt_trainer_step(self._h, ctypes.byref(inp), float(lr), ctypes.byref(r)))
         del keep
@@ -382,8 +399,8 @@ class Trainer:
 
     def forward_backward(self, images: Sequence[Any], lang_tokens: Any, lang_masks: Any, actions: Any, noise: Any, *,
                          actions_dtype: str = "bf16", time: Any | None = None, loss_mask: Any | None = None,
-                         dataset_id: Any | None = None) -> StepResult:
-        inp, keep = self._inputs(images, lang_tokens, lang_masks, actions, actions_dtype, noise, time, loss_mask, dataset_id)
+                         dataset_id: Any | None = None, image_masks: Any | None = None) -> StepResult:
+        inp, keep = self._inputs(images, lang_tokens, lang_masks, actions, actions_dtype, noise, time, loss_mask, dataset_id, image_masks)
         r = _Result()
         self._check(self._lib.frt_trainer_forward_backward(self._h, ctypes.byref(inp), ctypes.byref(r)))
         del keep
@@ -395,7 +412,7 @@ class Trainer:
         return StepResult(r.loss_mean, r.grad_total_norm, r.clip_coefficient, r.optimizer_steps)
 
     # ---- the policy: rollouts and on-policy updates on one arithmetic ----
-    def _observation(self, images: Sequence[Any], lang_tokens: Any, lang_masks: Any):
+    def _observation(self, images: Sequence[Any], lang_tokens: Any, lang_masks: Any, image_masks: Any | None = None):
         if len(images) != 3:
             raise ValueError("three camera images are required")
         batch = int(getattr(images[0], "shape")[0])
@@ -411,13 +428,16 @@ class Trainer:
         if masks.shape != (batch, self.text_tokens):
             raise ValueError(f"lang_masks must be [batch, {self.text_tokens}], got {masks.shape}")
         obs.lang_masks = masks.ctypes.data
-        return obs, masks, batch
+        cams = self._image_masks(image_masks, batch)
+        if cams is not None:
+            obs.image_masks = cams.ctypes.data
+        return obs, (masks, cams), batch
 
-    def policy_prefix(self, images: Sequence[Any], lang_tokens: Any, lang_masks: Any) -> int:
+    def policy_prefix(self, images: Sequence[Any], lang_tokens: Any, lang_masks: Any, image_masks: Any | None = None) -> int:
         """An observation's prefix through the vision tower and the language model, once; every layer's keys and values
         stay in the trainer for `policy_velocity` / `policy_sample` until the next prefix or `policy_release`. Returns the
-        batch."""
-        obs, masks, batch = self._observation(images, lang_tokens, lang_masks)
+        batch. `image_masks`: host [batch, 3], 0 where a camera is absent (pass any image for it)."""
+        obs, masks, batch = self._observation(images, lang_tokens, lang_masks, image_masks)
         self._check(self._lib.frt_policy_prefix(self._h, ctypes.byref(obs)))
         del masks
         self._policy_batch = batch
@@ -489,11 +509,11 @@ class Trainer:
         return out
 
     def policy_forward(self, images: Sequence[Any], lang_tokens: Any, lang_masks: Any, x: Any, time: Any, out: Any, *,
-                       x_dtype: str = "f32", dataset_id: Any | None = None) -> Any:
+                       x_dtype: str = "f32", dataset_id: Any | None = None, image_masks: Any | None = None) -> Any:
         """The on-policy update's forward (a trainer created with objective="policy"): the training forward at the
         host's x and times, its velocity into `out` (device f32 [batch, suffix_len, action_dim]). The host forms its loss
         from it and calls `policy_backward` with d loss / d v; the inputs must stay alive until then."""
-        inp, keep = self._inputs(images, lang_tokens, lang_masks, x, x_dtype, x, time, None, dataset_id)
+        inp, keep = self._inputs(images, lang_tokens, lang_masks, x, x_dtype, x, time, None, dataset_id, image_masks)
         inp.noise = None
         self._update_keep = (keep, images, lang_tokens, x)
         self._check(self._lib.frt_policy_forward(self._h, ctypes.byref(inp), ctypes.c_void_p(_device_ptr(out))))
