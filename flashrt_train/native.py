@@ -15,7 +15,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
-ABI_VERSION = 8
+ABI_VERSION = 9
 BF16, F32, I64 = 0, 1, 2
 _DTYPE_NAMES = {BF16: "bf16", F32: "f32", I64: "i64"}
 
@@ -95,6 +95,15 @@ class _ParamInfo(ctypes.Structure):
     ]
 
 
+class _Observation(ctypes.Structure):
+    _fields_ = [
+        ("batch", ctypes.c_int64),
+        ("images", ctypes.c_void_p * 3),
+        ("lang_tokens", ctypes.c_void_p),
+        ("lang_masks", ctypes.c_void_p),
+    ]
+
+
 def _find_library() -> str:
     env = os.environ.get("FRT_TRAIN_LIB")
     candidates = [env] if env else []
@@ -133,6 +142,18 @@ def _load():
     lib.frt_trainer_read_param.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p, ctypes.c_size_t]
     lib.frt_trainer_write_param.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p, ctypes.c_size_t]
     lib.frt_trainer_read_grad.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p, ctypes.c_size_t]
+    lib.frt_policy_prefix.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Observation)]
+    lib.frt_policy_velocity.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    lib.frt_policy_sample.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                                      ctypes.c_void_p, ctypes.c_void_p]
+    lib.frt_policy_release.argtypes = [ctypes.c_void_p]
+    lib.frt_policy_record_bytes.argtypes = [ctypes.c_void_p]
+    lib.frt_policy_record_bytes.restype = ctypes.c_int64
+    lib.frt_policy_export_prefix.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.frt_policy_import_prefix.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p]
+    lib.frt_policy_forward_kept.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    lib.frt_policy_forward.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Inputs), ctypes.c_void_p]
+    lib.frt_policy_backward.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(_Result)]
     lib.frt_trainer_prefix_len.argtypes = [ctypes.c_void_p]
     lib.frt_trainer_prefix_len.restype = ctypes.c_int64
     lib.frt_trainer_synchronize.argtypes = [ctypes.c_void_p]
@@ -220,7 +241,8 @@ class Trainer:
                  gemm_algo: str | None = None, mlp_gate_up: str | None = None, key_pitch: str | None = None, soft_prompt_tokens: int = 0,
                  image_frames: int = 1, mem_attention_every: int = 4, mem_drop_after: int = 0,
                  attention_logits: str | None = None, frozen: Sequence[str] | None = None, adapter: str | None = None):
-        """gemm_algo ("heuristic" | "autotune"), mlp_gate_up ("fused" | "split"), key_pitch ("aligned" | "packed") and
+        """gemm_algo ("heuristic" | "autotune" | "invariant": one algorithm per operator whatever the row count, so a
+        sample's result does not depend on its batch; rollouts and on-policy updates then share their bits), mlp_gate_up ("fused" | "split"), key_pitch ("aligned" | "packed") and
         attention_logits ("bf16" | "fp32": the joint attention's scores rounded to bf16 before the softmax as in the host's
         eager attention, or kept in fp32 as in its fused SDPA kernels) are Tier-2 choices (docs/EQUIVALENCE.md); None leaves
         them to the FRT_TRAIN_* environment variables, else the defaults.
@@ -363,6 +385,114 @@ class Trainer:
     def optimizer_step(self, lr: float) -> StepResult:
         r = _Result()
         self._check(self._lib.frt_trainer_optimizer_step(self._h, float(lr), ctypes.byref(r)))
+        return StepResult(r.loss_mean, r.grad_total_norm, r.clip_coefficient, r.optimizer_steps)
+
+    # ---- the policy: rollouts and on-policy updates on one arithmetic ----
+    def _observation(self, images: Sequence[Any], lang_tokens: Any, lang_masks: Any):
+        if len(images) != 3:
+            raise ValueError("three camera images are required")
+        batch = int(getattr(images[0], "shape")[0])
+        obs = _Observation()
+        obs.batch = batch
+        for i in range(3):
+            shape = tuple(int(d) for d in getattr(images[i], "shape"))
+            if shape not in ((batch, 3, 224, 224), (batch, 1, 3, 224, 224)):
+                raise ValueError(f"images[{i}] must be [{batch}, 3, 224, 224] (bf16, [-1, 1]), got {shape}")
+            obs.images[i] = _device_ptr(images[i])
+        obs.lang_tokens = _device_ptr(lang_tokens)
+        masks = _host_array(lang_masks, np.uint8)
+        if masks.shape != (batch, self.text_tokens):
+            raise ValueError(f"lang_masks must be [batch, {self.text_tokens}], got {masks.shape}")
+        obs.lang_masks = masks.ctypes.data
+        return obs, masks, batch
+
+    def policy_prefix(self, images: Sequence[Any], lang_tokens: Any, lang_masks: Any) -> int:
+        """An observation's prefix through the vision tower and the language model, once; every layer's keys and values
+        stay in the trainer for `policy_velocity` / `policy_sample` until the next prefix or `policy_release`. Returns the
+        batch."""
+        obs, masks, batch = self._observation(images, lang_tokens, lang_masks)
+        self._check(self._lib.frt_policy_prefix(self._h, ctypes.byref(obs)))
+        del masks
+        self._policy_batch = batch
+        return batch
+
+    def policy_velocity(self, x: Any, time: Any, out: Any) -> Any:
+        """out (device f32 [batch, suffix_len, action_dim]) = the velocity at x (device f32, the same shape) and the
+        per-sample times (host [batch]), against the kept prefix."""
+        times = _host_array(time, np.float32)
+        if times.shape != (getattr(self, "_policy_batch", 0),):
+            raise ValueError("time must be [batch]")
+        self._check(self._lib.frt_policy_velocity(self._h, ctypes.c_void_p(_device_ptr(x)), times.ctypes.data, ctypes.c_void_p(_device_ptr(out))))
+        return out
+
+    def policy_sample(self, noise: Any, actions: Any, *, steps: int = 10, sigma: Any | None = None, step_noise: Any | None = None,
+                      trace_x: Any | None = None, trace_v: Any | None = None) -> Any:
+        """A rollout from `noise`: `steps` Euler steps from t = 1 to 0 into `actions` (device f32
+        [batch, suffix_len, action_dim]; may be `noise` itself). With `sigma` (host [steps]) and `step_noise` (device f32
+        [steps, batch, suffix_len, action_dim]) every step is the flow-SDE transition x + dt v + sigma eps. `trace_x` /
+        `trace_v` (device f32 [steps, batch, suffix_len, action_dim]) receive every step's input and velocity."""
+        sig = None
+        if (sigma is None) != (step_noise is None):
+            raise ValueError("sigma and step_noise come together")
+        if sigma is not None:
+            sig = _host_array(sigma, np.float32)
+            if sig.shape != (int(steps),):
+                raise ValueError("sigma must be [steps]")
+
+        def ptr(t):
+            return ctypes.c_void_p(_device_ptr(t)) if t is not None else None
+
+        self._check(self._lib.frt_policy_sample(self._h, ptr(noise), int(steps), sig.ctypes.data if sig is not None else None, ptr(step_noise),
+                                                ptr(actions), ptr(trace_x), ptr(trace_v)))
+        return actions
+
+    def policy_release(self) -> None:
+        self._check(self._lib.frt_policy_release(self._h))
+
+    def policy_record_bytes(self) -> int:
+        """Bytes of one sample's prefix record (every layer's keys and values, the action tokens' mask, the rotary tables)."""
+        return int(self._lib.frt_policy_record_bytes(self._h))
+
+    def policy_export(self, records: Any) -> Any:
+        """Copies the kept prefix into `records` (a device byte tensor [batch, policy_record_bytes()]): what a replay
+        buffer keeps per observation."""
+        self._check(self._lib.frt_policy_export_prefix(self._h, ctypes.c_void_p(_device_ptr(records))))
+        return records
+
+    def policy_import(self, records: Any) -> int:
+        """Makes records (device bytes [batch, policy_record_bytes()], any batch and order) the kept prefix."""
+        batch = int(records.shape[0])
+        self._check(self._lib.frt_policy_import_prefix(self._h, batch, ctypes.c_void_p(_device_ptr(records))))
+        self._policy_batch = batch
+        return batch
+
+    def policy_forward_kept(self, x: Any, time: Any, out: Any) -> Any:
+        """The on-policy update's forward against the kept prefix (objective="policy", every prefix parameter frozen):
+        the velocity into `out`, with what `policy_backward` needs kept. The prefix is not run again."""
+        times = _host_array(time, np.float32)
+        if times.shape != (getattr(self, "_policy_batch", 0),):
+            raise ValueError("time must be [batch]")
+        self._update_keep = (x,)
+        self._check(self._lib.frt_policy_forward_kept(self._h, ctypes.c_void_p(_device_ptr(x)), times.ctypes.data, ctypes.c_void_p(_device_ptr(out))))
+        return out
+
+    def policy_forward(self, images: Sequence[Any], lang_tokens: Any, lang_masks: Any, x: Any, time: Any, out: Any, *,
+                       x_dtype: str = "f32", dataset_id: Any | None = None) -> Any:
+        """The on-policy update's forward (a trainer created with objective="policy"): the training forward at the
+        host's x and times, its velocity into `out` (device f32 [batch, suffix_len, action_dim]). The host forms its loss
+        from it and calls `policy_backward` with d loss / d v; the inputs must stay alive until then."""
+        inp, keep = self._inputs(images, lang_tokens, lang_masks, x, x_dtype, x, time, None, dataset_id)
+        inp.noise = None
+        self._update_keep = (keep, images, lang_tokens, x)
+        self._check(self._lib.frt_policy_forward(self._h, ctypes.byref(inp), ctypes.c_void_p(_device_ptr(out))))
+        return out
+
+    def policy_backward(self, cotangent: Any) -> StepResult:
+        """The backward from the host's d loss / d v (device f32 [batch, suffix_len, action_dim]); gradients stay in the
+        trainer for `optimizer_step`."""
+        r = _Result()
+        self._check(self._lib.frt_policy_backward(self._h, ctypes.c_void_p(_device_ptr(cotangent)), ctypes.byref(r)))
+        self._update_keep = None
         return StepResult(r.loss_mean, r.grad_total_norm, r.clip_coefficient, r.optimizer_steps)
 
     def set_comm(self, world: int, rank: int, unique_id: bytes) -> None:

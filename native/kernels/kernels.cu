@@ -296,6 +296,12 @@ __global__ void k_add_scaled_f32(const float* src, float scale, float* dst, int6
   const int64_t i = FRT_INDEX();
   if (i < n) dst[i] = dst[i] + src[i] * scale;
 }
+__global__ void k_policy_step_f32(const float* x, const float* v, const float* eps, float dt, float sigma, float* out, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const float mean = __fadd_rn(x[i], __fmul_rn(dt, v[i]));
+  out[i] = eps ? __fadd_rn(mean, __fmul_rn(sigma, eps[i])) : mean;
+}
 // The input gradient through the host's x.to(fp32) cast of the LoRA path: rounded to bf16 there, then summed with the
 // base path's bf16 gradient as autograd accumulates two bf16 gradients (in fp32, rounded once).
 __global__ void k_add_rounded_f32_into_bf16(const float* src, uint16_t* dst, int64_t n) {
@@ -2509,6 +2515,9 @@ void scale_f32(const float* in, float* out, float scale, int64_t n) { FRT_LAUNCH
 void add_scaled_f32_into_bf16(const float* src, float scale, uint16_t* dst, int64_t n) { FRT_LAUNCH(k_add_scaled_f32_into_bf16, n, src, scale, dst); }
 void add_scaled_f32(const float* src, float scale, float* dst, int64_t n) { FRT_LAUNCH(k_add_scaled_f32, n, src, scale, dst); }
 void add_rounded_f32_into_bf16(const float* src, uint16_t* dst, int64_t n) { FRT_LAUNCH(k_add_rounded_f32_into_bf16, n, src, dst); }
+void policy_step_f32(const float* x, const float* v, const float* eps, float dt, float sigma, float* out, int64_t n) {
+  FRT_LAUNCH(k_policy_step_f32, n, x, v, eps, dt, sigma, out);
+}
 void cast_ranges_f32_to_bf16(const float* src, uint16_t* dst, const int64_t* begin, const int64_t* end, int64_t tasks) {
   if (tasks <= 0) return;
   const ::flashrt_train::profile::Scope scope("op:", "cast_ranges_f32_bf16", tasks);

@@ -28,6 +28,9 @@ struct StepInputs {
   DTensor loss_mask;
   // Soft prompt (Config::soft_prompt_tokens > 0): the dataset id of every sample (host [B]) selecting its prompt rows.
   std::vector<int64_t> dataset_id;
+  // Objectives whose loss lives in the host (the policy objective: a reinforcement-learning loss over the velocity):
+  // d loss / d pi, f32 [B, S, A], read by the backward. Empty until the host has it.
+  DTensor cotangent;
 };
 
 struct StepOutputs {

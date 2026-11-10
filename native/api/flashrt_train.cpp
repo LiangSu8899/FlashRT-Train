@@ -89,7 +89,31 @@ struct frt_trainer {
   void make_current() const { check_cuda(cudaSetDevice(device), "cudaSetDevice"); }  // last backward's unproduced gradient names, newline-separated
   std::vector<std::string> names;  // parameter names in index order (frt_param_info::name points into them)
 
-  StepInputs inputs(const frt_step_inputs& in) const {
+  // ---- the policy schedule: a rollout's prefix, kept in the arena under everything a later call allocates, and an
+  // on-policy update between its forward and its backward ----
+  std::string objective_name;
+  PolicyState policy;
+  size_t policy_mark = 0;
+  bool policy_active = false;
+  StepInputs update_inputs;
+  StepState update_state;
+  size_t update_mark = 0;
+  bool update_open = false;
+  void drop_update() {
+    if (!update_open) return;
+    update_state = StepState{};
+    arena->release(update_mark);
+    update_open = false;
+  }
+  void policy_release() {
+    drop_update();
+    if (!policy_active) return;
+    policy = PolicyState{};
+    arena->release(policy_mark);
+    policy_active = false;
+  }
+
+  StepInputs inputs(const frt_step_inputs& in, bool need_noise = true) const {
     if (in.batch <= 0) throw std::runtime_error("batch must be positive");
     const int64_t B = in.batch, T = model_config.text_tokens, S = model_config.suffix_len;
     const int64_t A = weights->get("model.action_out_proj.weight").shape[0];
@@ -102,10 +126,10 @@ struct frt_trainer {
     if (!in.lang_tokens || !in.lang_masks) throw std::runtime_error("lang_tokens and lang_masks are required");
     s.lang_tokens = {const_cast<int64_t*>(in.lang_tokens), {B, T}, DType::I64};
     s.lang_masks.assign(in.lang_masks, in.lang_masks + B * T);
-    if (!in.actions || !in.noise) throw std::runtime_error("actions and noise are required");
+    if (!in.actions || (need_noise && !in.noise)) throw std::runtime_error("actions and noise are required");
     if (in.actions_dtype != FRT_BF16 && in.actions_dtype != FRT_F32) throw std::runtime_error("actions_dtype must be FRT_BF16 or FRT_F32");
     s.actions = {const_cast<void*>(in.actions), {B, S, A}, in.actions_dtype == FRT_BF16 ? DType::BF16 : DType::F32};
-    s.noise = {const_cast<float*>(in.noise), {B, S, A}, DType::F32};
+    if (in.noise) s.noise = {const_cast<float*>(in.noise), {B, S, A}, DType::F32};
     if (in.time) s.time.assign(in.time, in.time + B);
     if (in.loss_mask) {
       if (in.loss_mask_dtype != FRT_BF16 && in.loss_mask_dtype != FRT_F32) throw std::runtime_error("loss_mask_dtype must be FRT_BF16 or FRT_F32");
@@ -426,7 +450,8 @@ int frt_trainer_create(const frt_trainer_config* config, frt_trainer** out) {
     t->model_config.text_tokens = config->text_tokens;
     t->model_config.suffix_len = config->suffix_len;
     t->model_config.profile = pi05::parse_profile(config->profile ? config->profile : "openpi_bf16");
-    t->objective = make_objective(config->objective ? config->objective : "flow_matching");
+    t->objective_name = config->objective ? config->objective : "flow_matching";
+    t->objective = make_objective(t->objective_name);
     if (config->soft_prompt_tokens < 0) throw std::runtime_error("soft_prompt_tokens must be >= 0");
     t->model_config.soft_prompt_tokens = config->soft_prompt_tokens;
     t->objective->set_soft_prompt(config->soft_prompt_tokens);
@@ -484,8 +509,12 @@ int frt_trainer_create(const frt_trainer_config* config, frt_trainer** out) {
         t->blas->set_autotune(true);
       } else if (std::strcmp(config->gemm_algo, "heuristic") == 0) {
         t->blas->set_autotune(false);
+        t->blas->set_invariant(false);
+      } else if (std::strcmp(config->gemm_algo, "invariant") == 0) {
+        t->blas->set_autotune(false);
+        t->blas->set_invariant(true);
       } else {
-        throw std::runtime_error("gemm_algo must be heuristic or autotune");
+        throw std::runtime_error("gemm_algo must be heuristic, autotune or invariant");
       }
     }
     size_t arena_bytes = config->arena_bytes;
@@ -753,6 +782,231 @@ int frt_trainer_read_grad(const frt_trainer* trainer, int64_t index, void* dst_d
   try {
     trainer->make_current();
     copy_device_to_device(dst_device, static_cast<char*>(trainer->grads->data()) + p.grad_offset, nbytes);
+    trainer->finish();
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+int frt_policy_prefix(frt_trainer* trainer, const frt_policy_observation* obs) {
+  if (!trainer || !obs) return fail("trainer and observation are required");
+  try {
+    trainer->make_current();
+    if (obs->batch <= 0) throw std::runtime_error("batch must be positive");
+    const int64_t B = obs->batch, T = trainer->model_config.text_tokens;
+    StepInputs s;
+    s.batch = B;
+    for (int cam = 0; cam < arch::kCameras; ++cam) {
+      if (!obs->images[cam]) throw std::runtime_error("images[" + std::to_string(cam) + "] is null");
+      s.images[cam] = {const_cast<void*>(obs->images[cam]), {B, trainer->model_config.image_frames, 3, arch::kImage, arch::kImage}, DType::BF16};
+    }
+    if (!obs->lang_tokens || !obs->lang_masks) throw std::runtime_error("lang_tokens and lang_masks are required");
+    s.lang_tokens = {const_cast<int64_t*>(obs->lang_tokens), {B, T}, DType::I64};
+    s.lang_masks.assign(obs->lang_masks, obs->lang_masks + B * T);
+    trainer->policy_release();
+    trainer->policy_mark = trainer->arena->mark();
+    try {
+      trainer->step->policy_prefix(s, trainer->policy);
+    } catch (...) {
+      trainer->policy = PolicyState{};
+      trainer->arena->release(trainer->policy_mark);
+      throw;
+    }
+    trainer->policy_active = true;
+    trainer->finish();
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+int frt_policy_velocity(frt_trainer* trainer, const float* x, const float* time, float* v) {
+  if (!trainer || !x || !time || !v) return fail("trainer, x, time and v are required");
+  try {
+    trainer->make_current();
+    if (!trainer->policy_active) throw std::runtime_error("no prefix: frt_policy_prefix first");
+    const int64_t B = trainer->policy.batch, S = trainer->model_config.suffix_len;
+    const int64_t A = trainer->weights->get("model.action_out_proj.weight").shape[0];
+    trainer->step->policy_velocity(trainer->policy, {const_cast<float*>(x), {B, S, A}, DType::F32}, std::vector<float>(time, time + B),
+                                   {v, {B, S, A}, DType::F32});
+    trainer->finish();
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+int frt_policy_sample(frt_trainer* trainer, const float* noise, int steps, const float* sigma, const float* step_noise, float* actions,
+                      float* trace_x, float* trace_v) {
+  if (!trainer || !noise || !actions) return fail("trainer, noise and actions are required");
+  try {
+    trainer->make_current();
+    if (!trainer->policy_active) throw std::runtime_error("no prefix: frt_policy_prefix first");
+    if (steps <= 0) throw std::runtime_error("steps must be positive");
+    if ((sigma == nullptr) != (step_noise == nullptr)) throw std::runtime_error("sigma and step_noise come together (both, or neither)");
+    const int64_t B = trainer->policy.batch, S = trainer->model_config.suffix_len;
+    const int64_t A = trainer->weights->get("model.action_out_proj.weight").shape[0], n = B * S * A, nbytes = n * static_cast<int64_t>(sizeof(float));
+    for (int s = 0; sigma && s < steps; ++s) {
+      if (!(sigma[s] >= 0.0f)) throw std::runtime_error("sigma must be non-negative");
+    }
+    if (actions != noise) kernels::copy_rows(actions, nbytes, noise, nbytes, nbytes, 1);
+    const size_t mark = trainer->arena->mark();
+    try {
+      const DTensor x{actions, {B, S, A}, DType::F32};
+      const DTensor v{trainer->arena->alloc(static_cast<size_t>(nbytes)), {B, S, A}, DType::F32};
+      // the host's schedule: t from 1 in fp32 steps of dt = -1 / steps
+      const float dt = -1.0f / static_cast<float>(steps);
+      float time = 1.0f;
+      for (int s = 0; s < steps; ++s) {
+        trainer->step->policy_velocity(trainer->policy, x, std::vector<float>(static_cast<size_t>(B), time), v);
+        if (trace_x) kernels::copy_rows(trace_x + static_cast<int64_t>(s) * n, nbytes, actions, nbytes, nbytes, 1);
+        if (trace_v) kernels::copy_rows(trace_v + static_cast<int64_t>(s) * n, nbytes, v.data, nbytes, nbytes, 1);
+        kernels::policy_step_f32(actions, v.as<float>(), step_noise ? step_noise + static_cast<int64_t>(s) * n : nullptr, dt, sigma ? sigma[s] : 0.0f,
+                                 actions, n);
+        time += dt;
+      }
+    } catch (...) {
+      trainer->arena->release(mark);
+      throw;
+    }
+    trainer->arena->release(mark);
+    trainer->finish();
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+int frt_policy_release(frt_trainer* trainer) {
+  if (!trainer) return fail("trainer is required");
+  try {
+    trainer->make_current();
+    trainer->finish();
+    trainer->policy_release();
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+int64_t frt_policy_record_bytes(const frt_trainer* trainer) { return trainer ? trainer->step->policy_record_bytes() : 0; }
+
+int frt_policy_export_prefix(frt_trainer* trainer, void* records) {
+  if (!trainer || !records) return fail("trainer and records are required");
+  try {
+    trainer->make_current();
+    if (!trainer->policy_active) throw std::runtime_error("no prefix: frt_policy_prefix first");
+    trainer->step->policy_export(trainer->policy, records);
+    trainer->finish();
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+int frt_policy_import_prefix(frt_trainer* trainer, int64_t batch, const void* records) {
+  if (!trainer || !records) return fail("trainer and records are required");
+  try {
+    trainer->make_current();
+    trainer->policy_release();
+    trainer->policy_mark = trainer->arena->mark();
+    try {
+      trainer->step->policy_import(batch, records, trainer->policy);
+    } catch (...) {
+      trainer->policy = PolicyState{};
+      trainer->arena->release(trainer->policy_mark);
+      throw;
+    }
+    trainer->policy_active = true;
+    trainer->finish();
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+int frt_policy_forward_kept(frt_trainer* trainer, const float* x, const float* time, float* v) {
+  if (!trainer || !x || !time || !v) return fail("trainer, x, time and v are required");
+  try {
+    trainer->make_current();
+    if (trainer->objective_name != "policy") throw std::runtime_error("frt_policy_forward_kept needs a trainer created with objective \"policy\"");
+    if (!trainer->policy_active) throw std::runtime_error("no prefix: frt_policy_prefix or frt_policy_import_prefix first");
+    trainer->drop_update();
+    const int64_t B = trainer->policy.batch, S = trainer->model_config.suffix_len;
+    const int64_t A = trainer->weights->get("model.action_out_proj.weight").shape[0];
+    trainer->update_inputs = StepInputs{};
+    trainer->update_inputs.batch = B;
+    trainer->update_inputs.actions = {const_cast<float*>(x), {B, S, A}, DType::F32};
+    trainer->update_inputs.time.assign(time, time + B);
+    trainer->update_mark = trainer->arena->mark();
+    trainer->update_state = StepState{};
+    try {
+      trainer->step->policy_velocity(trainer->policy, trainer->update_inputs.actions, trainer->update_inputs.time, {v, {B, S, A}, DType::F32},
+                                     &trainer->update_state);
+    } catch (...) {
+      trainer->update_state = StepState{};
+      trainer->arena->release(trainer->update_mark);
+      throw;
+    }
+    trainer->update_open = true;
+    trainer->finish();
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+int frt_policy_forward(frt_trainer* trainer, const frt_step_inputs* inputs, float* v) {
+  if (!trainer || !inputs || !v) return fail("trainer, inputs and v are required");
+  try {
+    trainer->make_current();
+    if (trainer->objective_name != "policy") throw std::runtime_error("frt_policy_forward needs a trainer created with objective \"policy\"");
+    trainer->drop_update();  // a forward whose backward never came
+    trainer->update_inputs = trainer->inputs(*inputs, false);
+    if (trainer->update_inputs.time.empty()) throw std::runtime_error("the policy update needs the per-sample times");
+    trainer->update_mark = trainer->arena->mark();
+    trainer->update_state = StepState{};
+    trainer->update_state.defer_loss_read = true;
+    try {
+      trainer->step->forward(trainer->update_inputs, trainer->update_state);
+    } catch (...) {
+      trainer->update_state = StepState{};
+      trainer->arena->release(trainer->update_mark);
+      throw;
+    }
+    trainer->update_open = true;
+    const DTensor& pi = trainer->update_state.pi[0];
+    if (pi.dtype == DType::F32) {
+      kernels::copy_rows(v, static_cast<int64_t>(pi.nbytes()), pi.data, static_cast<int64_t>(pi.nbytes()), static_cast<int64_t>(pi.nbytes()), 1);
+    } else {
+      kernels::cast_bf16_to_f32(pi.as<uint16_t>(), v, pi.numel());
+    }
+    trainer->finish();
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+int frt_policy_backward(frt_trainer* trainer, const float* cotangent, frt_step_result* result) {
+  if (!trainer || !cotangent || !result) return fail("trainer, cotangent and result are required");
+  try {
+    trainer->make_current();
+    std::memset(result, 0, sizeof(*result));
+    if (!trainer->update_open) throw std::runtime_error("no forward to go back through: frt_policy_forward first");
+    trainer->update_inputs.cotangent = {const_cast<float*>(cotangent), trainer->update_state.pi[0].shape, DType::F32};
+    try {
+      trainer->step->backward(trainer->update_inputs, trainer->update_state, *trainer->grads);
+    } catch (...) {
+      trainer->drop_update();
+      throw;
+    }
+    trainer->drop_update();
+    trainer->unproduced.clear();
+    for (const auto& name : trainer->step->unproduced_gradients()) trainer->unproduced += (trainer->unproduced.empty() ? "" : "\n") + name;
+    if (trainer->comm && trainer->comm->world() > 1) trainer->finish_reduction();
+    if (trainer->optimizer) result->optimizer_steps = trainer->optimizer->steps();
     trainer->finish();
     return 0;
   } catch (const std::exception& e) {

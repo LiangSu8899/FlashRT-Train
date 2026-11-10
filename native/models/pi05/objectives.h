@@ -13,7 +13,7 @@ namespace pi05 {
 
 using ObjectiveFactory = std::function<std::unique_ptr<Objective>()>;
 void register_objective(const std::string& name, ObjectiveFactory factory);
-// Throws for an unknown name; "flow_matching" is always available.
+// Throws for an unknown name; "flow_matching" and "policy" are always available.
 std::unique_ptr<Objective> make_objective(const std::string& name);
 std::vector<std::string> objective_names();
 

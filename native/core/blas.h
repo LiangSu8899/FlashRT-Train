@@ -66,6 +66,18 @@ class Blas {
   // FRT_TRAIN_GEMM_ALGO_LOG=1 prints every choice.
   void set_autotune(bool on) { autotune_ = on; }
   bool autotune() const { return autotune_; }
+  // Width invariance: every call runs the algorithm the heuristic picks for its operator at a reference width (a
+  // linear's row count; a batched product's row count and batch), whatever the call's own width. cuBLASLt's first
+  // choice changes with the row count (tile, split-K), and with it the fp32 accumulation order of every row; one
+  // algorithm computes a row the same way in any GEMM (tests/native/probe_row_invariance.cpp), so a sample's result
+  // no longer depends on the batch it is computed in: a rollout at one width and a training batch at another are the
+  // same bits. It covers the calls that compute a row from a row (every forward product, the backward's input
+  // gradients); the backward's sums over rows (weight gradients) belong to a batch and keep the per-shape choice.
+  // A call the reference algorithm cannot run is an error, never a fallback. Off by default (the training
+  // step's digests are those of the heuristic); FRT_TRAIN_GEMM_ALGO=invariant turns it on at construction.
+  void set_invariant(bool on, int64_t reference_rows = kReferenceRows, int64_t reference_batch = kReferenceBatch);
+  bool invariant() const { return invariant_; }
+  static constexpr int64_t kReferenceRows = 2048, kReferenceBatch = 8;
 
  private:
   struct Plan;
@@ -79,9 +91,16 @@ class Blas {
   // The plan after its first-call autotune (a no-op unless autotune is on): times the candidates with these operands.
   Plan& tuned(Plan& p, const void* first, const void* second, void* out, const float* alpha, const float* beta);
 
+  // The reference algorithm of a plan's operator family (the plan's key with the width fields cleared).
+  void pin_reference(Plan& p, const PlanKey& key);
+
   cublasLtContext* handle_ = nullptr;
   int algo_rank_ = 0;
   bool autotune_ = false, autotune_log_ = false;
+  bool invariant_ = false;
+  int64_t reference_rows_ = kReferenceRows, reference_batch_ = kReferenceBatch;
+  struct Family;
+  std::map<PlanKey, std::unique_ptr<Family>> families_;
   DeviceBuffer workspace_;
   DeviceBuffer tune_out_;  // autotune: scratch output when the call accumulates into its output
   std::map<PlanKey, std::unique_ptr<Plan>> plans_;

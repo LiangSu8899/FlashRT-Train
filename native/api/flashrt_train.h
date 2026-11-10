@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define FRT_TRAIN_ABI_VERSION 8
+#define FRT_TRAIN_ABI_VERSION 9
 
 typedef struct frt_trainer frt_trainer;
 
@@ -44,7 +44,10 @@ typedef struct frt_trainer_config {
                                   states and the updated parameters are broadcast (ZeRO stages 1-2); 0: replicated */
   /* Tier-2 choices (another accumulation order, gated; docs/EQUIVALENCE.md). NULL: the environment variable of the same
      name (FRT_TRAIN_GEMM_ALGO, FRT_TRAIN_MLP_GATE_UP, FRT_TRAIN_KEY_PITCH), else the default named first. */
-  const char* gemm_algo;       /* "heuristic" | "autotune" */
+  const char* gemm_algo;       /* "heuristic" | "autotune" | "invariant": cuBLASLt's first choice per call shape; its timed
+                                  choice per shape; or one algorithm per operator whatever the call's row count, so a
+                                  sample's result does not depend on the batch it is computed in (rollouts and on-policy
+                                  updates on the same bits) */
   const char* mlp_gate_up;     /* "fused" | "split" */
   const char* key_pitch;       /* "aligned" | "packed" */
   int64_t soft_prompt_tokens;  /* learned prompt tokens appended after the text (model.soft_prompt_embeddings rows of the
@@ -148,6 +151,54 @@ size_t frt_comm_unique_id_size(void);
 int frt_comm_unique_id(void* out);
 int frt_trainer_set_comm(frt_trainer* trainer, int world, int rank, const void* unique_id);
 int frt_trainer_comm_world(const frt_trainer* trainer);  /* 1 without a communicator */
+
+/* ---- The policy: rollouts and on-policy updates on one arithmetic ----
+   The same forward on the inference schedule. frt_policy_prefix runs an observation's prefix through the vision tower
+   and the language model once and keeps every layer's keys and values; frt_policy_velocity evaluates the action
+   expert at any (x, t) against them; frt_policy_sample integrates a rollout. With gemm_algo "invariant" a sample's
+   velocity is the same bits at any batch width and order, and the same bits the training forward computes for it:
+   a trainer that recomputes a rolled-out transition gets the rollout's number. */
+typedef struct frt_policy_observation {
+  int64_t batch;
+  const void* images[3];      /* device bf16 [B, 3, 224, 224], mapped to [-1, 1] */
+  const int64_t* lang_tokens; /* device [B, text_tokens] */
+  const uint8_t* lang_masks;  /* HOST [B, text_tokens], 1 = valid token */
+} frt_policy_observation;
+
+/* The observation's prefix, kept in the trainer until the next frt_policy_prefix or frt_policy_release. */
+int frt_policy_prefix(frt_trainer* trainer, const frt_policy_observation* observation);
+/* v = the policy's velocity at x (device f32 [B, suffix_len, A]) and the per-sample times (HOST f32 [B]), into v
+   (device f32 [B, suffix_len, A]), for the kept prefix. */
+int frt_policy_velocity(frt_trainer* trainer, const float* x, const float* time, float* v);
+/* A rollout of `steps` Euler steps from `noise` (device f32 [B, suffix_len, A]) at t = 1 down to 0, dt = -1 / steps:
+   x <- (x + dt * v(x, t)) + sigma[s] * step_noise[s]. sigma (HOST f32 [steps]) and step_noise (device f32
+   [steps, B, suffix_len, A]) are both NULL for the deterministic sampler; trace_x / trace_v (device f32
+   [steps, B, suffix_len, A], or NULL) receive every step's input x and velocity; actions (device f32
+   [B, suffix_len, A]) the final x. */
+int frt_policy_sample(frt_trainer* trainer, const float* noise, int steps, const float* sigma, const float* step_noise, float* actions,
+                      float* trace_x, float* trace_v);
+int frt_policy_release(frt_trainer* trainer);
+/* The kept prefix as flat records, one per sample (device [B, frt_policy_record_bytes()]): what a replay buffer stores
+   per observation. frt_policy_import_prefix makes records of any batch and order the kept prefix again, so velocities
+   and updates of recorded transitions never run the vision tower and the language model a second time. Records stay
+   the model's while no prefix parameter changes (frt_policy_forward_kept checks that nothing in the prefix trains). */
+int64_t frt_policy_record_bytes(const frt_trainer* trainer);
+int frt_policy_export_prefix(frt_trainer* trainer, void* records);
+int frt_policy_import_prefix(frt_trainer* trainer, int64_t batch, const void* records);
+
+/* The on-policy update (a trainer created with objective "policy"): the training forward at the host's x
+   (frt_step_inputs::actions, in actions_dtype) and times, its velocity into v (device f32 [B, suffix_len, A]); the host
+   forms its loss from v (and from what the rollout recorded) and hands back d loss / d v (device f32
+   [B, suffix_len, A]); the backward leaves the gradients in the buffers for frt_trainer_optimizer_step. The inputs'
+   device tensors must stay valid until the backward returns; frt_step_inputs::noise is not read. */
+int frt_policy_forward(frt_trainer* trainer, const frt_step_inputs* inputs, float* v);
+/* The same update against the kept prefix (frt_policy_prefix or frt_policy_import_prefix), for the forms that freeze
+   the whole prefix (the action expert, or adapters over it, train): the action expert's forward at x (device f32
+   [B, suffix_len, A]) and the times (HOST f32 [B]) with what its backward needs kept, the velocity into v. The same
+   bits as frt_policy_forward and as the rollout, at a fraction of the work. */
+int frt_policy_forward_kept(frt_trainer* trainer, const float* x, const float* time, float* v);
+/* The backward of the open forward (either kind) from the host's d loss / d v. */
+int frt_policy_backward(frt_trainer* trainer, const float* cotangent, frt_step_result* result);
 
 int64_t frt_trainer_prefix_len(const frt_trainer* trainer);  /* 3 * 256 + text length of the last prepared step */
 int frt_trainer_synchronize(frt_trainer* trainer);

@@ -46,6 +46,11 @@ struct Blas::Plan {
   }
 };
 
+// The algorithm of an operator family at the reference width (Blas::set_invariant).
+struct Blas::Family {
+  cublasLtMatmulAlgo_t algo{};
+};
+
 namespace {
 
 cudaDataType cuda_type(DType dtype) {
@@ -81,8 +86,10 @@ Blas::Blas(size_t workspace_bytes) : workspace_(workspace_bytes) {
   if (const char* mode = std::getenv("FRT_TRAIN_GEMM_ALGO")) {
     if (std::strcmp(mode, "autotune") == 0) {
       autotune_ = true;
+    } else if (std::strcmp(mode, "invariant") == 0) {
+      invariant_ = true;
     } else if (std::strcmp(mode, "heuristic") != 0) {
-      throw std::runtime_error("FRT_TRAIN_GEMM_ALGO must be heuristic or autotune");
+      throw std::runtime_error("FRT_TRAIN_GEMM_ALGO must be heuristic, autotune or invariant");
     }
   }
   if (const char* log = std::getenv("FRT_TRAIN_GEMM_ALGO_LOG")) autotune_log_ = std::atoi(log) != 0;
@@ -90,7 +97,66 @@ Blas::Blas(size_t workspace_bytes) : workspace_(workspace_bytes) {
 
 Blas::~Blas() {
   plans_.clear();
+  families_.clear();
   if (handle_) cublasLtDestroy(handle_);
+}
+
+void Blas::set_invariant(bool on, int64_t reference_rows, int64_t reference_batch) {
+  if (reference_rows <= 0 || reference_batch <= 0) throw std::runtime_error("Blas::set_invariant: the reference width must be positive");
+  if (on == invariant_ && reference_rows == reference_rows_ && reference_batch == reference_batch_) return;
+  invariant_ = on;
+  reference_rows_ = reference_rows;
+  reference_batch_ = reference_batch;
+  plans_.clear();
+  families_.clear();
+}
+
+// The plan's algorithm becomes its family's: the heuristic's choice for the same operator with `reference_rows_` rows
+// (the column count of the second operand and of the output in cuBLAS's column-major terms: a linear's rows, a batched
+// product's query rows) and, for a batched product, `reference_batch_` elements on packed strides.
+void Blas::pin_reference(Plan& p, const PlanKey& key) {
+  const auto [kind, dtype_code, transpose_first, transpose_second, first_rows, first_cols, second_rows, second_cols, out_rows, out_cols,
+              batch, has_bias, first_ld, second_ld, out_ld, first_stride, second_stride, out_stride] = key;
+  (void)transpose_first, (void)transpose_second, (void)second_cols, (void)out_cols, (void)batch, (void)first_stride, (void)second_stride, (void)out_stride;
+  const PlanKey family_key{kind, dtype_code, transpose_first, transpose_second, first_rows, first_cols, second_rows, 0, out_rows, 0,
+                           0, has_bias, first_ld, second_ld, out_ld, 0, 0, 0};
+  auto it = families_.find(family_key);
+  if (it == families_.end()) {
+    const DType dtype = static_cast<DType>(dtype_code & kDTypeMask);
+    const DType out_dtype = (dtype_code & kOutF32Flag) ? DType::F32 : dtype;
+    const int64_t ref_batch = kind == 0 ? 1 : reference_batch_;
+    cublasLtMatrixLayoutOpaque_t* first = make_layout(dtype, first_rows, first_cols, first_ld, first_ld * first_cols, ref_batch);
+    cublasLtMatrixLayoutOpaque_t* second = make_layout(dtype, second_rows, reference_rows_, second_ld, second_ld * reference_rows_, ref_batch);
+    cublasLtMatrixLayoutOpaque_t* out = make_layout(out_dtype, out_rows, reference_rows_, out_ld, out_ld * reference_rows_, ref_batch);
+    cublasLtMatmulPreferenceOpaque_t* preference = nullptr;
+    check_cublas(cublasLtMatmulPreferenceCreate(&preference), "cublasLtMatmulPreferenceCreate");
+    const size_t workspace_bytes = workspace_.nbytes();
+    check_cublas(cublasLtMatmulPreferenceSetAttribute(preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace_bytes, sizeof(workspace_bytes)),
+                 "set max workspace");
+    std::vector<cublasLtMatmulHeuristicResult_t> heuristics(algo_rank_ + 1);
+    int found = 0;
+    const cublasStatus_t status =
+        cublasLtMatmulAlgoGetHeuristic(handle_, p.desc, first, second, out, out, preference, algo_rank_ + 1, heuristics.data(), &found);
+    cublasLtMatmulPreferenceDestroy(preference);
+    cublasLtMatrixLayoutDestroy(first);
+    cublasLtMatrixLayoutDestroy(second);
+    cublasLtMatrixLayoutDestroy(out);
+    check_cublas(status, "cublasLtMatmulAlgoGetHeuristic (reference width)");
+    if (found == 0) throw std::runtime_error("invariant GEMM: no cublasLt algorithm at the reference width");
+    auto family = std::make_unique<Family>();
+    family->algo = heuristics[std::min(algo_rank_, found - 1)].algo;
+    it = families_.emplace(family_key, std::move(family)).first;
+  }
+  cublasLtMatmulHeuristicResult_t check{};
+  const cublasStatus_t status = cublasLtMatmulAlgoCheck(handle_, p.desc, p.first, p.second, p.out, p.out, &it->second->algo, &check);
+  if (status != CUBLAS_STATUS_SUCCESS || check.workspaceSize > workspace_.nbytes()) {
+    throw std::runtime_error("invariant GEMM: the reference algorithm cannot run a call of " + std::to_string(out_cols) + " rows, batch " +
+                             std::to_string(batch) + " (" + std::to_string(out_rows) + " outputs per row, cublas status " +
+                             std::to_string(static_cast<int>(status)) + "); no fallback");
+  }
+  p.algo = it->second->algo;
+  p.candidates.clear();
+  p.tuned = true;
 }
 
 Blas::Plan& Blas::plan(const PlanKey& key) {
@@ -126,6 +192,16 @@ Blas::Plan& Blas::plan(const PlanKey& key) {
   check_cublas(cublasLtMatmulPreferenceSetAttribute(preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace_bytes,
                                                     sizeof(workspace_bytes)),
                "set max workspace");
+  // Row families: a linear, or a product whose first operand is not transposed, computes every row of its output from
+  // one row of that operand. A product with the first operand transposed (the backward's sums over rows: weight and
+  // key/value gradients) contracts the rows instead; its result is a batch's by nature and it keeps its own choice.
+  if (invariant_ && !(kind == 1 && transpose_second)) {
+    if (autotune_) throw std::runtime_error("Blas: invariant and autotune are exclusive (autotune picks per shape and per process)");
+    pin_reference(*plan, key);
+    auto& pinned = *plan;
+    plans_.emplace(key, std::move(plan));
+    return pinned;
+  }
   constexpr int kAutotuneCandidates = 8;
   const bool tune = autotune_ && algo_rank_ == 0;
   const int requested = tune ? kAutotuneCandidates : algo_rank_ + 1;
@@ -156,6 +232,7 @@ void Blas::set_algo_rank(int rank) {
   if (rank == algo_rank_) return;
   algo_rank_ = rank;
   plans_.clear();
+  families_.clear();
 }
 
 // Times every candidate on the call's own operands (three launches each, device events) and keeps the fastest. A call

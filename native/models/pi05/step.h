@@ -63,6 +63,18 @@ struct StepState {
   std::shared_ptr<void> saved;
 };
 
+// A rollout's prefix: what an observation leaves for the action expert. The prefix runs through the language model
+// once; every layer's rotated keys and values are kept, with room for the action tokens' rows that each velocity
+// evaluation writes behind them. The tensors live in the step's arena (released by the caller with its mark).
+struct PolicyState {
+  int64_t batch = 0;
+  int64_t text_len = 0;
+  std::vector<DTensor> k, v;       // [layer] -> bf16 [B, prefix + suffix, 256]: prefix rows from policy_prefix, action rows per evaluation
+  DTensor mask_s;                  // u8 [B, S, key pitch]: what the action tokens attend (the valid prefix and each other)
+  DTensor rope_cos, rope_sin;      // bf16 [B, prefix + suffix, 256]: every token's rotary tables (the backward's layout)
+  DTensor rope_cos_s, rope_sin_s;  // bf16 [B, S, 256]: the action tokens' rows of them, contiguous
+};
+
 // The native π0.5 training step: forward, backward and the host part of a step, on weights held in a ModelWeights
 // buffer, with activations in an Arena. One instance per (config, objective); the objective decides the suffix blocks
 // and the loss, the step owns the backbone.
@@ -172,6 +184,32 @@ class Step {
   // grad.action_out_in.<b>, grad.joint.<l>.{prefix,suffix}_out, grad.prefix_embs, grad.suffix_embs.<b>,
   // grad.adarms_cond.<b>, grad.adarms_mod.<l>.{input,post}.<b>, grad.adarms_mod.final.<b>, grad.image_features.cam<c>.
   void backward(const StepInputs& in, const StepState& state, DeviceBuffer& grads, const CaptureFn& capture = {});
+  // ---- the policy schedule (rollout) ----
+  // The same forward on the inference schedule: the observation's prefix once (policy_prefix), then the velocity of
+  // any number of (x, t) evaluations against its keys and values (policy_velocity). Every call is the training
+  // forward's arithmetic on a subset of its rows: with Blas::set_invariant the velocity is, bit for bit, the action
+  // head's output of the training forward at the same x and t, in a batch of any size and order.
+  // Plain tower (one frame), no soft prompt, bf16 streams, the full text layout (dynamic text off).
+  // policy_prefix allocates `policy`'s tensors first, so the caller's arena mark taken before it frees them.
+  void policy_prefix(const StepInputs& in, PolicyState& policy);
+  // v (f32 [B, S, A]) = the action head's output at x (f32 or bf16 [B, S, A]) and the per-sample times (host).
+  // With `tape` the evaluation keeps what its backward needs, laid out as the training forward's state: backward(in,
+  // *tape, grads) then gives the gradients of a loss on v (the policy objective's cotangent) without the prefix being
+  // run again. That needs every prefix parameter frozen (policy_tape_ready); the tape's tensors stay in the arena
+  // above the caller's mark, and it must be consumed before the next evaluation against the same `policy` (the
+  // action rows of its keys and values are the tape's).
+  void policy_velocity(PolicyState& policy, const DTensor& x, const std::vector<float>& times, const DTensor& v, StepState* tape = nullptr);
+  // Whether nothing in the prefix trains (vision tower, projector, embeddings, every language-model layer): the forms
+  // whose kept keys and values stay the model's across updates (the action expert alone, or adapters over it).
+  bool policy_tape_ready() const;
+  // One sample's prefix as a flat record (every layer's keys and values, the action tokens' mask, the rotary tables):
+  // what a replay buffer keeps per observation so that an update never runs the prefix again.
+  int64_t policy_record_bytes() const;
+  // records: device [B, policy_record_bytes()]. export copies the kept prefix out; import builds `policy` from records
+  // of any batch and order (its tensors allocated first, like policy_prefix).
+  void policy_export(const PolicyState& policy, void* records) const;
+  void policy_import(int64_t batch, const void* records, PolicyState& policy);
+
   // In-graph parameters the last backward found no producer for: their gradient was zeroed (a tied head stored as its
   // own tensor, for instance). Empty for the pi05 checkpoints the engine is validated on.
   const std::vector<std::string>& unproduced_gradients() const { return grads_unproduced_; }
@@ -231,6 +269,19 @@ class Step {
   DTensor alloc(DType dtype, std::vector<int64_t> shape);
   DTensor zeros(DType dtype, std::vector<int64_t> shape);
   DTensor copy_of(const DTensor& src);
+  // The prefix embeddings ([B, P, 2048] in the VLM stream's dtype): the SigLIP tower over the three cameras as one
+  // batch, the projector, the text (and soft prompt) embeddings. `plan` / `saved` keep tower layers for a backward;
+  // without `for_backward` nothing of the tower is kept (the policy schedule).
+  DTensor embed_prefix(const StepInputs& in, StepState& state, const ActivationPlan* plan, SavedActivations* saved, bool for_backward,
+                       const CaptureFn& capture, const ForwardHooks& hooks);
+  // The policy schedule's layer halves: the language model's half over the prefix rows (keys and values into
+  // `policy`), and the action expert's half over the action rows against them.
+  void policy_vlm_layer(const DTensor& prefix_in, DTensor& prefix_out, int64_t layer, const DTensor& mask_p, const DTensor& cos_p,
+                        const DTensor& sin_p, PolicyState& policy);
+  void policy_expert_layer(const DTensor& suffix_in, DTensor& suffix_out, int64_t layer, const DTensor& dense_condition, PolicyState& policy,
+                           JointCache* keep = nullptr);
+  void policy_allocate(int64_t batch, PolicyState& policy);  // the state's tensors (keys and values zeroed)
+  std::vector<uint16_t> policy_rope_cos_, policy_rope_sin_;  // host: the rotary table row of every position [positions, 256]
   void* param(const std::string& name) const;
   uint16_t* grad(const std::string& name) const;
   DTensor param_tensor(const std::string& name) const;  // with the parameter's shape and dtype

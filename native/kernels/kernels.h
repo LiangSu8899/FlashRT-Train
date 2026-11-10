@@ -54,6 +54,11 @@ void add_bf16_into_f32(const uint16_t* src, float* dst, int64_t n, bool accumula
 void add_scaled_f32_into_bf16(const float* src, float scale, uint16_t* dst, int64_t n);  // dst = bf16(float(dst) + src * scale)
 void add_scaled_f32(const float* src, float scale, float* dst, int64_t n);               // dst = dst + src * scale
 void add_rounded_f32_into_bf16(const float* src, uint16_t* dst, int64_t n);               // dst = bf16(float(dst) + float(bf16(src)))
+// ---- rollout sampler ----
+// out = (x + dt * v) [+ sigma * eps]: the Euler step of a flow rollout and, with `eps`, its flow-SDE form (a Gaussian
+// transition of mean x + dt * v). Every product and sum is rounded on its own (no fused multiply-add), as the host's
+// tensor expression x + dt * v evaluates; out may alias x.
+void policy_step_f32(const float* x, const float* v, const float* eps, float dt, float sigma, float* out, int64_t n);
 void row_inv_rms_f32(const float* x, float* inv, float eps, int64_t rows, int64_t dim);
 void row_mean_inv_std_f32(const float* x, float* mean, float* inv, float eps, int64_t rows, int64_t dim);
 void rms_norm_from_inv_f32_to_bf16(const float* x, const float* inv, const float* weight, uint16_t* out, int64_t rows, int64_t dim);

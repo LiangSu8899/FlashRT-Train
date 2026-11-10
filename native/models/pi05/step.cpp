@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -1594,9 +1595,29 @@ void Step::prepare(const StepInputs& in, StepState& st, bool tables) {
   if (tables) upload_tables(in, st);
 }
 
+namespace {
+// Rotary tables (bf16 [B, rows, HD], cos and sin) of `rows` tokens per sample starting at token `row0` of the [B, J]
+// position ids: the frequencies rounded to bf16 as the host holds them, the angle in fp32, its cos and sin rounded.
+void fill_rope_tables(const std::vector<int64_t>& positions, int64_t B, int64_t J, int64_t row0, int64_t rows, uint16_t* cos_host, uint16_t* sin_host) {
+  const int64_t HD = kHeadDim;
+  for (int64_t j = 0; j < HD / 2; ++j) {
+    const float inv_freq = 1.0f / static_cast<float>(std::pow(10000.0, static_cast<double>(2 * j) / static_cast<double>(HD)));
+    const float inv_freq_bf16 = bf16_to_f32(f32_to_bf16(inv_freq));
+    for (int64_t b = 0; b < B; ++b)
+      for (int64_t t = 0; t < rows; ++t) {
+        const float freq = inv_freq_bf16 * static_cast<float>(positions[b * J + row0 + t]);
+        const uint16_t cv = f32_to_bf16(static_cast<float>(std::cos(freq)));
+        const uint16_t sv = f32_to_bf16(static_cast<float>(std::sin(freq)));
+        cos_host[(b * rows + t) * HD + j] = cos_host[(b * rows + t) * HD + j + HD / 2] = cv;
+        sin_host[(b * rows + t) * HD + j] = sin_host[(b * rows + t) * HD + j + HD / 2] = sv;
+      }
+  }
+}
+}  // namespace
+
 // Attention masks and RoPE tables into prepare()'s tensors, built on the host and queued as uploads.
 void Step::upload_tables(const StepInputs& in, StepState& st) {
-  const int64_t B = st.batch, P = prefix_len(), S = config_.suffix_len, J = joint_len(), HD = kHeadDim, K_A = P + S;
+  const int64_t B = st.batch, P = prefix_len(), S = config_.suffix_len, J = joint_len(), K_A = P + S;
   const auto allowed = build_attention_allowed(in.lang_masks, B, config_, text_len_, blocks_, soft_len());
   const auto positions = build_position_ids(in.lang_masks, B, config_, text_len_, blocks_, soft_len());
   auto* const allowed_a = static_cast<uint8_t*>(staging(kStageMaskA, st.mask_a.nbytes()));
@@ -1620,18 +1641,7 @@ void Step::upload_tables(const StepInputs& in, StepState& st) {
   if (allowed_s) copy_host_to_device_async(st.mask_s.data, allowed_s, st.mask_s.nbytes());
   auto* const cos_host = static_cast<uint16_t*>(staging(kStageCos, st.rope_cos.nbytes()));
   auto* const sin_host = static_cast<uint16_t*>(staging(kStageSin, st.rope_sin.nbytes()));
-  for (int64_t j = 0; j < HD / 2; ++j) {
-    const float inv_freq = 1.0f / static_cast<float>(std::pow(10000.0, static_cast<double>(2 * j) / static_cast<double>(HD)));
-    const float inv_freq_bf16 = bf16_to_f32(f32_to_bf16(inv_freq));
-    for (int64_t b = 0; b < B; ++b)
-      for (int64_t t = 0; t < J; ++t) {
-        const float freq = inv_freq_bf16 * static_cast<float>(positions[b * J + t]);
-        const uint16_t cv = f32_to_bf16(static_cast<float>(std::cos(freq)));
-        const uint16_t sv = f32_to_bf16(static_cast<float>(std::sin(freq)));
-        cos_host[(b * J + t) * HD + j] = cos_host[(b * J + t) * HD + j + HD / 2] = cv;
-        sin_host[(b * J + t) * HD + j] = sin_host[(b * J + t) * HD + j + HD / 2] = sv;
-      }
-  }
+  fill_rope_tables(positions, B, J, 0, J, cos_host, sin_host);
   copy_host_to_device_async(st.rope_cos.data, cos_host, st.rope_cos.nbytes());
   copy_host_to_device_async(st.rope_sin.data, sin_host, st.rope_sin.nbytes());
   st.tables_uploaded = true;
@@ -1661,34 +1671,10 @@ double Step::loss_mean(const StepState& st) const {
   return sum / static_cast<double>(count);
 }
 
-// ---- training forward ------------------------------------------------------------------------------------
-StepOutputs Step::forward(const StepInputs& in, StepState& st, const CaptureFn& capture, const ForwardHooks& hooks) {
-  const int64_t B = in.batch, P = prefix_len(), S = config_.suffix_len, DV = kVlmDim, DE = kExpertDim;
-  const int64_t T = kVisionTokens, VD = kVisionDim, A = in.actions.shape[2];
-  if (!st.prepared) prepare(in, st, false);
-  if (activation_budget_ == kAutoBudget && B != auto_budget_batch_) {  // calibrate: recompute everything, measure the peak
-    calibrating_budget_ = true;
-    arena_.reset_peak();
-  }
-  if (in.loss_mask.data) {  // the loss weights and their bf16-rounded count, for the mean and the backward
-    if (in.loss_mask.numel() != B * S * A) throw std::runtime_error("loss_mask must be [batch, suffix_len, action_dim]");
-    st.loss_mask = in.loss_mask;
-    st.loss_count = alloc(DType::F32, {1});
-    kernels::loss_mask_count(in.loss_mask, st.loss_count.as<float>());
-  } else {
-    st.loss_mask = {};
-    st.loss_count = {};
-  }
-  const ActivationPlan plan = plan_activations(B);
-  std::shared_ptr<SavedActivations> saved;
-  if (plan.bytes > 0) {
-    saved = std::make_shared<SavedActivations>();
-    saved->siglip.resize(kVisionLayers);
-    saved->joint.resize(kLayers);
-    st.saved = saved;
-  }
-  NvtxRange forward_range("forward");
-
+// ---- prefix embeddings -----------------------------------------------------------------------------------
+DTensor Step::embed_prefix(const StepInputs& in, StepState& st, const ActivationPlan* plan, SavedActivations* saved, bool for_backward,
+                           const CaptureFn& capture, const ForwardHooks& hooks) {
+  const int64_t B = in.batch, P = prefix_len(), DV = kVlmDim, T = kVisionTokens, VD = kVisionDim;
   // prefix: the SigLIP tower over the three cameras as one batch (camera-major rows), then text
   const int64_t BV = kCameras * B;
   const int64_t F = frames(), BF = B * F;  // image history: every camera's frames, (camera, sample, frame) rows
@@ -1749,12 +1735,12 @@ StepOutputs Step::forward(const StepInputs& in, StepState& st, const CaptureFn& 
       // the layer input kept for the backward is the sum (the embedding is a constant: its gradient passes through)
       if (Fl > 1) kernels::add_frame_table_bf16(u16(h), u16(st.frame_posemb), BV, Fl, T, VD);
       // the layer input is kept for the backward where the tower's backward walks; elsewhere it is layer scratch
-      const bool keep_input = tower_backward_ && layer >= tower_backward_from_;
+      const bool keep_input = for_backward && tower_backward_ && layer >= tower_backward_from_;
       if (keep_input) st.siglip_inputs.push_back(copy_of(h));
       const size_t mark = arena_.mark();
       if (!keep_input) st.siglip_inputs.push_back(copy_of(h));
       SiglipCache cache;
-      const bool keep = plan.siglip[layer];
+      const bool keep = plan && plan->siglip[layer];
       // lean: the kept cache leaves out what the backward rebuilds; a layer no backward walks keeps nothing either way
       siglip_layer(st.siglip_inputs.back(), h, BVl, layer, cache, true, keep || !keep_input);
       if (keep) {
@@ -1815,6 +1801,38 @@ StepOutputs Step::forward(const StepInputs& in, StepState& st, const CaptureFn& 
     }
     arena_.release(mark);
   }
+  return prefix;
+}
+
+// ---- training forward ------------------------------------------------------------------------------------
+StepOutputs Step::forward(const StepInputs& in, StepState& st, const CaptureFn& capture, const ForwardHooks& hooks) {
+  const int64_t B = in.batch, S = config_.suffix_len, DE = kExpertDim;
+  const int64_t A = in.actions.shape[2];
+  if (!st.prepared) prepare(in, st, false);
+  if (activation_budget_ == kAutoBudget && B != auto_budget_batch_) {  // calibrate: recompute everything, measure the peak
+    calibrating_budget_ = true;
+    arena_.reset_peak();
+  }
+  if (in.loss_mask.data) {  // the loss weights and their bf16-rounded count, for the mean and the backward
+    if (in.loss_mask.numel() != B * S * A) throw std::runtime_error("loss_mask must be [batch, suffix_len, action_dim]");
+    st.loss_mask = in.loss_mask;
+    st.loss_count = alloc(DType::F32, {1});
+    kernels::loss_mask_count(in.loss_mask, st.loss_count.as<float>());
+  } else {
+    st.loss_mask = {};
+    st.loss_count = {};
+  }
+  const ActivationPlan plan = plan_activations(B);
+  std::shared_ptr<SavedActivations> saved;
+  if (plan.bytes > 0) {
+    saved = std::make_shared<SavedActivations>();
+    saved->siglip.resize(kVisionLayers);
+    saved->joint.resize(kLayers);
+    st.saved = saved;
+  }
+  NvtxRange forward_range("forward");
+
+  DTensor prefix = embed_prefix(in, st, &plan, saved.get(), true, capture, hooks);
   if (capture) capture("prefix_embs", prefix);
   if (hooks.after_prefix) hooks.after_prefix(prefix);
 
@@ -2170,6 +2188,387 @@ void Step::backward(const StepInputs& in, const StepState& st, DeviceBuffer& gra
     calibrating_budget_ = false;
   }
   arena_.release(backward_mark);
+}
+
+// ---- the policy schedule (rollout) -----------------------------------------------------------------------
+// The training forward split along its rows. A joint layer runs the language model's half over the prefix rows and
+// the action expert's half over the action rows, and joins them only in the attention, where every query reads the
+// keys and values of both. The prefix rows never read an action token (the mask), so their half can run once per
+// observation; the action rows then run per evaluation against the kept keys and values. Each function below issues
+// the calls joint_layer issues for its rows, on the same operand layouts (keys and values as [B, prefix + suffix, 256]
+// rows, logits and probabilities on the same key pitch), so with width-invariant GEMM algorithms the results are the
+// training forward's bits.
+void Step::policy_vlm_layer(const DTensor& prefix_in, DTensor& prefix_out, int64_t layer, const DTensor& mask_p, const DTensor& cos_p,
+                            const DTensor& sin_p, PolicyState& ps) {
+  const int64_t B = prefix_in.shape[0], P = prefix_len(), S = config_.suffix_len, H = kHeads, HD = kHeadDim, DV = kVlmDim, K_A = P + S;
+  const int64_t K_P = key_pitch(), K_P32 = probs_pitch(K_P);
+  DTensor inv_p = alloc(DType::F32, {B * P}), hn_p = alloc(DType::BF16, {B, P, DV});
+  kernels::row_inv_rms(u16(prefix_in), f32(inv_p), kEps, B * P, DV);
+  kernels::rms_norm_from_inv_bf16(u16(prefix_in), f32(inv_p), param_tensor(layer_name(kVlm, layer, "input_layernorm.weight")), u16(hn_p), B * P, DV);
+  {  // keys (rotated) and values of the prefix rows, kept for every evaluation
+    const size_t mark = arena_.mark();
+    DTensor k_p = linear(hn_p, layer_name(kVlm, layer, "self_attn.k_proj"), false, HD);
+    DTensor v_p = linear(hn_p, layer_name(kVlm, layer, "self_attn.v_proj"), false, HD);
+    DTensor k_rot = alloc(DType::BF16, {B, P, 1, HD});
+    kernels::rope_bf16(u16(k_p), u16(cos_p), u16(sin_p), u16(k_rot), B, P, 1, HD);
+    copy_tokens(ps.k[layer], K_A, 0, k_rot, P, 0, P, HD, B);
+    copy_tokens(ps.v[layer], K_A, 0, v_p, P, 0, P, HD, B);
+    arena_.release(mark);
+  }
+  if (layer == kLayers - 1) return;  // the last layer's prefix output has no reader: only its keys and values are needed
+
+  DTensor att_p = alloc(DType::BF16, {B, P, DV});
+  {
+    const size_t mark = arena_.mark();
+    DTensor q_p = linear(hn_p, layer_name(kVlm, layer, "self_attn.q_proj"), false, H * HD);
+    DTensor q_rot = alloc(DType::BF16, {B, P, H, HD});
+    kernels::rope_bf16(u16(q_p), u16(cos_p), u16(sin_p), u16(q_rot), B, P, H, HD);
+    const DType logits_dtype = fp32_attention_logits_ ? DType::F32 : DType::BF16;
+    const float att_scale = 1.0f / std::sqrt(static_cast<float>(HD));
+    DTensor logits = alloc(logits_dtype, {B, P * H, K_P}), probs = alloc(DType::BF16, {B, P * H, K_P});
+    blas_.matmul(DType::BF16, logits_dtype, false, q_rot.data, P * H, HD, HD, P * H * HD, true, ps.k[layer].data, K_A, HD, HD, K_A * HD, logits.data,
+                 K_P, P * H * K_P, B);
+    joint_softmax(logits, mask_p.as<uint8_t>(), probs, DTensor{}, att_scale, B, P, H, K_A, K_P, K_P32);
+    blas_.matmul(DType::BF16, false, probs.data, P * H, K_A, K_P, P * H * K_P, false, ps.v[layer].data, K_A, HD, HD, K_A * HD, att_p.data, HD,
+                 P * H * HD, B);
+    arena_.release(mark);
+  }
+  DTensor r1 = alloc(DType::BF16, {B, P, DV}), inv2 = alloc(DType::F32, {B * P}), hn2 = alloc(DType::BF16, {B, P, DV});
+  {
+    const size_t mark = arena_.mark();
+    DTensor o = linear(att_p, layer_name(kVlm, layer, "self_attn.o_proj"), false, DV);
+    kernels::add_bf16(u16(prefix_in), u16(o), u16(r1), r1.numel());
+    arena_.release(mark);
+  }
+  kernels::row_inv_rms(u16(r1), f32(inv2), kEps, B * P, DV);
+  kernels::rms_norm_from_inv_bf16(u16(r1), f32(inv2), param_tensor(layer_name(kVlm, layer, "post_attention_layernorm.weight")), u16(hn2), B * P, DV);
+  const ParamView& gate_w = weights_.get(layer_name(kVlm, layer, "mlp.gate_proj.weight"));
+  const ParamView& up_w = weights_.get(layer_name(kVlm, layer, "mlp.up_proj.weight"));
+  const bool fused = fused_gate_up(gate_w, up_w);
+  for (int64_t s0 = 0; s0 < B; s0 += kMlpChunkSamples) {  // the same GEMM calls and chunks as joint_layer
+    const int64_t n = std::min(kMlpChunkSamples, B - s0);
+    const size_t mark = arena_.mark();
+    const DTensor x = view(hn2, s0 * P * DV, {n, P, DV});
+    DTensor prod;
+    if (fused) {
+      DTensor gu = alloc(DType::BF16, {n, P, 2 * kVlmMlp});
+      blas_.linear_bf16(x.data, operand_ptr(gate_w.name), nullptr, gu.data, n * P, DV, 2 * kVlmMlp);
+      prod = alloc(DType::BF16, {n, P, kVlmMlp});
+      kernels::geglu_rows_bf16(u16(gu), u16(gu) + kVlmMlp, 2 * kVlmMlp, u16(prod), kVlmMlp, n * P, kVlmMlp);
+    } else {
+      DTensor g_pre = alloc(DType::BF16, {n, P, kVlmMlp}), up = alloc(DType::BF16, {n, P, kVlmMlp});
+      blas_.linear_bf16(x.data, operand_ptr(gate_w.name), nullptr, g_pre.data, n * P, DV, kVlmMlp);
+      blas_.linear_bf16(x.data, operand_ptr(up_w.name), nullptr, up.data, n * P, DV, kVlmMlp);
+      prod = g_pre;
+      kernels::geglu_bf16(u16(g_pre), u16(up), u16(prod), prod.numel());
+    }
+    DTensor down = linear(prod, layer_name(kVlm, layer, "mlp.down_proj"), false, DV);
+    kernels::add_bf16(u16(view(r1, s0 * P * DV, {n, P, DV})), u16(down), u16(view(prefix_out, s0 * P * DV, {n, P, DV})), n * P * DV);
+    arena_.release(mark);
+  }
+}
+
+void Step::policy_expert_layer(const DTensor& suffix_in, DTensor& suffix_out, int64_t layer, const DTensor& dense_condition, PolicyState& ps,
+                               JointCache* keep) {
+  const int64_t B = suffix_in.shape[0], P = prefix_len(), S = config_.suffix_len, H = kHeads, HD = kHeadDim, DV = kVlmDim, DE = kExpertDim, K_A = P + S;
+  const int64_t K_P = key_pitch(), K_P32 = probs_pitch(K_P);
+  DTensor mod_in = linear(dense_condition, layer_name(kExpert, layer, "input_layernorm.dense"), true, 3 * DE);
+  DTensor inv_in = alloc(DType::F32, {B * S}), hn = alloc(DType::BF16, {B, S, DE}), gate_in = alloc(DType::BF16, {B, DE});
+  kernels::row_inv_rms(u16(suffix_in), f32(inv_in), kEps, B * S, DE);
+  kernels::ada_rms_norm_from_inv_bf16(u16(suffix_in), f32(inv_in), mod_in, u16(hn), u16(gate_in), B, S, DE);
+  DTensor att_s = alloc(DType::BF16, {B, S, DV});
+  // kept for the backward: the rotated queries in the joint layout the backward reads ([B, prefix + suffix, heads, 256],
+  // the action rows written; the prefix rows are never read with a frozen prefix)
+  DTensor q_kept = keep ? alloc(DType::BF16, {B, K_A, H, HD}) : DTensor{};
+  {
+    const size_t mark = arena_.mark();
+    DTensor q = linear(hn, layer_name(kExpert, layer, "self_attn.q_proj"), false, H * HD);
+    DTensor k = linear(hn, layer_name(kExpert, layer, "self_attn.k_proj"), false, HD);
+    DTensor v = linear(hn, layer_name(kExpert, layer, "self_attn.v_proj"), false, HD);
+    DTensor q_rot = alloc(DType::BF16, {B, S, H, HD}), k_rot = alloc(DType::BF16, {B, S, 1, HD});
+    kernels::rope_bf16(u16(q), u16(ps.rope_cos_s), u16(ps.rope_sin_s), u16(q_rot), B, S, H, HD);
+    kernels::rope_bf16(u16(k), u16(ps.rope_cos_s), u16(ps.rope_sin_s), u16(k_rot), B, S, 1, HD);
+    copy_tokens(ps.k[layer], K_A, P, k_rot, S, 0, S, HD, B);  // the action rows behind the prefix's
+    copy_tokens(ps.v[layer], K_A, P, v, S, 0, S, HD, B);
+    if (keep) copy_tokens(q_kept, K_A, P, q_rot, S, 0, S, H * HD, B);
+    const DType logits_dtype = fp32_attention_logits_ ? DType::F32 : DType::BF16;
+    const float att_scale = 1.0f / std::sqrt(static_cast<float>(HD));
+    DTensor logits = alloc(logits_dtype, {B, S * H, K_P}), probs = alloc(DType::BF16, {B, S * H, K_P});
+    blas_.matmul(DType::BF16, logits_dtype, false, q_rot.data, S * H, HD, HD, S * H * HD, true, ps.k[layer].data, K_A, HD, HD, K_A * HD, logits.data,
+                 K_P, S * H * K_P, B);
+    joint_softmax(logits, ps.mask_s.as<uint8_t>(), probs, DTensor{}, att_scale, B, S, H, K_A, K_P, K_P32);
+    blas_.matmul(DType::BF16, false, probs.data, S * H, K_A, K_P, S * H * K_P, false, ps.v[layer].data, K_A, HD, HD, K_A * HD, att_s.data, HD,
+                 S * H * HD, B);
+    arena_.release(mark);
+  }
+  DTensor o = linear(att_s, layer_name(kExpert, layer, "self_attn.o_proj"), false, DE);
+  DTensor r1 = alloc(DType::BF16, {B, S, DE});
+  kernels::gated_residual_bf16(u16(suffix_in), u16(o), u16(gate_in), u16(r1), B, S, DE);
+  DTensor mod2 = linear(dense_condition, layer_name(kExpert, layer, "post_attention_layernorm.dense"), true, 3 * DE);
+  DTensor inv2 = alloc(DType::F32, {B * S}), hn2 = alloc(DType::BF16, {B, S, DE}), gate_post = alloc(DType::BF16, {B, DE});
+  kernels::row_inv_rms(u16(r1), f32(inv2), kEps, B * S, DE);
+  kernels::ada_rms_norm_from_inv_bf16(u16(r1), f32(inv2), mod2, u16(hn2), u16(gate_post), B, S, DE);
+  DTensor g_pre = linear(hn2, layer_name(kExpert, layer, "mlp.gate_proj"), false, kExpertMlp);
+  DTensor up = linear(hn2, layer_name(kExpert, layer, "mlp.up_proj"), false, kExpertMlp);
+  DTensor prod = alloc(DType::BF16, g_pre.shape);
+  kernels::geglu_bf16(u16(g_pre), u16(up), u16(prod), prod.numel());
+  DTensor down = linear(prod, layer_name(kExpert, layer, "mlp.down_proj"), false, DE);
+  kernels::gated_residual_bf16(u16(r1), u16(down), u16(gate_post), u16(suffix_out), B, S, DE);
+  if (keep) {  // the layer's internals as joint_layer leaves them for joint_layer_backward (the frozen-prefix path reads these)
+    keep->blocks.resize(1);
+    ExpertBlockCache& e = keep->blocks[0];
+    e.x_in = suffix_in;
+    e.inv_in = inv_in;
+    e.mod_in = mod_in;
+    e.hn = hn;
+    e.gate_in = gate_in;
+    e.att_s = att_s;
+    e.o = o;
+    e.r1 = r1;
+    e.mod2 = mod2;
+    e.inv2 = inv2;
+    e.hn2 = hn2;
+    e.gate_post = gate_post;
+    e.g_pre = g_pre;
+    e.up = up;
+    e.prod = prod;
+    e.down = down;
+    keep->q_rot = q_kept;
+    keep->k_rot = ps.k[layer];
+    keep->v_all = ps.v[layer];
+    keep->hn_p = ps.k[layer];  // marks the cache as present (the prefix's normed input is not read with a frozen prefix)
+  }
+}
+
+bool Step::policy_tape_ready() const {
+  if (blocks_ != 1 || prefix_grad_ || tower_backward_ || projector_backward_) return false;
+  for (int64_t layer = 0; layer < kLayers; ++layer) {
+    if (vlm_backward_[layer]) return false;
+  }
+  return true;
+}
+
+void Step::policy_allocate(int64_t B, PolicyState& ps) {
+  text_len_ = config_.text_tokens;
+  const int64_t P = prefix_len(), S = config_.suffix_len, HD = kHeadDim, K_A = P + S, K_P = key_pitch();
+  ps = PolicyState{};
+  ps.batch = B;
+  ps.text_len = text_len_;
+  ps.k.resize(kLayers);
+  ps.v.resize(kLayers);
+  for (int64_t layer = 0; layer < kLayers; ++layer) {  // the action rows read as zeros until an evaluation writes them (never attended by the prefix)
+    ps.k[layer] = zeros(DType::BF16, {B, K_A, HD});
+    ps.v[layer] = zeros(DType::BF16, {B, K_A, HD});
+  }
+  ps.mask_s = alloc(DType::U8, {B, S, K_P});
+  ps.rope_cos = alloc(DType::BF16, {B, K_A, HD});
+  ps.rope_sin = alloc(DType::BF16, {B, K_A, HD});
+  ps.rope_cos_s = alloc(DType::BF16, {B, S, HD});
+  ps.rope_sin_s = alloc(DType::BF16, {B, S, HD});
+}
+
+// A record: every layer's keys then values ([prefix + suffix, 256] bf16 each, the action rows as the last evaluation
+// left them and rewritten by the next), the action tokens' mask, the two rotary tables.
+int64_t Step::policy_record_bytes() const {
+  const int64_t P = kCameras * kVisionTokens + config_.text_tokens, S = config_.suffix_len, HD = kHeadDim, K_A = P + S;
+  int64_t K_P = K_A;  // key_pitch() at the full text layout
+  if (aligned_key_pitch_) {
+    K_P = (K_A + 7) / 8 * 8;
+    if ((K_P & (K_P - 1)) == 0) K_P += 8;
+  }
+  const int64_t bytes = 2 * kLayers * K_A * HD * 2 + S * K_P + 2 * K_A * HD * 2;
+  return (bytes + 63) / 64 * 64;
+}
+
+void Step::policy_export(const PolicyState& ps, void* records) const {
+  const int64_t B = ps.batch, S = config_.suffix_len, HD = kHeadDim, K_A = ps.k.at(0).shape[1], K_P = ps.mask_s.shape[2];
+  const int64_t pitch = policy_record_bytes(), kv = K_A * HD * 2;
+  char* out = static_cast<char*>(records);
+  int64_t at_byte = 0;
+  for (int64_t layer = 0; layer < kLayers; ++layer) {
+    kernels::copy_rows(out + at_byte, pitch, ps.k[layer].data, kv, kv, B);
+    kernels::copy_rows(out + at_byte + kv, pitch, ps.v[layer].data, kv, kv, B);
+    at_byte += 2 * kv;
+  }
+  kernels::copy_rows(out + at_byte, pitch, ps.mask_s.data, S * K_P, S * K_P, B);
+  at_byte += S * K_P;
+  kernels::copy_rows(out + at_byte, pitch, ps.rope_cos.data, kv, kv, B);
+  kernels::copy_rows(out + at_byte + kv, pitch, ps.rope_sin.data, kv, kv, B);
+}
+
+void Step::policy_import(int64_t B, const void* records, PolicyState& ps) {
+  if (B <= 0) throw std::runtime_error("policy schedule: batch must be positive");
+  policy_allocate(B, ps);
+  const int64_t P = prefix_len(), S = config_.suffix_len, HD = kHeadDim, K_A = P + S, K_P = key_pitch();
+  const int64_t pitch = policy_record_bytes(), kv = K_A * HD * 2;
+  const char* in = static_cast<const char*>(records);
+  int64_t at_byte = 0;
+  for (int64_t layer = 0; layer < kLayers; ++layer) {
+    kernels::copy_rows(ps.k[layer].data, kv, in + at_byte, pitch, kv, B);
+    kernels::copy_rows(ps.v[layer].data, kv, in + at_byte + kv, pitch, kv, B);
+    at_byte += 2 * kv;
+  }
+  kernels::copy_rows(ps.mask_s.data, S * K_P, in + at_byte, pitch, S * K_P, B);
+  at_byte += S * K_P;
+  kernels::copy_rows(ps.rope_cos.data, kv, in + at_byte, pitch, kv, B);
+  kernels::copy_rows(ps.rope_sin.data, kv, in + at_byte + kv, pitch, kv, B);
+  copy_tokens(ps.rope_cos_s, S, 0, ps.rope_cos, K_A, P, S, HD, B);
+  copy_tokens(ps.rope_sin_s, S, 0, ps.rope_sin, K_A, P, S, HD, B);
+}
+
+void Step::policy_prefix(const StepInputs& in, PolicyState& ps) {
+  if (f32_stream_) throw std::runtime_error("policy schedule: bf16 streams only");
+  if (frames() != 1 || soft_len() != 0) throw std::runtime_error("policy schedule: the plain tower without a soft prompt");
+  if (dynamic_text_) throw std::runtime_error("policy schedule: dynamic text changes a sample's layout with its batch; turn it off");
+  const int64_t B = in.batch;
+  if (B <= 0) throw std::runtime_error("policy schedule: batch must be positive");
+  text_len_ = config_.text_tokens;
+  const int64_t P = prefix_len(), S = config_.suffix_len, HD = kHeadDim, DV = kVlmDim, K_A = P + S, K_P = key_pitch();
+  if (static_cast<int64_t>(in.lang_masks.size()) != B * config_.text_tokens) throw std::runtime_error("policy schedule: lang_masks must be [batch, text_tokens]");
+  NvtxRange range("policy.prefix");
+  policy_allocate(B, ps);
+  const size_t mark = arena_.mark();
+
+  // The tower and the embeddings are queued first; the masks and rotary tables (the training step's, one suffix block,
+  // split into the prefix rows and the action rows) are built on the host while the device runs them.
+  DTensor mask_p = alloc(DType::U8, {B, P, K_P}), cos_p = alloc(DType::BF16, {B, P, HD}), sin_p = alloc(DType::BF16, {B, P, HD});
+  StepState st;
+  st.batch = B;
+  st.text_len = text_len_;
+  st.text_ids = {in.lang_tokens.data, {B * text_len_}, DType::I64};  // every text column is kept: the host's ids as they are
+  DTensor prefix = embed_prefix(in, st, nullptr, nullptr, false, {}, {});
+  {
+    const auto allowed = build_attention_allowed(in.lang_masks, B, config_, text_len_, 1, 0);  // [B, K_A, K_A]
+    const auto positions = build_position_ids(in.lang_masks, B, config_, text_len_, 1, 0);     // [B, K_A]
+    std::vector<uint8_t> host_p(static_cast<size_t>(B * P * K_P), 0), host_s(static_cast<size_t>(B * S * K_P), 0);
+    for (int64_t b = 0; b < B; ++b) {
+      const uint8_t* rows = allowed.data() + b * K_A * K_A;
+      for (int64_t q = 0; q < P; ++q) std::copy_n(rows + q * K_A, K_A, host_p.data() + (b * P + q) * K_P);
+      for (int64_t q = 0; q < S; ++q) std::copy_n(rows + (P + q) * K_A, K_A, host_s.data() + (b * S + q) * K_P);
+    }
+    // a token's table row depends on its position alone: one row per position, computed once, gathered per sample
+    if (static_cast<int64_t>(policy_rope_cos_.size()) < K_A * HD) {
+      std::vector<int64_t> every(K_A);
+      std::iota(every.begin(), every.end(), int64_t{0});
+      policy_rope_cos_.assign(static_cast<size_t>(K_A * HD), 0);
+      policy_rope_sin_.assign(static_cast<size_t>(K_A * HD), 0);
+      fill_rope_tables(every, 1, K_A, 0, K_A, policy_rope_cos_.data(), policy_rope_sin_.data());
+    }
+    std::vector<uint16_t> cos_host(static_cast<size_t>(B * K_A * HD)), sin_host(cos_host.size());  // [B, prefix + suffix, HD]
+    for (int64_t b = 0; b < B; ++b) {
+      for (int64_t t = 0; t < K_A; ++t) {
+        const int64_t pos = positions[b * K_A + t];
+        if (pos < 0 || pos >= K_A) throw std::runtime_error("policy schedule: position id outside the table");
+        std::copy_n(policy_rope_cos_.data() + pos * HD, HD, cos_host.data() + (b * K_A + t) * HD);
+        std::copy_n(policy_rope_sin_.data() + pos * HD, HD, sin_host.data() + (b * K_A + t) * HD);
+      }
+    }
+    copy_host_to_device(mask_p.data, host_p.data(), host_p.size());
+    copy_host_to_device(ps.mask_s.data, host_s.data(), host_s.size());
+    copy_host_to_device(ps.rope_cos.data, cos_host.data(), cos_host.size() * 2);
+    copy_host_to_device(ps.rope_sin.data, sin_host.data(), sin_host.size() * 2);
+    // the prefix rows and the action rows of the tables, each contiguous for its half's kernels
+    copy_tokens(cos_p, P, 0, ps.rope_cos, K_A, 0, P, HD, B);
+    copy_tokens(sin_p, P, 0, ps.rope_sin, K_A, 0, P, HD, B);
+    copy_tokens(ps.rope_cos_s, S, 0, ps.rope_cos, K_A, P, S, HD, B);
+    copy_tokens(ps.rope_sin_s, S, 0, ps.rope_sin, K_A, P, S, HD, B);
+  }
+  DTensor other = alloc(DType::BF16, {B, P, DV});
+  for (int64_t layer = 0; layer < kLayers; ++layer) {
+    NvtxRange layer_range("policy.vlm." + std::to_string(layer));
+    const size_t layer_mark = arena_.mark();
+    policy_vlm_layer(prefix, other, layer, mask_p, cos_p, sin_p, ps);
+    arena_.release(layer_mark);
+    std::swap(prefix, other);
+  }
+  arena_.release(mark);
+}
+
+void Step::policy_velocity(PolicyState& ps, const DTensor& x, const std::vector<float>& times, const DTensor& v, StepState* tape) {
+  const int64_t B = ps.batch, S = config_.suffix_len, DE = kExpertDim, DV = kVlmDim;
+  if (B <= 0 || ps.k.size() != static_cast<size_t>(kLayers)) throw std::runtime_error("policy schedule: no prefix (policy_prefix first)");
+  if (static_cast<int64_t>(times.size()) != B) throw std::runtime_error("policy schedule: one time per sample");
+  if (x.shape.size() != 3 || x.shape[0] != B || x.shape[1] != S) throw std::runtime_error("policy schedule: x must be [batch, suffix_len, action_dim]");
+  const int64_t A = x.shape[2];
+  if (v.dtype != DType::F32 || v.numel() != B * S * A) throw std::runtime_error("policy schedule: v must be f32 [batch, suffix_len, action_dim]");
+  if (tape && !policy_tape_ready()) {
+    throw std::runtime_error("policy schedule: a taped evaluation needs every prefix parameter frozen (the action expert, or adapters over it, train)");
+  }
+  text_len_ = ps.text_len;
+  const int64_t P = prefix_len();
+  NvtxRange range("policy.velocity");
+  const size_t mark = arena_.mark();
+  // the time embedding and its MLP, the action projection: the training forward's calls and cast points
+  const DType time_dtype = compute_dtype("model.time_mlp_in");
+  DTensor time_embedding = alloc(time_dtype, {B, DE});
+  if (time_dtype == DType::F32) {
+    const auto host = sinusoid_f32(times);
+    copy_host_to_device(time_embedding.data, host.data(), host.size() * sizeof(float));
+  } else {
+    const auto host = sinusoid_bf16(times);
+    copy_host_to_device(time_embedding.data, host.data(), host.size() * sizeof(uint16_t));
+  }
+  const DTensor x_in = as_dtype(x, compute_dtype("model.action_in_proj"));
+  DTensor suffix = as_dtype(linear(x_in, "model.action_in_proj", true, DE), DType::BF16);
+  DTensor h1 = linear(time_embedding, "model.time_mlp_in", true, DE);
+  silu(h1, h1);
+  DTensor condition = linear(h1, "model.time_mlp_out", true, DE);
+  silu(condition, condition);
+  const DTensor dense_condition = as_dtype(condition, compute_dtype(kExpertNorm));
+  std::shared_ptr<SavedActivations> saved;
+  if (tape) {
+    *tape = StepState{};
+    tape->batch = B;
+    tape->text_len = ps.text_len;
+    tape->prepared = true;
+    tape->tables_uploaded = true;
+    tape->x = {x_in};
+    tape->time_embedding = {time_embedding};
+    tape->conditions = {condition};
+    tape->dense_conditions = {dense_condition};
+    tape->mask_s = ps.mask_s;
+    tape->rope_cos = ps.rope_cos;
+    tape->rope_sin = ps.rope_sin;
+    saved = std::make_shared<SavedActivations>();
+    saved->siglip.resize(kVisionLayers);
+    saved->joint.resize(kLayers);
+    tape->saved = saved;
+  }
+  DTensor other = tape ? DTensor{} : alloc(DType::BF16, {B, S, DE});
+  for (int64_t layer = 0; layer < kLayers; ++layer) {
+    if (tape) {  // every layer's input and internals stay
+      DTensor out = alloc(DType::BF16, {B, S, DE});
+      tape->joint_prefix_inputs.push_back(DTensor{nullptr, {B, P, DV}, DType::BF16});  // shape and dtype only: a frozen prefix is not walked
+      tape->joint_suffix_inputs.push_back(suffix);
+      policy_expert_layer(suffix, out, layer, dense_condition, ps, &saved->joint[layer]);
+      suffix = out;
+      continue;
+    }
+    const size_t layer_mark = arena_.mark();
+    policy_expert_layer(suffix, other, layer, dense_condition, ps);
+    arena_.release(layer_mark);
+    std::swap(suffix, other);
+  }
+  // final adaptive norm and the action head (in its weights' dtype), the velocity out in fp32
+  DTensor modulation = linear(dense_condition, kExpertNorm, true, 3 * DE);
+  DTensor normed = alloc(DType::BF16, {B, S, DE}), gate = alloc(DType::BF16, {B, DE});
+  kernels::ada_rms_norm_bf16(u16(suffix), modulation, u16(normed), u16(gate), kEps, B, S, DE);
+  const DType head_dtype = compute_dtype("model.action_out_proj");
+  DTensor pi = alloc(head_dtype, {B, S, A});
+  linear_into(as_dtype(normed, head_dtype), "model.action_out_proj", true, pi);
+  if (head_dtype == DType::F32) {
+    kernels::copy_rows(v.data, static_cast<int64_t>(pi.nbytes()), pi.data, static_cast<int64_t>(pi.nbytes()), static_cast<int64_t>(pi.nbytes()), 1);
+  } else {
+    kernels::cast_bf16_to_f32(u16(pi), f32(v), pi.numel());
+  }
+  if (tape) {
+    tape->suffix_final = suffix;
+    tape->final_modulation = {modulation};
+    tape->final_normed = {normed};
+    tape->pi = {pi};
+    return;  // the caller's mark frees the tape
+  }
+  arena_.release(mark);
 }
 
 }  // namespace pi05
