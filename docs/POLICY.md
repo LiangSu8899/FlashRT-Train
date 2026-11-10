@@ -110,13 +110,14 @@ the prefix embedding and the rotary tables between the two schedules.
 
 ## 4. The API
 
-C ABI 10 (`native/api/flashrt_train.h`), wrapped by `flashrt_train.native.Trainer`:
+C ABI 11 (`native/api/flashrt_train.h`), wrapped by `flashrt_train.native.Trainer`:
 
 | call | what it does |
 |---|---|
 | `policy_prefix(images, lang_tokens, lang_masks)` | the observation's prefix once; keys and values stay in the trainer |
 | `policy_velocity(x, t, out)` | the velocity at any (x, t) against the kept prefix |
 | `policy_sample(noise, actions, steps, sigma, step_noise, trace_x, trace_v)` | a rollout: Euler steps from t = 1, optionally the flow-SDE transition x + dt v + sigma eps, with every step's input and velocity recorded |
+| `set_policy_graph(on)` | `policy_sample`'s steps as one device graph, captured on the second rollout at a layout and replayed after that: the same bits |
 | `policy_export(records)` / `policy_import(records)` | the kept prefix out as records; records of any batch and order in |
 | `policy_forward_kept(x, t, v)` | the update's forward against the kept prefix (objective "policy", frozen prefix forms) |
 | `policy_forward(images, lang_tokens, lang_masks, x, t, v)` | the update's forward from the observation (any form) |
@@ -153,6 +154,25 @@ LoRA adapter over the action expert the rollout is 33.5 / 27.9 / 27.4 ms
 per sample at widths 8 / 32 / 64 and the kept-prefix update 6.66 / 2.32 / 1.70 ms
 per transition. Ten training forwards, the rollout without the schedule,
 take 7.5× the rollout at width 8.
+
+The sampler as a device graph (`set_policy_graph`, `tools/policy_sampler_graph.py`;
+ten velocity steps with the trace, without the prefix):
+
+| width | eager | as a graph | |
+|---|---|---|---|
+| 1 | 61.1 ms | 53.9 ms | 1.13× |
+| 2 | 62.1 ms | 54.8 ms | 1.13× |
+| 8 | 72.0 ms | 64.9 ms | 1.11× |
+| 32 | 138.7 ms | 131.2 ms | 1.06× |
+
+A replayed rollout is the eager one bit for bit (actions and trace, the ODE
+and the stochastic sampler, the first replay and later ones, on a new
+observation of the same batch, after an optimizer step; the action expert
+and the LoRA form). The gain is small because the launches were not the
+cost: a velocity step at width 1 is about 480 kernels in a dependent chain
+and takes 5.4 ms on the device with no host between them, some 11 µs each.
+What a single sample pays for is the number of kernels and the 50-row GEMMs,
+not their dispatch.
 
 The loop, same process and window, the action expert training
 (`tools/policy_loop.py --host`; sigma 0.1; the loop around the host's model
@@ -227,9 +247,9 @@ same A800 next to it (three views, horizon 50, ten steps; per sample):
 
 | batch | FlashRT native BF16 | this schedule through the frontend |
 |---|---|---|
-| 1 | 39.5 ms | 96.2 ms |
-| 8 | 26.5 ms | 30.2 ms |
-| 32 | 26.7 ms | 25.6 ms |
+| 1 | 38.8 ms | 90.1 ms |
+| 8 | 26.1 ms | 29.2 ms |
+| 32 | 26.2 ms | 24.9 ms |
 
 The native pipeline is the faster one for a single sample (one captured
 graph, fused kernels, time conditioning precomputed) and owns its
@@ -258,8 +278,14 @@ any update. Through the isomorphic frontend no element differs at widths 1,
   that runs a product over part of a batch without declaring it would pin
   the wrong algorithm for that width; the chunk gate and the loop at a
   width above the chunk (32 / 8) are what catch it.
-- Not done: graph capture of the rollout (about 500 kernel launches per
-  velocity step, most of a single sample's cost), a cache of the time
-  conditioning across rollouts, kernels for the action expert's small GEMMs,
+- The sampler graph holds one layout (batch, steps, sampler, trace) at a
+  time; alternating widths recapture. It reads the parameters where they
+  are, so an optimizer step needs no recapture.
+- Not done, and what a single sample's 2.3× over FlashRT's native pipeline
+  is made of: the action expert's step as fewer kernels (its norms, rotary
+  and copy steps fused the way the training forward's bits allow), a cache
+  of the time conditioning across rollouts (about a tenth of the step by a
+  synchronized profile; it needs the parameters versioned), kernels for the
+  50-row GEMMs. Also not done:
   data-parallel rollouts, the deployment precisions of FlashRT's inference
   pipelines (the next target's work, see [ROADMAP.md](ROADMAP.md)).

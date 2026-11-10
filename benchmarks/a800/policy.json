@@ -1,6 +1,6 @@
 {
   "title": "π0.5 policy schedule on the A800: rollout, replay and on-policy update, FlashRT-Train vs the same loop over openpi's PyTorch model",
-  "receipt": "S51-S65, 2026-11-09/10; engine at branch policy-loop (openpi_bf16, objective policy, gemm_algo invariant, reference width 8 samples); openpi 215abfb, torch 2.7.1+cu126, TF32 as the host constructor leaves it; synthetic observations, ten steps, sigma 0.1; the action expert training (frozen paligemma.) unless stated",
+  "receipt": "S51-S68, 2026-11-09/10; engine at branch policy-loop (openpi_bf16, objective policy, gemm_algo invariant, reference width 8 samples); openpi 215abfb, torch 2.7.1+cu126, TF32 as the host constructor leaves it; synthetic observations, ten steps, sigma 0.1; the action expert training (frozen paligemma.) unless stated",
   "host_rollout_mismatch_width_8": {
     "note": "host rollout vs its own recomputation: fraction of velocity elements differing, relative rms, chain log-probability shift rms at sigma 0.2/0.1/0.05/0.02/0.01",
     "repeat": [
@@ -412,6 +412,42 @@
     "mlp.gate_proj": [
       0.9999,
       0.999938
+    ]
+  },
+  "sampler_graph": {
+    "note": "ten velocity steps with the trace, eager vs captured (S66/S67); replayed rollouts are the eager ones bit for bit",
+    "width": [
+      1,
+      2,
+      8,
+      32
+    ],
+    "expert_eager_ms": [
+      61.1,
+      62.1,
+      72.0,
+      138.7
+    ],
+    "expert_graph_ms": [
+      53.9,
+      54.8,
+      64.9,
+      131.2
+    ],
+    "lora_width": [
+      1,
+      8,
+      32
+    ],
+    "lora_eager_ms": [
+      87.8,
+      82.0,
+      156.8
+    ],
+    "lora_graph_ms": [
+      79.3,
+      72.5,
+      146.9
     ]
   }
 }

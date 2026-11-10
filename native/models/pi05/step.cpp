@@ -2490,10 +2490,34 @@ void Step::policy_prefix(const StepInputs& in, PolicyState& ps) {
   arena_.release(mark);
 }
 
+DType Step::policy_time_dtype() const { return compute_dtype("model.time_mlp_in"); }
+
+void Step::policy_time_embedding(const std::vector<float>& times, void* dst) const {
+  if (policy_time_dtype() == DType::F32) {
+    const auto host = sinusoid_f32(times);
+    copy_host_to_device(dst, host.data(), host.size() * sizeof(float));
+  } else {
+    const auto host = sinusoid_bf16(times);
+    copy_host_to_device(dst, host.data(), host.size() * sizeof(uint16_t));
+  }
+}
+
 void Step::policy_velocity(PolicyState& ps, const DTensor& x, const std::vector<float>& times, const DTensor& v, StepState* tape) {
+  const int64_t B = ps.batch;
+  if (static_cast<int64_t>(times.size()) != B) throw std::runtime_error("policy schedule: one time per sample");
+  const size_t mark = arena_.mark();
+  DTensor time_embedding = alloc(policy_time_dtype(), {B, kExpertDim});
+  policy_time_embedding(times, time_embedding.data);
+  policy_velocity(ps, x, time_embedding, v, tape);
+  if (!tape) arena_.release(mark);  // a taped evaluation is freed by the caller's mark
+}
+
+void Step::policy_velocity(PolicyState& ps, const DTensor& x, const DTensor& time_embedding, const DTensor& v, StepState* tape) {
   const int64_t B = ps.batch, S = config_.suffix_len, DE = kExpertDim, DV = kVlmDim;
   if (B <= 0 || ps.k.size() != static_cast<size_t>(kLayers)) throw std::runtime_error("policy schedule: no prefix (policy_prefix first)");
-  if (static_cast<int64_t>(times.size()) != B) throw std::runtime_error("policy schedule: one time per sample");
+  if (time_embedding.dtype != policy_time_dtype() || time_embedding.numel() != B * DE) {
+    throw std::runtime_error("policy schedule: the time embedding must be [batch, expert dim] in the time MLP's dtype");
+  }
   if (x.shape.size() != 3 || x.shape[0] != B || x.shape[1] != S) throw std::runtime_error("policy schedule: x must be [batch, suffix_len, action_dim]");
   const int64_t A = x.shape[2];
   if (v.dtype != DType::F32 || v.numel() != B * S * A) throw std::runtime_error("policy schedule: v must be f32 [batch, suffix_len, action_dim]");
@@ -2505,16 +2529,7 @@ void Step::policy_velocity(PolicyState& ps, const DTensor& x, const std::vector<
   NvtxRange range("policy.velocity");
   blas_.set_samples(B);
   const size_t mark = arena_.mark();
-  // the time embedding and its MLP, the action projection: the training forward's calls and cast points
-  const DType time_dtype = compute_dtype("model.time_mlp_in");
-  DTensor time_embedding = alloc(time_dtype, {B, DE});
-  if (time_dtype == DType::F32) {
-    const auto host = sinusoid_f32(times);
-    copy_host_to_device(time_embedding.data, host.data(), host.size() * sizeof(float));
-  } else {
-    const auto host = sinusoid_bf16(times);
-    copy_host_to_device(time_embedding.data, host.data(), host.size() * sizeof(uint16_t));
-  }
+  // the time MLP and the action projection: the training forward's calls and cast points
   const DTensor x_in = as_dtype(x, compute_dtype("model.action_in_proj"));
   DTensor suffix = as_dtype(linear(x_in, "model.action_in_proj", true, DE), DType::BF16);
   DTensor h1 = linear(time_embedding, "model.time_mlp_in", true, DE);

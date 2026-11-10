@@ -5,6 +5,8 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <unordered_map>
@@ -18,6 +20,7 @@
 #include "core/comm.h"
 #include "core/cuda_buffer.h"
 #include "core/optimizer.h"
+#include "core/profile.h"
 #include "core/weights.h"
 #include "kernels/kernels.h"
 #include "models/pi05/config.h"
@@ -111,6 +114,159 @@ struct frt_trainer {
     policy = PolicyState{};
     arena->release(policy_mark);
     policy_active = false;
+  }
+
+  // ---- the sampler as a device graph (frt_policy_set_graph): the velocity steps of a rollout captured once per
+  // layout and replayed. A velocity step at low width is a few hundred small launches; the graph issues them as one.
+  // The captured work reads the kept prefix, the parameters and the arena's scratch at fixed addresses and the
+  // sampler's own staging buffers, so a call copies its noise in and its actions and trace out. ----
+  struct SamplerGraph {
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    bool warmed = false;  // one eager rollout at this layout first: every GEMM plan exists before the capture
+    // the layout the graph is valid for
+    int64_t batch = 0;
+    int steps = 0;
+    bool sde = false, trace = false;
+    size_t mark = 0;
+    const void* prefix = nullptr;
+    cudaStream_t stream = nullptr;
+    DeviceBuffer x, eps, sigma, trace_x, trace_v, time;
+    std::vector<float> sigma_host;
+    void reset() {
+      if (exec) cudaGraphExecDestroy(exec);
+      if (graph) cudaGraphDestroy(graph);
+      *this = SamplerGraph{};
+    }
+  };
+  bool policy_graph = false;
+  SamplerGraph sampler;
+  cudaStream_t sampler_stream = nullptr;  // the capture stream when the host gave none (the default stream cannot capture)
+
+  // The eager rollout: x advances in `actions`.
+  void sample_eager(int steps, const float* sigma, const float* step_noise, float* actions, float* trace_x, float* trace_v) {
+    const int64_t B = policy.batch, S = model_config.suffix_len;
+    const int64_t A = weights->get("model.action_out_proj.weight").shape[0], n = B * S * A, nbytes = n * static_cast<int64_t>(sizeof(float));
+    const size_t mark = arena->mark();
+    try {
+      const DTensor x{actions, {B, S, A}, DType::F32};
+      const DTensor v{arena->alloc(static_cast<size_t>(nbytes)), {B, S, A}, DType::F32};
+      // the host's schedule: t from 1 in fp32 steps of dt = -1 / steps
+      const float dt = -1.0f / static_cast<float>(steps);
+      float time = 1.0f;
+      for (int s = 0; s < steps; ++s) {
+        step->policy_velocity(policy, x, std::vector<float>(static_cast<size_t>(B), time), v);
+        if (trace_x) kernels::copy_rows(trace_x + static_cast<int64_t>(s) * n, nbytes, actions, nbytes, nbytes, 1);
+        if (trace_v) kernels::copy_rows(trace_v + static_cast<int64_t>(s) * n, nbytes, v.data, nbytes, nbytes, 1);
+        kernels::policy_step_f32(actions, v.as<float>(), step_noise ? step_noise + static_cast<int64_t>(s) * n : nullptr, dt, sigma ? sigma[s] : 0.0f,
+                                 actions, n);
+        time += dt;
+      }
+    } catch (...) {
+      arena->release(mark);
+      throw;
+    }
+    arena->release(mark);
+  }
+
+  // The same rollout through the graph of its layout (captured on the second call at a layout; the first runs eagerly).
+  // Returns false when this call was the eager one.
+  bool sample_graph(const float* noise, int steps, const float* sigma, const float* step_noise, float* actions, float* trace_x, float* trace_v) {
+    const int64_t B = policy.batch, S = model_config.suffix_len, DE = arch::kExpertDim;
+    const int64_t A = weights->get("model.action_out_proj.weight").shape[0], n = B * S * A, nbytes = n * static_cast<int64_t>(sizeof(float));
+    const bool sde = sigma != nullptr, trace = trace_x || trace_v;
+    if (!stream && !sampler_stream) check_cuda(cudaStreamCreate(&sampler_stream), "cudaStreamCreate");
+    cudaStream_t s = stream ? static_cast<cudaStream_t>(stream) : sampler_stream;
+    SamplerGraph& g = sampler;
+    if (g.batch != B || g.steps != steps || g.sde != sde || g.trace != trace || g.mark != arena->mark() || g.prefix != policy.k[0].data || g.stream != s) {
+      static const bool log = std::getenv("FRT_TRAIN_POLICY_GRAPH_LOG") != nullptr;  // why a layout was dropped
+      if (log) {
+        std::fprintf(stderr, "frt policy graph: new layout (batch %lld -> %lld, steps %d -> %d, sde %d -> %d, trace %d -> %d, arena mark %zu -> %zu, "
+                             "prefix %p -> %p, stream %p -> %p)\n",
+                     static_cast<long long>(g.batch), static_cast<long long>(B), g.steps, steps, int(g.sde), int(sde), int(g.trace), int(trace), g.mark,
+                     arena->mark(), g.prefix, static_cast<const void*>(policy.k[0].data), static_cast<void*>(g.stream), static_cast<void*>(s));
+      }
+      g.reset();
+      g.batch = B, g.steps = steps, g.sde = sde, g.trace = trace, g.mark = arena->mark(), g.prefix = policy.k[0].data, g.stream = s;
+    }
+    if (!g.warmed) {
+      g.warmed = true;
+      return false;
+    }
+    void* const saved = compute_stream();
+    set_compute_stream(s);
+    try {
+      const float dt = -1.0f / static_cast<float>(steps);
+      const DType time_dtype = step->policy_time_dtype();
+      const int64_t time_bytes = B * DE * static_cast<int64_t>(dtype_size(time_dtype));
+      if (!g.exec) {  // the staging buffers and the schedule's time embeddings, then the capture
+        g.x = DeviceBuffer(static_cast<size_t>(nbytes));
+        g.time = DeviceBuffer(static_cast<size_t>(steps * time_bytes));
+        if (sde) {
+          g.eps = DeviceBuffer(static_cast<size_t>(steps * nbytes));
+          g.sigma = DeviceBuffer(static_cast<size_t>(steps) * sizeof(float));
+        }
+        if (trace) {
+          g.trace_x = DeviceBuffer(static_cast<size_t>(steps * nbytes));
+          g.trace_v = DeviceBuffer(static_cast<size_t>(steps * nbytes));
+        }
+        float time = 1.0f;
+        for (int k = 0; k < steps; ++k) {
+          step->policy_time_embedding(std::vector<float>(static_cast<size_t>(B), time), static_cast<char*>(g.time.data()) + k * time_bytes);
+          time += dt;
+        }
+        float* const gx = static_cast<float*>(g.x.data());
+        check_cuda(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+        check_cuda(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal), "cudaStreamBeginCapture");
+        const size_t mark = arena->mark();
+        try {
+          const DTensor x{gx, {B, S, A}, DType::F32};
+          const DTensor v{arena->alloc(static_cast<size_t>(nbytes)), {B, S, A}, DType::F32};
+          for (int k = 0; k < steps; ++k) {
+            const DTensor te{static_cast<char*>(g.time.data()) + k * time_bytes, {B, DE}, time_dtype};
+            step->policy_velocity(policy, x, te, v);
+            if (trace) {
+              kernels::copy_rows(static_cast<float*>(g.trace_x.data()) + static_cast<int64_t>(k) * n, nbytes, gx, nbytes, nbytes, 1);
+              kernels::copy_rows(static_cast<float*>(g.trace_v.data()) + static_cast<int64_t>(k) * n, nbytes, v.data, nbytes, nbytes, 1);
+            }
+            if (sde) {
+              kernels::policy_step_sigma_f32(gx, v.as<float>(), static_cast<const float*>(g.eps.data()) + static_cast<int64_t>(k) * n, dt,
+                                             static_cast<const float*>(g.sigma.data()) + k, gx, n);
+            } else {
+              kernels::policy_step_f32(gx, v.as<float>(), nullptr, dt, 0.0f, gx, n);
+            }
+          }
+        } catch (...) {
+          arena->release(mark);
+          cudaGraph_t discarded = nullptr;
+          cudaStreamEndCapture(s, &discarded);
+          if (discarded) cudaGraphDestroy(discarded);
+          throw;
+        }
+        arena->release(mark);
+        check_cuda(cudaStreamEndCapture(s, &g.graph), "cudaStreamEndCapture");
+        if (!g.graph) throw std::runtime_error("policy sampler: the capture was invalidated (an operation in the rollout cannot be captured)");
+        check_cuda(cudaGraphInstantiate(&g.exec, g.graph, 0), "cudaGraphInstantiate");
+      }
+      // this call's inputs in, the captured steps, its outputs out: all queued on the capture stream
+      kernels::copy_rows(g.x.data(), nbytes, noise, nbytes, nbytes, 1);
+      if (sde) {
+        kernels::copy_rows(g.eps.data(), steps * nbytes, step_noise, steps * nbytes, steps * nbytes, 1);
+        g.sigma_host.assign(sigma, sigma + steps);
+        copy_host_to_device_async(g.sigma.data(), g.sigma_host.data(), static_cast<size_t>(steps) * sizeof(float));
+      }
+      check_cuda(cudaGraphLaunch(g.exec, s), "cudaGraphLaunch");
+      kernels::copy_rows(actions, nbytes, g.x.data(), nbytes, nbytes, 1);
+      if (trace_x) kernels::copy_rows(trace_x, steps * nbytes, g.trace_x.data(), steps * nbytes, steps * nbytes, 1);
+      if (trace_v) kernels::copy_rows(trace_v, steps * nbytes, g.trace_v.data(), steps * nbytes, steps * nbytes, 1);
+      if (!stream) check_cuda(cudaStreamSynchronize(s), "cudaStreamSynchronize");  // the sampler's own stream: done before the call returns
+    } catch (...) {
+      set_compute_stream(saved);
+      g.reset();
+      throw;
+    }
+    set_compute_stream(saved);
+    return true;
   }
 
   StepInputs inputs(const frt_step_inputs& in, bool need_noise = true) const {
@@ -519,6 +675,7 @@ int frt_trainer_create(const frt_trainer_config* config, frt_trainer** out) {
       }
     }
     if (config->gemm_reference_width >= 0) t->blas->set_reference_width(config->gemm_reference_width);
+    if (const char* graph = std::getenv("FRT_TRAIN_POLICY_GRAPH")) t->policy_graph = std::atoi(graph) != 0;
     size_t arena_bytes = config->arena_bytes;
     if (arena_bytes == 0) {
       const size_t margin = config->arena_margin_bytes ? config->arena_margin_bytes : (static_cast<size_t>(1) << 30);
@@ -571,6 +728,8 @@ void frt_trainer_destroy(frt_trainer* trainer) {
   try {
     trainer->make_current();
     cuda_synchronize();
+    trainer->sampler.reset();
+    if (trainer->sampler_stream) cudaStreamDestroy(trainer->sampler_stream);
   } catch (...) {
   }
   delete trainer;
@@ -852,28 +1011,27 @@ int frt_policy_sample(frt_trainer* trainer, const float* noise, int steps, const
     for (int s = 0; sigma && s < steps; ++s) {
       if (!(sigma[s] >= 0.0f)) throw std::runtime_error("sigma must be non-negative");
     }
-    if (actions != noise) kernels::copy_rows(actions, nbytes, noise, nbytes, nbytes, 1);
-    const size_t mark = trainer->arena->mark();
-    try {
-      const DTensor x{actions, {B, S, A}, DType::F32};
-      const DTensor v{trainer->arena->alloc(static_cast<size_t>(nbytes)), {B, S, A}, DType::F32};
-      // the host's schedule: t from 1 in fp32 steps of dt = -1 / steps
-      const float dt = -1.0f / static_cast<float>(steps);
-      float time = 1.0f;
-      for (int s = 0; s < steps; ++s) {
-        trainer->step->policy_velocity(trainer->policy, x, std::vector<float>(static_cast<size_t>(B), time), v);
-        if (trace_x) kernels::copy_rows(trace_x + static_cast<int64_t>(s) * n, nbytes, actions, nbytes, nbytes, 1);
-        if (trace_v) kernels::copy_rows(trace_v + static_cast<int64_t>(s) * n, nbytes, v.data, nbytes, nbytes, 1);
-        kernels::policy_step_f32(actions, v.as<float>(), step_noise ? step_noise + static_cast<int64_t>(s) * n : nullptr, dt, sigma ? sigma[s] : 0.0f,
-                                 actions, n);
-        time += dt;
-      }
-    } catch (...) {
-      trainer->arena->release(mark);
-      throw;
+    if (trainer->policy_graph && !profile::enabled() &&
+        trainer->sample_graph(noise, steps, sigma, step_noise, actions, trace_x, trace_v)) {
+      trainer->finish();
+      return 0;
     }
-    trainer->arena->release(mark);
+    if (actions != noise) kernels::copy_rows(actions, nbytes, noise, nbytes, nbytes, 1);
+    trainer->sample_eager(steps, sigma, step_noise, actions, trace_x, trace_v);
     trainer->finish();
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+int frt_policy_set_graph(frt_trainer* trainer, int on) {
+  if (!trainer) return fail("trainer is required");
+  try {
+    trainer->make_current();
+    trainer->finish();
+    trainer->policy_graph = on != 0;
+    if (!on) trainer->sampler.reset();
     return 0;
   } catch (const std::exception& e) {
     return fail(e.what());

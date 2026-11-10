@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define FRT_TRAIN_ABI_VERSION 10
+#define FRT_TRAIN_ABI_VERSION 11
 
 typedef struct frt_trainer frt_trainer;
 
@@ -182,6 +182,13 @@ int frt_policy_velocity(frt_trainer* trainer, const float* x, const float* time,
    [B, suffix_len, A]) the final x. */
 int frt_policy_sample(frt_trainer* trainer, const float* noise, int steps, const float* sigma, const float* step_noise, float* actions,
                       float* trace_x, float* trace_v);
+/* Runs frt_policy_sample's steps as one device graph (on != 0). The first rollout at a layout (batch, steps, sampler,
+   trace) runs as before, the second captures its velocity steps, the following replay them: the same kernels on the
+   same operands, so the same bits, without the per-launch cost that dominates a rollout at low width. A new prefix of
+   the same batch reuses the graph; an optimizer step does too (the graph reads the parameter buffers). A call copies
+   its noise into the sampler's buffers and its actions and trace out of them. Off by default;
+   FRT_TRAIN_POLICY_GRAPH=1 turns it on at creation. */
+int frt_policy_set_graph(frt_trainer* trainer, int on);
 int frt_policy_release(frt_trainer* trainer);
 /* The kept prefix as flat records, one per sample (device [B, frt_policy_record_bytes()]): what a replay buffer stores
    per observation. frt_policy_import_prefix makes records of any batch and order the kept prefix again, so velocities

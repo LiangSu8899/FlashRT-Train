@@ -287,6 +287,8 @@ FRT_TRAIN_MLP_CHUNK_SAMPLES=2 build/tests/test_policy_rollout $CKPT --widths 4
 build/tests/test_policy_rollout $CKPT --time-only --reference-width 0 --widths 1 8 32 64
 FRT_TRAIN_SYNC_PROFILE=1 build/tests/test_policy_rollout $CKPT --time-only --widths 32      # where a rollout's time goes
 
+# the sampler as a device graph: replayed rollouts against eager ones bit for bit, and the time by width
+PYTHONPATH=$PWD FRT_TRAIN_LIB=build/libflashrt_train.so python tools/policy_sampler_graph.py --checkpoint $CKPT --widths 1 2 8 32
 # the host's own rollout against its own recomputation (and, with --engine, the engine next to it)
 PYTHONPATH=$PWD:$OPENPI/src FRT_TRAIN_LIB=build/libflashrt_train.so python tools/rollout_mismatch_openpi.py \
     --checkpoint $CKPT --width 8 --engine
@@ -301,6 +303,7 @@ From a host:
 from flashrt_train.native import Trainer
 
 policy = Trainer("pi05.safetensors", objective="policy", gemm_algo="invariant", frozen=["paligemma."], device=0)
+policy.set_policy_graph(True)                                          # optional: the sampler's steps as one device graph, the same bits
 # rollout: the prefix once, then the sampler (sigma / step_noise: the flow-SDE transition; None: the ODE sampler)
 policy.policy_prefix(images, lang_tokens, lang_masks)                  # bf16 images, as for a step
 policy.policy_sample(noise, actions, steps=10, sigma=sigma, step_noise=eps, trace_x=xs, trace_v=vs)

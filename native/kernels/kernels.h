@@ -59,6 +59,8 @@ void add_rounded_f32_into_bf16(const float* src, uint16_t* dst, int64_t n);     
 // transition of mean x + dt * v). Every product and sum is rounded on its own (no fused multiply-add), as the host's
 // tensor expression x + dt * v evaluates; out may alias x.
 void policy_step_f32(const float* x, const float* v, const float* eps, float dt, float sigma, float* out, int64_t n);
+// The same step with sigma read from one device float (eps required): for a sampler captured as a device graph.
+void policy_step_sigma_f32(const float* x, const float* v, const float* eps, float dt, const float* sigma, float* out, int64_t n);
 void row_inv_rms_f32(const float* x, float* inv, float eps, int64_t rows, int64_t dim);
 void row_mean_inv_std_f32(const float* x, float* mean, float* inv, float eps, int64_t rows, int64_t dim);
 void rms_norm_from_inv_f32_to_bf16(const float* x, const float* inv, const float* weight, uint16_t* out, int64_t rows, int64_t dim);

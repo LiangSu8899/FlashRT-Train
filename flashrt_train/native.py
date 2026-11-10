@@ -15,7 +15,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
-ABI_VERSION = 10
+ABI_VERSION = 11
 BF16, F32, I64 = 0, 1, 2
 _DTYPE_NAMES = {BF16: "bf16", F32: "f32", I64: "i64"}
 
@@ -148,6 +148,7 @@ def _load():
     lib.frt_policy_sample.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
                                       ctypes.c_void_p, ctypes.c_void_p]
     lib.frt_policy_release.argtypes = [ctypes.c_void_p]
+    lib.frt_policy_set_graph.argtypes = [ctypes.c_void_p, ctypes.c_int]
     lib.frt_policy_record_bytes.argtypes = [ctypes.c_void_p]
     lib.frt_policy_record_bytes.restype = ctypes.c_int64
     lib.frt_policy_export_prefix.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
@@ -451,6 +452,11 @@ class Trainer:
         self._check(self._lib.frt_policy_sample(self._h, ptr(noise), int(steps), sig.ctypes.data if sig is not None else None, ptr(step_noise),
                                                 ptr(actions), ptr(trace_x), ptr(trace_v)))
         return actions
+
+    def set_policy_graph(self, on: bool = True) -> None:
+        """Run `policy_sample`'s steps as one device graph: captured on the second rollout at a layout (batch, steps,
+        sampler, trace) and replayed after that, the same bits without the per-launch cost of a rollout at low width."""
+        self._check(self._lib.frt_policy_set_graph(self._h, int(bool(on))))
 
     def policy_release(self) -> None:
         self._check(self._lib.frt_policy_release(self._h))

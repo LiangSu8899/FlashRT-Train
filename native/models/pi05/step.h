@@ -199,6 +199,11 @@ class Step {
   // above the caller's mark, and it must be consumed before the next evaluation against the same `policy` (the
   // action rows of its keys and values are the tape's).
   void policy_velocity(PolicyState& policy, const DTensor& x, const std::vector<float>& times, const DTensor& v, StepState* tape = nullptr);
+  // The same evaluation with the time embedding already on the device ([B, expert dim] in policy_time_dtype(), as
+  // policy_time_embedding uploads it): it only queues device work, so a sampler can capture its steps as one graph.
+  DType policy_time_dtype() const;
+  void policy_time_embedding(const std::vector<float>& times, void* dst) const;
+  void policy_velocity(PolicyState& policy, const DTensor& x, const DTensor& time_embedding, const DTensor& v, StepState* tape = nullptr);
   // Whether nothing in the prefix trains (vision tower, projector, embeddings, every language-model layer): the forms
   // whose kept keys and values stay the model's across updates (the action expert alone, or adapters over it).
   bool policy_tape_ready() const;
