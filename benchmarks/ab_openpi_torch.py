@@ -167,6 +167,14 @@ def main():
         "--nvsmi-index", type=int, default=None, help="nvidia-smi index of the device (default: CUDA_VISIBLE_DEVICES)"
     )
     ap.add_argument("--engine-env", default="", help="extra KEY=VALUE,... for the engine arm (the form is set below)")
+    ap.add_argument(
+        "--engine-ref",
+        action="append",
+        default=[],
+        metavar="NAME=PATH",
+        help="another engine build timed in the same window (e.g. the parent commit); its commit is recorded, "
+        "not required to be the repository's, and it is read against the engine arm, not the host",
+    )
     args = ap.parse_args()
     out = pathlib.Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -211,39 +219,42 @@ def main():
         return cmd + (["--no-gradient-checkpointing"] if form == "gc_off" else [])
 
     arms = []
-    engine_oom_at = None
+    engines = [("engine", args.engine_bin)] + [tuple(r.split("=", 1)) for r in args.engine_ref]
+    engine_oom_at = {}
     for r in range(args.rounds):
         order = [f"host_{args.forms[0]}", "engine", *[f"host_{f}" for f in args.forms[1:]]]
         if r % 2:
             order = order[::-1]
         for name in order:
             if name == "engine":
-                for b in args.batches:
-                    if engine_oom_at is not None and b >= engine_oom_at:
-                        continue
-                    cmd = [
-                        str(pathlib.Path(args.engine_bin).resolve()),
-                        args.checkpoint,
-                        str(b),
-                        str(args.steps + args.warmup),
-                        str(args.warmup),
-                        "--activation-budget-gib",
-                        "auto",
-                        "--text-valid-base",
-                        "160",
-                    ]
-                    a = run_arm(f"engine_b{b}", cmd, engine_env, out, index, r)
-                    a["batch"] = b
-                    arms.append(a)
-                    steps, header, oom = parse_engine(a["text"], args.warmup)
-                    if a["rc"] != 0 and not steps:
-                        engine_oom_at = b
-                    print(
-                        f"round {r} engine b{b}: rc {a['rc']} "
-                        f"median {statistics.median(steps) if steps else float('nan'):.1f} ms "
-                        f"device {a['device']}",
-                        flush=True,
-                    )
+                for label, binary in engines if r % 2 == 0 else engines[::-1]:
+                    for b in args.batches:
+                        if engine_oom_at.get(label) is not None and b >= engine_oom_at[label]:
+                            continue
+                        cmd = [
+                            str(pathlib.Path(binary).resolve()),
+                            args.checkpoint,
+                            str(b),
+                            str(args.steps + args.warmup),
+                            str(args.warmup),
+                            "--activation-budget-gib",
+                            "auto",
+                            "--text-valid-base",
+                            "160",
+                        ]
+                        arm_name = f"engine_b{b}" if label == "engine" else f"ref_{label}_b{b}"
+                        a = run_arm(arm_name, cmd, engine_env, out, index, r)
+                        a["batch"], a["engine_label"] = b, label
+                        arms.append(a)
+                        steps, header, oom = parse_engine(a["text"], args.warmup)
+                        if a["rc"] != 0 and not steps:
+                            engine_oom_at[label] = b
+                        print(
+                            f"round {r} {arm_name}: rc {a['rc']} "
+                            f"median {statistics.median(steps) if steps else float('nan'):.1f} ms "
+                            f"device {a['device']}",
+                            flush=True,
+                        )
             else:
                 form = name[len("host_") :]
                 a = run_arm(name, host_cmd(form), host_env, out, index, r)
@@ -263,11 +274,17 @@ def main():
     # ---- confirm the experiment before reading any number
     problems = []
     engine_commits = set()
+    ref_commits = {}
     for a in arms:
-        if a["name"].startswith("engine"):
+        if "engine_label" in a:
             steps, header, oom = parse_engine(a["text"], args.warmup)
             if header is None:
                 problems.append(f"{a['log']}: no engine build header")
+                continue
+            if a["engine_label"] != "engine":
+                ref_commits[a["engine_label"]] = header.group(1)
+                if header.group(6) != "true" or header.group(2) != "0":
+                    problems.append(f"{a['log']}: reference engine not native or built with uncommitted changes")
                 continue
             engine_commits.add(header.group(1))
             if header.group(6) != "true":
@@ -303,10 +320,12 @@ def main():
                 f"power {d['power_w']:.0f} "
                 f"temp {d['temp_c']:.0f} reasons {d['reasons_or']}"
             )
-    engine_steps, host_steps, host_oom = {}, {}, {}
+    engine_steps, host_steps, host_oom, ref_steps = {}, {}, {}, {}
     for a in arms:
-        if a["name"].startswith("engine"):
+        if a.get("engine_label") == "engine":
             engine_steps.setdefault(a["batch"], []).extend(parse_engine(a["text"], args.warmup)[0])
+        elif "engine_label" in a:
+            ref_steps.setdefault((a["engine_label"], a["batch"]), []).extend(parse_engine(a["text"], args.warmup)[0])
         else:
             steps, oom, _ = parse_host(a["text"])
             for b, v in steps.items():
@@ -332,9 +351,24 @@ def main():
             )
         rows.append(row)
         print(
-            f"{b:5d} {(f'{e:.1f}' if e else ('OOM' if engine_oom_at and b >= engine_oom_at else '-')):>10s} "
+            f"{b:5d} {(f'{e:.1f}' if e else ('OOM' if b >= engine_oom_at.get('engine', 1 << 30) else '-')):>10s} "
             + " ".join(cells)
         )
+        for label, _ in engines[1:]:
+            v = ref_steps.get((label, b))
+            ref = statistics.median(v) if v else None
+            row[f"ref_{label}_ms"] = ref
+            row[f"ref_{label}_over_engine"] = ref / e if (ref and e) else None
+    for label, _ in engines[1:]:
+        print(
+            f"reference engine {label} (commit {ref_commits.get(label, '?')[:12]}) against the engine arm, same window:"
+        )
+        for row in rows:
+            ref, e = row.get(f"ref_{label}_ms"), row["engine_ms"]
+            print(
+                f"  batch {row['batch']:3d}: {label} {(f'{ref:.1f}' if ref else '-'):>8s} ms, engine "
+                f"{(f'{e:.1f}' if e else '-'):>8s} ms, {label} / engine {(f'{ref / e:.3f}' if (ref and e) else '-')}"
+            )
     (out / "summary.json").write_text(
         json.dumps(
             {
