@@ -136,6 +136,26 @@ struct Vec16<float> {
   __device__ static void store(float* p, const float* in) { *reinterpret_cast<float4*>(p) = make_float4(in[0], in[1], in[2], in[3]); }
 };
 
+// Eight consecutive elements of a bf16 or fp32 array as fp32 (16-byte aligned: one or two 16-byte accesses).
+template <typename T>
+__device__ __forceinline__ void load8(const T* p, float* out) {
+  if constexpr (sizeof(T) == 2) {
+    Vec16<uint16_t>::load(p, out);
+  } else {
+    Vec16<float>::load(p, out);
+    Vec16<float>::load(p + 4, out + 4);
+  }
+}
+template <typename T>
+__device__ __forceinline__ void store8(T* p, const float* in) {
+  if constexpr (sizeof(T) == 2) {
+    Vec16<uint16_t>::store(p, in);
+  } else {
+    Vec16<float>::store(p, in);
+    Vec16<float>::store(p + 4, in + 4);
+  }
+}
+
 
 // 16-byte alignment of every pointer and a multiple of the vector width: the condition for the vector kernels.
 template <typename T, typename... Ptrs>
@@ -697,11 +717,83 @@ struct LnWbAccumulate {
 };
 
 // Elementwise outputs from precomputed per-row statistics (identical arithmetic to the row kernels above).
+// One element of each normalization, shared by the scalar kernel and its 8-wide variant. Every rounding point is
+// written out (__fmul_rn / __fadd_rn / __fsub_rn / __fdiv_rn are never contracted, fmaf is one rounding), so that the
+// compiler's contraction choices, which differ with code shape, cannot make the two variants round differently. The
+// operations are the ones the scalar kernels compiled to before they were written out.
+__device__ __forceinline__ float rms_apply(float x, float inv, float w) { return __fmul_rn(__fmul_rn(x, inv), __fadd_rn(1.0f, w)); }
+__device__ __forceinline__ float ada_rms_apply(float x, float inv, float scale, float shift) {
+  return fmaf(__fmul_rn(x, inv), __fadd_rn(1.0f, scale), shift);
+}
+__device__ __forceinline__ float ln_apply(float x, float mean, float inv, float w, float b) {
+  return fmaf(__fmul_rn(__fsub_rn(x, mean), inv), w, b);
+}
+__device__ __forceinline__ float rms_bwd_dx(float x, float go, float s, float rr, float sum_gx, int64_t dim) {
+  const float g = __fmul_rn(go, __fadd_rn(1.0f, s));
+  const float coef = __fmul_rn(__fdiv_rn(__fmul_rn(__fmul_rn(rr, rr), rr), static_cast<float>(dim)), sum_gx);
+  return fmaf(rr, g, -__fmul_rn(coef, x));
+}
+__device__ __forceinline__ float ln_bwd_dx(float x, float go, float w, float mean, float inv, float sum_g, float sum_gx, int64_t dim) {
+  const float g = __fmul_rn(go, w);
+  const float x_hat = __fmul_rn(__fsub_rn(x, mean), inv);
+  const float mean_g = __fdiv_rn(sum_g, static_cast<float>(dim)), mean_gx = __fdiv_rn(sum_gx, static_cast<float>(dim));
+  return __fmul_rn(inv, fmaf(-x_hat, mean_gx, __fsub_rn(g, mean_g)));
+}
+
 template <typename W, typename X = uint16_t>
 __global__ void k_rms_norm_from_inv(const X* x, const float* inv, const W* weight, uint16_t* out, int64_t dim, int64_t n) {
   const int64_t i = FRT_INDEX();
   if (i >= n) return;
-  out[i] = bf16_store(load_f32(x[i]) * inv[i / dim] * (1.0f + load_f32(weight[i % dim])));
+  out[i] = bf16_store(rms_apply(load_f32(x[i]), inv[i / dim], load_f32(weight[i % dim])));
+}
+
+// The 8-wide variants of the elementwise normalization kernels: element j * 8 .. j * 8 + 7 of a row-major [rows, dim]
+// tensor per thread (dim % 8 == 0, every pointer 16-byte aligned), the row statistics read once.
+template <typename W, typename X>
+__global__ void k_rms_norm_from_inv_vec8(const X* x, const float* inv, const W* weight, uint16_t* out, int64_t dim, int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  const int64_t i = j * 8, d = i % dim;
+  const float r = inv[i / dim];
+  float v[8], w[8], o[8];
+  load8(x + i, v);
+  load8(weight + d, w);
+#pragma unroll
+  for (int k = 0; k < 8; ++k) o[k] = rms_apply(v[k], r, w[k]);
+  store8(out + i, o);
+}
+
+template <typename M>
+__global__ void k_ada_rms_norm_from_inv_vec8(const uint16_t* x, const float* inv, const M* modulation, uint16_t* out, int64_t len,
+                                             int64_t dim, int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  const int64_t i = j * 8, r = i / dim, d = i % dim;
+  const M* mod = modulation + (r / len) * 3 * dim;
+  float v[8], sc[8], sh[8], o[8];
+  load8(x + i, v);
+  load8(mod + d, sc);
+  load8(mod + dim + d, sh);
+  const float rr = inv[r];
+#pragma unroll
+  for (int k = 0; k < 8; ++k) o[k] = ada_rms_apply(v[k], rr, sc[k], sh[k]);
+  store8(out + i, o);
+}
+
+template <typename X, typename W>
+__global__ void k_layer_norm_from_stats_vec8(const X* x, const float* mean, const float* inv, const W* weight, const W* bias, uint16_t* out,
+                                             int64_t dim, int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  const int64_t i = j * 8, r = i / dim, d = i % dim;
+  float v[8], w[8], b[8], o[8];
+  load8(x + i, v);
+  load8(weight + d, w);
+  load8(bias + d, b);
+  const float m = mean[r], s = inv[r];
+#pragma unroll
+  for (int k = 0; k < 8; ++k) o[k] = ln_apply(v[k], m, s, w[k], b[k]);
+  store8(out + i, o);
 }
 
 // bf16 x and weight by 16-byte vectors (dim % 8 == 0).
@@ -724,8 +816,7 @@ __global__ void k_ada_rms_norm_from_inv(const uint16_t* x, const float* inv, con
   if (i >= n) return;
   const int64_t r = i / dim, d = i % dim;
   const M* mod = modulation + (r / len) * 3 * dim;
-  const float normed = bf16_load(x[i]) * inv[r];
-  out[i] = bf16_store(normed * (1.0f + load_f32(mod[d])) + load_f32(mod[dim + d]));
+  out[i] = bf16_store(ada_rms_apply(bf16_load(x[i]), inv[r], load_f32(mod[d]), load_f32(mod[dim + d])));
 }
 
 template <typename X = uint16_t, typename W = uint16_t>
@@ -734,7 +825,7 @@ __global__ void k_layer_norm_from_stats(const X* x, const float* mean, const flo
   const int64_t i = FRT_INDEX();
   if (i >= n) return;
   const int64_t r = i / dim, d = i % dim;
-  out[i] = bf16_store((load_f32(x[i]) - mean[r]) * inv[r] * load_f32(weight[d]) + load_f32(bias[d]));
+  out[i] = bf16_store(ln_apply(load_f32(x[i]), mean[r], inv[r], load_f32(weight[d]), load_f32(bias[d])));
 }
 
 // The gate in the activation dtype (bf16); a bf16 modulation's gate is copied, an f32 one rounded.
@@ -1641,10 +1732,24 @@ __global__ void k_rms_bwd_dx(const X* x, const float* inv, const S* scale, const
   if (i >= n) return;
   const int64_t r = i / dim, d = i % dim;
   const S* sc = len > 0 ? scale + (r / len) * 3 * dim : scale;
-  const float rr = inv[r];
-  const float g = load_f32(grad_out[i]) * (1.0f + load_f32(sc[d]));
-  const float coef = rr * rr * rr / static_cast<float>(dim) * sum_gx[r];
-  grad_x[i] = store_as<GX>(std::fma(rr, g, -(coef * load_f32(x[i]))));  // the contraction written out
+  grad_x[i] = store_as<GX>(rms_bwd_dx(load_f32(x[i]), load_f32(grad_out[i]), load_f32(sc[d]), inv[r], sum_gx[r], dim));
+}
+
+template <typename S, typename X, typename GO, typename GX>
+__global__ void k_rms_bwd_dx_vec8(const X* x, const float* inv, const S* scale, const GO* grad_out, const float* sum_gx, GX* grad_x,
+                                  int64_t len, int64_t dim, int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  const int64_t i = j * 8, r = i / dim, d = i % dim;
+  const S* sc = len > 0 ? scale + (r / len) * 3 * dim : scale;
+  float v[8], go[8], s[8], o[8];
+  load8(x + i, v);
+  load8(grad_out + i, go);
+  load8(sc + d, s);
+  const float rr = inv[r], sgx = sum_gx[r];
+#pragma unroll
+  for (int k = 0; k < 8; ++k) o[k] = rms_bwd_dx(v[k], go[k], s[k], rr, sgx, dim);
+  store8(grad_x + i, o);
 }
 
 // d scale = sum_l dy * x_hat, d shift = sum_l dy, d gate = grad_gate
@@ -1674,10 +1779,23 @@ __global__ void k_ln_bwd_dx(const X* x, const float* mean, const float* inv, con
   const int64_t i = FRT_INDEX();
   if (i >= n) return;
   const int64_t r = i / dim, d = i % dim;
-  const float g = load_f32(grad_out[i]) * load_f32(weight[d]);
-  const float x_hat = (load_f32(x[i]) - mean[r]) * inv[r];
-  const float mean_g = sum_g[r] / static_cast<float>(dim), mean_gx = sum_gx[r] / static_cast<float>(dim);
-  grad_x[i] = store_as<GX>(inv[r] * std::fma(-x_hat, mean_gx, g - mean_g));  // the contraction written out
+  grad_x[i] = store_as<GX>(ln_bwd_dx(load_f32(x[i]), load_f32(grad_out[i]), load_f32(weight[d]), mean[r], inv[r], sum_g[r], sum_gx[r], dim));
+}
+
+template <typename X, typename W, typename GO, typename GX>
+__global__ void k_ln_bwd_dx_vec8(const X* x, const float* mean, const float* inv, const W* weight, const GO* grad_out, const float* sum_g,
+                                 const float* sum_gx, GX* grad_x, int64_t dim, int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  const int64_t i = j * 8, r = i / dim, d = i % dim;
+  float v[8], go[8], w[8], o[8];
+  load8(x + i, v);
+  load8(grad_out + i, go);
+  load8(weight + d, w);
+  const float m = mean[r], s = inv[r], sg = sum_g[r], sgx = sum_gx[r];
+#pragma unroll
+  for (int k = 0; k < 8; ++k) o[k] = ln_bwd_dx(v[k], go[k], w[k], m, s, sg, sgx, dim);
+  store8(grad_x + i, o);
 }
 
 // dx_d = dy_d cos_d + (d < half ? dy_{d+half} sin_{d+half} : -dy_{d-half} sin_{d-half})
@@ -2320,6 +2438,10 @@ void rms_norm_backward_impl(const X* x, const float* inv, const W* weight, const
   col_reduce("rms_norm.dw", dim, RmsDwAccumulate<G, X, GO>{reduce_chunks(rows), rows, dim, x, inv, grad_out, grad_weight, accumulate});
   float* sum_gx = scratch(kRowA, rows);
   row_reduce("rms_norm.gx", rows, RowRmsGx<W, X, GO>{reduce_chunks(dim), dim, 0, x, weight, grad_out, sum_gx});
+  if (dim % 8 == 0 && aligned_to(x, 16) && aligned_to(weight, 16) && aligned_to(grad_out, 16) && aligned_to(grad_x, 16)) {
+    FRT_LAUNCH((k_rms_bwd_dx_vec8<W, X, GO, GX>), rows * dim / 8, x, inv, weight, grad_out, sum_gx, grad_x, int64_t{0}, dim);
+    return;
+  }
   FRT_LAUNCH((k_rms_bwd_dx<W, X, GO, GX>), rows * dim, x, inv, weight, grad_out, sum_gx, grad_x, int64_t{0}, dim);
 }
 
@@ -2330,6 +2452,10 @@ void layer_norm_backward_impl(const X* x, const float* mean, const float* inv, c
   float* sum_g = scratch(kRowA, rows);
   float* sum_gx = scratch(kRowB, rows);
   row_reduce("layer_norm.sums", rows, RowLnSums<X, W, GO>{reduce_chunks(dim), dim, x, mean, inv, weight, grad_out, sum_g, sum_gx});
+  if (dim % 8 == 0 && aligned_to(x, 16) && aligned_to(weight, 16) && aligned_to(grad_out, 16) && aligned_to(grad_x, 16)) {
+    FRT_LAUNCH((k_ln_bwd_dx_vec8<X, W, GO, GX>), rows * dim / 8, x, mean, inv, weight, grad_out, sum_g, sum_gx, grad_x, dim);
+    return;
+  }
   FRT_LAUNCH((k_ln_bwd_dx<X, W, GO, GX>), rows * dim, x, mean, inv, weight, grad_out, sum_g, sum_gx, grad_x, dim);
 }
 
@@ -2340,6 +2466,10 @@ void ada_rms_norm_backward_impl(const uint16_t* x, const float* inv, const M* mo
   const int64_t rows = batch * len;
   float* sum_gx = scratch(kRowA, rows);
   row_reduce("ada_rms_norm.gx", rows, RowRmsGx<M>{reduce_chunks(dim), dim, len, x, modulation, grad_out, sum_gx});
+  if (dim % 8 == 0 && aligned_to(x, 16) && aligned_to(modulation, 16) && aligned_to(grad_out, 16) && aligned_to(grad_x, 16)) {
+    FRT_LAUNCH((k_rms_bwd_dx_vec8<M, uint16_t, uint16_t, uint16_t>), rows * dim / 8, x, inv, modulation, grad_out, sum_gx, grad_x, len, dim);
+    return;
+  }
   FRT_LAUNCH(k_rms_bwd_dx<M>, rows * dim, x, inv, modulation, grad_out, sum_gx, grad_x, len, dim);
 }
 
@@ -2621,13 +2751,21 @@ void rms_norm_from_inv_bf16(const uint16_t* x, const float* inv, const uint16_t*
 }
 
 void rms_norm_from_inv_f32_to_bf16(const float* x, const float* inv, const float* weight, uint16_t* out, int64_t rows, int64_t dim) {
+  if (dim % 8 == 0 && aligned_to(x, 16) && aligned_to(weight, 16) && aligned_to(out, 16)) {
+    FRT_LAUNCH((k_rms_norm_from_inv_vec8<float, float>), rows * dim / 8, x, inv, weight, out, dim);
+    return;
+  }
   FRT_LAUNCH((k_rms_norm_from_inv<float, float>), rows * dim, x, inv, weight, out, dim);
 }
 
 void rms_norm_from_inv_bf16(const uint16_t* x, const float* inv, const DTensor& weight, uint16_t* out, int64_t rows, int64_t dim) {
   require_param_dtype(weight, "rms_norm weight");
   if (weight.dtype == DType::F32) {
-    FRT_LAUNCH(k_rms_norm_from_inv<float>, rows * dim, x, inv, weight.as<float>(), out, dim);
+    if (dim % 8 == 0 && aligned_to(x, 16) && aligned_to(weight.data, 16) && aligned_to(out, 16)) {
+      FRT_LAUNCH((k_rms_norm_from_inv_vec8<float, uint16_t>), rows * dim / 8, x, inv, weight.as<float>(), out, dim);
+    } else {
+      FRT_LAUNCH(k_rms_norm_from_inv<float>, rows * dim, x, inv, weight.as<float>(), out, dim);
+    }
   } else {
     rms_norm_from_inv_bf16(x, inv, weight.as<const uint16_t>(), out, rows, dim);  // the vector path when the shapes allow
   }
@@ -2635,7 +2773,11 @@ void rms_norm_from_inv_bf16(const uint16_t* x, const float* inv, const DTensor& 
 
 void ada_rms_norm_from_inv_bf16(const uint16_t* x, const float* inv, const uint16_t* modulation, uint16_t* out, uint16_t* gate_out,
                                 int64_t batch, int64_t len, int64_t dim) {
-  FRT_LAUNCH(k_ada_rms_norm_from_inv<uint16_t>, batch * len * dim, x, inv, modulation, out, len, dim);
+  if (dim % 8 == 0 && aligned_to(x, 16) && aligned_to(modulation, 16) && aligned_to(out, 16)) {
+    FRT_LAUNCH(k_ada_rms_norm_from_inv_vec8<uint16_t>, batch * len * dim / 8, x, inv, modulation, out, len, dim);
+  } else {
+    FRT_LAUNCH(k_ada_rms_norm_from_inv<uint16_t>, batch * len * dim, x, inv, modulation, out, len, dim);
+  }
   FRT_LAUNCH(k_ada_gate<uint16_t>, batch * dim, modulation, gate_out, dim);
 }
 
@@ -2643,21 +2785,37 @@ void ada_rms_norm_from_inv_bf16(const uint16_t* x, const float* inv, const DTens
                                 int64_t len, int64_t dim) {
   require_param_dtype(modulation, "ada_rms_norm modulation");
   if (modulation.dtype == DType::F32) {
-    FRT_LAUNCH(k_ada_rms_norm_from_inv<float>, batch * len * dim, x, inv, modulation.as<float>(), out, len, dim);
+    if (dim % 8 == 0 && aligned_to(x, 16) && aligned_to(modulation.as<float>(), 16) && aligned_to(out, 16)) {
+      FRT_LAUNCH(k_ada_rms_norm_from_inv_vec8<float>, batch * len * dim / 8, x, inv, modulation.as<float>(), out, len, dim);
+    } else {
+      FRT_LAUNCH(k_ada_rms_norm_from_inv<float>, batch * len * dim, x, inv, modulation.as<float>(), out, len, dim);
+    }
     FRT_LAUNCH(k_ada_gate<float>, batch * dim, modulation.as<float>(), gate_out, dim);
   } else {
-    FRT_LAUNCH(k_ada_rms_norm_from_inv<uint16_t>, batch * len * dim, x, inv, modulation.as<uint16_t>(), out, len, dim);
+    if (dim % 8 == 0 && aligned_to(x, 16) && aligned_to(modulation.as<uint16_t>(), 16) && aligned_to(out, 16)) {
+      FRT_LAUNCH(k_ada_rms_norm_from_inv_vec8<uint16_t>, batch * len * dim / 8, x, inv, modulation.as<uint16_t>(), out, len, dim);
+    } else {
+      FRT_LAUNCH(k_ada_rms_norm_from_inv<uint16_t>, batch * len * dim, x, inv, modulation.as<uint16_t>(), out, len, dim);
+    }
     FRT_LAUNCH(k_ada_gate<uint16_t>, batch * dim, modulation.as<uint16_t>(), gate_out, dim);
   }
 }
 
 void layer_norm_from_stats_bf16(const uint16_t* x, const float* mean, const float* inv, const uint16_t* weight, const uint16_t* bias,
                                 uint16_t* out, int64_t rows, int64_t dim) {
+  if (dim % 8 == 0 && aligned_to(x, 16) && aligned_to(weight, 16) && aligned_to(bias, 16) && aligned_to(out, 16)) {
+    FRT_LAUNCH((k_layer_norm_from_stats_vec8<uint16_t, uint16_t>), rows * dim / 8, x, mean, inv, weight, bias, out, dim);
+    return;
+  }
   FRT_LAUNCH((k_layer_norm_from_stats<uint16_t, uint16_t>), rows * dim, x, mean, inv, weight, bias, out, dim);
 }
 
 void layer_norm_from_stats_f32_to_bf16(const float* x, const float* mean, const float* inv, const float* weight, const float* bias, uint16_t* out,
                                        int64_t rows, int64_t dim) {
+  if (dim % 8 == 0 && aligned_to(x, 16) && aligned_to(weight, 16) && aligned_to(bias, 16) && aligned_to(out, 16)) {
+    FRT_LAUNCH((k_layer_norm_from_stats_vec8<float, float>), rows * dim / 8, x, mean, inv, weight, bias, out, dim);
+    return;
+  }
   FRT_LAUNCH((k_layer_norm_from_stats<float, float>), rows * dim, x, mean, inv, weight, bias, out, dim);
 }
 
