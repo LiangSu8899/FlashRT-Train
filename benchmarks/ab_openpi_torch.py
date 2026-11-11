@@ -90,7 +90,7 @@ class Sampler:
         self.thread.join()
 
     def summary(self):
-        busy = [r for r in self.rows if r["util"] >= 50] or self.rows
+        busy = [r for r in self.rows if r["util"] >= 50]  # the arm's compute, not its checkpoint loading
         if not busy:
             return {}
         reasons = 0
