@@ -1,0 +1,6 @@
+{
+  "source_repository": "https://github.com/flashrt-project/FlashRT",
+  "source_commit": "a007ef0f42cef4dca75fec1b9b5f217a561f088f",
+  "note": "The forward kernels shared with FlashRT, byte-identical to their source (tools/kernel_provenance.py). None yet: no kernel under native/kernels is a copy of a FlashRT file at this commit (tools/kernel_provenance.py --scan); importing FlashRT's forward kernels is ROADMAP M2.5 / M7 and changes the training forward's arithmetic, so it is a gated change of its own.",
+  "kernels": []
+}

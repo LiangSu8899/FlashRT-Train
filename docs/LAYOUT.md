@@ -68,3 +68,11 @@ directories. They are split in this order, each step with digests unchanged:
 4. kernel directories, `MANIFEST.json`, `tools/kernel_provenance.py`;
 5. `flashrt_train/frontends/torch/pi05.py` and `flashrt_train/hosts/`;
 6. `native/runtime/` and `apps/train_pi05`.
+
+Done so far: the targets `native/targets/cuda_sm80/` and `cuda_sm90/` (toolchain architecture, device conventions),
+selected with `-DFRT_TRAIN_TARGETS=` (or derived from `CMAKE_CUDA_ARCHITECTURES`); the pi05 bundles
+`native/models/pi05/targets/<target>/bundle.cpp` holding the step's path and GEMM-layout defaults
+(`models/pi05/bundle.h`; the `FRT_TRAIN_*` variables still override them); `native/kernels/MANIFEST.json` and
+`tools/kernel_provenance.py` (`--check`, and `--scan --source <FlashRT checkout>` to find the files identical to
+FlashRT's). No kernel is shared with FlashRT yet, so the manifest lists none; the kernel directories, the contract and
+profiles split, the frontends and hosts, and the runtime are still to come.
