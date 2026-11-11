@@ -214,6 +214,21 @@ void rms_norm_backward_f32(const float* x, const float* inv, const float* weight
 void layer_norm_backward_f32(const float* x, const float* mean, const float* inv, const float* weight, const float* grad_out, float* grad_x,
                              float* grad_weight, float* grad_bias, int64_t rows, int64_t dim, bool accumulate = true);
 
+// The joint attention's allowed-key rows, built on the device from the text pad mask (the values of
+// models/pi05/inputs.cpp build_attention_allowed, in the step's row layout). A prefix key k is valid when k < img, when
+// k >= img + text_len (soft prompt tokens), or when lang_masks[b, k - img] != 0. Rows of `out` [batch, rows, pitch]:
+//   mode 0 (mask_a, rows = prefix + suffix): a valid prefix query sees the valid prefix keys, a padding prefix query
+//          nothing; a first-block suffix query sees the valid prefix keys and its own block (columns prefix..+suffix);
+//   mode 1 (mask_s, rows = suffix): the first block's action rows of mode 0;
+//   mode 2 (mask_b, rows = suffix): a second-block query: the valid prefix keys, then its own block at columns
+//          prefix..prefix + suffix.
+// Columns past the keys (the pitch padding) are 0. lang_masks is device u8 [batch, text_stride].
+void joint_attention_mask_u8(const uint8_t* lang_masks, uint8_t* out, int mode, int64_t batch, int64_t text_stride, int64_t img,
+                             int64_t text_len, int64_t prefix, int64_t suffix, int64_t pitch);
+// RoPE cos / sin rows gathered from per-position tables: cos[r, j] = cos[r, j + head_dim / 2] = cos_table[positions[r], j]
+// (likewise sin) for r < rows; the tables are [positions, head_dim / 2] bf16.
+void rope_tables_from_positions_bf16(const int64_t* positions, const uint16_t* cos_table, const uint16_t* sin_table, uint16_t* cos,
+                                     uint16_t* sin, int64_t rows, int64_t head_dim);
 // RoPE backward; grad_in must not alias grad_out.
 void rope_backward_bf16(const uint16_t* grad_out, const uint16_t* cos, const uint16_t* sin, uint16_t* grad_in, int64_t batch,
                         int64_t len, int64_t heads, int64_t head_dim);

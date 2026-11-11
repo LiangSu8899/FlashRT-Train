@@ -1506,6 +1506,9 @@ void Step::prepare(const StepInputs& in, StepState& st, bool tables) {
   if (restricted_attention_) st.mask_s = alloc(DType::U8, {B, S, key_pitch()});
   st.rope_cos = alloc(DType::BF16, {B, J, HD});
   st.rope_sin = alloc(DType::BF16, {B, J, HD});
+  st.lang_masks_dev = alloc(DType::U8, {B, config_.text_tokens});
+  st.positions_dev = alloc(DType::I64, {B, J});
+  st.rope_table_dev = alloc(DType::BF16, {2, J, HD / 2});
   st.embed_unique_ids = alloc(DType::I64, {BT});
   st.embed_group_offsets = alloc(DType::I64, {BT + 1});
   st.embed_group_order = alloc(DType::I64, {BT});
@@ -1594,46 +1597,55 @@ void Step::prepare(const StepInputs& in, StepState& st, bool tables) {
   if (tables) upload_tables(in, st);
 }
 
-// Attention masks and RoPE tables into prepare()'s tensors, built on the host and queued as uploads.
-void Step::upload_tables(const StepInputs& in, StepState& st) {
-  const int64_t B = st.batch, P = prefix_len(), S = config_.suffix_len, J = joint_len(), HD = kHeadDim, K_A = P + S;
-  const auto allowed = build_attention_allowed(in.lang_masks, B, config_, text_len_, blocks_, soft_len());
-  const auto positions = build_position_ids(in.lang_masks, B, config_, text_len_, blocks_, soft_len());
-  auto* const allowed_a = static_cast<uint8_t*>(staging(kStageMaskA, st.mask_a.nbytes()));
-  auto* const allowed_b = blocks_ == 2 ? static_cast<uint8_t*>(staging(kStageMaskB, st.mask_b.nbytes())) : nullptr;
-  auto* const allowed_s = st.mask_s.data ? static_cast<uint8_t*>(staging(kStageMaskS, st.mask_s.nbytes())) : nullptr;
-  const int64_t K_P = key_pitch();
-  for (int64_t b = 0; b < B; ++b) {
-    const uint8_t* rows = allowed.data() + b * J * J;
-    for (int64_t q = 0; q < K_A; ++q)
-      for (int64_t k = 0; k < K_A; ++k) allowed_a[(b * K_A + q) * K_P + k] = rows[q * J + k];
-    for (int64_t q = 0; allowed_s && q < S; ++q)  // block A's action-token rows
-      for (int64_t k = 0; k < K_A; ++k) allowed_s[(b * S + q) * K_P + k] = rows[(P + q) * J + k];
-    for (int64_t q = 0; blocks_ == 2 && q < S; ++q) {
-      const int64_t row = K_A + q;
-      for (int64_t k = 0; k < P; ++k) allowed_b[(b * S + q) * K_P + k] = rows[row * J + k];
-      for (int64_t k = 0; k < S; ++k) allowed_b[(b * S + q) * K_P + P + k] = rows[row * J + K_A + k];
-    }
-  }
-  copy_host_to_device_async(st.mask_a.data, allowed_a, st.mask_a.nbytes());
-  if (blocks_ == 2) copy_host_to_device_async(st.mask_b.data, allowed_b, st.mask_b.nbytes());
-  if (allowed_s) copy_host_to_device_async(st.mask_s.data, allowed_s, st.mask_s.nbytes());
-  auto* const cos_host = static_cast<uint16_t*>(staging(kStageCos, st.rope_cos.nbytes()));
-  auto* const sin_host = static_cast<uint16_t*>(staging(kStageSin, st.rope_sin.nbytes()));
-  for (int64_t j = 0; j < HD / 2; ++j) {
-    const float inv_freq = 1.0f / static_cast<float>(std::pow(10000.0, static_cast<double>(2 * j) / static_cast<double>(HD)));
-    const float inv_freq_bf16 = bf16_to_f32(f32_to_bf16(inv_freq));
-    for (int64_t b = 0; b < B; ++b)
-      for (int64_t t = 0; t < J; ++t) {
-        const float freq = inv_freq_bf16 * static_cast<float>(positions[b * J + t]);
-        const uint16_t cv = f32_to_bf16(static_cast<float>(std::cos(freq)));
-        const uint16_t sv = f32_to_bf16(static_cast<float>(std::sin(freq)));
-        cos_host[(b * J + t) * HD + j] = cos_host[(b * J + t) * HD + j + HD / 2] = cv;
-        sin_host[(b * J + t) * HD + j] = sin_host[(b * J + t) * HD + j + HD / 2] = sv;
+const std::vector<uint16_t>& Step::rope_table(int64_t positions) {
+  const int64_t HD = kHeadDim, half = HD / 2;
+  if (rope_table_positions_ != positions) {
+    rope_table_.assign(2 * positions * half, 0);
+    for (int64_t j = 0; j < half; ++j) {
+      const float inv_freq = 1.0f / static_cast<float>(std::pow(10000.0, static_cast<double>(2 * j) / static_cast<double>(HD)));
+      const float inv_freq_bf16 = bf16_to_f32(f32_to_bf16(inv_freq));
+      for (int64_t p = 0; p < positions; ++p) {
+        const float freq = inv_freq_bf16 * static_cast<float>(p);
+        rope_table_[p * half + j] = f32_to_bf16(static_cast<float>(std::cos(freq)));
+        rope_table_[(positions + p) * half + j] = f32_to_bf16(static_cast<float>(std::sin(freq)));
       }
+    }
+    rope_table_positions_ = positions;
   }
-  copy_host_to_device_async(st.rope_cos.data, cos_host, st.rope_cos.nbytes());
-  copy_host_to_device_async(st.rope_sin.data, sin_host, st.rope_sin.nbytes());
+  return rope_table_;
+}
+
+// Attention masks and RoPE tables into prepare()'s tensors. The host uploads the text pad mask, the position ids and
+// the per-position RoPE table; the device builds the masks and gathers the RoPE rows from them. The values are those
+// of build_attention_allowed and of the RoPE rows the host computed per (sample, token) before (cos and sin of the
+// same float product, now evaluated once per position), at a fraction of the host's time and the upload's bytes.
+void Step::upload_tables(const StepInputs& in, StepState& st) {
+  const int64_t B = st.batch, P = prefix_len(), S = config_.suffix_len, J = joint_len(), HD = kHeadDim;
+  const int64_t img = kCameras * kVisionTokens, K_P = key_pitch();
+  if (static_cast<int64_t>(in.lang_masks.size()) != B * config_.text_tokens) throw std::runtime_error("StepInputs::lang_masks must be [B, text_tokens]");
+  const auto upload = [&](int slot, const DTensor& device, const void* host, size_t nbytes) {
+    void* staged = staging(slot, nbytes);
+    std::memcpy(staged, host, nbytes);
+    copy_host_to_device_async(device.data, staged, nbytes);
+  };
+  upload(kStageLangMask, st.lang_masks_dev, in.lang_masks.data(), in.lang_masks.size());
+  kernels::joint_attention_mask_u8(st.lang_masks_dev.as<uint8_t>(), st.mask_a.as<uint8_t>(), 0, B, config_.text_tokens, img, text_len_, P, S, K_P);
+  if (st.mask_s.data) {
+    kernels::joint_attention_mask_u8(st.lang_masks_dev.as<uint8_t>(), st.mask_s.as<uint8_t>(), 1, B, config_.text_tokens, img, text_len_, P, S, K_P);
+  }
+  if (blocks_ == 2) {
+    kernels::joint_attention_mask_u8(st.lang_masks_dev.as<uint8_t>(), st.mask_b.as<uint8_t>(), 2, B, config_.text_tokens, img, text_len_, P, S, K_P);
+  }
+  const auto positions = build_position_ids(in.lang_masks, B, config_, text_len_, blocks_, soft_len());
+  for (const int64_t p : positions) {
+    if (p < 0 || p >= J) throw std::runtime_error("position id outside the RoPE table");
+  }
+  upload(kStagePositions, st.positions_dev, positions.data(), positions.size() * sizeof(int64_t));
+  const auto& table = rope_table(J);
+  upload(kStageRopeTable, st.rope_table_dev, table.data(), table.size() * sizeof(uint16_t));
+  const uint16_t* cos_table = static_cast<const uint16_t*>(st.rope_table_dev.data);
+  kernels::rope_tables_from_positions_bf16(st.positions_dev.as<int64_t>(), cos_table, cos_table + J * (HD / 2), u16(st.rope_cos),
+                                           u16(st.rope_sin), B * J, HD);
   st.tables_uploaded = true;
 }
 

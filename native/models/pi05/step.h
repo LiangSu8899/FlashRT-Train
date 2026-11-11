@@ -41,6 +41,7 @@ struct StepState {
   std::vector<DTensor> final_modulation, final_normed, pi;           // [block]; pi [B, S, A] in the action head's dtype
   DTensor loss_mask, loss_count;  // the step's loss weights (StepInputs::loss_mask) and f32 [1] max(bf16(sum(w)), 1); empty without
   DTensor mask_a, mask_b, rope_cos, rope_sin;
+  DTensor lang_masks_dev, positions_dev, rope_table_dev;  // the uploads the masks and RoPE rows are built from on the device
   DTensor mask_s;  // block A's action-token query rows of mask_a, [B, S, K_P]: the attention backward over those rows alone
                    // (joint layers whose VLM half is frozen); empty when no layer runs it
   DTensor loss_elements;
@@ -222,11 +223,17 @@ class Step {
   enum StagingSlot {
     kStageMaskA, kStageMaskB, kStageCos, kStageSin, kStageUnique, kStageOffsets, kStageOrder, kStageCount, kStageTokens, kStageTime,
     kStageSoftIds, kStageSoftUnique, kStageSoftOffsets, kStageSoftOrder, kStageSoftCount, kStageMaskS,
+    kStageLangMask, kStagePositions, kStageRopeTable,
     kStageTimeEmbed0, kStageSlots = kStageTimeEmbed0 + 8  // one time-embedding slot per block
   };
   std::array<PinnedBuffer, kStageSlots> staging_;
   void* staging(int slot, size_t nbytes);
   void upload_tables(const StepInputs& in, StepState& state);
+  // RoPE cos then sin per position, [2, positions, head_dim / 2] bf16: the values every (sample, token) row gathers, so
+  // the trigonometry runs once per joint length instead of once per row.
+  const std::vector<uint16_t>& rope_table(int64_t positions);
+  std::vector<uint16_t> rope_table_;
+  int64_t rope_table_positions_ = 0;
 
   DTensor alloc(DType dtype, std::vector<int64_t> shape);
   DTensor zeros(DType dtype, std::vector<int64_t> shape);

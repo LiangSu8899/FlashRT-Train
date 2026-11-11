@@ -12,6 +12,8 @@
 #include "core/cuda_buffer.h"
 #include "kernels/kernels.h"
 #include "core/tensor.h"
+#include "models/pi05/config.h"
+#include "models/pi05/inputs.h"
 
 using namespace flashrt_train;
 
@@ -657,6 +659,90 @@ void test_vision_attention() {
 
 }  // namespace
 
+
+// The joint attention's masks built on the device against build_attention_allowed's rows, bit for bit (one and two
+// suffix blocks, with and without a soft prompt, text pad masks with holes), and the RoPE rows gathered from the
+// per-position table against the per-row host evaluation the step used before. Negative controls: a mask from a pad
+// mask with one text column flipped, and a RoPE row of a shifted position, must differ.
+void test_joint_tables() {
+  using pi05::arch::kHeadDim;
+  const int64_t B = 3, img = pi05::arch::kCameras * pi05::arch::kVisionTokens;
+  for (int blocks : {1, 2}) {
+    for (int64_t soft : {int64_t{0}, int64_t{4}}) {
+      pi05::Config config;
+      config.text_tokens = 48;
+      config.suffix_len = 10;
+      config.soft_prompt_tokens = soft;
+      const int64_t text_len = 40, S = config.suffix_len, P = img + text_len + soft, J = P + blocks * S, K_A = P + S;
+      const int64_t pitch = (K_A + 7) / 8 * 8;
+      std::vector<uint8_t> lang(B * config.text_tokens, 0);
+      std::bernoulli_distribution hole(0.1);
+      for (int64_t b = 0; b < B; ++b)
+        for (int64_t t = 0; t < 30 - 7 * b; ++t) lang[b * config.text_tokens + t] = hole(rng) ? 0 : 1;
+      const auto allowed = pi05::build_attention_allowed(lang, B, config, text_len, blocks, soft);
+      std::vector<uint8_t> want_a(B * K_A * pitch, 0), want_s(B * S * pitch, 0), want_b(B * S * pitch, 0);
+      for (int64_t b = 0; b < B; ++b) {
+        const uint8_t* rows = allowed.data() + b * J * J;
+        for (int64_t q = 0; q < K_A; ++q)
+          for (int64_t k = 0; k < K_A; ++k) want_a[(b * K_A + q) * pitch + k] = rows[q * J + k];
+        for (int64_t q = 0; q < S; ++q)
+          for (int64_t k = 0; k < K_A; ++k) want_s[(b * S + q) * pitch + k] = rows[(P + q) * J + k];
+        for (int64_t q = 0; blocks == 2 && q < S; ++q) {
+          for (int64_t k = 0; k < P; ++k) want_b[(b * S + q) * pitch + k] = rows[(K_A + q) * J + k];
+          for (int64_t k = 0; k < S; ++k) want_b[(b * S + q) * pitch + P + k] = rows[(K_A + q) * J + K_A + k];
+        }
+      }
+      const auto device_mask = [&](const std::vector<uint8_t>& pad, int mode) {
+        Dev<uint8_t> lm(pad), out((mode == 0 ? K_A : S) * B * pitch);
+        kernels::joint_attention_mask_u8(lm.ptr(), out.ptr(), mode, B, config.text_tokens, img, text_len, P, S, pitch);
+        return out.download();
+      };
+      const std::string tag = " blocks " + std::to_string(blocks) + " soft " + std::to_string(soft);
+      const auto report = [&](const std::string& name, bool ok) {
+        std::printf("[%s] %s%s\n", ok ? "PASS" : "FAIL", name.c_str(), tag.c_str());
+        if (!ok) ++failures;
+      };
+      report("joint_attention_mask_u8 mask_a exact", device_mask(lang, 0) == want_a);
+      report("joint_attention_mask_u8 mask_s exact", device_mask(lang, 1) == want_s);
+      if (blocks == 2) report("joint_attention_mask_u8 mask_b exact", device_mask(lang, 2) == want_b);
+      auto flipped = lang;
+      flipped[1 * config.text_tokens + 5] ^= 1;
+      report("negative control: a flipped text column changes mask_a", device_mask(flipped, 0) != want_a);
+
+      // RoPE rows: the per-(sample, token) host evaluation against the gather from the per-position table
+      const auto positions = pi05::build_position_ids(lang, B, config, text_len, blocks, soft);
+      const int64_t HD = kHeadDim, half = HD / 2;
+      std::vector<uint16_t> want_cos(B * J * HD), want_sin(B * J * HD), table(2 * J * half);
+      for (int64_t j = 0; j < half; ++j) {
+        const float inv_freq = 1.0f / static_cast<float>(std::pow(10000.0, static_cast<double>(2 * j) / static_cast<double>(HD)));
+        const float inv_freq_bf16 = bf16_to_f32(f32_to_bf16(inv_freq));
+        for (int64_t r = 0; r < B * J; ++r) {
+          const float freq = inv_freq_bf16 * static_cast<float>(positions[r]);
+          want_cos[r * HD + j] = want_cos[r * HD + j + half] = f32_to_bf16(static_cast<float>(std::cos(freq)));
+          want_sin[r * HD + j] = want_sin[r * HD + j + half] = f32_to_bf16(static_cast<float>(std::sin(freq)));
+        }
+        for (int64_t p = 0; p < J; ++p) {
+          const float freq = inv_freq_bf16 * static_cast<float>(p);
+          table[p * half + j] = f32_to_bf16(static_cast<float>(std::cos(freq)));
+          table[(J + p) * half + j] = f32_to_bf16(static_cast<float>(std::sin(freq)));
+        }
+      }
+      const auto gather = [&](const std::vector<int64_t>& pos) {
+        Dev<int64_t> dp(pos);
+        Dev<uint16_t> dt(table), c(B * J * HD), sn(B * J * HD);
+        kernels::rope_tables_from_positions_bf16(dp.ptr(), dt.ptr(), dt.ptr() + J * half, c.ptr(), sn.ptr(), B * J, HD);
+        return std::make_pair(c.download(), sn.download());
+      };
+      const auto [got_cos, got_sin] = gather(positions);
+      report("rope_tables_from_positions_bf16 cos exact", got_cos == want_cos);
+      report("rope_tables_from_positions_bf16 sin exact", got_sin == want_sin);
+      auto shifted = positions;
+      shifted[J + 3] += 1;
+      report("negative control: a shifted position changes the RoPE rows", gather(shifted).first != want_cos);
+    }
+  }
+}
+
 int main() {
   test_elementwise();
   test_broadcast_and_residual();
@@ -667,6 +753,7 @@ int main() {
   test_image_history();
   test_temporal_attention();
   test_vision_attention();
+  test_joint_tables();
   cuda_synchronize();
   std::printf("M1 kernels %s (%d failures)\n", failures == 0 ? "OK" : "FAILED", failures);
   return failures == 0 ? 0 : 1;

@@ -751,6 +751,44 @@ __global__ void k_rope(const uint16_t* x, const uint16_t* cos, const uint16_t* s
 }
 
 // The same by 16-byte vectors along head_dim (head_dim % 16 == 0: a vector and its rotated partner stay within a half).
+__device__ __forceinline__ uint8_t prefix_key_valid(const uint8_t* lang_masks, int64_t b, int64_t k, int64_t text_stride, int64_t img,
+                                                    int64_t text_len) {
+  return (k < img || k >= img + text_len || lang_masks[b * text_stride + (k - img)] != 0) ? 1 : 0;
+}
+
+__global__ void k_joint_attention_mask(const uint8_t* lang_masks, uint8_t* out, int mode, int64_t rows, int64_t text_stride, int64_t img,
+                                       int64_t text_len, int64_t prefix, int64_t suffix, int64_t pitch, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t k = i % pitch;
+  const int64_t q = (i / pitch) % rows;
+  const int64_t b = i / (pitch * rows);
+  uint8_t v = 0;
+  if (k < prefix + suffix) {
+    const bool prefix_row = mode == 0 && q < prefix;
+    if (prefix_row) {
+      v = k < prefix && prefix_key_valid(lang_masks, b, q, text_stride, img, text_len) ? prefix_key_valid(lang_masks, b, k, text_stride, img, text_len)
+                                                                                        : 0;
+    } else {
+      v = k < prefix ? prefix_key_valid(lang_masks, b, k, text_stride, img, text_len) : 1;  // the block's own keys
+    }
+  }
+  out[i] = v;
+}
+
+__global__ void k_rope_tables_from_positions(const int64_t* positions, const uint16_t* cos_table, const uint16_t* sin_table, uint16_t* cos,
+                                             uint16_t* sin, int64_t half, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t r = i / half, j = i % half;
+  const int64_t src = positions[r] * half + j;
+  const uint16_t c = cos_table[src], s = sin_table[src];
+  cos[r * 2 * half + j] = c;
+  cos[r * 2 * half + j + half] = c;
+  sin[r * 2 * half + j] = s;
+  sin[r * 2 * half + j + half] = s;
+}
+
 __global__ void k_rope_vec(const uint16_t* x, const uint16_t* cos, const uint16_t* sin, uint16_t* out, int64_t len, int64_t heads,
                            int64_t head_dim, int64_t vectors) {
   const int64_t j = FRT_INDEX();
@@ -2610,6 +2648,21 @@ void layer_norm_f32_to_bf16(const float* x, const float* weight, const float* bi
   float* inv = scratch(kStatsB, rows);
   row_mean_inv_std_f32(x, mean, inv, eps, rows, dim);
   layer_norm_from_stats_f32_to_bf16(x, mean, inv, weight, bias, out, rows, dim);
+}
+
+void joint_attention_mask_u8(const uint8_t* lang_masks, uint8_t* out, int mode, int64_t batch, int64_t text_stride, int64_t img,
+                             int64_t text_len, int64_t prefix, int64_t suffix, int64_t pitch) {
+  if (mode < 0 || mode > 2 || pitch < prefix + suffix) throw std::runtime_error("joint_attention_mask_u8: bad mode or pitch");
+  const int64_t rows = mode == 0 ? prefix + suffix : suffix;
+  const int64_t n = batch * rows * pitch;
+  FRT_LAUNCH(k_joint_attention_mask, n, lang_masks, out, mode, rows, text_stride, img, text_len, prefix, suffix, pitch);
+}
+
+void rope_tables_from_positions_bf16(const int64_t* positions, const uint16_t* cos_table, const uint16_t* sin_table, uint16_t* cos,
+                                     uint16_t* sin, int64_t rows, int64_t head_dim) {
+  if (head_dim % 2 != 0) throw std::runtime_error("rope_tables_from_positions_bf16: odd head_dim");
+  const int64_t n = rows * (head_dim / 2);
+  FRT_LAUNCH(k_rope_tables_from_positions, n, positions, cos_table, sin_table, cos, sin, head_dim / 2);
 }
 
 void rope_bf16(const uint16_t* x, const uint16_t* cos, const uint16_t* sin, uint16_t* out, int64_t batch, int64_t len,
