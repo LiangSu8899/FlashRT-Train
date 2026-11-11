@@ -259,6 +259,20 @@ Tier 2: the digests change and the step is assessed at the sigma level.
 `FRT_TRAIN_KEY_PITCH=packed` restores the packed
 rows and their digests. The step is about 2% faster at batch 4 per GPU.
 
+The joint attention's GEMMs run over the padded key extent as well
+(`FRT_TRAIN_KEY_EXTENT=padded`, the default): Q K^T, dO V^T, P V and dS K
+take the pitch as their key dimension, a multiple of 8, so cuBLASLt can choose
+its aligned kernels instead of the narrow-alignment ones an odd key count
+forces (on Hopper the aligned ones are its wgmma kernels). The padding keys
+multiply exact zeros: their probabilities and score gradients are zeroed
+before they are used. With a second suffix block the padded keys are rows of
+that block; with one block the pitch runs past a sample's last token, so the
+keys and values of block A are read from per-sample copies with zero padding
+rows, and dK and dV are formed over the padded rows in scratch with their
+first rows returned. Another kernel is another accumulation order, so this is
+Tier 2; `FRT_TRAIN_KEY_EXTENT=exact` restores the exact extent and its
+digests.
+
 The joint attention's scores have two rounding points to choose from
 (`FRT_TRAIN_ATTENTION_LOGITS`, `attention_logits`). `bf16`, the default, is
 the host's eager attention: Q K^T stored in bf16, scaled in bf16, softmax in

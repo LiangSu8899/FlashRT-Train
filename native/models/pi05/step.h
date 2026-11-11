@@ -122,8 +122,13 @@ class Step {
   // it; the probabilities' and logit gradients' padding columns are zeroed, so the products are unchanged.
   int64_t key_extent() const {
     const int64_t keys = prefix_len() + config_.suffix_len, pitch = key_pitch();
-    return padded_key_extent_ && pitch <= joint_len() ? pitch : keys;
+    return padded_key_extent_ ? pitch : keys;
   }
+  // The padded extent reads keys past a sample's own rows. With a second suffix block those rows exist (the next
+  // block's tokens, multiplied by zero probabilities); with one block the pitch passes the sample's last token, so
+  // block A reads its keys and values from per-sample copies with zero padding rows, and forms dK / dV over the padded
+  // rows in scratch (gather_block_a_kv).
+  bool gathered_block_a_kv() const { return padded_key_extent_ && key_pitch() > joint_len(); }
   int64_t key_pitch() const {
     const int64_t keys = prefix_len() + config_.suffix_len;
     if (!aligned_key_pitch_) return keys;
@@ -317,6 +322,7 @@ class Step {
   bool temporal_layer(int64_t layer) const { return vision_frames_at(layer) > 1 && (layer + 1) % config_.mem_attention_every == 0; }
   // Block B's keys and values for every sample ([B, K_A, HD] each): the prefix rows, then the block's own rows.
   void gather_block_b_kv(const JointCache& cache, const DTensor& k_b, const DTensor& v_b, int64_t rows);  // rows: scratch rows per sample (>= K_A)
+  void gather_block_a_kv(const JointCache& cache, const DTensor& k_a, const DTensor& v_a, int64_t rows);  // rows: the padded key extent
   void joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTensor& prefix_out, DTensor& suffix_out, int64_t layer,
                    const StepState& state, JointCache& cache, bool outputs = true, bool save = false, bool save_mlp = false);
   void joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_in, const JointCache& cache, int64_t layer,

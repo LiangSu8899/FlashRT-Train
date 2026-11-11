@@ -975,6 +975,14 @@ void Step::gather_block_b_kv(const JointCache& c, const DTensor& k_b, const DTen
   }
 }
 
+void Step::gather_block_a_kv(const JointCache& c, const DTensor& k_a, const DTensor& v_a, int64_t rows) {
+  const int64_t B = c.k_rot.shape[0], J = joint_len(), HD = kHeadDim, K_A = prefix_len() + config_.suffix_len;
+  for (const auto& [gathered, source] : {std::pair<const DTensor*, const DTensor*>{&k_a, &c.k_rot}, {&v_a, &c.v_all}}) {
+    kernels::zero_bytes(gathered->data, static_cast<int64_t>(gathered->nbytes()));  // the padding keys read as zeros
+    kernels::copy_rows(gathered->data, rows * HD * 2, source->data, J * HD * 2, K_A * HD * 2, B);
+  }
+}
+
 void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTensor& prefix_out, DTensor& suffix_out,
                               int64_t layer, const StepState& st, JointCache& c, bool outputs, bool save, bool save_mlp) {
   const int64_t B = prefix_in.shape[0], P = prefix_len(), S = config_.suffix_len, J = joint_len(), H = kHeads, HD = kHeadDim;
@@ -1065,11 +1073,22 @@ void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTens
     const int64_t K_E = key_extent();
     DTensor logits = keep_logits ? c.logits_a : alloc(logits_dtype, {B, K_A * H, K_P});
     DTensor probs = alloc(DType::BF16, {B, K_A * H, K_P});
-    blas_.matmul(DType::BF16, logits_dtype, false, c.q_rot.data, K_A * H, HD, HD, q_stride, true, c.k_rot.data, K_E, HD, HD, kv_stride, logits.data, K_P,
+    // block A's keys and values: in place, or per-sample copies with zero padding rows (gathered_block_a_kv)
+    const void* k_a = c.k_rot.data;
+    const void* v_a = c.v_all.data;
+    int64_t kv_a_stride = kv_stride;
+    if (gathered_block_a_kv()) {
+      DTensor kg = alloc(DType::BF16, {B, K_E, HD}), vg = alloc(DType::BF16, {B, K_E, HD});
+      gather_block_a_kv(c, kg, vg, K_E);
+      k_a = kg.data;
+      v_a = vg.data;
+      kv_a_stride = K_E * HD;
+    }
+    blas_.matmul(DType::BF16, logits_dtype, false, c.q_rot.data, K_A * H, HD, HD, q_stride, true, k_a, K_E, HD, HD, kv_a_stride, logits.data, K_P,
                  probs_a_len, B);
     joint_softmax(logits, st.mask_a.as<uint8_t>(), probs, c.p32_a, att_scale, B, K_A, H, K_A, K_P, K_P32);
     if (K_E > K_A) kernels::zero_row_tail_bf16(u16(probs), B * K_A * H, K_A, K_P);
-    blas_.matmul(DType::BF16, false, probs.data, K_A * H, K_E, K_P, probs_a_len, false, c.v_all.data, K_E, HD, HD, kv_stride, c.att.data, HD, q_stride, B);
+    blas_.matmul(DType::BF16, false, probs.data, K_A * H, K_E, K_P, probs_a_len, false, v_a, K_E, HD, HD, kv_a_stride, c.att.data, HD, q_stride, B);
     if (blocks_ == 2) {
       DTensor k_b = alloc(DType::BF16, {B, K_E, HD}), v_b = alloc(DType::BF16, {B, K_E, HD});
       gather_block_b_kv(c, k_b, v_b, K_E);
@@ -1327,6 +1346,22 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
     const int64_t q_stride = J * H * HD, kv_stride = J * HD;
     const int64_t K_E = key_extent();  // padded key extent of Q K^T, dO V^T, P V and dS K (see the forward)
     const uint8_t* mask_a = st.mask_a.as<uint8_t>();
+    // block A's keys and values as the forward read them; with gathered copies, dK and dV are formed over the padded
+    // rows in scratch and their first K_A rows returned (a padding row only sees padding columns)
+    const bool gathered = gathered_block_a_kv();
+    const void* k_a = c.k_rot.data;
+    const void* v_a = c.v_all.data;
+    int64_t kv_a_stride = kv_stride;
+    DTensor d_k_pad, d_v_pad;
+    if (gathered) {
+      DTensor kg = alloc(DType::BF16, {B, K_E, HD}), vg = alloc(DType::BF16, {B, K_E, HD});
+      gather_block_a_kv(c, kg, vg, K_E);
+      k_a = kg.data;
+      v_a = vg.data;
+      kv_a_stride = K_E * HD;
+      d_k_pad = alloc(DType::BF16, {B, K_E, HD});
+      d_v_pad = alloc(DType::BF16, {B, K_E, HD});
+    }
     const bool cached = c.p32_a.data != nullptr;
     // block A
     const DType logits_dtype = fp32_attention_logits_ ? DType::F32 : DType::BF16;
@@ -1338,15 +1373,15 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
       const void* d_out_s = at(d_att, P * DV);
       const int64_t probs_s_len = S * H * K_P;
       DTensor logits_s = alloc(logits_dtype, {B, S * H, K_P}), probs_s = alloc(DType::BF16, {B, S * H, K_P}), d_probs_s = alloc(DType::BF16, {B, S * H, K_P});
-      blas_.matmul(DType::BF16, logits_dtype, false, q_s, S * H, HD, HD, q_stride, true, c.k_rot.data, K_E, HD, HD, kv_stride, logits_s.data, K_P,
+      blas_.matmul(DType::BF16, logits_dtype, false, q_s, S * H, HD, HD, q_stride, true, k_a, K_E, HD, HD, kv_a_stride, logits_s.data, K_P,
                    probs_s_len, B);
       joint_softmax(logits_s, mask_s, probs_s, DTensor{}, attn_scale, B, S, H, K_A, K_P, K_P32);
-      blas_.matmul(DType::BF16, false, d_out_s, S * H, HD, HD, q_stride, true, c.v_all.data, K_E, HD, HD, kv_stride, d_probs_s.data, K_P, probs_s_len, B);
+      blas_.matmul(DType::BF16, false, d_out_s, S * H, HD, HD, q_stride, true, v_a, K_E, HD, HD, kv_a_stride, d_probs_s.data, K_P, probs_s_len, B);
       blas_.matmul(DType::BF16, true, at(probs_s, P), S * H, S, K_P, probs_s_len, false, d_out_s, S * H, HD, HD, q_stride, at(d_v_all, P * HD), HD,
                    kv_stride, B);
       joint_softmax_backward(logits_s, mask_s, d_probs_s, attn_scale, B, S, H, K_A, K_P);
       if (K_E > K_A) kernels::zero_row_tail_bf16(u16(d_probs_s), B * S * H, K_A, K_P);
-      blas_.matmul(DType::BF16, false, d_probs_s.data, S * H, K_E, K_P, probs_s_len, false, c.k_rot.data, K_E, HD, HD, kv_stride, at(d_q_rot, P * H * HD), HD,
+      blas_.matmul(DType::BF16, false, d_probs_s.data, S * H, K_E, K_P, probs_s_len, false, k_a, K_E, HD, HD, kv_a_stride, at(d_q_rot, P * H * HD), HD,
                    q_stride, B);
       blas_.matmul(DType::BF16, true, at(d_probs_s, P), S * H, S, K_P, probs_s_len, false, q_s, S * H, HD, HD, q_stride, at(d_k_rot, P * HD), HD, kv_stride,
                    B);
@@ -1363,23 +1398,36 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
       logits = c.logits_a;
       if (!logits.data) {
         logits = alloc(logits_dtype, {B, K_A * H, K_P});
-        blas_.matmul(DType::BF16, logits_dtype, false, c.q_rot.data, K_A * H, HD, HD, q_stride, true, c.k_rot.data, K_E, HD, HD, kv_stride, logits.data,
+        blas_.matmul(DType::BF16, logits_dtype, false, c.q_rot.data, K_A * H, HD, HD, q_stride, true, k_a, K_E, HD, HD, kv_a_stride, logits.data,
                      K_P, probs_a_len, B);
       }
       joint_softmax(logits, mask_a, probs, DTensor{}, attn_scale, B, K_A, H, K_A, K_P, K_P32);
     }
     if (vlm) {
-      blas_.matmul(DType::BF16, false, d_att.data, K_A * H, HD, HD, q_stride, true, c.v_all.data, K_E, HD, HD, kv_stride, d_probs.data, K_P, probs_a_len, B);
-      blas_.matmul(DType::BF16, true, probs.data, K_A * H, K_A, K_P, probs_a_len, false, d_att.data, K_A * H, HD, HD, q_stride, d_v_all.data, HD, kv_stride, B);
+      blas_.matmul(DType::BF16, false, d_att.data, K_A * H, HD, HD, q_stride, true, v_a, K_E, HD, HD, kv_a_stride, d_probs.data, K_P, probs_a_len, B);
+      if (gathered) {  // dV over the padded rows; the first K_A return
+        blas_.matmul(DType::BF16, true, probs.data, K_A * H, K_E, K_P, probs_a_len, false, d_att.data, K_A * H, HD, HD, q_stride, d_v_pad.data, HD,
+                     K_E * HD, B);
+        kernels::copy_rows(d_v_all.data, kv_stride * 2, d_v_pad.data, K_E * HD * 2, K_A * HD * 2, B);
+      } else {
+        blas_.matmul(DType::BF16, true, probs.data, K_A * H, K_A, K_P, probs_a_len, false, d_att.data, K_A * H, HD, HD, q_stride, d_v_all.data, HD, kv_stride,
+                     B);
+      }
       if (cached) {
         kernels::masked_softmax_backward_from_probs_bf16(f32(c.p32_a), mask_a, u16(d_probs), u16(d_probs), attn_scale, B, K_A, H, K_A, K_P, K_P32);
       } else {
         joint_softmax_backward(logits, mask_a, d_probs, attn_scale, B, K_A, H, K_A, K_P);
       }
       if (K_E > K_A) kernels::zero_row_tail_bf16(u16(d_probs), B * K_A * H, K_A, K_P);
-      blas_.matmul(DType::BF16, false, d_probs.data, K_A * H, K_E, K_P, probs_a_len, false, c.k_rot.data, K_E, HD, HD, kv_stride, d_q_rot.data, HD, q_stride, B);
-      blas_.matmul(DType::BF16, true, d_probs.data, K_A * H, K_A, K_P, probs_a_len, false, c.q_rot.data, K_A * H, HD, HD, q_stride, d_k_rot.data, HD, kv_stride,
-                   B);
+      blas_.matmul(DType::BF16, false, d_probs.data, K_A * H, K_E, K_P, probs_a_len, false, k_a, K_E, HD, HD, kv_a_stride, d_q_rot.data, HD, q_stride, B);
+      if (gathered) {  // dK over the padded rows (the d_probs padding columns are zero); the first K_A return
+        blas_.matmul(DType::BF16, true, d_probs.data, K_A * H, K_E, K_P, probs_a_len, false, c.q_rot.data, K_A * H, HD, HD, q_stride, d_k_pad.data, HD,
+                     K_E * HD, B);
+        kernels::copy_rows(d_k_rot.data, kv_stride * 2, d_k_pad.data, K_E * HD * 2, K_A * HD * 2, B);
+      } else {
+        blas_.matmul(DType::BF16, true, d_probs.data, K_A * H, K_A, K_P, probs_a_len, false, c.q_rot.data, K_A * H, HD, HD, q_stride, d_k_rot.data, HD,
+                     kv_stride, B);
+      }
     }
     if (blocks_ == 2) {
       const uint8_t* mask_b = st.mask_b.as<uint8_t>();
