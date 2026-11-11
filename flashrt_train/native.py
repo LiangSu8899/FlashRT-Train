@@ -15,7 +15,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
-ABI_VERSION = 13
+ABI_VERSION = 14
 BF16, F32, I64 = 0, 1, 2
 _DTYPE_NAMES = {BF16: "bf16", F32: "f32", I64: "i64"}
 
@@ -135,6 +135,8 @@ def _load():
     lib.frt_trainer_step.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Inputs), ctypes.c_double, ctypes.POINTER(_Result)]
     lib.frt_trainer_forward_backward.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Inputs), ctypes.POINTER(_Result)]
     lib.frt_trainer_optimizer_step.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.POINTER(_Result)]
+    lib.frt_trainer_set_gradient_accumulation.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.frt_trainer_zero_gradients.argtypes = [ctypes.c_void_p]
     lib.frt_trainer_unproduced_gradients.argtypes = [ctypes.c_void_p]
     lib.frt_trainer_unproduced_gradients.restype = ctypes.c_char_p
     lib.frt_trainer_param_count.argtypes = [ctypes.c_void_p]
@@ -409,6 +411,14 @@ class Trainer:
         self._check(self._lib.frt_trainer_forward_backward(self._h, ctypes.byref(inp), ctypes.byref(r)))
         del keep
         return StepResult(r.loss_mean, r.grad_total_norm, r.clip_coefficient, r.optimizer_steps)
+
+    def set_gradient_accumulation(self, on: bool = True) -> None:
+        """While on, every backward adds its gradients to a running sum (the host's `.grad +=`), which the optimizer
+        step and read_grad then use; zero_gradients() starts a new sum. The loss scale is the host's."""
+        self._check(self._lib.frt_trainer_set_gradient_accumulation(self._h, int(bool(on))))
+
+    def zero_gradients(self) -> None:
+        self._check(self._lib.frt_trainer_zero_gradients(self._h))
 
     def optimizer_step(self, lr: float) -> StepResult:
         r = _Result()

@@ -104,13 +104,14 @@ training forward itself); every row is "0 elements differ" on the A800:
 | update | gradients of the kept-prefix update (prefix exported at width 4 in another order, imported at 3) vs the training step's backward | 548 769 856 (action expert); 1 352 704 (LoRA adapter) |
 | loop, through the C ABI | `tools/policy_loop.py`: rollout at width W, every stochastic transition recomputed in minibatches of another size, prefix kept and recomputed | 115 200 (W 8) to 921 600 (W 64) |
 | chunks | the schedule, width, replay and update gates and the training forward's width gate again with the language model's MLP run two samples at a time (`FRT_TRAIN_MLP_CHUNK_SAMPLES=2`): a chunk of a batch must read as its own samples, not as the batch | the same counts |
+| accumulation | `tools/policy_accumulation.py`: a sum of one backward is that backward; two backwards accumulated are torch's `gA + gB` in each gradient's dtype, in either order; `zero_gradients()` starts over; under the in-place and the fp32-master AdamW | 430 098 464 (action expert) each |
 
 The training step's own digests are unchanged by the refactor that shares
 the prefix embedding and the rotary tables between the two schedules.
 
 ## 4. The API
 
-C ABI 13 (`native/api/flashrt_train.h`), wrapped by `flashrt_train.native.Trainer`:
+C ABI 14 (`native/api/flashrt_train.h`), wrapped by `flashrt_train.native.Trainer`:
 
 | call | what it does |
 |---|---|
@@ -124,6 +125,7 @@ C ABI 13 (`native/api/flashrt_train.h`), wrapped by `flashrt_train.native.Traine
 | `policy_forward_kept(x, t, v)` | the update's forward against the kept prefix (objective "policy", frozen prefix forms) |
 | `policy_forward(images, lang_tokens, lang_masks, x, t, v)` | the update's forward from the observation (any form) |
 | `policy_backward(d_v)` then `optimizer_step(lr)` | the backward from the host's d loss / d v; the loss is the host's (PPO surrogate, weighted regression, anything of v) |
+| `set_gradient_accumulation(on)`, `zero_gradients()` | every backward adds its gradients to a running sum in each gradient's dtype, the host's `.grad +=`; the optimizer step uses the sum and `zero_gradients()` starts the next. A global batch too large for one backward is then one step over several micro-batches, the loss scaled by the host |
 
 The engine owns the forward, the backward and the optimizer; the host owns
 the environment, the noise, the loss and the replay buffer. After

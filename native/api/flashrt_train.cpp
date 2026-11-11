@@ -300,6 +300,11 @@ struct frt_trainer {
   // Per-layer optimizer updates overlapped with the backward: allowed when nothing has to wait for every gradient (no
   // clipping) and no parameter has bf16 shadows to refresh (a profile-wide refresh). Set per step by frt_trainer_step.
   bool early_updates = false;
+  // Gradient accumulation: the running sum of the backwards since the last zero (the host's .grad), in the layout of
+  // `grads`; `accumulated` counts them.
+  bool accumulate = false;
+  std::unique_ptr<DeviceBuffer> grad_sum;
+  int64_t accumulated = 0;
   double step_lr = 0.0;
   bool shard_optimizer = true;
   size_t auto_arena_margin = 0;  // nonzero: the arena was sized from the free memory with this margin (it may grow later)
@@ -367,6 +372,7 @@ struct frt_trainer {
     unproduced.clear();
     for (const auto& name : step->unproduced_gradients()) unproduced += (unproduced.empty() ? "" : "\n") + name;
     if ((comm && comm->world() > 1) || early_updates) finish_reduction();
+    accumulate_backward();
   }
 
   bool overlap_enabled() const { return (comm && comm->world() > 1) || early_updates; }
@@ -548,10 +554,45 @@ struct frt_trainer {
     if (done_event) cudaEventDestroy(done_event);
   }
 
+  // The buffer the optimizer and the host read: the running sum under accumulation, else the last backward's.
+  DeviceBuffer& current_grads() {
+    if (!accumulate) return *grads;
+    if (accumulated == 0) throw std::runtime_error("gradient accumulation is on and no backward has run since the last zero");
+    return *grad_sum;
+  }
+
+  // After a backward under accumulation: the first of a group is copied (its bits, signed zeros included), the
+  // following are added in each gradient's dtype.
+  void accumulate_backward() {
+    if (!accumulate) return;
+    if (comm && comm->world() > 1) throw std::runtime_error("gradient accumulation needs a single rank");
+    if (!grad_sum) grad_sum = std::make_unique<DeviceBuffer>(grads->nbytes());
+    if (accumulated == 0) {
+      copy_device_to_device(grad_sum->data(), grads->data(), grads->nbytes());
+    } else {
+      for (const ParamView& p : weights->params()) {
+        if (!p.in_graph) continue;
+        char* sum = static_cast<char*>(grad_sum->data()) + p.grad_offset;
+        const char* g = static_cast<const char*>(grads->data()) + p.grad_offset;
+        if (p.dtype == DType::BF16) {
+          kernels::add_bf16(reinterpret_cast<const uint16_t*>(sum), reinterpret_cast<const uint16_t*>(g), reinterpret_cast<uint16_t*>(sum),
+                            static_cast<int64_t>(p.nbytes / sizeof(uint16_t)));
+        } else if (p.dtype == DType::F32) {
+          kernels::add_f32(reinterpret_cast<const float*>(sum), reinterpret_cast<const float*>(g), reinterpret_cast<float*>(sum),
+                           static_cast<int64_t>(p.nbytes / sizeof(float)));
+        } else {
+          throw std::runtime_error("gradient accumulation: unsupported gradient dtype of " + p.name);
+        }
+      }
+    }
+    ++accumulated;
+  }
+
   void optimizer_step(double lr, frt_step_result& result) {
     if (!optimizer) throw std::runtime_error("the trainer was created without the optimizer");
-    const auto clip = optimizer->clip(*grads);
-    optimizer->step(*grads, lr);
+    DeviceBuffer& g = current_grads();
+    const auto clip = optimizer->clip(g);
+    optimizer->step(g, lr);
     result.grad_total_norm = clip.total_norm;
     result.clip_coefficient = clip.coefficient;
     result.optimizer_steps = optimizer->steps();
@@ -753,6 +794,7 @@ int frt_trainer_step(frt_trainer* trainer, const frt_step_inputs* inputs, double
   try {
     trainer->make_current();
     std::memset(result, 0, sizeof(*result));
+    if (trainer->accumulate) throw std::runtime_error("gradient accumulation is on: frt_trainer_forward_backward and frt_trainer_optimizer_step");
     trainer->early_updates = trainer->optimizer && trainer->adamw_config.max_grad_norm <= 0.0 && !trainer->weights->has_shadows();
     if (trainer->early_updates) {
       trainer->ensure_streams();
@@ -803,6 +845,26 @@ int frt_trainer_optimizer_step(frt_trainer* trainer, double lr, frt_step_result*
   } catch (const std::exception& e) {
     return fail(e.what());
   }
+}
+
+int frt_trainer_set_gradient_accumulation(frt_trainer* trainer, int on) {
+  if (!trainer) return fail("trainer is null");
+  try {
+    if (on && trainer->comm && trainer->comm->world() > 1) throw std::runtime_error("gradient accumulation needs a single rank");
+    trainer->make_current();
+    trainer->accumulate = on != 0;
+    trainer->accumulated = 0;
+    if (!trainer->accumulate) trainer->grad_sum.reset();
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+int frt_trainer_zero_gradients(frt_trainer* trainer) {
+  if (!trainer) return fail("trainer is null");
+  trainer->accumulated = 0;
+  return 0;
 }
 
 const char* frt_trainer_unproduced_gradients(frt_trainer* trainer) { return trainer ? trainer->unproduced.c_str() : ""; }
@@ -943,7 +1005,7 @@ int frt_trainer_read_grad(const frt_trainer* trainer, int64_t index, void* dst_d
   if (nbytes != p.nbytes) return fail("size mismatch for parameter " + p.name);
   try {
     trainer->make_current();
-    copy_device_to_device(dst_device, static_cast<char*>(trainer->grads->data()) + p.grad_offset, nbytes);
+    copy_device_to_device(dst_device, static_cast<char*>(const_cast<frt_trainer*>(trainer)->current_grads().data()) + p.grad_offset, nbytes);
     trainer->finish();
     return 0;
   } catch (const std::exception& e) {
@@ -1223,6 +1285,7 @@ int frt_policy_backward(frt_trainer* trainer, const float* cotangent, frt_step_r
     trainer->unproduced.clear();
     for (const auto& name : trainer->step->unproduced_gradients()) trainer->unproduced += (trainer->unproduced.empty() ? "" : "\n") + name;
     if (trainer->comm && trainer->comm->world() > 1) trainer->finish_reduction();
+    trainer->accumulate_backward();
     if (trainer->optimizer) result->optimizer_steps = trainer->optimizer->steps();
     trainer->finish();
     return 0;
