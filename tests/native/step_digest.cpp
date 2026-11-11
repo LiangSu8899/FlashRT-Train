@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "core/arena.h"
+#include "core/build_info.h"
 #include "core/blas.h"
 #include "core/cuda_buffer.h"
 #include "kernels/kernels.h"
@@ -52,6 +53,7 @@ uint64_t bits(double v) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  std::printf("%s\n", flashrt_train::build_info().header().c_str());
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   if (argc < 2) {
     std::fprintf(stderr, "usage: %s model.safetensors [batch] [steps] [--activation-budget-gib X|everything] [--arena-margin-mib N]\n", argv[0]);

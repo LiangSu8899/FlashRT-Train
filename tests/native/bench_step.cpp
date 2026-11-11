@@ -15,6 +15,7 @@
 
 #include "core/arena.h"
 #include "core/blas.h"
+#include "core/build_info.h"
 #include "core/cuda_buffer.h"
 #include "kernels/kernels.h"
 #include "core/optimizer.h"
@@ -55,7 +56,9 @@ int main(int argc, char** argv) {
   const int warmup = argc > 4 ? std::atoi(argv[4]) : 2;
   bool use_optimizer = true, auto_budget = false, cuda_graph = false;
   bool dynamic_text = false;
-  int64_t text_valid = 0, text_bucket = 1;  // synthetic prompts: valid tokens per sample (0: 240 - 17 * b, at least 16)
+  // synthetic prompts: valid tokens per sample; 0: text_valid_base - 17 * b, at least 16 (the reference dump tool's and
+  // the host benchmark's pattern is --text-valid-base 160)
+  int64_t text_valid = 0, text_bucket = 1, text_valid_base = 240;
   size_t activation_budget = 0, arena_margin = static_cast<size_t>(768) << 20;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -63,6 +66,7 @@ int main(int argc, char** argv) {
     if (arg == "--cuda-graph") cuda_graph = true;
     if (arg == "--dynamic-text") dynamic_text = true;
     if (arg == "--text-valid" && i + 1 < argc) text_valid = std::atoll(argv[i + 1]);
+    if (arg == "--text-valid-base" && i + 1 < argc) text_valid_base = std::atoll(argv[i + 1]);
     if (arg == "--text-bucket" && i + 1 < argc) text_bucket = std::atoll(argv[i + 1]);
     if (arg == "--arena-margin-mib" && i + 1 < argc) arena_margin = static_cast<size_t>(std::atoll(argv[++i])) << 20;
     if (arg == "--save-activations") activation_budget = Step::kSaveEverything;
@@ -74,6 +78,13 @@ int main(int argc, char** argv) {
         activation_budget = static_cast<size_t>(std::atof(value.c_str()) * 1073741824.0);
       }
     }
+  }
+
+  const BuildInfo build = build_info();
+  std::printf("%s\n", build.header().c_str());
+  if (!build.native()) {
+    std::fprintf(stderr, "the engine's kernels are not native code for this device (built for %s): build for it\n", build.cuda_archs.c_str());
+    return 3;
   }
 
   std::unique_ptr<StepGraph> graph;
@@ -110,7 +121,7 @@ int main(int argc, char** argv) {
     std::vector<int64_t> tokens(batch * T);
     in.lang_masks.assign(batch * T, 0);
     for (int64_t b = 0; b < batch; ++b) {
-      const int64_t valid = text_valid > 0 ? text_valid : std::max<int64_t>(16, 240 - 17 * b);
+      const int64_t valid = text_valid > 0 ? text_valid : std::max<int64_t>(16, text_valid_base - 17 * b);
       for (int64_t t = 0; t < T; ++t) {
         const bool on = t < valid;
         in.lang_masks[b * T + t] = on;

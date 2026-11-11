@@ -1,0 +1,21 @@
+# Writes the build's identity (source commit, uncommitted changes, CUDA architectures) into a header at every build, so
+# that every run can print which engine it is. Run as: cmake -DSRC=<repo> -DOUT=<header> -DARCHS=<list> -P build_info.cmake
+execute_process(COMMAND git -C ${SRC} rev-parse HEAD OUTPUT_VARIABLE commit OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+execute_process(COMMAND git -C ${SRC} status --porcelain --untracked-files=no -- native tests OUTPUT_VARIABLE dirty
+                OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if(NOT commit)
+  set(commit "unknown")
+endif()
+if(dirty)
+  set(dirty_flag 1)
+else()
+  set(dirty_flag 0)
+endif()
+string(REPLACE ";" "," archs "${ARCHS}")
+set(content "#pragma once\n#define FRT_TRAIN_BUILD_COMMIT \"${commit}\"\n#define FRT_TRAIN_BUILD_DIRTY ${dirty_flag}\n#define FRT_TRAIN_BUILD_CUDA_ARCHS \"${archs}\"\n")
+if(EXISTS ${OUT})
+  file(READ ${OUT} old)
+endif()
+if(NOT "${old}" STREQUAL "${content}")
+  file(WRITE ${OUT} "${content}")
+endif()

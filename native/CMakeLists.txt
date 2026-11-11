@@ -38,8 +38,16 @@ else()
   find_library(FRT_TRAIN_NCCL_LIB NAMES nccl PATHS /usr/lib/x86_64-linux-gnu /usr/local/cuda/lib64)
 endif()
 
+# The build's identity (commit, uncommitted changes, CUDA architectures), regenerated at every build: core/build_info.h.
+add_custom_target(flashrt_train_build_info ALL
+  COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR}/.. -DOUT=${CMAKE_CURRENT_BINARY_DIR}/generated/build_info_gen.h
+          "-DARCHS=${CMAKE_CUDA_ARCHITECTURES}" -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/build_info.cmake
+  BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/generated/build_info_gen.h
+  COMMENT "build info")
+
 # Model-agnostic core plus every model's step: one static library the tests, the C ABI and host bindings link.
 add_library(flashrt_train_native STATIC
+  core/build_info.cu
   core/tensor.cpp
   core/safetensors.cpp
   core/cuda_buffer.cpp
@@ -60,6 +68,8 @@ add_library(flashrt_train_native STATIC
   models/pi05/step.cpp
 )
 target_include_directories(flashrt_train_native PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${FRT_TRAIN_CUBLAS_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+target_include_directories(flashrt_train_native PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
+add_dependencies(flashrt_train_native flashrt_train_build_info)
 target_link_libraries(flashrt_train_native PUBLIC CUDA::cudart ${FRT_TRAIN_CUBLASLT_LIB} ${FRT_TRAIN_CUBLAS_LIB})
 target_compile_options(flashrt_train_native PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
 if(FRT_TRAIN_NCCL_INCLUDE AND FRT_TRAIN_NCCL_LIB)
