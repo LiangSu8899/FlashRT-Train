@@ -12,6 +12,9 @@ struct BundleDefaults {
   bool fused_vision_attention;      // SigLIP attention as fused kernels (FRT_TRAIN_VISION_ATTENTION)
   bool padded_key_extent;           // joint attention GEMMs over the padded key extent (FRT_TRAIN_KEY_EXTENT)
   bool aligned_key_pitch;           // attention rows on a key pitch rounded up to 8 (FRT_TRAIN_KEY_PITCH)
+  // The SigLIP attention's scores in fp32 up to the softmax: the rounding points of the host's fused SDPA kernels,
+  // which the openpi PyTorch host runs on this target (FRT_TRAIN_VISION_ATTENTION_LOGITS=bf16|fp32).
+  bool vision_fp32_scores;
 };
 
 const BundleDefaults& bundle_defaults();

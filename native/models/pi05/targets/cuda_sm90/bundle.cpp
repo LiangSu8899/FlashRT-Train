@@ -13,6 +13,7 @@ const BundleDefaults& bundle_defaults() {
       /*fused_vision_attention=*/true,
       /*padded_key_extent=*/true,  // an odd key count leaves cuBLASLt narrow-alignment kernels
       /*aligned_key_pitch=*/true,
+      /*vision_fp32_scores=*/true,  // the host's SigLIP attention is SDPA (flash) here: fp32 scores
   };
   return defaults;
 }

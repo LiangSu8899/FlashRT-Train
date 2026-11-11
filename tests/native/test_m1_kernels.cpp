@@ -590,15 +590,22 @@ void test_temporal_attention() {
 
 // The fused SigLIP attention (256 tokens, heads of 72, token-major rows) against a CPU model of the replaced path's
 // rounding points; fp32 accumulation orders differ (tensor cores, row sums), so two codes and a small absolute slack.
-void test_vision_attention() {
+// Forward and backward against a host evaluation of the same rounding points: the eager path's (bf16 scores) or, with
+// f32 scores, the fused SDPA kernels' (fp32 scores and dp, the score gradient rounded once). ref_f32 selects the
+// reference's rounding points independently, for the negative control.
+struct VisionAttentionResult {
+  std::vector<uint16_t> out, dq, dk, dv, out_ref, dq_ref, dk_ref, dv_ref;
+};
+
+VisionAttentionResult run_vision_attention(bool f32, bool ref_f32) {
   const int64_t B = 2, H = 2, T = 256, HD = 72, D = H * HD, R = B * T;
   const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
   auto q = random_bf16(R * D), k = random_bf16(R * D), v = random_bf16(R * D), dout = random_bf16(R * D);
   Dev<uint16_t> dq(q), dk(k), dv(v), ddout(dout), dres(R * D), gq(R * D), gk(R * D), gv(R * D);
   Dev<float> dm(B * H * T), dl(B * H * T), ddot(B * H * T);
-  kernels::vision_attention_forward_bf16(dq.ptr(), dk.ptr(), dv.ptr(), dres.ptr(), dm.ptr(), dl.ptr(), scale, B, T, H, HD, D);
+  kernels::vision_attention_forward_bf16(dq.ptr(), dk.ptr(), dv.ptr(), dres.ptr(), dm.ptr(), dl.ptr(), scale, B, T, H, HD, D, f32);
   kernels::vision_attention_backward_bf16(dq.ptr(), dk.ptr(), dv.ptr(), ddout.ptr(), dm.ptr(), dl.ptr(), ddot.ptr(), gq.ptr(), gk.ptr(), gv.ptr(), scale, B,
-                                          T, H, HD, D);
+                                          T, H, HD, D, f32);
   const auto rb = [](float x) { return bf16_to_f32(f32_to_bf16(x)); };
   const auto row = [&](int64_t b, int64_t t, int64_t h) { return (b * T + t) * D + h * HD; };
   std::vector<uint16_t> out_ref(R * D), dq_ref(R * D), dk_ref(R * D), dv_ref(R * D);
@@ -615,7 +622,7 @@ void test_vision_attention() {
           float dot = 0.0f;
           const uint16_t* kj = &k[row(b, j, h)];
           for (int64_t d = 0; d < HD; ++d) dot = std::fma(bf16_to_f32(qi[d]), bf16_to_f32(kj[d]), dot);
-          z[j] = rb(rb(dot) * scale);
+          z[j] = ref_f32 ? dot * scale : rb(rb(dot) * scale);
           m = std::max(m, z[j]);
         }
         float l = 0.0f;
@@ -629,13 +636,14 @@ void test_vision_attention() {
           float dot = 0.0f;
           const uint16_t* vj = &v[row(b, j, h)];
           for (int64_t d = 0; d < HD; ++d) dot = std::fma(bf16_to_f32(di[d]), bf16_to_f32(vj[d]), dot);
-          dp[j] = rb(dot);
+          dp[j] = ref_f32 ? dot : rb(dot);
           sum_pdp = std::fma(p[j], dp[j], sum_pdp);
         }
         for (int64_t d = 0; d < HD; ++d) {
           float o = 0.0f, gq_d = 0.0f;
           for (int64_t j = 0; j < T; ++j) {
-            const float pb = rb(p[j]), g = rb(rb(p[j] * (dp[j] - sum_pdp)) * scale);
+            const float pb = rb(p[j]);
+            const float g = ref_f32 ? rb(p[j] * (dp[j] - sum_pdp) * scale) : rb(rb(p[j] * (dp[j] - sum_pdp)) * scale);
             o = std::fma(pb, bf16_to_f32(v[row(b, j, h) + d]), o);
             gq_d = std::fma(g, bf16_to_f32(k[row(b, j, h) + d]), gq_d);
             dk_acc[j * HD + d] = std::fma(g, bf16_to_f32(qi[d]), dk_acc[j * HD + d]);
@@ -651,11 +659,32 @@ void test_vision_attention() {
           dv_ref[row(b, j, h) + d] = f32_to_bf16(dv_acc[j * HD + d]);
         }
     }
-  check_codes("vision_attention fwd", dres.download(), out_ref, 2, 1e-3f);
-  check_codes("vision_attention d_q", gq.download(), dq_ref, 2, 1e-3f);
-  check_codes("vision_attention d_k", gk.download(), dk_ref, 2, 1e-3f);
-  check_codes("vision_attention d_v", gv.download(), dv_ref, 2, 1e-3f);
+  return {dres.download(), gq.download(), gk.download(), gv.download(), out_ref, dq_ref, dk_ref, dv_ref};
 }
+
+void test_vision_attention() {
+  for (const bool f32 : {false, true}) {
+    const VisionAttentionResult r = run_vision_attention(f32, f32);
+    const std::string tag = f32 ? " (fp32 scores)" : "";
+    check_codes(("vision_attention fwd" + tag).c_str(), r.out, r.out_ref, 2, 1e-3f);
+    check_codes(("vision_attention d_q" + tag).c_str(), r.dq, r.dq_ref, 2, 1e-3f);
+    check_codes(("vision_attention d_k" + tag).c_str(), r.dk, r.dk_ref, 2, 1e-3f);
+    check_codes(("vision_attention d_v" + tag).c_str(), r.dv, r.dv_ref, 2, 1e-3f);
+  }
+  // negative control: the fp32-score kernels against the eager rounding points' reference must leave the tolerance
+  const VisionAttentionResult n = run_vision_attention(true, false);
+  int64_t beyond = 0;
+  for (size_t i = 0; i < n.dq.size(); ++i) {
+    const int d = code_distance(n.dq[i], n.dq_ref[i]);
+    if (d > 2 && std::fabs(bf16_to_f32(n.dq[i]) - bf16_to_f32(n.dq_ref[i])) > 1e-3f) ++beyond;
+  }
+  const bool ok = beyond > 0;
+  std::printf("[%s] negative control: fp32-score d_q against the eager reference, %lld codes beyond the tolerance\n", ok ? "PASS" : "FAIL",
+              static_cast<long long>(beyond));
+  if (!ok) ++failures;
+}
+
+
 
 }  // namespace
 

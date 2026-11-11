@@ -273,6 +273,18 @@ first rows returned. Another kernel is another accumulation order, so this is
 Tier 2; `FRT_TRAIN_KEY_EXTENT=exact` restores the exact extent and its
 digests.
 
+The SigLIP tower's attention has the same two rounding points to choose from
+(`FRT_TRAIN_VISION_ATTENTION_LOGITS`, default from the target's bundle). A host
+can run the tower through `scaled_dot_product_attention` (openpi's PyTorch
+model does: its tower's attention modules are configured for SDPA), whose
+fused kernels keep the scores in fp32 up to the softmax; `fp32` reproduces
+that in the fused vision kernels (scores and their scaled values in fp32, the
+backward's dP in fp32, the score gradient rounded once to bf16), `bf16` the
+eager path (scores rounded to bf16, scaled in bf16). Which one a host runs is
+read with its form probe on the device, not assumed. Against a host at the
+other rounding point the engine differs by more than accumulation order;
+against its own it is Tier 2.
+
 The joint attention's scores have two rounding points to choose from
 (`FRT_TRAIN_ATTENTION_LOGITS`, `attention_logits`). `bf16`, the default, is
 the host's eager attention: Q K^T stored in bf16, scaled in bf16, softmax in

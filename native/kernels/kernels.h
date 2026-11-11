@@ -314,11 +314,13 @@ void temporal_attention_backward_bf16(const uint16_t* q, const uint16_t* k, cons
 // [batch, 256, row_stride] with head h at columns h * 72 (q, k, v, out and the gradients alike), with the rounding
 // points of the GEMM + masked softmax + GEMM path over the head-major layout. The forward keeps m and l per row
 // (fp32 [batch * heads * 256]); the backward takes them and a row_dot scratch of the same size.
+// fp32_scores: the rounding points of the fused SDPA kernels instead (scores and their scaled values in fp32 up to the
+// softmax, dp in fp32, the score gradient rounded once); otherwise those of the eager GEMM + softmax + GEMM path.
 void vision_attention_forward_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out, float* row_m, float* row_l, float scale,
-                                   int64_t batch, int64_t tokens, int64_t heads, int64_t head_dim, int64_t row_stride);
+                                   int64_t batch, int64_t tokens, int64_t heads, int64_t head_dim, int64_t row_stride, bool fp32_scores = false);
 void vision_attention_backward_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v, const uint16_t* d_out, const float* row_m,
                                     const float* row_l, float* row_dot, uint16_t* d_q, uint16_t* d_k, uint16_t* d_v, float scale, int64_t batch,
-                                    int64_t tokens, int64_t heads, int64_t head_dim, int64_t row_stride);
+                                    int64_t tokens, int64_t heads, int64_t head_dim, int64_t row_stride, bool fp32_scores = false);
 
 void adamw_step_fused_master(uint16_t* param, const uint16_t* grad, float* master, float* exp_avg, float* exp_avg_sq, int64_t n, float grad_scale,
                              double lr, double beta1, double beta2, double eps, double weight_decay, double bias_correction1,

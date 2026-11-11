@@ -30,7 +30,9 @@
 
 #include <cstdint>
 #include <stdexcept>
+#include <set>
 #include <string>
+#include <type_traits>
 
 #include "core/profile.h"
 
@@ -195,14 +197,26 @@ __device__ __forceinline__ void tile_ready(int c, int tiles) {
 }
 
 // z of a chunk from the S accumulators, in place: s[n][0..1] row g keys (2t, 2t+1), s[n][2..3] row g + 8.
-template <int kTiles>
+// kF32 selects the rounding points of the fused SDPA kernels instead (the scores kept in fp32 up to the softmax:
+// z = s * scale in fp32; the backward's dp in fp32 and the score gradient rounded once, bf16(p (dp - dot) scale)).
+template <bool kF32>
+__device__ __forceinline__ float score_z(float s, float scale) { return kF32 ? s * scale : bf16_round(bf16_round(s) * scale); }
+template <bool kF32>
+__device__ __forceinline__ float score_dp(float d) { return kF32 ? d : bf16_round(d); }
+template <bool kF32>
+__device__ __forceinline__ float score_grad(float p, float dp, float dot, float scale) {
+  return kF32 ? p * (dp - dot) * scale : bf16_round(bf16_round(p * (dp - dot)) * scale);
+}
+
+template <bool kF32, int kTiles>
 __device__ __forceinline__ void chunk_z(float (&s)[kTiles][4], float scale) {
 #pragma unroll
   for (int n = 0; n < kTiles; ++n)
 #pragma unroll
-    for (int i = 0; i < 4; ++i) s[n][i] = bf16_round(bf16_round(s[n][i]) * scale);
+    for (int i = 0; i < 4; ++i) s[n][i] = score_z<kF32>(s[n][i], scale);
 }
 
+template <bool kF32>
 __global__ void __launch_bounds__(kThreads, 2) k_vision_attention_fwd(const uint16_t* __restrict__ q, const uint16_t* __restrict__ k,
                                                                        const uint16_t* __restrict__ v, uint16_t* __restrict__ out,
                                                                        float* __restrict__ row_m, float* __restrict__ row_l, float scale,
@@ -232,7 +246,7 @@ __global__ void __launch_bounds__(kThreads, 2) k_vision_attention_fwd(const uint
     }
     float s[kChunkTiles][4];
     qk_chunk<kChunkTiles>(s, sm.q, warp * 16, sm.k[stage], 0, lane);
-    chunk_z(s, scale);
+    chunk_z<kF32>(s, scale);
     float cm_lo = kLowest, cm_hi = kLowest;
 #pragma unroll
     for (int n = 0; n < kChunkTiles; ++n) {
@@ -279,7 +293,7 @@ __global__ void __launch_bounds__(kThreads, 2) k_vision_attention_fwd(const uint
     }
     float s[kChunkTiles][4];
     qk_chunk<kChunkTiles>(s, sm.q, warp * 16, sm.k[stage], 0, lane);
-    chunk_z(s, scale);
+    chunk_z<kF32>(s, scale);
     const auto p_of = [&](int n2, int i) {
       const float* zz = s[2 * n2 + (i >> 1)];
       const float m = (i & 1) ? m_hi : m_lo, l = (i & 1) ? l_hi : l_lo;
@@ -299,6 +313,7 @@ struct Bwd1Smem {
 };
 
 // Pass 1: d_q and dot_i for 128 query rows; K and V streamed twice (dot first, then g and d_q).
+template <bool kF32>
 __global__ void __launch_bounds__(kThreads, 2) k_vision_attention_bwd_q(const uint16_t* __restrict__ q, const uint16_t* __restrict__ k,
                                                                          const uint16_t* __restrict__ v, const uint16_t* __restrict__ d_out,
                                                                          const float* __restrict__ row_m, const float* __restrict__ row_l,
@@ -355,15 +370,15 @@ __global__ void __launch_bounds__(kThreads, 2) k_vision_attention_bwd_q(const ui
       }
       float s[kChunkTiles][4], d[kChunkTiles][4];
       qk_chunk<kChunkTiles>(s, sm.q, warp * 16, sm.k[stage], 0, lane);
-      chunk_z(s, scale);
+      chunk_z<kF32>(s, scale);
       qk_chunk<kChunkTiles>(d, sm.dout, warp * 16, sm.v[stage], 0, lane);
       if (sweep == 0) {
 #pragma unroll
         for (int n = 0; n < kChunkTiles; ++n) {
-          dot_lo = fmaf(expf(s[n][0] - m_lo) / l_lo, bf16_round(d[n][0]), dot_lo);
-          dot_lo = fmaf(expf(s[n][1] - m_lo) / l_lo, bf16_round(d[n][1]), dot_lo);
-          dot_hi = fmaf(expf(s[n][2] - m_hi) / l_hi, bf16_round(d[n][2]), dot_hi);
-          dot_hi = fmaf(expf(s[n][3] - m_hi) / l_hi, bf16_round(d[n][3]), dot_hi);
+          dot_lo = fmaf(expf(s[n][0] - m_lo) / l_lo, score_dp<kF32>(d[n][0]), dot_lo);
+          dot_lo = fmaf(expf(s[n][1] - m_lo) / l_lo, score_dp<kF32>(d[n][1]), dot_lo);
+          dot_hi = fmaf(expf(s[n][2] - m_hi) / l_hi, score_dp<kF32>(d[n][2]), dot_hi);
+          dot_hi = fmaf(expf(s[n][3] - m_hi) / l_hi, score_dp<kF32>(d[n][3]), dot_hi);
         }
       } else {
         const auto g_of = [&](int n2, int i) {
@@ -372,8 +387,8 @@ __global__ void __launch_bounds__(kThreads, 2) k_vision_attention_bwd_q(const ui
           const float m = (i & 1) ? m_hi : m_lo, l = (i & 1) ? l_hi : l_lo, dot = (i & 1) ? dot_hi : dot_lo;
           const int base = (i & 1) * 2;
           const float p0 = expf(zz[base] - m) / l, p1 = expf(zz[base + 1] - m) / l;
-          return pack_bf16x2(bf16_round(bf16_round(p0 * (bf16_round(dd[base]) - dot)) * scale),
-                             bf16_round(bf16_round(p1 * (bf16_round(dd[base + 1]) - dot)) * scale));
+          return pack_bf16x2(score_grad<kF32>(p0, score_dp<kF32>(dd[base]), dot, scale),
+                             score_grad<kF32>(p1, score_dp<kF32>(dd[base + 1]), dot, scale));
         };
         pv_chunk<kChunkTiles>(o, g_of, sm.k[stage], 0, lane);
       }
@@ -394,6 +409,7 @@ struct Bwd2Smem {
 // Pass 2: d_k and d_v for 64 keys, over four 64-query tiles. Phase 1 of a tile: warp w computes rows 16 (w & 3).. x
 // keys 32 (w >> 2).. of z, p, dp and g into the g / bf16(p) tiles; phase 2: warps 0-3 accumulate d_k rows 16 w..,
 // warps 4-7 d_v rows 16 (w - 4)...
+template <bool kF32>
 __global__ void __launch_bounds__(kThreads, 2) k_vision_attention_bwd_kv(const uint16_t* __restrict__ q, const uint16_t* __restrict__ k,
                                                                           const uint16_t* __restrict__ v, const uint16_t* __restrict__ d_out,
                                                                           const float* __restrict__ row_m, const float* __restrict__ row_l,
@@ -438,10 +454,10 @@ __global__ void __launch_bounds__(kThreads, 2) k_vision_attention_bwd_kv(const u
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
           const float m = (i >> 1) ? m_hi : m_lo, l = (i >> 1) ? l_hi : l_lo, dot = (i >> 1) ? dot_hi : dot_lo;
-          const float z = bf16_round(bf16_round(s[n][i]) * scale), dp = bf16_round(d[n][i]);
+          const float z = score_z<kF32>(s[n][i], scale), dp = score_dp<kF32>(d[n][i]);
           const float p = expf(z - m) / l;
           pr[i] = p;
-          gr[i] = bf16_round(bf16_round(p * (dp - dot)) * scale);
+          gr[i] = score_grad<kF32>(p, dp, dot, scale);
         }
         uint16_t* grow_lo = sm.g + (prow0 + g) * kKeyStride + col;
         uint16_t* prow_lo = sm.pb + (prow0 + g) * kKeyStride + col;
@@ -487,42 +503,55 @@ void check_vision_launch(const char* name) {
 
 template <typename K>
 void set_smem(K kernel, size_t bytes) {
-  static bool done = false;  // one attribute per kernel instantiation
-  if (done) return;
+  // one attribute per kernel (keyed by its address: template instances of one signature share the type K)
+  static std::set<const void*> done;
+  const void* key = reinterpret_cast<const void*>(kernel);
+  if (done.count(key)) return;
   if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)) != cudaSuccess)
     throw std::runtime_error("vision attention: shared memory attribute");
-  done = true;
+  done.insert(key);
 }
 
 }  // namespace
 
 void vision_attention_forward_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out, float* row_m, float* row_l, float scale,
-                                   int64_t batch, int64_t tokens, int64_t heads, int64_t head_dim, int64_t row_stride) {
+                                   int64_t batch, int64_t tokens, int64_t heads, int64_t head_dim, int64_t row_stride, bool fp32_scores) {
   check_shape(tokens, head_dim);
   if (batch <= 0) return;
   const ::flashrt_train::profile::Scope scope("op:", "vision_attention_fwd", batch * heads * tokens * tokens);
-  set_smem(k_vision_attention_fwd, sizeof(FwdSmem));
   const dim3 grid(kTokens / kQRows, static_cast<unsigned>(batch * heads));
-  k_vision_attention_fwd<<<grid, kThreads, sizeof(FwdSmem), static_cast<cudaStream_t>(::flashrt_train::compute_stream())>>>(q, k, v, out, row_m, row_l,
-                                                                                                                              scale, heads, row_stride);
+  const auto stream = static_cast<cudaStream_t>(::flashrt_train::compute_stream());
+  if (fp32_scores) {
+    set_smem(k_vision_attention_fwd<true>, sizeof(FwdSmem));
+    k_vision_attention_fwd<true><<<grid, kThreads, sizeof(FwdSmem), stream>>>(q, k, v, out, row_m, row_l, scale, heads, row_stride);
+  } else {
+    set_smem(k_vision_attention_fwd<false>, sizeof(FwdSmem));
+    k_vision_attention_fwd<false><<<grid, kThreads, sizeof(FwdSmem), stream>>>(q, k, v, out, row_m, row_l, scale, heads, row_stride);
+  }
   check_vision_launch("k_vision_attention_fwd");
 }
 
 void vision_attention_backward_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v, const uint16_t* d_out, const float* row_m,
                                     const float* row_l, float* row_dot, uint16_t* d_q, uint16_t* d_k, uint16_t* d_v, float scale, int64_t batch,
-                                    int64_t tokens, int64_t heads, int64_t head_dim, int64_t row_stride) {
+                                    int64_t tokens, int64_t heads, int64_t head_dim, int64_t row_stride, bool fp32_scores) {
   check_shape(tokens, head_dim);
   if (batch <= 0) return;
   const ::flashrt_train::profile::Scope scope("op:", "vision_attention_bwd", batch * heads * tokens * tokens);
-  set_smem(k_vision_attention_bwd_q, sizeof(Bwd1Smem));
-  set_smem(k_vision_attention_bwd_kv, sizeof(Bwd2Smem));
   const auto stream = static_cast<cudaStream_t>(::flashrt_train::compute_stream());
   const dim3 grid_q(kTokens / kQRows, static_cast<unsigned>(batch * heads));
-  k_vision_attention_bwd_q<<<grid_q, kThreads, sizeof(Bwd1Smem), stream>>>(q, k, v, d_out, row_m, row_l, d_q, row_dot, scale, heads, row_stride);
-  check_vision_launch("k_vision_attention_bwd_q");
   const dim3 grid_kv(kTokens / kKeyTile, static_cast<unsigned>(batch * heads));
-  k_vision_attention_bwd_kv<<<grid_kv, kThreads, sizeof(Bwd2Smem), stream>>>(q, k, v, d_out, row_m, row_l, row_dot, d_k, d_v, scale, heads, row_stride);
-  check_vision_launch("k_vision_attention_bwd_kv");
+  const auto run = [&](auto f32) {
+    constexpr bool kF32 = decltype(f32)::value;
+    set_smem(k_vision_attention_bwd_q<kF32>, sizeof(Bwd1Smem));
+    set_smem(k_vision_attention_bwd_kv<kF32>, sizeof(Bwd2Smem));
+    k_vision_attention_bwd_q<kF32><<<grid_q, kThreads, sizeof(Bwd1Smem), stream>>>(q, k, v, d_out, row_m, row_l, d_q, row_dot, scale, heads, row_stride);
+    check_vision_launch("k_vision_attention_bwd_q");
+    k_vision_attention_bwd_kv<kF32><<<grid_kv, kThreads, sizeof(Bwd2Smem), stream>>>(q, k, v, d_out, row_m, row_l, row_dot, d_k, d_v, scale, heads,
+                                                                                    row_stride);
+    check_vision_launch("k_vision_attention_bwd_kv");
+  };
+  if (fp32_scores) run(std::true_type{});
+  else run(std::false_type{});
 }
 
 }  // namespace kernels

@@ -87,6 +87,19 @@ bool fused_vision_attention_setting() {
 // The joint attention GEMMs over the padded key pitch instead of the exact key count (FRT_TRAIN_KEY_EXTENT=exact keeps
 // the exact extent): a key extent that is a multiple of 8 runs cuBLASLt's aligned kernels (2-3x faster P V, dS K,
 // Q K^T and dO V^T); the padding keys multiply exact zeros.
+// SigLIP attention scores in fp32 (the fused SDPA kernels' rounding points) or bf16 (the eager path's):
+// FRT_TRAIN_VISION_ATTENTION_LOGITS=fp32|bf16, else the target bundle's default.
+bool vision_fp32_scores_setting() {
+  static const bool on = [] {
+    const char* env = std::getenv("FRT_TRAIN_VISION_ATTENTION_LOGITS");
+    if (!env) return bundle_defaults().vision_fp32_scores;
+    if (std::strcmp(env, "fp32") == 0) return true;
+    if (std::strcmp(env, "bf16") == 0) return false;
+    throw std::runtime_error("FRT_TRAIN_VISION_ATTENTION_LOGITS must be bf16 or fp32");
+  }();
+  return on;
+}
+
 bool padded_key_extent_setting() {
   static const bool padded = [] {
     const char* env = std::getenv("FRT_TRAIN_KEY_EXTENT");
@@ -664,6 +677,10 @@ void Step::siglip_layer(const DTensor& h_in_layer, DTensor& h_out, int64_t B, in
   // Temporaries the backward never reads (q/k/v before the head permute, the mixed values, the projections) are scoped
   // so a cache the forward keeps holds only what the backward uses.
   const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
+  if (!fused_vision_attention_ && vision_fp32_scores_setting()) {
+    throw std::runtime_error("SigLIP attention with fp32 scores needs the fused kernels (FRT_TRAIN_VISION_ATTENTION=fused or "
+                             "FRT_TRAIN_VISION_ATTENTION_LOGITS=bf16)");
+  }
   if (fused_vision_attention_) {
     // q, k, v stay in the token-major rows the projections wrote; the fused kernels attend per head on them and write
     // the mixed rows the out projection reads, keeping only the softmax rows' max and sum for the backward
@@ -673,7 +690,8 @@ void Step::siglip_layer(const DTensor& h_in_layer, DTensor& h_out, int64_t B, in
     c.att_m = alloc(DType::F32, {B * H * T});
     c.att_l = alloc(DType::F32, {B * H * T});
     c.attn = alloc(DType::BF16, {B, T, D});
-    kernels::vision_attention_forward_bf16(u16(c.qh), u16(c.kh), u16(c.vh), u16(c.attn), f32(c.att_m), f32(c.att_l), scale, B, T, H, HD, D);
+    kernels::vision_attention_forward_bf16(u16(c.qh), u16(c.kh), u16(c.vh), u16(c.attn), f32(c.att_m), f32(c.att_l), scale, B, T, H, HD, D,
+                                           vision_fp32_scores_setting());
     c.h_mid = alloc(h_in.dtype, {B, T, D});
     const size_t mark = arena_.mark();
     DTensor attn_out = linear(c.attn, base + "self_attn.out_proj", true, D);
@@ -811,7 +829,7 @@ void Step::siglip_layer_backward(const DTensor& h_in_layer, const SiglipCache& c
     const size_t mark = arena_.mark();
     DTensor row_dot = alloc(DType::F32, {B * H * T});
     kernels::vision_attention_backward_bf16(u16(c.qh), u16(c.kh), u16(c.vh), u16(d_attn), f32(c.att_m), f32(c.att_l), f32(row_dot), u16(d_q), u16(d_k),
-                                            u16(d_v), scale, B, T, H, HD, D);
+                                            u16(d_v), scale, B, T, H, HD, D, vision_fp32_scores_setting());
     arena_.release(mark);
   } else {
     DTensor d_mixed = alloc(DType::BF16, {B * H, T, HD});
