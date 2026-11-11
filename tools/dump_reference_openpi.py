@@ -184,11 +184,17 @@ class Perturb:
     one bf16 code (magnitude up or down, a fair coin) on every nonzero element of the SigLIP layer-0 input, of the valid
     prefix tokens and of the suffix, and one code per channel (the same direction for every token) on every joint
     layer's outputs. A run with it is the reference implementation one code away from itself: what it does against the
-    unperturbed reference is the control tools/sigma_assess.py reads an engine against."""
+    unperturbed reference is the control tools/sigma_assess.py reads an engine against.
+
+    The perturbation stays on through the backward and repeats itself exactly when gradient checkpointing recomputes a
+    perturbed site: the channel signs are drawn once per (stream, layer), the element draws once per site and input
+    (keyed by the input's bytes, which a recompute reproduces). Without that, a checkpointed region's recompute would
+    run unperturbed and the backward would see other activations than the forward did."""
 
     def __init__(self, seed):
         self.g = torch.Generator().manual_seed(seed)
         self.signs = {}
+        self.draws = {}
         self.on = False
 
     @staticmethod
@@ -201,10 +207,16 @@ class Perturb:
         new = torch.where(ok, bits + step, bits).view(torch.bfloat16)
         return t + (new.to(t.dtype) - t.detach())  # exactly `new`; the gradient passes through unchanged
 
-    def elements(self, t, valid=None):
+    def elements(self, t, valid=None, site=None):
         if not self.on:
             return t
-        return self._nudge(t, torch.rand(t.shape, generator=self.g) < 0.5, valid)
+        if site is None:  # a site outside every checkpointed region: drawn once per call
+            return self._nudge(t, torch.rand(t.shape, generator=self.g) < 0.5, valid)
+        raw = t.detach().contiguous().view(torch.uint8)
+        key = (site, tuple(t.shape), hash(raw.cpu().numpy().tobytes()))
+        if key not in self.draws:
+            self.draws[key] = torch.rand(t.shape, generator=self.g) < 0.5
+        return self._nudge(t, self.draws[key], valid)
 
     def channels(self, t, key):
         if not self.on:
@@ -263,8 +275,8 @@ class Capture:
                     cap.inter[f"siglip.cam{cam}.layer{layer_idx}.out"] = cpu(hidden)
             self.handles.append(layer.register_forward_hook(siglip_hook))
 
-        def patch_hook(module, inputs, output):  # SigLIP layer-0 input: patch + position embeddings
-            return cap.perturb.elements(output) if cap.perturb is not None else None
+        def patch_hook(module, inputs, output):  # SigLIP layer-0 input: patch + position embeddings (recomputed)
+            return cap.perturb.elements(output, site="siglip_embeddings") if cap.perturb is not None else None
 
         self.handles.append(tower.vision_model.embeddings.register_forward_hook(patch_hook))
 
@@ -454,17 +466,17 @@ def main():
         cap.meta["perturb_seed"] = args.perturb_seed
     losses = model(obs, actions, noise=noise, time=time)
     cap.active = False
-    if cap.perturb is not None:
-        cap.perturb.on = False
-    for h in cap.handles:
-        h.remove()
     cap.inputs.update(actions=cpu(actions), noise=cpu(noise), time=cpu(time), state=cpu(obs.state))
     cap.inter["losses_after_forward"] = cpu(losses.float())
     save_file(cap.inputs, str(out / "inputs.safetensors"))
     save_file(cap.inter, str(out / "intermediates.safetensors"))
 
     loss = losses.mean()
-    loss.backward()
+    loss.backward()  # checkpointed regions recompute here, with the same perturbation as the forward
+    if cap.perturb is not None:
+        cap.perturb.on = False
+    for h in cap.handles:
+        h.remove()
     save_file(cap.act_grads, str(out / "activation_grads.safetensors"))
     cap.meta["activation_grads"] = sorted(cap.act_grads)
     named = [(n, p.grad) for n, p in named_parameters(model) if p.grad is not None]
