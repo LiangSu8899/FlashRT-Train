@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "kernels/kernels.h"
+#include "models/pi05/bundle.h"
 #include "core/profile.h"
 
 namespace flashrt_train {
@@ -49,7 +50,8 @@ const int64_t kMlpChunkSamples = [] {
 bool fused_gate_up_setting() {
   static const bool fused = [] {
     const char* env = std::getenv("FRT_TRAIN_MLP_GATE_UP");
-    if (!env || std::strcmp(env, "fused") == 0) return true;
+    if (!env) return bundle_defaults().fused_gate_up;  // the target bundle's default
+    if (std::strcmp(env, "fused") == 0) return true;
     if (std::strcmp(env, "split") == 0) return false;
     throw std::runtime_error("FRT_TRAIN_MLP_GATE_UP must be fused or split");
   }();
@@ -61,7 +63,8 @@ bool fused_gate_up_setting() {
 bool fused_temporal_attention_setting() {
   static const bool fused = [] {
     const char* env = std::getenv("FRT_TRAIN_TEMPORAL_ATTENTION");
-    if (!env || std::strcmp(env, "fused") == 0) return true;
+    if (!env) return bundle_defaults().fused_temporal_attention;  // the target bundle's default
+    if (std::strcmp(env, "fused") == 0) return true;
     if (std::strcmp(env, "split") == 0) return false;
     throw std::runtime_error("FRT_TRAIN_TEMPORAL_ATTENTION must be fused or split");
   }();
@@ -73,7 +76,8 @@ bool fused_temporal_attention_setting() {
 bool fused_vision_attention_setting() {
   static const bool fused = [] {
     const char* env = std::getenv("FRT_TRAIN_VISION_ATTENTION");
-    if (!env || std::strcmp(env, "fused") == 0) return true;
+    if (!env) return bundle_defaults().fused_vision_attention;  // the target bundle's default
+    if (std::strcmp(env, "fused") == 0) return true;
     if (std::strcmp(env, "split") == 0) return false;
     throw std::runtime_error("FRT_TRAIN_VISION_ATTENTION must be fused or split");
   }();
@@ -86,7 +90,8 @@ bool fused_vision_attention_setting() {
 bool padded_key_extent_setting() {
   static const bool padded = [] {
     const char* env = std::getenv("FRT_TRAIN_KEY_EXTENT");
-    if (!env || std::strcmp(env, "padded") == 0) return true;
+    if (!env) return bundle_defaults().padded_key_extent;  // the target bundle's default
+    if (std::strcmp(env, "padded") == 0) return true;
     if (std::strcmp(env, "exact") == 0) return false;
     throw std::runtime_error("FRT_TRAIN_KEY_EXTENT must be padded or exact");
   }();
@@ -103,7 +108,8 @@ DTensor view(const DTensor& t, int64_t offset, std::vector<int64_t> shape) { ret
 bool aligned_key_pitch_setting() {
   static const bool aligned = [] {
     const char* env = std::getenv("FRT_TRAIN_KEY_PITCH");
-    if (!env || std::strcmp(env, "aligned") == 0) return true;
+    if (!env) return bundle_defaults().aligned_key_pitch;  // the target bundle's default
+    if (std::strcmp(env, "aligned") == 0) return true;
     if (std::strcmp(env, "packed") == 0) return false;
     throw std::runtime_error("FRT_TRAIN_KEY_PITCH must be packed or aligned");
   }();

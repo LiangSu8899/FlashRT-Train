@@ -1,13 +1,31 @@
 cmake_minimum_required(VERSION 3.24)
+
+# The training target <vendor>_<arch> (docs/LAYOUT.md): its toolchain under targets/<target>/, the pi05 bundle under
+# models/pi05/targets/<target>/. FRT_TRAIN_TARGETS names one target; left empty it follows CMAKE_CUDA_ARCHITECTURES.
+set(FRT_TRAIN_TARGETS "" CACHE STRING "the training target: cuda_sm80 or cuda_sm90 (one per build)")
+if(NOT FRT_TRAIN_TARGETS AND DEFINED CMAKE_CUDA_ARCHITECTURES)
+  set(FRT_TRAIN_TARGETS "cuda_sm${CMAKE_CUDA_ARCHITECTURES}")
+endif()
+if(NOT FRT_TRAIN_TARGETS)
+  message(FATAL_ERROR "Set -DFRT_TRAIN_TARGETS=<target> (cuda_sm80 for A100/A800 class, cuda_sm90 for H100/H800 class).")
+endif()
+if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/targets/${FRT_TRAIN_TARGETS}/toolchain.cmake)
+  message(FATAL_ERROR "No target ${FRT_TRAIN_TARGETS} under native/targets/ (one target per build).")
+endif()
+include(${CMAKE_CURRENT_SOURCE_DIR}/targets/${FRT_TRAIN_TARGETS}/toolchain.cmake)
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+  set(CMAKE_CUDA_ARCHITECTURES ${FRT_TRAIN_TARGET_CUDA_ARCH})
+elseif(NOT CMAKE_CUDA_ARCHITECTURES STREQUAL FRT_TRAIN_TARGET_CUDA_ARCH)
+  message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES} does not match target ${FRT_TRAIN_TARGETS} (${FRT_TRAIN_TARGET_CUDA_ARCH}).")
+endif()
+message(STATUS "FlashRT-Train target: ${FRT_TRAIN_TARGETS} (CUDA architecture ${CMAKE_CUDA_ARCHITECTURES})")
+
 project(flashrt_train_native LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_STANDARD 17)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-  message(FATAL_ERROR "Set -DCMAKE_CUDA_ARCHITECTURES to the training GPU (80 for A100/A800 class, 90 for H100/H800 class).")
-endif()
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
@@ -41,7 +59,7 @@ endif()
 # The build's identity (commit, uncommitted changes, CUDA architectures), regenerated at every build: core/build_info.h.
 add_custom_target(flashrt_train_build_info ALL
   COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR}/.. -DOUT=${CMAKE_CURRENT_BINARY_DIR}/generated/build_info_gen.h
-          "-DARCHS=${CMAKE_CUDA_ARCHITECTURES}" -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/build_info.cmake
+          "-DARCHS=${CMAKE_CUDA_ARCHITECTURES}" "-DTARGET=${FRT_TRAIN_TARGETS}" -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/build_info.cmake
   BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/generated/build_info_gen.h
   COMMENT "build info")
 
@@ -66,6 +84,7 @@ add_library(flashrt_train_native STATIC
   models/pi05/flow_matching.cpp
   models/pi05/objectives.cpp
   models/pi05/step.cpp
+  models/pi05/targets/${FRT_TRAIN_TARGETS}/bundle.cpp
 )
 target_include_directories(flashrt_train_native PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${FRT_TRAIN_CUBLAS_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 target_include_directories(flashrt_train_native PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)

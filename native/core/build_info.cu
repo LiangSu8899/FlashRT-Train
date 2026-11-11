@@ -24,6 +24,7 @@ BuildInfo build_info() {
   info.commit = FRT_TRAIN_BUILD_COMMIT;
   info.dirty = FRT_TRAIN_BUILD_DIRTY != 0;
   info.cuda_archs = FRT_TRAIN_BUILD_CUDA_ARCHS;
+  info.target = FRT_TRAIN_BUILD_TARGET;
   info.cublaslt_version = static_cast<int>(cublasLtGetVersion());
   int device = 0;
   check(cudaGetDevice(&device), "cudaGetDevice");
@@ -41,8 +42,8 @@ BuildInfo build_info() {
 std::string BuildInfo::header() const {
   char line[512];
   std::snprintf(line, sizeof(line),
-                "engine build: commit=%s dirty=%d cuda_archs=%s cublaslt=%d device=\"%s\" cc=sm_%d sass=sm_%d ptx=%d native=%s",
-                commit.c_str(), dirty ? 1 : 0, cuda_archs.c_str(), cublaslt_version, device.c_str(), device_cc,
+                "engine build: commit=%s dirty=%d cuda_archs=%s target=%s cublaslt=%d device=\"%s\" cc=sm_%d sass=sm_%d ptx=%d native=%s",
+                commit.c_str(), dirty ? 1 : 0, cuda_archs.c_str(), target.c_str(), cublaslt_version, device.c_str(), device_cc,
                 kernel_binary_version, kernel_ptx_version, native() ? "true" : "false");
   return line;
 }

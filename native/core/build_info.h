@@ -11,6 +11,7 @@ struct BuildInfo {
   std::string commit;      // source commit of the build
   bool dirty = false;      // the build had uncommitted changes under native/ or tests/
   std::string cuda_archs;  // CMAKE_CUDA_ARCHITECTURES of the build
+  std::string target;      // the build's training target (FRT_TRAIN_TARGETS)
   int cublaslt_version = 0;
   std::string device;           // name of the current device
   int device_cc = 0;            // its compute capability, major * 10 + minor

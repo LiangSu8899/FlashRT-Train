@@ -1,0 +1,19 @@
+#pragma once
+// The (model, target) bundle's interface: the physical choices one target makes for the pi05 step (kernel paths, GEMM
+// layout policy), as defaults the FRT_TRAIN_* environment variables and the trainer's setters may override. Exactly one
+// bundle is compiled into a build (native/models/pi05/targets/<target>/bundle.cpp, selected by FRT_TRAIN_TARGETS).
+// A bundle may change accumulation order, never the contract's rounding points (docs/LAYOUT.md).
+namespace flashrt_train::pi05 {
+
+struct BundleDefaults {
+  const char* target;               // the target id, e.g. "cuda_sm90"
+  bool fused_gate_up;               // the VLM MLP's gate and up projections as one GEMM (FRT_TRAIN_MLP_GATE_UP)
+  bool fused_temporal_attention;    // image-history attention as one fused kernel (FRT_TRAIN_TEMPORAL_ATTENTION)
+  bool fused_vision_attention;      // SigLIP attention as fused kernels (FRT_TRAIN_VISION_ATTENTION)
+  bool padded_key_extent;           // joint attention GEMMs over the padded key extent (FRT_TRAIN_KEY_EXTENT)
+  bool aligned_key_pitch;           // attention rows on a key pitch rounded up to 8 (FRT_TRAIN_KEY_PITCH)
+};
+
+const BundleDefaults& bundle_defaults();
+
+}  // namespace flashrt_train::pi05
