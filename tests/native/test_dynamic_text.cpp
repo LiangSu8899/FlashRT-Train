@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -79,7 +80,7 @@ int main(int argc, char** argv) {
     std::vector<int64_t> tokens(batch * T);
     in.lang_masks.assign(batch * T, 0);
     for (int64_t b = 0; b < batch; ++b) {
-      valid_len[b] = text_valid > 0 ? text_valid : std::max<int64_t>(16, 240 - 17 * b);
+      valid_len[b] = std::min<int64_t>(T, text_valid > 0 ? text_valid : std::max<int64_t>(16, 240 - 17 * b));  // at most the prompt
       for (int64_t t = 0; t < T; ++t) {
         in.lang_masks[b * T + t] = t < valid_len[b];
         tokens[b * T + t] = t < valid_len[b] ? token(rng) : 0;
@@ -191,6 +192,27 @@ int main(int argc, char** argv) {
     return r;
   };
   const Run full = run(false, false), self = run(false, true), dyn = run(true, false);
+  // A parameter's gradient in the dtype it is held in (bf16, or fp32 for the profile's fp32 parameters).
+  const auto grad_values = [](const Run& r, const ParamView& p) {
+    std::vector<double> out;
+    const char* base = reinterpret_cast<const char*>(r.grads.data()) + p.grad_offset;
+    if (p.dtype == DType::F32) {
+      out.resize(p.nbytes / 4);
+      for (size_t i = 0; i < out.size(); ++i) {
+        float f;
+        std::memcpy(&f, base + 4 * i, 4);
+        out[i] = f;
+      }
+    } else {
+      out.resize(p.nbytes / 2);
+      for (size_t i = 0; i < out.size(); ++i) {
+        uint16_t v;
+        std::memcpy(&v, base + 2 * i, 2);
+        out[i] = bf16_to_f32(v);
+      }
+    }
+    return out;
+  };
   std::printf("batch %lld: prefix %lld -> %lld tokens (valid text %lld..%lld)\n", static_cast<long long>(batch), static_cast<long long>(full.prefix),
               static_cast<long long>(dyn.prefix), static_cast<long long>(*std::min_element(valid_len.begin(), valid_len.end())),
               static_cast<long long>(*std::max_element(valid_len.begin(), valid_len.end())));
@@ -223,10 +245,10 @@ int main(int argc, char** argv) {
   for (const ParamView& p : weights.params()) {
     if (!p.in_graph) continue;
     ++params;
-    const size_t first = p.grad_offset / 2, n = p.nbytes / 2;
+    const std::vector<double> ga = grad_values(full, p), gb = grad_values(dyn, p), gc = grad_values(self, p);
     double ref = 0, dd = 0, ss = 0, dot = 0, dyn_norm = 0;
-    for (size_t i = first; i < first + n; ++i) {
-      const double a = bf16_to_f32(full.grads[i]), b = bf16_to_f32(dyn.grads[i]), c = bf16_to_f32(self.grads[i]);
+    for (size_t i = 0; i < ga.size(); ++i) {
+      const double a = ga[i], b = gb[i], c = gc[i];
       ref += a * a;
       dyn_norm += b * b;
       dot += a * b;
@@ -245,6 +267,23 @@ int main(int argc, char** argv) {
       worst_cos = cos;
       worst_name = p.name;
     }
+  }
+  // the comparison means nothing over gradients that are not there: every run must produce finite, nonzero gradients
+  for (const Run* r : {&full, &self, &dyn}) {
+    int64_t nonfinite = 0, nonzero = 0, elements = 0;
+    for (const ParamView& p : weights.params()) {
+      if (!p.in_graph) continue;
+      for (const double v : grad_values(*r, p)) {
+        nonfinite += !std::isfinite(v);
+        nonzero += v != 0.0;
+        ++elements;
+      }
+    }
+    const bool ok = nonfinite == 0 && nonzero > 0;
+    failures += !ok;
+    std::printf("[%s] %s run gradients: %lld non-finite, %lld nonzero of %lld\n", ok ? "PASS" : "FAIL",
+                r == &full ? "full" : r == &self ? "self-perturbed" : "dynamic", static_cast<long long>(nonfinite),
+                static_cast<long long>(nonzero), static_cast<long long>(elements));
   }
   std::sort(ratios.begin(), ratios.end());
   const auto pct = [&](double q) { return ratios.empty() ? 0.0 : ratios[std::min(ratios.size() - 1, static_cast<size_t>(q * ratios.size()))]; };
