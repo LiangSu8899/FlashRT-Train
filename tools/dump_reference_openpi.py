@@ -72,6 +72,10 @@ def parse():
                          "gradient equal the undoubled run's, so the difference between the two dumps is the host's own "
                          "accumulation-order noise (another GEMM shape, another kernel), the yardstick test_backward_reference "
                          "takes as its third argument")
+    ap.add_argument("--no-gradient-checkpointing", action="store_true",
+                    help="the host's other form: gradient_checkpointing_disable() after the launcher's enable "
+                         "(the joint layers stay checkpointed, see build_model); in exact arithmetic the step is the "
+                         "same, so the dump of this form against the default one is a bitwise check of the recompute")
     return ap.parse_args()
 
 
@@ -106,13 +110,19 @@ def save_sharded(out: pathlib.Path, prefix: str, named, shard_bytes=1 << 30):
 
 
 # ---- model -----------------------------------------------------------------------------------------------------------
-def build_model(device):
+def build_model(device, gradient_checkpointing=True):
+    """The model as scripts/train_pytorch.py builds it: the launcher calls gradient_checkpointing_enable() (the model
+    has it), the trainer's form. gradient_checkpointing=False is the host with it disabled afterwards; the joint layers
+    still go through torch.utils.checkpoint then (PaliGemmaWithExpertModel.forward forces it on for the action expert
+    in training), so the capture below sees every joint layer in both forms."""
     from openpi.models import pi0_config
     from openpi.models_pytorch.pi0_pytorch import PI0Pytorch
 
     config = pi0_config.Pi0Config(pi05=True)  # action_dim 32, horizon 50, max_token_len 200, dtype bfloat16
     model = PI0Pytorch(config)
-    model.gradient_checkpointing_enable()  # the joint layers are then called through torch.utils.checkpoint (captured below)
+    model.gradient_checkpointing_enable()
+    if not gradient_checkpointing:
+        model.gradient_checkpointing_disable()
     return model.to(device), config
 
 
@@ -359,7 +369,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     device = torch.device(args.device)
 
-    model, config = build_model(device)
+    model, config = build_model(device, gradient_checkpointing=not args.no_gradient_checkpointing)
     missing, unexpected = load_checkpoint(model, args.checkpoint)
     model.train()
     # The reference is the host's arithmetic in true fp32: the model constructor selects TF32 for f32 matmuls (the
@@ -403,6 +413,10 @@ def main():
     cap.meta["param_dtypes"] = {n: str(p.dtype).replace("torch.", "") for n, p in named_parameters(model)}
     cap.meta["trainable"] = {"params": sum(1 for _, p in model.named_parameters() if p.requires_grad),
                              "elements": sum(p.numel() for _, p in model.named_parameters() if p.requires_grad)}
+    cap.meta["gradient_checkpointing"] = not args.no_gradient_checkpointing
+    cap.meta["device"] = {"name": torch.cuda.get_device_name(device),
+                          "capability": list(torch.cuda.get_device_capability(device)),
+                          "torch": torch.__version__, "cuda": torch.version.cuda}
     cap.meta["float32_matmul_precision"] = torch.get_float32_matmul_precision()
     cap.meta["cudnn_allow_tf32"] = bool(torch.backends.cudnn.allow_tf32)
     cap.meta["config"] = {
