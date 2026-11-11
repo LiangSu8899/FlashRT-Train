@@ -55,34 +55,59 @@ def main():
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
     optimizer = torch.optim.AdamW(model.parameters(), lr=2.5e-5 / 1001, betas=(0.9, 0.95), eps=1e-8, weight_decay=1e-10)
-    print(f"torch {torch.__version__}, device {torch.cuda.get_device_name(device)}, matmul precision {torch.get_float32_matmul_precision()}, "
-          f"cudnn tf32 {torch.backends.cudnn.allow_tf32}, gradient checkpointing {getattr(model, 'gradient_checkpointing', 'n/a')}")
+    pwe = model.paligemma_with_expert
+    gc_flags = {"model": model.gradient_checkpointing_enabled,
+                "vision_tower": pwe.paligemma.vision_tower.gradient_checkpointing,
+                "language_model": pwe.paligemma.language_model.gradient_checkpointing,
+                "expert": pwe.gemma_expert.model.gradient_checkpointing}
+    capability = torch.cuda.get_device_capability(device)
+    print(f"host build: openpi PyTorch, torch {torch.__version__} (CUDA {torch.version.cuda}), "
+          f"device \"{torch.cuda.get_device_name(device)}\" cc=sm_{capability[0]}{capability[1]}, "
+          f"matmul precision {torch.get_float32_matmul_precision()}, cudnn tf32 "
+          f"{torch.backends.cudnn.allow_tf32}, gradient checkpointing {gc_flags} (the joint layers are checkpointed in "
+          f"training either way: PaliGemmaWithExpertModel.forward forces it for the expert), AdamW foreach")
 
     for batch in args.batch:
         obs, actions, noise, time_ = make_observation(config, batch, args.seed, args.valid_tokens, device)
         times, losses = [], []
-        for step in range(args.warmup + args.steps):
-            torch.cuda.synchronize()
-            t0 = time.perf_counter()
-            losses_el = model(obs, actions, noise=noise, time=time_)
-            loss = losses_el.mean()
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-            optimizer.step()
+        try:
+            for step in range(args.warmup + args.steps):
+                torch.cuda.synchronize()
+                t0 = time.perf_counter()
+                losses_el = model(obs, actions, noise=noise, time=time_)
+                loss = losses_el.mean()
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
+                torch.cuda.synchronize()
+                dt = (time.perf_counter() - t0) * 1e3
+                if step >= args.warmup:
+                    times.append(dt)
+                    losses.append(float(loss))
+                warm = "  (warmup)" if step < args.warmup else ""
+                print(f"batch {batch} step {step}: {dt:.1f} ms loss {float(loss):.6f}{warm}")
+        except torch.cuda.OutOfMemoryError:
+            # the memory boundary of this form: report it and stop (a larger batch does not fit either)
+            del obs, actions, noise, time_
+            losses_el = loss = None
             optimizer.zero_grad(set_to_none=True)
-            torch.cuda.synchronize()
-            dt = (time.perf_counter() - t0) * 1e3
-            if step >= args.warmup:
-                times.append(dt)
-                losses.append(float(loss))
-            print(f"batch {batch} step {step}: {dt:.1f} ms loss {float(loss):.6f}{'  (warmup)' if step < args.warmup else ''}")
+            torch.cuda.empty_cache()
+            print(f"batch {batch}: out of memory (peak {torch.cuda.max_memory_allocated(device) / 2**30:.2f} GiB)")
+            if args.json:
+                with open(args.json, "a") as f:
+                    row = {"batch": batch, "oom": True, "gradient_checkpointing": not args.no_gradient_checkpointing}
+                    f.write(json.dumps(row) + "\n")
+            break
         med = statistics.median(times)
         peak = torch.cuda.max_memory_allocated(device) / 2**30
         print(f"batch {batch}: median {med:.1f} ms over {len(times)} steps (min {min(times):.1f}, max {max(times):.1f}), peak memory {peak:.2f} GiB")
         if args.json:
             with open(args.json, "a") as f:
                 f.write(json.dumps({"batch": batch, "median_ms": med, "times_ms": times, "peak_gib": peak, "tf32": not args.no_tf32,
-                                    "gradient_checkpointing": not args.no_gradient_checkpointing, "torch": torch.__version__}) + "\n")
+                                    "gradient_checkpointing": not args.no_gradient_checkpointing,
+                                    "torch": torch.__version__,
+                                    "device": torch.cuda.get_device_name(device)}) + "\n")
         torch.cuda.reset_peak_memory_stats(device)
 
 
