@@ -230,7 +230,11 @@ def assess(label, kind, rows, host, engine_cols):
 
 
 def summary(paths):
+    """The cases side by side, the leads that recur, and the receipt line. The line restates the readings; it is not a
+    verdict: population_within_host is true when every case's engine population is no further from the host than a host
+    one-code draw is, and recurring_leads counts the parameters that are leads in more than one case."""
     cases = [json.loads(pathlib.Path(p).read_text()) for p in paths]
+    batches, draws, within, recurring_total = set(), [], True, set()
     for title in ("gradients", "step-1 update"):
         sel = [c for case in cases for c in case if c["kind"] == title]
         if not sel:
@@ -247,6 +251,11 @@ def summary(paths):
             for r in c["leads"]:
                 seen.setdefault(r["name"], []).append((c["label"], r["ratio"]))
         recurring = {n: v for n, v in seen.items() if len(v) > 1}
+        recurring_total |= {(title, n) for n in recurring}
+        for c in sel:
+            batches.add(c["label"])
+            draws.append(c.get("host_draws", 0))
+            within = within and bool(c.get("population", {}).get("within", False))
         print(f"  leads: {len(seen)} distinct parameters over {len(sel)} cases; in more than one case: {len(recurring)}")
         for n, v in sorted(recurring.items(), key=lambda kv: -len(kv[1])):
             print(f"    {len(v)} cases ({', '.join(f'{l} {r:.2f}' for l, r in v)})  {n}")
@@ -256,6 +265,8 @@ def summary(paths):
             kinds.setdefault((group_of(n).split(" L")[0], m.group(1) if m else n.rsplit(".", 2)[-2] + "." + n.rsplit(".", 1)[-1]), []).append(n)
         for (g, leaf), ns in sorted(kinds.items(), key=lambda kv: -len(kv[1])):
             print(f"    {len(ns):3d} x {g}: {leaf}")
+    print(f"verifier sigma: batches={len(batches)} host_draws={min(draws, default=0)} "
+          f"population_within_host={'true' if within and batches else 'false'} recurring_leads={len(recurring_total)}")
 
 
 def main():
