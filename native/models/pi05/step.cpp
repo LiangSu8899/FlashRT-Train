@@ -317,6 +317,7 @@ Step::ActivationPlan Step::plan_activations(int64_t B) const {
   ActivationPlan plan;
   plan.joint_core.assign(kLayers, false);
   plan.joint_mlp.assign(kLayers, false);
+  plan.joint_logits.assign(kLayers, false);
   plan.siglip.assign(kVisionLayers, false);
   const size_t budget = activation_budget_for(B);
   if (budget == 0) return plan;
@@ -331,10 +332,12 @@ Step::ActivationPlan Step::plan_activations(int64_t B) const {
   }
   size_t core = static_cast<size_t>(blocks_) * expert_block;
   const int64_t logits_elem = fp32_attention_logits_ ? 4 : 2;  // the kept attention logits' element size
-  for (int64_t n : {B * P * 4, B * P * DV * 2, B * J * H * HD * 2, B * J * HD * 2, B * J * HD * 2, B * J * DV * 2,
-                    B * K_A * H * K_A * logits_elem, B * S * H * K_A * logits_elem}) {
+  for (int64_t n : {B * P * 4, B * P * DV * 2, B * J * H * HD * 2, B * J * HD * 2, B * J * HD * 2, B * J * DV * 2}) {
     core += arena_bytes(n);
   }
+  // A kept core's attention logits are their own item, taken last: the backward recomputes them with one GEMM (Q K^T
+  // from the kept q and k, the same GEMM on the same operands, so the same bits), the least recompute per byte kept.
+  const size_t logits = arena_bytes(B * K_A * H * K_A * logits_elem) + arena_bytes(B * S * H * K_A * logits_elem);
   const size_t vlm_post = 3 * arena_bytes(B * P * DV * 2) + arena_bytes(B * P * 4);  // att_p, r1_p, hn2_p, inv2_p
   const size_t mlp = 2 * arena_bytes(B * P * kVlmMlp * 2);
   // the tower's rows per layer: every frame of the history until the drop layer, the current frame after it
@@ -367,6 +370,7 @@ Step::ActivationPlan Step::plan_activations(int64_t B) const {
   for (int64_t l = 0; l < kLayers; ++l) plan.joint_core[l] = take(core + (l == kLayers - 1 || !vlm_backward_[l] ? 0 : vlm_post));
   for (int64_t l = 0; l < kLayers - 1; ++l) plan.joint_mlp[l] = vlm_backward_[l] && plan.joint_core[l] && take(mlp);
   for (int64_t l = tower_backward_ ? tower_backward_from_ : kVisionLayers; l < kVisionLayers; ++l) plan.siglip[l] = take(siglip_bytes(l));
+  for (int64_t l = 0; l < kLayers; ++l) plan.joint_logits[l] = plan.joint_core[l] && take(logits);
   return plan;
 }
 
@@ -984,7 +988,7 @@ void Step::gather_block_a_kv(const JointCache& c, const DTensor& k_a, const DTen
 }
 
 void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTensor& prefix_out, DTensor& suffix_out,
-                              int64_t layer, const StepState& st, JointCache& c, bool outputs, bool save, bool save_mlp) {
+                              int64_t layer, const StepState& st, JointCache& c, bool outputs, bool save, bool save_mlp, bool save_logits) {
   const int64_t B = prefix_in.shape[0], P = prefix_len(), S = config_.suffix_len, J = joint_len(), H = kHeads, HD = kHeadDim;
   const int64_t DV = kVlmDim, DE = kExpertDim, K_A = P + S;
   const bool last = layer == kLayers - 1;
@@ -1049,7 +1053,7 @@ void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTens
   // attention buffers. A saving forward keeps them regardless.
   const DType logits_dtype = fp32_attention_logits_ ? DType::F32 : DType::BF16;
   const size_t logits_elem = dtype_size(logits_dtype);
-  bool keep_logits = save;
+  bool keep_logits = save && save_logits;
   if (!outputs && !save) {
     const size_t logits_bytes = static_cast<size_t>(B * (probs_a_len + probs_b_len)) * logits_elem;
     const size_t headroom = static_cast<size_t>(B * J * DV) * 2 * 8 + static_cast<size_t>(std::min(B, kMlpChunkSamples) * P * kVlmMlp) * 2 * 3 +
@@ -1920,7 +1924,7 @@ StepOutputs Step::forward(const StepInputs& in, StepState& st, const CaptureFn& 
     JointCache cache;
     const bool keep = plan.joint_core[layer];
     joint_layer(st.joint_prefix_inputs.back(), st.joint_suffix_inputs.back(), prefix, suffix, layer, st, cache, true, keep,
-                keep && plan.joint_mlp[layer]);
+                keep && plan.joint_mlp[layer], keep && plan.joint_logits[layer]);
     if (capture) {  // the layer's adaptive-norm modulations live in its cache: captured before the cache may be released
       for (int blk = 0; blk < blocks_; ++blk) {
         capture("adarms_mod." + std::to_string(layer) + ".input." + std::to_string(blk), cache.blocks[blk].mod_in);

@@ -94,6 +94,7 @@ class Step {
 
   struct ActivationPlan {
     std::vector<bool> joint_core, joint_mlp;  // [joint layer]
+    std::vector<bool> joint_logits;           // [joint layer] a kept core also keeps its attention logits
     std::vector<bool> siglip;                 // [vision layer], the three cameras as one batch
     size_t bytes = 0;                                     // what the kept parts hold
   };
@@ -324,7 +325,8 @@ class Step {
   void gather_block_b_kv(const JointCache& cache, const DTensor& k_b, const DTensor& v_b, int64_t rows);  // rows: scratch rows per sample (>= K_A)
   void gather_block_a_kv(const JointCache& cache, const DTensor& k_a, const DTensor& v_a, int64_t rows);  // rows: the padded key extent
   void joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTensor& prefix_out, DTensor& suffix_out, int64_t layer,
-                   const StepState& state, JointCache& cache, bool outputs = true, bool save = false, bool save_mlp = false);
+                   const StepState& state, JointCache& cache, bool outputs = true, bool save = false, bool save_mlp = false,
+                   bool save_logits = true);
   void joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_in, const JointCache& cache, int64_t layer,
                             const StepState& state, DTensor& d_prefix, DTensor& d_suffix, std::vector<DTensor>& d_cond,
                             const CaptureFn& capture = {});
