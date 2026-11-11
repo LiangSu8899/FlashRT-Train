@@ -175,6 +175,13 @@ def main():
         help="another engine build timed in the same window (e.g. the parent commit); its commit is recorded, "
         "not required to be the repository's, and it is read against the engine arm, not the host",
     )
+    ap.add_argument(
+        "--ref-batches",
+        type=int,
+        nargs="+",
+        default=None,
+        help="the batches the reference engines run (default: all); the engine arm always runs the whole envelope",
+    )
     args = ap.parse_args()
     out = pathlib.Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -230,6 +237,8 @@ def main():
                 for label, binary in engines if r % 2 == 0 else engines[::-1]:
                     for b in args.batches:
                         if engine_oom_at.get(label) is not None and b >= engine_oom_at[label]:
+                            continue
+                        if label != "engine" and args.ref_batches is not None and b not in args.ref_batches:
                             continue
                         cmd = [
                             str(pathlib.Path(binary).resolve()),
