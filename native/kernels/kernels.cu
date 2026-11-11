@@ -581,7 +581,7 @@ struct RowLnSums {
 // [kOut, chunks, cols] buffer (adjacent lanes write adjacent columns); k_col_combine then adds each column's partials
 // in chunk order (the arithmetic of ordered_sum; adjacent threads read adjacent columns) and finishes.
 // Fn::chunk(d, c, out) as above; Fn::finish(d, totals).
-constexpr int kColLanes = 32, kColGroups = 8, kColBatch = 32;
+constexpr int kColLanes = 32, kColGroups = 8;
 
 template <typename Fn>
 __global__ void k_col_partials(Fn fn, int64_t cols, float* parts) {
@@ -594,25 +594,38 @@ __global__ void k_col_partials(Fn fn, int64_t cols, float* parts) {
   for (int o = 0; o < Fn::kOut; ++o) parts[(o * fn.chunks + c) * cols + d] = out[o];
 }
 
+// One block per 32 columns: its kColGroups warps stage tiles of kCombineTile chunk partials of those columns in shared
+// memory (one coalesced 128-byte row per chunk and warp), then the first warp adds each column's partials in chunk
+// order from shared memory, one lane per column. The arithmetic is the in-order sum above (0.0f, then partial 0, 1, ...);
+// what changes is that a column group is spread over all its warps' loads instead of one thread's.
+constexpr int kCombineTile = 128;
+
 template <typename Fn>
-__global__ void k_col_combine(Fn fn, const float* parts, int64_t cols) {
-  const int64_t d = FRT_INDEX();
-  if (d >= cols) return;
+__global__ void __launch_bounds__(kColLanes * kColGroups) k_col_combine(Fn fn, const float* parts, int64_t cols) {
+  __shared__ float tile[Fn::kOut][kCombineTile][kColLanes];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int64_t d = static_cast<int64_t>(blockIdx.x) * kColLanes + lane;
   float totals[Fn::kOut];
-  for (int o = 0; o < Fn::kOut; ++o) {
-    float acc = 0.0f;
-    const float* p = parts + o * fn.chunks * cols + d;
-    for (int64_t c0 = 0; c0 < fn.chunks; c0 += kColBatch) {  // kColBatch independent loads in flight, then the adds in order
-      float v[kColBatch];
-#pragma unroll
-      for (int i = 0; i < kColBatch; ++i) v[i] = c0 + i < fn.chunks ? p[(c0 + i) * cols] : 0.0f;
-#pragma unroll
-      for (int i = 0; i < kColBatch; ++i)
-        if (c0 + i < fn.chunks) acc += v[i];
+  for (int o = 0; o < Fn::kOut; ++o) totals[o] = 0.0f;
+  for (int64_t c0 = 0; c0 < fn.chunks; c0 += kCombineTile) {
+    const int n = static_cast<int>(fn.chunks - c0 < kCombineTile ? fn.chunks - c0 : kCombineTile);
+    for (int o = 0; o < Fn::kOut; ++o) {
+      const float* p = parts + (o * fn.chunks + c0) * cols + d;
+#pragma unroll 4
+      for (int i = warp; i < n; i += kColGroups) tile[o][i][lane] = d < cols ? p[i * cols] : 0.0f;
     }
-    totals[o] = acc;
+    __syncthreads();
+    if (warp == 0) {
+      for (int o = 0; o < Fn::kOut; ++o) {
+        float acc = totals[o];
+#pragma unroll 8
+        for (int i = 0; i < n; ++i) acc += tile[o][i][lane];
+        totals[o] = acc;
+      }
+    }
+    __syncthreads();
   }
-  fn.finish(d, totals);
+  if (warp == 0 && d < cols) fn.finish(d, totals);
 }
 
 template <typename T>
@@ -2166,7 +2179,12 @@ void col_reduce(const char* name, int64_t cols, const Fn& fn) {
     k_col_partials<Fn><<<grid, kColLanes * kColGroups, 0, static_cast<cudaStream_t>(::flashrt_train::compute_stream())>>>(fn, cols, parts);
     check_launch(name);
   }
-  FRT_LAUNCH((k_col_combine<Fn>), cols, fn, parts);
+  {
+    const ::flashrt_train::profile::Scope scope("op:", "col_combine", cols);
+    const unsigned blocks = static_cast<unsigned>((cols + kColLanes - 1) / kColLanes);
+    k_col_combine<Fn><<<blocks, kColLanes * kColGroups, 0, static_cast<cudaStream_t>(::flashrt_train::compute_stream())>>>(fn, parts, cols);
+    check_launch(name);
+  }
 }
 
 // Launches k_row_reduce<Fn> over `rows` rows with fn.chunks partials of Fn::kOut values each.
