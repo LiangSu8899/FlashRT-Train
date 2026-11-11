@@ -20,7 +20,13 @@ update's: the control arm.
 
 Each iteration prints what the update's forward makes of the fresh rollout before any step (elements of the velocity
 that differ, the per-element and per-sample log-probability gaps, the spread of the probability ratio), then the
-update's statistics, the success rates and where the time went.
+update's statistics, the success rates and where the time went. With `--mismatch-gradient` it also prints, for the first
+global batch, the gradient taken with the rollout's log-probabilities next to the one taken with the update forward's
+own (what a rescoring pass would use): their cosine, norms and the elements that differ, none on the invariant arm.
+
+The host's share of the reference has to be independent of the batch as well: a transition's log-probability is added
+up in a fixed order here (`joint_log_prob`), because the framework's own sum over a short micro-batch is not always the
+bits of the same rows summed inside the whole rollout.
 
     PYTHONPATH=<FlashRT-Train> FRT_TRAIN_LIB=<libflashrt_train.so> python examples/policy_libero/ppo_libero.py \
         --checkpoint-dir <dir> --libero <LIBERO> --sim-python <sim venv>/bin/python --libero-config <dir> \
@@ -81,6 +87,9 @@ def parse():
     ap.add_argument("--buffer-device", default="cpu", help="where the prefix records wait for the update: cpu or cuda:N")
     ap.add_argument("--full-records", action="store_true", help="keep the absent camera's columns in the stored records")
     ap.add_argument("--replay-check", type=int, default=1024, help="transitions the update's forward re-reads before the first step")
+    ap.add_argument("--mismatch-gradient", action="store_true",
+                    help="per iteration, the first global batch's gradient from the rollout's log-probabilities against the one "
+                         "from the update forward's own (the reference a rescoring pass would give): their cosine and norms")
     ap.add_argument("--save", default=None, help="file for the trained parameters and the value head after the last iteration")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--egl-device", type=int, default=0)
@@ -107,6 +116,18 @@ def log_prob_elements(v, x, x_next, a, b, s, execute):
     z = (x_next - mean) / s[:, None, None]
     lp = -torch.log(s)[:, None, None] - 0.5 * math.log(2.0 * math.pi) - 0.5 * z * z
     return lp[:, :execute, :ENV_ACTION_DIM]
+
+
+def joint_log_prob(elements):
+    """A transition's log-probability: its elements added one after the other. torch's own `sum` over a [batch, ...]
+    tensor adds a row's elements in an order that depends on the batch (on CUDA, below 16 rows a row's sum is not always
+    the bits the same row has inside a larger tensor), so the rollout's sum over the whole store and the update's over a
+    short last micro-batch would differ in the last place, and the ratio of an untouched policy would not be exactly 1."""
+    flat = elements.reshape(elements.shape[0], -1)
+    total = flat[:, 0]
+    for j in range(1, flat.shape[1]):
+        total = total + flat[:, j]
+    return total
 
 
 def huber(error, delta):
@@ -353,7 +374,7 @@ def main():
         a_k, b_k, s_k = a_sde_t[k_all], b_sde_t[k_all], s_sde_t[k_all]
         times = t_ode[k_all.cpu().numpy()]
         logp_old_el = log_prob_elements(store["v"][:n], store["x"][:n], store["x_next"][:n], a_k, b_k, s_k, args.execute)
-        logp_old = logp_old_el.sum(dim=(1, 2))
+        logp_old = joint_log_prob(logp_old_el)
         adv_n = (adv[:n] - adv[:n].mean()) / (adv[:n].std() + 1e-5)
 
         def forward(idx):
@@ -369,18 +390,20 @@ def main():
         t1 = time.time()
         order = torch.randperm(n, generator=torch.Generator().manual_seed(args.seed * 1000 + iteration)).to(dev)
         differing = total = 0
-        gaps = []
+        gaps, log_ratios = [], []
         for lo in range(0, min(n, args.replay_check), args.micro_batch):
             idx = order[lo:lo + args.micro_batch]
             v, x, _keep = forward(idx)
             trainer.synchronize()
             differing += int((v != store["v"][idx]).sum())
             total += v.numel()
-            gaps.append(log_prob_elements(v, x, store["x_next"][idx], a_k[idx], b_k[idx], s_k[idx], args.execute) - logp_old_el[idx])
+            new = log_prob_elements(v, x, store["x_next"][idx], a_k[idx], b_k[idx], s_k[idx], args.execute)
+            gaps.append(new - logp_old_el[idx])
+            log_ratios.append(joint_log_prob(new) - logp_old[idx])  # the log-ratio the update forms, by its own sum
         row.update({"transitions": n, "train_success": wins / episodes, "rollout_s": t_roll, "policy_s": clock["policy"], "sim_s": clock["sim"]})
         if gaps:
             gap = torch.cat(gaps).double()
-            joint = gap.sum(dim=(1, 2))
+            joint = torch.cat(log_ratios).double()
             row.update({"replay_differing": differing, "replay_elements": total, "logprob_gap": float(gap.abs().mean()),
                         "joint_logprob_gap_max": float(joint.abs().max()), "log_ratio_rms": float(joint.pow(2).mean().sqrt()),
                         "ratio_min": float(joint.min().exp()), "ratio_max": float(joint.max().exp()),
@@ -395,6 +418,35 @@ def main():
             group["lr"] = args.value_lr * lr_scale
         order = torch.randperm(n, generator=torch.Generator().manual_seed(args.seed * 1000 + iteration * 10 + 1)).to(dev)
         parts = [p for p in torch.tensor_split(order, global_batches) if p.numel()]
+        if args.mismatch_gradient:  # what the rollout's reference does to the first step's direction, before anything moves
+            def first_gradient(rescored):
+                trainer.zero_gradients()
+                for lo in range(0, parts[0].numel(), args.micro_batch):
+                    idx = parts[0][lo:lo + args.micro_batch]
+                    v, x, _keep = forward(idx)
+                    leaf = v.clone().requires_grad_(True)
+                    logp = joint_log_prob(log_prob_elements(leaf, x, store["x_next"][idx], a_k[idx], b_k[idx], s_k[idx], args.execute))
+                    ratio = torch.exp(logp - (logp.detach() if rescored else logp_old[idx]))
+                    loss = torch.max(-adv_n[idx] * ratio, -adv_n[idx] * torch.clamp(ratio, 1.0 - args.clip, 1.0 + args.clip))
+                    ((loss * weight[idx]).sum() / args.global_batch).backward()
+                    trainer.policy_backward(leaf.grad.contiguous())
+                out = []
+                for p in trained:
+                    g = torch.empty(p.shape, dtype=torch_dtype[p.dtype], device=dev)
+                    trainer.read_grad(p.index, g)
+                    out.append(g)
+                return out
+
+            g_rollout, g_rescored = first_gradient(False), first_gradient(True)
+            dot = sum(float((a.double() * b.double()).sum()) for a, b in zip(g_rollout, g_rescored))
+            n_rollout = math.sqrt(sum(float((a.double() ** 2).sum()) for a in g_rollout))
+            n_rescored = math.sqrt(sum(float((b.double() ** 2).sum()) for b in g_rescored))
+            grad_differing = sum(int((a != b).sum()) for a, b in zip(g_rollout, g_rescored))
+            row.update({"gradient_cosine": dot / (n_rollout * n_rescored), "gradient_norm_rollout": n_rollout,
+                        "gradient_norm_rescored": n_rescored, "gradient_elements_differing": grad_differing})
+            print(f"[{iteration:3d}] first global batch, gradient from the rollout's log-probabilities against the rescored reference: "
+                  f"cosine {row['gradient_cosine']:.6f}, norms {n_rollout:.4f} / {n_rescored:.4f}, {grad_differing} elements differ", flush=True)
+            del g_rollout, g_rescored
         before = stored_values() if iteration == 0 else None
         stats = {"loss": [], "clipped": [], "kl": [], "vloss": [], "grad_norm": [], "clip_coefficient": []}
         for epoch in range(args.update_epochs):
@@ -406,7 +458,7 @@ def main():
                     idx = part[lo:lo + args.micro_batch]
                     v, x, _keep = forward(idx)
                     leaf = v.clone().requires_grad_(True)
-                    logp = log_prob_elements(leaf, x, store["x_next"][idx], a_k[idx], b_k[idx], s_k[idx], args.execute).sum(dim=(1, 2))
+                    logp = joint_log_prob(log_prob_elements(leaf, x, store["x_next"][idx], a_k[idx], b_k[idx], s_k[idx], args.execute))
                     ratio = torch.exp(logp - logp_old[idx])
                     unclipped = -adv_n[idx] * ratio
                     clipped = -adv_n[idx] * torch.clamp(ratio, 1.0 - args.clip, 1.0 + args.clip)
