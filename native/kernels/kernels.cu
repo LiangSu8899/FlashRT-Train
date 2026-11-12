@@ -740,6 +740,16 @@ __device__ __forceinline__ float ln_bwd_dx(float x, float go, float w, float mea
   return __fmul_rn(inv, fmaf(-x_hat, mean_gx, __fsub_rn(g, mean_g)));
 }
 
+// The residual add the backward of a norm feeds: o = round(o) + residual in fp32 (the store rounds the sum), the same
+// bits as storing round(o) and adding the residual with add_bf16 / add_f32 (one fp32 sum of the two rounded values).
+template <typename T>
+__device__ __forceinline__ void add_rounded_residual(const T* residual, float* o) {
+  float r[8];
+  load8(residual, r);
+#pragma unroll
+  for (int k = 0; k < 8; ++k) o[k] = __fadd_rn(load_f32(store_as<T>(o[k])), r[k]);
+}
+
 template <typename W, typename X = uint16_t>
 __global__ void k_rms_norm_from_inv(const X* x, const float* inv, const W* weight, uint16_t* out, int64_t dim, int64_t n) {
   const int64_t i = FRT_INDEX();
@@ -1737,7 +1747,7 @@ __global__ void k_rms_bwd_dx(const X* x, const float* inv, const S* scale, const
 
 template <typename S, typename X, typename GO, typename GX>
 __global__ void k_rms_bwd_dx_vec8(const X* x, const float* inv, const S* scale, const GO* grad_out, const float* sum_gx, GX* grad_x,
-                                  int64_t len, int64_t dim, int64_t vectors) {
+                                  const GX* residual, int64_t len, int64_t dim, int64_t vectors) {
   const int64_t j = FRT_INDEX();
   if (j >= vectors) return;
   const int64_t i = j * 8, r = i / dim, d = i % dim;
@@ -1749,6 +1759,7 @@ __global__ void k_rms_bwd_dx_vec8(const X* x, const float* inv, const S* scale, 
   const float rr = inv[r], sgx = sum_gx[r];
 #pragma unroll
   for (int k = 0; k < 8; ++k) o[k] = rms_bwd_dx(v[k], go[k], s[k], rr, sgx, dim);
+  if (residual) add_rounded_residual(residual + i, o);
   store8(grad_x + i, o);
 }
 
@@ -1784,7 +1795,7 @@ __global__ void k_ln_bwd_dx(const X* x, const float* mean, const float* inv, con
 
 template <typename X, typename W, typename GO, typename GX>
 __global__ void k_ln_bwd_dx_vec8(const X* x, const float* mean, const float* inv, const W* weight, const GO* grad_out, const float* sum_g,
-                                 const float* sum_gx, GX* grad_x, int64_t dim, int64_t vectors) {
+                                 const float* sum_gx, GX* grad_x, const GX* residual, int64_t dim, int64_t vectors) {
   const int64_t j = FRT_INDEX();
   if (j >= vectors) return;
   const int64_t i = j * 8, r = i / dim, d = i % dim;
@@ -1795,6 +1806,7 @@ __global__ void k_ln_bwd_dx_vec8(const X* x, const float* mean, const float* inv
   const float m = mean[r], s = inv[r], sg = sum_g[r], sgx = sum_gx[r];
 #pragma unroll
   for (int k = 0; k < 8; ++k) o[k] = ln_bwd_dx(v[k], go[k], w[k], m, s, sg, sgx, dim);
+  if (residual) add_rounded_residual(residual + i, o);
   store8(grad_x + i, o);
 }
 
@@ -2432,31 +2444,37 @@ const char* require_param_dtype(const DTensor& t, const char* what) {
   return what;
 }
 
+// The scalar paths' residual add: the rounded input gradient already in grad_x, then the add the fused path folds in.
+void add_rows_residual(uint16_t* grad_x, const uint16_t* residual, int64_t n) { add_bf16(residual, grad_x, grad_x, n); }
+void add_rows_residual(float* grad_x, const float* residual, int64_t n) { add_f32(residual, grad_x, grad_x, n); }
+
 template <typename W, typename G, typename X, typename GO, typename GX>
 void rms_norm_backward_impl(const X* x, const float* inv, const W* weight, const GO* grad_out, GX* grad_x, G* grad_weight,
-                            int64_t rows, int64_t dim, bool accumulate) {
+                            int64_t rows, int64_t dim, bool accumulate, const GX* residual = nullptr) {
   col_reduce("rms_norm.dw", dim, RmsDwAccumulate<G, X, GO>{reduce_chunks(rows), rows, dim, x, inv, grad_out, grad_weight, accumulate});
   float* sum_gx = scratch(kRowA, rows);
   row_reduce("rms_norm.gx", rows, RowRmsGx<W, X, GO>{reduce_chunks(dim), dim, 0, x, weight, grad_out, sum_gx});
-  if (dim % 8 == 0 && aligned_to(x, 16) && aligned_to(weight, 16) && aligned_to(grad_out, 16) && aligned_to(grad_x, 16)) {
-    FRT_LAUNCH((k_rms_bwd_dx_vec8<W, X, GO, GX>), rows * dim / 8, x, inv, weight, grad_out, sum_gx, grad_x, int64_t{0}, dim);
+  if (dim % 8 == 0 && aligned_to(x, 16) && aligned_to(weight, 16) && aligned_to(grad_out, 16) && aligned_to(grad_x, 16) && aligned_to(residual, 16)) {
+    FRT_LAUNCH((k_rms_bwd_dx_vec8<W, X, GO, GX>), rows * dim / 8, x, inv, weight, grad_out, sum_gx, grad_x, residual, int64_t{0}, dim);
     return;
   }
   FRT_LAUNCH((k_rms_bwd_dx<W, X, GO, GX>), rows * dim, x, inv, weight, grad_out, sum_gx, grad_x, int64_t{0}, dim);
+  if (residual) add_rows_residual(grad_x, residual, rows * dim);
 }
 
 template <typename X, typename W, typename GO, typename GX, typename G>
 void layer_norm_backward_impl(const X* x, const float* mean, const float* inv, const W* weight, const GO* grad_out, GX* grad_x, G* grad_weight,
-                              G* grad_bias, int64_t rows, int64_t dim, bool accumulate) {
+                              G* grad_bias, int64_t rows, int64_t dim, bool accumulate, const GX* residual = nullptr) {
   col_reduce("layer_norm.dw_db", dim, LnWbAccumulate<X, GO, G>{reduce_chunks(rows), rows, dim, x, mean, inv, grad_out, grad_weight, grad_bias, accumulate});
   float* sum_g = scratch(kRowA, rows);
   float* sum_gx = scratch(kRowB, rows);
   row_reduce("layer_norm.sums", rows, RowLnSums<X, W, GO>{reduce_chunks(dim), dim, x, mean, inv, weight, grad_out, sum_g, sum_gx});
-  if (dim % 8 == 0 && aligned_to(x, 16) && aligned_to(weight, 16) && aligned_to(grad_out, 16) && aligned_to(grad_x, 16)) {
-    FRT_LAUNCH((k_ln_bwd_dx_vec8<X, W, GO, GX>), rows * dim / 8, x, mean, inv, weight, grad_out, sum_g, sum_gx, grad_x, dim);
+  if (dim % 8 == 0 && aligned_to(x, 16) && aligned_to(weight, 16) && aligned_to(grad_out, 16) && aligned_to(grad_x, 16) && aligned_to(residual, 16)) {
+    FRT_LAUNCH((k_ln_bwd_dx_vec8<X, W, GO, GX>), rows * dim / 8, x, mean, inv, weight, grad_out, sum_g, sum_gx, grad_x, residual, dim);
     return;
   }
   FRT_LAUNCH((k_ln_bwd_dx<X, W, GO, GX>), rows * dim, x, mean, inv, weight, grad_out, sum_g, sum_gx, grad_x, dim);
+  if (residual) add_rows_residual(grad_x, residual, rows * dim);
 }
 
 template <typename M>
@@ -2467,7 +2485,8 @@ void ada_rms_norm_backward_impl(const uint16_t* x, const float* inv, const M* mo
   float* sum_gx = scratch(kRowA, rows);
   row_reduce("ada_rms_norm.gx", rows, RowRmsGx<M>{reduce_chunks(dim), dim, len, x, modulation, grad_out, sum_gx});
   if (dim % 8 == 0 && aligned_to(x, 16) && aligned_to(modulation, 16) && aligned_to(grad_out, 16) && aligned_to(grad_x, 16)) {
-    FRT_LAUNCH((k_rms_bwd_dx_vec8<M, uint16_t, uint16_t, uint16_t>), rows * dim / 8, x, inv, modulation, grad_out, sum_gx, grad_x, len, dim);
+    FRT_LAUNCH((k_rms_bwd_dx_vec8<M, uint16_t, uint16_t, uint16_t>), rows * dim / 8, x, inv, modulation, grad_out, sum_gx, grad_x,
+               static_cast<const uint16_t*>(nullptr), len, dim);
     return;
   }
   FRT_LAUNCH(k_rms_bwd_dx<M>, rows * dim, x, inv, modulation, grad_out, sum_gx, grad_x, len, dim);
@@ -2481,13 +2500,13 @@ void rms_norm_backward_bf16(const uint16_t* x, const float* inv, const uint16_t*
 }
 
 void rms_norm_backward_bf16(const uint16_t* x, const float* inv, const DTensor& weight, const uint16_t* grad_out, uint16_t* grad_x,
-                            const DTensor& grad_weight, int64_t rows, int64_t dim, bool accumulate) {
+                            const DTensor& grad_weight, int64_t rows, int64_t dim, bool accumulate, const uint16_t* residual) {
   require_param_dtype(weight, "rms_norm weight");
   if (grad_weight.dtype != weight.dtype) throw std::runtime_error("rms_norm_backward: grad_weight dtype must match the weight");
   if (weight.dtype == DType::F32) {
-    rms_norm_backward_impl(x, inv, weight.as<float>(), grad_out, grad_x, grad_weight.as<float>(), rows, dim, accumulate);
+    rms_norm_backward_impl(x, inv, weight.as<float>(), grad_out, grad_x, grad_weight.as<float>(), rows, dim, accumulate, residual);
   } else {
-    rms_norm_backward_impl(x, inv, weight.as<uint16_t>(), grad_out, grad_x, grad_weight.as<uint16_t>(), rows, dim, accumulate);
+    rms_norm_backward_impl(x, inv, weight.as<uint16_t>(), grad_out, grad_x, grad_weight.as<uint16_t>(), rows, dim, accumulate, residual);
   }
 }
 
@@ -2523,8 +2542,8 @@ void row_mean_inv_std_f32(const float* x, float* mean, float* inv, float eps, in
 
 void layer_norm_backward_bf16(const uint16_t* x, const float* mean, const float* inv, const uint16_t* weight,
                               const uint16_t* grad_out, uint16_t* grad_x, uint16_t* grad_weight, uint16_t* grad_bias,
-                              int64_t rows, int64_t dim, bool accumulate) {
-  layer_norm_backward_impl(x, mean, inv, weight, grad_out, grad_x, grad_weight, grad_bias, rows, dim, accumulate);
+                              int64_t rows, int64_t dim, bool accumulate, const uint16_t* residual) {
+  layer_norm_backward_impl(x, mean, inv, weight, grad_out, grad_x, grad_weight, grad_bias, rows, dim, accumulate, residual);
 }
 
 void layer_norm_backward_f32(const float* x, const float* mean, const float* inv, const float* weight, const float* grad_out, float* grad_x,
