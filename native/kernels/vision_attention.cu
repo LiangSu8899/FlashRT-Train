@@ -412,16 +412,33 @@ __global__ void __launch_bounds__(kThreads, 2) k_vision_attention_bwd_q(const ui
   store_rows(o, d_q + head_off, q0 + warp * 16, row_stride, lane);
 }
 
-// D_i = sum_d dO_id O_id in fp32 in head-dimension order, one thread per (batch * head, token) row.
+// D_i = sum_d dO_id O_id in fp32 in head-dimension order, one thread per (batch * head, token) row. Threads are laid
+// out head-fastest, so a warp reads whole token rows (each head's 72 values are 144 contiguous, 16-byte aligned bytes,
+// loaded as nine vectors); the chain of fmas runs in head-dimension order as before.
 __global__ void k_vision_row_dot(const uint16_t* __restrict__ out, const uint16_t* __restrict__ d_out, float* __restrict__ row_dot, int64_t heads,
                                  int64_t row_stride, int64_t rows) {
-  const int64_t r = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (r >= rows) return;
-  const int64_t bh = r / kTokens, tok = r % kTokens, b = bh / heads, h = bh % heads;
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= rows) return;
+  const int64_t h = i % heads, tok = (i / heads) % kTokens, b = i / (heads * kTokens);
   const int64_t off = (b * kTokens + tok) * row_stride + h * kHeadDim;
+  constexpr int kVecs = kHeadDim / 8;
+  uint4 dv[kVecs], ov[kVecs];
+#pragma unroll
+  for (int j = 0; j < kVecs; ++j) {
+    dv[j] = *reinterpret_cast<const uint4*>(d_out + off + 8 * j);
+    ov[j] = *reinterpret_cast<const uint4*>(out + off + 8 * j);
+  }
   float acc = 0.0f;
-  for (int d = 0; d < kHeadDim; ++d) acc = fmaf(__bfloat162float(__ushort_as_bfloat16(d_out[off + d])), __bfloat162float(__ushort_as_bfloat16(out[off + d])), acc);
-  row_dot[r] = acc;
+#pragma unroll
+  for (int j = 0; j < kVecs; ++j) {
+    const uint32_t dw[4] = {dv[j].x, dv[j].y, dv[j].z, dv[j].w}, ow[4] = {ov[j].x, ov[j].y, ov[j].z, ov[j].w};
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+      acc = fmaf(lo_bf16(dw[w]), lo_bf16(ow[w]), acc);
+      acc = fmaf(hi_bf16(dw[w]), hi_bf16(ow[w]), acc);
+    }
+  }
+  row_dot[(b * heads + h) * kTokens + tok] = acc;
 }
 
 struct Bwd2Smem {
