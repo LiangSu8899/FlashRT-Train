@@ -1405,10 +1405,12 @@ __global__ void __launch_bounds__(32 * kSoftmaxWarps, softmax_min_blocks(kSeg, f
 
 // p: the lane's probabilities (recomputed from the logits, or the kept fp32 ones); on: whether the key takes part
 // (k_softmax_bwd_out / k_softmax_bwd_from_probs's rule). dot = sum of p * dp over those keys in the stated order.
-template <int kSeg, Align A, Align AP, bool kFromProbs, typename TL>
+// kProbsOut (from logits only): also writes the bf16 probabilities k_softmax_warp writes for these rows (the same p and
+// mask bits, the same rounding), so a backward that needs them does not run the forward softmax again.
+template <int kSeg, Align A, Align AP, bool kFromProbs, typename TL, bool kProbsOut = false>
 __global__ void __launch_bounds__(32 * kSoftmaxWarps, softmax_min_blocks(kSeg, true)) k_softmax_bwd_warp(const TL* logits, const float* probs_in, const uint8_t* allowed,
-                                                                            const uint16_t* grad_probs, uint16_t* grad_logits, float scale,
-                                                                            int64_t q_len, int64_t heads, int64_t k_len, int64_t k_pitch,
+                                                                            const uint16_t* grad_probs, uint16_t* grad_logits, uint16_t* probs_out,
+                                                                            float scale, int64_t q_len, int64_t heads, int64_t k_len, int64_t k_pitch,
                                                                             int64_t p_pitch, int64_t rows) {
   const int lane = threadIdx.x & 31;
   const int64_t t = static_cast<int64_t>(blockIdx.x) * kSoftmaxWarps + threadIdx.x / 32;
@@ -1426,6 +1428,12 @@ __global__ void __launch_bounds__(32 * kSoftmaxWarps, softmax_min_blocks(kSeg, t
       if (n[j] == 0) continue;
 #pragma unroll
       for (int i = 0; i < kRun; ++i) p[j][i] = empty ? 1.0f / static_cast<float>(k_len) : p[j][i] / st.sum;
+      if constexpr (kProbsOut) {
+        float q[kRun];
+#pragma unroll
+        for (int i = 0; i < kRun; ++i) q[i] = ((on[j] >> i) & 1u) ? p[j][i] : 0.0f;
+        store_run_bf16<A>(probs_out + t * k_pitch + static_cast<int64_t>(j) * kSegmentKeys + lane * kLaneKeys, n[j], q);
+      }
     }
   } else {
     const float* prow = probs_in + t * p_pitch;
@@ -2495,6 +2503,21 @@ void masked_softmax_with_probs_impl(const TL* logits, const uint8_t* allowed, ui
 }
 
 template <typename TL>
+bool masked_softmax_backward_with_probs_impl(const TL* logits, const uint8_t* allowed, const uint16_t* grad_probs, uint16_t* grad_logits,
+                                             uint16_t* probs_out, float scale, int64_t batch, int64_t q_len, int64_t heads, int64_t k_len,
+                                             int64_t k_pitch) {
+  k_pitch = k_pitch > 0 ? k_pitch : k_len;
+  if (!warp_softmax_fits(k_len)) return false;
+  const int64_t rows = batch * q_len * heads;
+  softmax_dispatch(k_len, logits_align(k_pitch, logits, {grad_probs, grad_logits, probs_out}, allowed), [&](auto seg, auto al) {
+    launch_softmax_warp("softmax_bwd_warp_probs_out", rows, k_len,
+                        k_softmax_bwd_warp<decltype(seg)::value, decltype(al)::value, decltype(al)::value, false, TL, true>, logits,
+                        static_cast<const float*>(nullptr), allowed, grad_probs, grad_logits, probs_out, scale, q_len, heads, k_len, k_pitch, k_pitch);
+  });
+  return true;
+}
+
+template <typename TL>
 void masked_softmax_backward_impl(const TL* logits, const uint8_t* allowed, const uint16_t* grad_probs, uint16_t* grad_logits, float scale,
                                   int64_t batch, int64_t q_len, int64_t heads, int64_t k_len, int64_t k_pitch) {
   k_pitch = k_pitch > 0 ? k_pitch : k_len;
@@ -2503,7 +2526,8 @@ void masked_softmax_backward_impl(const TL* logits, const uint8_t* allowed, cons
     softmax_dispatch(k_len, logits_align(k_pitch, logits, {grad_probs, grad_logits}, allowed), [&](auto seg, auto al) {
       launch_softmax_warp("softmax_bwd_warp", rows, k_len,
                           k_softmax_bwd_warp<decltype(seg)::value, decltype(al)::value, decltype(al)::value, false, TL>, logits,
-                          static_cast<const float*>(nullptr), allowed, grad_probs, grad_logits, scale, q_len, heads, k_len, k_pitch, k_pitch);
+                          static_cast<const float*>(nullptr), allowed, grad_probs, grad_logits, static_cast<uint16_t*>(nullptr), scale, q_len, heads,
+                          k_len, k_pitch, k_pitch);
     });
     return;
   }
@@ -2658,6 +2682,18 @@ void masked_softmax_backward_bf16(const uint16_t* logits, const uint8_t* allowed
   masked_softmax_backward_impl(logits, allowed, grad_probs, grad_logits, scale, batch, q_len, heads, k_len, k_pitch);
 }
 
+bool masked_softmax_backward_with_probs_bf16(const uint16_t* logits, const uint8_t* allowed, const uint16_t* grad_probs, uint16_t* grad_logits,
+                                             uint16_t* probs_out, float scale, int64_t batch, int64_t q_len, int64_t heads, int64_t k_len,
+                                             int64_t k_pitch) {
+  return masked_softmax_backward_with_probs_impl(logits, allowed, grad_probs, grad_logits, probs_out, scale, batch, q_len, heads, k_len, k_pitch);
+}
+
+bool masked_softmax_backward_with_probs_f32_logits(const float* logits, const uint8_t* allowed, const uint16_t* grad_probs, uint16_t* grad_logits,
+                                                   uint16_t* probs_out, float scale, int64_t batch, int64_t q_len, int64_t heads, int64_t k_len,
+                                                   int64_t k_pitch) {
+  return masked_softmax_backward_with_probs_impl(logits, allowed, grad_probs, grad_logits, probs_out, scale, batch, q_len, heads, k_len, k_pitch);
+}
+
 void masked_softmax_backward_f32_logits(const float* logits, const uint8_t* allowed, const uint16_t* grad_probs, uint16_t* grad_logits,
                                         float scale, int64_t batch, int64_t q_len, int64_t heads, int64_t k_len, int64_t k_pitch) {
   masked_softmax_backward_impl(logits, allowed, grad_probs, grad_logits, scale, batch, q_len, heads, k_len, k_pitch);
@@ -2674,8 +2710,8 @@ void masked_softmax_backward_from_probs_bf16(const float* probs, const uint8_t* 
                      [&](auto seg, auto al, auto alp) {
                        launch_softmax_warp("softmax_bwd_warp_probs", rows, k_len,
                                            k_softmax_bwd_warp<decltype(seg)::value, decltype(al)::value, decltype(alp)::value, true, uint16_t>,
-                                           static_cast<const uint16_t*>(nullptr), probs, allowed, grad_probs, grad_logits, scale, q_len, heads, k_len,
-                                           k_pitch, probs_pitch);
+                                           static_cast<const uint16_t*>(nullptr), probs, allowed, grad_probs, grad_logits,
+                                           static_cast<uint16_t*>(nullptr), scale, q_len, heads, k_len, k_pitch, probs_pitch);
                      });
     return;
   }

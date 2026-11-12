@@ -174,6 +174,30 @@ void joint_softmax(const DTensor& logits, const uint8_t* mask, const DTensor& pr
   }
 }
 
+// FRT_TRAIN_SOFTMAX_BACKWARD=probs_out (default): the attention backward computes d_probs first and its softmax
+// backward also writes the bf16 probabilities dV needs (the forward softmax's bits) instead of a separate forward
+// softmax over the same logits; =separate keeps the two passes.
+bool softmax_backward_probs_out() {
+  static const bool on = [] {
+    const char* env = std::getenv("FRT_TRAIN_SOFTMAX_BACKWARD");
+    if (env == nullptr || std::string(env) == "probs_out") return true;
+    if (std::string(env) == "separate") return false;
+    throw std::runtime_error(std::string("FRT_TRAIN_SOFTMAX_BACKWARD: expected probs_out or separate, got ") + env);
+  }();
+  return on;
+}
+
+// The backward recomputing the probabilities from the logits that also writes them in bf16 (see above); false when the
+// rows are too long for the warp-per-row kernels (nothing launched).
+bool joint_softmax_backward_with_probs(const DTensor& logits, const uint8_t* mask, const DTensor& d_probs, const DTensor& probs, float scale, int64_t B,
+                                       int64_t q_len, int64_t H, int64_t k_len, int64_t k_pitch) {
+  if (logits.dtype == DType::F32) {
+    return kernels::masked_softmax_backward_with_probs_f32_logits(f32(logits), mask, u16(d_probs), u16(d_probs), u16(probs), scale, B, q_len, H, k_len,
+                                                                  k_pitch);
+  }
+  return kernels::masked_softmax_backward_with_probs_bf16(u16(logits), mask, u16(d_probs), u16(d_probs), u16(probs), scale, B, q_len, H, k_len, k_pitch);
+}
+
 // Its backward recomputing the probabilities from the logits (grad in place of d_probs).
 void joint_softmax_backward(const DTensor& logits, const uint8_t* mask, const DTensor& d_probs, float scale, int64_t B, int64_t q_len, int64_t H,
                             int64_t k_len, int64_t k_pitch) {
@@ -1456,10 +1480,15 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
         blas_.matmul(DType::BF16, logits_dtype, false, c.q_rot.data, K_A * H, HD, HD, q_stride, true, k_a, K_E, HD, HD, kv_a_stride, logits.data,
                      K_P, probs_a_len, B);
       }
-      joint_softmax(logits, mask_a, probs, DTensor{}, attn_scale, B, K_A, H, K_A, K_P, K_P32);
+      if (!softmax_backward_probs_out()) joint_softmax(logits, mask_a, probs, DTensor{}, attn_scale, B, K_A, H, K_A, K_P, K_P32);
     }
+    bool softmax_done = false;  // the softmax backward ran ahead of dV, writing the probabilities
     if (vlm) {
       blas_.matmul(DType::BF16, false, d_att.data, K_A * H, HD, HD, q_stride, true, v_a, K_E, HD, HD, kv_a_stride, d_probs.data, K_P, probs_a_len, B);
+      if (!cached && softmax_backward_probs_out()) {
+        softmax_done = joint_softmax_backward_with_probs(logits, mask_a, d_probs, probs, attn_scale, B, K_A, H, K_A, K_P);
+        if (!softmax_done) joint_softmax(logits, mask_a, probs, DTensor{}, attn_scale, B, K_A, H, K_A, K_P, K_P32);
+      }
       if (gathered) {  // dV over the padded rows; the first K_A return
         blas_.matmul(DType::BF16, true, probs.data, K_A * H, K_E, K_P, probs_a_len, false, d_att.data, K_A * H, HD, HD, q_stride, d_v_pad.data, HD,
                      K_E * HD, B);
@@ -1470,7 +1499,7 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
       }
       if (cached) {
         kernels::masked_softmax_backward_from_probs_bf16(f32(c.p32_a), mask_a, u16(d_probs), u16(d_probs), attn_scale, B, K_A, H, K_A, K_P, K_P32);
-      } else {
+      } else if (!softmax_done) {
         joint_softmax_backward(logits, mask_a, d_probs, attn_scale, B, K_A, H, K_A, K_P);
       }
       if (K_E > K_A) kernels::zero_row_tail_bf16(u16(d_probs), B * K_A * H, K_A, K_P);

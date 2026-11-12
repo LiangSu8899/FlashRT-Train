@@ -241,6 +241,15 @@ void rope_backward_bf16(const uint16_t* grad_out, const uint16_t* cos, const uin
                         int64_t len, int64_t heads, int64_t head_dim);
 // Softmax backward with the fp32 probabilities recomputed from logits exactly as in the forward;
 // grad_logits = scale * p * (dp - sum(p * dp)). grad_logits may alias grad_probs.
+// masked_softmax_backward_bf16 / _f32_logits that also write the bf16 probabilities masked_softmax_bf16 / _f32_logits
+// write for the same logits (the same bits) into probs_out (the logits' pitch), from the probabilities the backward
+// recomputes anyway. Only the warp-per-row form exists: returns false (and launches nothing) for longer rows.
+bool masked_softmax_backward_with_probs_bf16(const uint16_t* logits, const uint8_t* allowed, const uint16_t* grad_probs, uint16_t* grad_logits,
+                                             uint16_t* probs_out, float scale, int64_t batch, int64_t q_len, int64_t heads, int64_t k_len,
+                                             int64_t k_pitch);
+bool masked_softmax_backward_with_probs_f32_logits(const float* logits, const uint8_t* allowed, const uint16_t* grad_probs, uint16_t* grad_logits,
+                                                   uint16_t* probs_out, float scale, int64_t batch, int64_t q_len, int64_t heads, int64_t k_len,
+                                                   int64_t k_pitch);
 void masked_softmax_backward_bf16(const uint16_t* logits, const uint8_t* allowed, const uint16_t* grad_probs,
                                   uint16_t* grad_logits, float scale, int64_t batch, int64_t q_len, int64_t heads,
                                   int64_t k_len, int64_t k_pitch = 0);
