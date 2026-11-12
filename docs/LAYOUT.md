@@ -7,8 +7,9 @@ Tier 1 change: digests unchanged, or it does not merge.
 ## Targets
 
 A target is a training hardware class named `<vendor>_<arch>`:
-`cuda_sm80` (A100/A800), `cuda_sm90` (H100/H800), `rocm_gfx936` (Hygon
-BW1000), `ascend_910b`. The name appears in exactly three places: the
+`cuda_sm80` (A100/A800), `cuda_sm89` (RTX 6000 Ada / Ada Lovelace class,
+shared kernels only - no wgmma or TMA), `cuda_sm90` (H100/H800),
+`rocm_gfx936` (Hygon BW1000), `ascend_910b`. The name appears in exactly three places: the
 toolchain under `native/targets/<target>/`, a model's bundle under
 `native/models/<model>/targets/<target>/`, and the CMake list
 `-DFRT_TRAIN_TARGETS=`. It never appears as a branch inside shared code.

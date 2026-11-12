@@ -2,12 +2,12 @@ cmake_minimum_required(VERSION 3.24)
 
 # The training target <vendor>_<arch> (docs/LAYOUT.md): its toolchain under targets/<target>/, the pi05 bundle under
 # models/pi05/targets/<target>/. FRT_TRAIN_TARGETS names one target; left empty it follows CMAKE_CUDA_ARCHITECTURES.
-set(FRT_TRAIN_TARGETS "" CACHE STRING "the training target: cuda_sm80 or cuda_sm90 (one per build)")
+set(FRT_TRAIN_TARGETS "" CACHE STRING "the training target: cuda_sm80, cuda_sm89 or cuda_sm90 (one per build)")
 if(NOT FRT_TRAIN_TARGETS AND DEFINED CMAKE_CUDA_ARCHITECTURES)
   set(FRT_TRAIN_TARGETS "cuda_sm${CMAKE_CUDA_ARCHITECTURES}")
 endif()
 if(NOT FRT_TRAIN_TARGETS)
-  message(FATAL_ERROR "Set -DFRT_TRAIN_TARGETS=<target> (cuda_sm80 for A100/A800 class, cuda_sm90 for H100/H800 class).")
+  message(FATAL_ERROR "Set -DFRT_TRAIN_TARGETS=<target> (cuda_sm80 for A100/A800 class, cuda_sm89 for Ada, cuda_sm90 for H100/H800 class).")
 endif()
 if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/targets/${FRT_TRAIN_TARGETS}/toolchain.cmake)
   message(FATAL_ERROR "No target ${FRT_TRAIN_TARGETS} under native/targets/ (one target per build).")
