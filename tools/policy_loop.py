@@ -60,6 +60,7 @@ def parse():
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--valid-tokens", type=int, default=160)
     ap.add_argument("--gemm-algo", default="invariant", choices=("invariant", "heuristic"))
+    ap.add_argument("--cameras", type=int, default=3, choices=(1, 2, 3), help="camera slots the engine runs (the host arm needs 3)")
     ap.add_argument("--arena-gib", type=float, default=24.0)
     ap.add_argument("--repeats", type=int, default=3, help="timed rollouts per arm (the median is read)")
     ap.add_argument("--host", action="store_true", help="also run the loop in openpi's PI0Pytorch")
@@ -135,9 +136,9 @@ class EngineArm:
         from flashrt_train.native import Trainer
 
         form = {"adapter": args.adapter} if args.form == "lora" else {"frozen": ["paligemma."]}
-        self.trainer = Trainer(args.checkpoint, objective="policy", gemm_algo=args.gemm_algo, max_grad_norm=1.0, device=0,
+        self.trainer = Trainer(args.checkpoint, objective="policy", gemm_algo=args.gemm_algo, max_grad_norm=1.0, device=0, cameras=args.cameras,
                                arena_bytes=int(args.arena_gib * (1 << 30)), **form)
-        self.images = [img.to(torch.bfloat16).contiguous() for img in data["images"]]
+        self.images = [img.to(torch.bfloat16).contiguous() for img in data["images"][: args.cameras]]
         self.tokens = data["tokens"].contiguous()
         self.mask = data["mask"].numpy().astype(np.uint8)
         self.args = args

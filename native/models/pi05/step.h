@@ -125,7 +125,7 @@ class Step {
     text_bucket_ = bucket > 0 ? bucket : 1;
   }
   int64_t soft_len() const { return config_.soft_prompt_tokens; }  // learned prompt tokens after the text (0: none)
-  int64_t prefix_len() const { return arch::kCameras * arch::kVisionTokens + text_len_ + soft_len(); }
+  int64_t prefix_len() const { return config_.cameras * arch::kVisionTokens + text_len_ + soft_len(); }
   int64_t joint_len() const { return prefix_len() + blocks_ * config_.suffix_len; }
   // Row pitch of the attention logits / probabilities / masks over the K_A = prefix + suffix keys. The kernels and the
   // GEMMs accept a padded pitch (both blocks). Rows sit on a pitch rounded up to 8 keys (see key_pitch): the backward's

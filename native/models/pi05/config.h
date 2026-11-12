@@ -25,6 +25,11 @@ inline constexpr float kEps = 1e-6f;
 struct Config {
   int64_t text_tokens = 200;  // tokenized prompt length the host pads to (prefix = 3 * 256 image tokens + text_tokens)
   int64_t suffix_len = 50;    // action horizon: tokens per suffix block
+  // Camera slots the model runs: the first `cameras` of the architecture's three. A robot with fewer cameras leaves
+  // the trailing slots out altogether (no tower rows, no prefix tokens) instead of feeding them masked: a masked
+  // camera's tokens are padding, attended by nothing and not counted in the positions, so the function is the same and
+  // only the accumulation order of the attention's sums over keys differs (a Tier-2 choice).
+  int64_t cameras = arch::kCameras;
   // Soft prompt: this many learned tokens (rows of model.soft_prompt_embeddings[dataset_id]) appended to the prefix after
   // the text, always valid, attending and attended like the text; 0 = none (the parameter stays out of the graph).
   int64_t soft_prompt_tokens = 0;

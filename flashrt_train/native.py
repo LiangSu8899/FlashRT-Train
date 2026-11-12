@@ -16,7 +16,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
-ABI_VERSION = 15
+ABI_VERSION = 16
 BF16, F32, I64 = 0, 1, 2
 _DTYPE_NAMES = {BF16: "bf16", F32: "f32", I64: "i64"}
 
@@ -53,6 +53,7 @@ class _Config(ctypes.Structure):
         ("frozen", ctypes.c_char_p),
         ("adapter", ctypes.c_char_p),
         ("gemm_reference_width", ctypes.c_int64),
+        ("cameras", ctypes.c_int64),
     ]
 
 
@@ -271,7 +272,7 @@ class Trainer:
                  gemm_algo: str | None = None, mlp_gate_up: str | None = None, key_pitch: str | None = None, soft_prompt_tokens: int = 0,
                  image_frames: int = 1, mem_attention_every: int = 4, mem_drop_after: int = 0,
                  attention_logits: str | None = None, frozen: Sequence[str] | None = None, adapter: str | None = None,
-                 gemm_reference_width: int | None = None):
+                 gemm_reference_width: int | None = None, cameras: int = 3):
         """gemm_algo ("heuristic" | "autotune" | "invariant": one algorithm per operator whatever the row count, so a
         sample's result does not depend on its batch; rollouts and on-policy updates then share their bits;
         gemm_reference_width is the width, in samples, whose algorithms every width then runs: 8 unless given, 0 for one
@@ -297,6 +298,8 @@ class Trainer:
                 setattr(c, field, self._strings[-1])
         if gemm_reference_width is not None:
             c.gemm_reference_width = int(gemm_reference_width)
+        c.cameras = int(cameras)  # the camera slots the model runs (the first of three); the others are not computed
+        self.cameras = int(cameras)
         c.soft_prompt_tokens = int(soft_prompt_tokens)  # learned prompt tokens after the text (0: none); steps then need dataset_id
         # image history (MEM): frames per camera (images [B, frames, 3, 224, 224], oldest to current), the host's
         # image_history_length / mem_st_attn_every / mem_drop_past_after (0: two thirds of the tower)
@@ -351,25 +354,24 @@ class Trainer:
         """Run on this CUDA stream (e.g. torch.cuda.current_stream().cuda_stream); None restores the trainer's own."""
         self._check(self._lib.frt_trainer_set_stream(self._h, ctypes.c_void_p(cuda_stream) if cuda_stream else None))
 
-    @staticmethod
-    def _image_masks(image_masks: Any | None, batch: int):
-        """Host uint8 [batch, 3] (1 = the camera is present), or None for all present."""
+    def _image_masks(self, image_masks: Any | None, batch: int):
+        """Host uint8 [batch, cameras] (1 = the camera is present), or None for all present."""
         if image_masks is None:
             return None
         m = _host_array(image_masks, np.uint8)
-        if m.shape != (batch, 3):
-            raise ValueError(f"image_masks must be [batch, 3], got {m.shape}")
+        if m.shape != (batch, self.cameras):
+            raise ValueError(f"image_masks must be [batch, {self.cameras}], got {m.shape}")
         return m
 
     def _inputs(self, images: Sequence[Any], lang_tokens: Any, lang_masks: Any, actions: Any, actions_dtype: str, noise: Any,
                 time: Any | None, loss_mask: Any | None = None, dataset_id: Any | None = None, image_masks: Any | None = None):
-        if len(images) != 3:
-            raise ValueError("three camera images are required")
+        if len(images) != self.cameras:
+            raise ValueError(f"{self.cameras} camera images are required")
         batch = int(getattr(images[0], "shape")[0])
         inp = _Inputs()
         inp.batch = batch
         expected = (batch, 3, 224, 224) if self.image_frames == 1 else (batch, self.image_frames, 3, 224, 224)
-        for i in range(3):
+        for i in range(self.cameras):
             shape = tuple(int(d) for d in getattr(images[i], "shape"))
             if shape != expected and not (self.image_frames == 1 and shape == (batch, 1, 3, 224, 224)):
                 raise ValueError(f"images[{i}] must be {expected} (bf16, [-1, 1]), got {shape}")
@@ -415,7 +417,7 @@ class Trainer:
              image_masks: Any | None = None) -> StepResult:
         """Forward, backward, clip and AdamW at `lr`. Gradients stay in the trainer (ParamInfo.grad). `loss_mask`: per-element
         loss weights [batch, suffix_len, action_dim] (the host's padding mask), else every element weighs 1. `dataset_id`: host
-        int64 [batch], required with a soft prompt. `image_masks`: host [batch, 3], 0 where a camera is absent (the host's
+        int64 [batch], required with a soft prompt. `image_masks`: host [batch, cameras], 0 where a camera is absent (the host's
         image_masks: its tokens are padding); None: all present."""
         inp, keep = self._inputs(images, lang_tokens, lang_masks, actions, actions_dtype, noise, time, loss_mask, dataset_id, image_masks)
         r = _Result()
@@ -447,12 +449,12 @@ class Trainer:
 
     # ---- the policy: rollouts and on-policy updates on one arithmetic ----
     def _observation(self, images: Sequence[Any], lang_tokens: Any, lang_masks: Any, image_masks: Any | None = None):
-        if len(images) != 3:
-            raise ValueError("three camera images are required")
+        if len(images) != self.cameras:
+            raise ValueError(f"{self.cameras} camera images are required")
         batch = int(getattr(images[0], "shape")[0])
         obs = _Observation()
         obs.batch = batch
-        for i in range(3):
+        for i in range(self.cameras):
             shape = tuple(int(d) for d in getattr(images[i], "shape"))
             if shape not in ((batch, 3, 224, 224), (batch, 1, 3, 224, 224)):
                 raise ValueError(f"images[{i}] must be [{batch}, 3, 224, 224] (bf16, [-1, 1]), got {shape}")
@@ -470,7 +472,7 @@ class Trainer:
     def policy_prefix(self, images: Sequence[Any], lang_tokens: Any, lang_masks: Any, image_masks: Any | None = None) -> int:
         """An observation's prefix through the vision tower and the language model, once; every layer's keys and values
         stay in the trainer for `policy_velocity` / `policy_sample` until the next prefix or `policy_release`. Returns the
-        batch. `image_masks`: host [batch, 3], 0 where a camera is absent (pass any image for it)."""
+        batch. `image_masks`: host [batch, cameras], 0 where a camera is absent (pass any image for it)."""
         obs, masks, batch = self._observation(images, lang_tokens, lang_masks, image_masks)
         self._check(self._lib.frt_policy_prefix(self._h, ctypes.byref(obs)))
         del masks

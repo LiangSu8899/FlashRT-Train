@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define FRT_TRAIN_ABI_VERSION 15
+#define FRT_TRAIN_ABI_VERSION 16
 
 typedef struct frt_trainer frt_trainer;
 
@@ -73,6 +73,11 @@ typedef struct frt_trainer_config {
                                   rows; that width costs nothing over the heuristic and the others pay for running its
                                   choice. 0: one fixed row count for every operator. -1 (default):
                                   FRT_TRAIN_GEMM_REFERENCE_WIDTH, else 8 */
+  int64_t cameras;             /* camera slots the model runs, the first of the architecture's three: 3 (default), or fewer
+                                  for a robot without the trailing ones. They are then not computed at all (no tower
+                                  rows, no prefix tokens) where a masked camera is computed and ignored: the same
+                                  function, another accumulation order in the attention (Tier 2). images[] beyond the
+                                  count are not read and image_masks is [B, cameras] */
 } frt_trainer_config;
 
 /* Fills every field with its default (no checkpoint, flow_matching, openpi_bf16, foreach, openpi hyper-parameters). */
@@ -91,7 +96,7 @@ typedef struct frt_step_inputs {
                                  with it the loss is sum(loss * w) / max(bf16(sum(w)), 1) as the host forms it from a bf16 mask */
   int loss_mask_dtype;        /* FRT_BF16 or FRT_F32 */
   const int64_t* dataset_id;  /* HOST [B] dataset id per sample (soft prompt), or NULL without a soft prompt */
-  const uint8_t* image_masks; /* HOST [B, 3], 1 = the camera is present (the host's image_masks); NULL: all present */
+  const uint8_t* image_masks; /* HOST [B, cameras], 1 = the camera is present (the host's image_masks); NULL: all present */
 } frt_step_inputs;
 
 typedef struct frt_step_result {
@@ -188,7 +193,7 @@ typedef struct frt_policy_observation {
   const void* images[3];      /* device bf16 [B, 3, 224, 224], mapped to [-1, 1] */
   const int64_t* lang_tokens; /* device [B, text_tokens] */
   const uint8_t* lang_masks;  /* HOST [B, text_tokens], 1 = valid token */
-  const uint8_t* image_masks; /* HOST [B, 3], 1 = the camera is present (the host's image_masks); NULL: all present. An
+  const uint8_t* image_masks; /* HOST [B, cameras], 1 = the camera is present (the host's image_masks); NULL: all present. An
                                  absent camera's tokens are padding (not attended, not counted in the positions); its
                                  image is still read, so pass any valid image */
 } frt_policy_observation;

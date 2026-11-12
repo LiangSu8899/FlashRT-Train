@@ -275,14 +275,14 @@ struct frt_trainer {
     const int64_t A = weights->get("model.action_out_proj.weight").shape[0];
     StepInputs s;
     s.batch = B;
-    for (int cam = 0; cam < arch::kCameras; ++cam) {
+    for (int cam = 0; cam < model_config.cameras; ++cam) {
       if (!in.images[cam]) throw std::runtime_error("images[" + std::to_string(cam) + "] is null");
       s.images[cam] = {const_cast<void*>(in.images[cam]), {B, model_config.image_frames, 3, arch::kImage, arch::kImage}, DType::BF16};
     }
     if (!in.lang_tokens || !in.lang_masks) throw std::runtime_error("lang_tokens and lang_masks are required");
     s.lang_tokens = {const_cast<int64_t*>(in.lang_tokens), {B, T}, DType::I64};
     s.lang_masks.assign(in.lang_masks, in.lang_masks + B * T);
-    if (in.image_masks) s.image_masks.assign(in.image_masks, in.image_masks + B * arch::kCameras);
+    if (in.image_masks) s.image_masks.assign(in.image_masks, in.image_masks + B * model_config.cameras);
     if (!in.actions || (need_noise && !in.noise)) throw std::runtime_error("actions and noise are required");
     if (in.actions_dtype != FRT_BF16 && in.actions_dtype != FRT_F32) throw std::runtime_error("actions_dtype must be FRT_BF16 or FRT_F32");
     s.actions = {const_cast<void*>(in.actions), {B, S, A}, in.actions_dtype == FRT_BF16 ? DType::BF16 : DType::F32};
@@ -632,6 +632,7 @@ void frt_trainer_config_default(frt_trainer_config* c) {
   c->device = -1;
   c->shard_optimizer = 1;
   c->gemm_reference_width = -1;
+  c->cameras = arch::kCameras;
 }
 
 int frt_trainer_create(const frt_trainer_config* config, frt_trainer** out) {
@@ -648,6 +649,8 @@ int frt_trainer_create(const frt_trainer_config* config, frt_trainer** out) {
     t->make_current();
     t->model_config.text_tokens = config->text_tokens;
     t->model_config.suffix_len = config->suffix_len;
+    if (config->cameras < 1 || config->cameras > arch::kCameras) throw std::runtime_error("cameras must be 1 to 3");
+    t->model_config.cameras = config->cameras;
     t->model_config.profile = pi05::parse_profile(config->profile ? config->profile : "openpi_bf16");
     t->objective_name = config->objective ? config->objective : "flow_matching";
     t->objective = make_objective(t->objective_name);
@@ -1031,14 +1034,14 @@ int frt_policy_prefix(frt_trainer* trainer, const frt_policy_observation* obs) {
     const int64_t B = obs->batch, T = trainer->model_config.text_tokens;
     StepInputs s;
     s.batch = B;
-    for (int cam = 0; cam < arch::kCameras; ++cam) {
+    for (int cam = 0; cam < trainer->model_config.cameras; ++cam) {
       if (!obs->images[cam]) throw std::runtime_error("images[" + std::to_string(cam) + "] is null");
       s.images[cam] = {const_cast<void*>(obs->images[cam]), {B, trainer->model_config.image_frames, 3, arch::kImage, arch::kImage}, DType::BF16};
     }
     if (!obs->lang_tokens || !obs->lang_masks) throw std::runtime_error("lang_tokens and lang_masks are required");
     s.lang_tokens = {const_cast<int64_t*>(obs->lang_tokens), {B, T}, DType::I64};
     s.lang_masks.assign(obs->lang_masks, obs->lang_masks + B * T);
-    if (obs->image_masks) s.image_masks.assign(obs->image_masks, obs->image_masks + B * arch::kCameras);
+    if (obs->image_masks) s.image_masks.assign(obs->image_masks, obs->image_masks + B * trainer->model_config.cameras);
     trainer->policy_release();
     trainer->policy_mark = trainer->arena->mark();
     try {

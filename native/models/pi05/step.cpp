@@ -321,7 +321,7 @@ Step::ActivationPlan Step::plan_activations(int64_t B) const {
   plan.siglip.assign(kVisionLayers, false);
   const size_t budget = activation_budget_for(B);
   if (budget == 0) return plan;
-  const int64_t BV = kCameras * B;  // the tower's batch
+  const int64_t BV = config_.cameras * B;  // the tower's batch
 
   // Bytes of what joint_layer / siglip_layer keep, tensor by tensor (4 bytes for fp32 statistics, 2 for bf16).
   size_t expert_block = 0;
@@ -1511,7 +1511,7 @@ void Step::prepare(const StepInputs& in, StepState& st, bool tables) {
   st.embed_group_offsets = alloc(DType::I64, {BT + 1});
   st.embed_group_order = alloc(DType::I64, {BT});
   st.embed_unique_count = alloc(DType::I64, {1});
-  for (int cam = 0; cam < kCameras; ++cam) {  // [B, 3, 224, 224] with one frame, or [B, frames, 3, 224, 224]
+  for (int cam = 0; cam < config_.cameras; ++cam) {  // [B, 3, 224, 224] with one frame, or [B, frames, 3, 224, 224]
     const auto& s = in.images[cam].shape;
     const bool one = s.size() == 4 && frames() == 1 && s[0] == B && s[1] == 3 && s[2] == kImage && s[3] == kImage;
     const bool many = s.size() == 5 && s[0] == B && s[1] == frames() && s[2] == 3 && s[3] == kImage && s[4] == kImage;
@@ -1676,7 +1676,7 @@ DTensor Step::embed_prefix(const StepInputs& in, StepState& st, const Activation
                            const CaptureFn& capture, const ForwardHooks& hooks) {
   const int64_t B = in.batch, P = prefix_len(), DV = kVlmDim, T = kVisionTokens, VD = kVisionDim;
   // prefix: the SigLIP tower over the three cameras as one batch (camera-major rows), then text
-  const int64_t BV = kCameras * B;
+  const int64_t BV = config_.cameras * B;
   const int64_t F = frames(), BF = B * F;  // image history: every camera's frames, (camera, sample, frame) rows
   const DType sd = f32_stream_ ? DType::F32 : DType::BF16;  // the VLM's residual streams
   DTensor prefix = alloc(sd, {B, P, DV});
@@ -1690,7 +1690,7 @@ DTensor Step::embed_prefix(const StepInputs& in, StepState& st, const Activation
     const DTensor pos = param_tensor(kVision + "embeddings.position_embedding.weight");
     if (pos.dtype != patch_w.dtype) throw std::runtime_error("patch and position embeddings must share a dtype");
     if (f32_stream_ && pos.dtype != DType::F32) throw std::runtime_error("fp32 streams need an fp32 position embedding");
-    for (int cam = 0; cam < kCameras; ++cam) {
+    for (int cam = 0; cam < config_.cameras; ++cam) {
       const size_t cam_mark = arena_.mark();
       DTensor h_cam = view(h, cam * BF * T * VD, {BF, T, VD});
       if (f32_stream_) {
@@ -1750,7 +1750,7 @@ DTensor Step::embed_prefix(const StepInputs& in, StepState& st, const Activation
         if (!keep_input) st.siglip_inputs.back() = DTensor{};
       }
       if (capture) {
-        for (int cam = 0; cam < kCameras; ++cam)
+        for (int cam = 0; cam < config_.cameras; ++cam)
           capture("siglip.cam" + std::to_string(cam) + ".layer" + std::to_string(layer) + ".out", view(h, cam * B * Fl * T * VD, {B * Fl, T, VD}));
       }
       if (Fl > 1 && layer + 1 == vision_drop_layer()) {  // MEM: from here on the current frame only (the past is sliced off)
@@ -1771,7 +1771,7 @@ DTensor Step::embed_prefix(const StepInputs& in, StepState& st, const Activation
                                static_cast<uint16_t*>(param(kVision + "post_layernorm.bias")), u16(post), kEps, BV * T, VD);
     }
     DTensor features = linear(post, kProjector, true, DV);
-    for (int cam = 0; cam < kCameras; ++cam) {
+    for (int cam = 0; cam < config_.cameras; ++cam) {
       const DTensor features_cam = view(features, cam * B * T * DV, {B, T, DV});
       if (capture) capture("image_features.cam" + std::to_string(cam), features_cam);
       copy_tokens(prefix, P, cam * T, as_dtype(features_cam, sd), T, 0, T, DV, B);  // bf16 features into the fp32 prefix
@@ -1788,7 +1788,7 @@ DTensor Step::embed_prefix(const StepInputs& in, StepState& st, const Activation
       kernels::embedding_gather_bf16(static_cast<uint16_t*>(param(kEmbed)), st.text_ids.as<int64_t>(), u16(text), B * st.text_len, DV);
       kernels::scale_bf16(u16(text), u16(text), static_cast<float>(std::sqrt(double(DV))), text.numel());
     }
-    copy_tokens(prefix, P, kCameras * T, text, st.text_len, 0, st.text_len, DV, B);
+    copy_tokens(prefix, P, config_.cameras * T, text, st.text_len, 0, st.text_len, DV, B);
     if (soft_len() > 0) {  // the learned prompt rows of each sample's dataset, after the text (not scaled)
       const int64_t L = soft_len();
       DTensor soft = alloc(sd, {B, L, DV});
@@ -1797,7 +1797,7 @@ DTensor Step::embed_prefix(const StepInputs& in, StepState& st, const Activation
       } else {
         kernels::embedding_gather_bf16(static_cast<uint16_t*>(param(kSoftPrompt)), st.soft_ids.as<int64_t>(), u16(soft), B * L, DV);
       }
-      copy_tokens(prefix, P, kCameras * T + st.text_len, soft, L, 0, L, DV, B);
+      copy_tokens(prefix, P, config_.cameras * T + st.text_len, soft, L, 0, L, DV, B);
     }
     arena_.release(mark);
   }
@@ -2039,7 +2039,7 @@ void Step::backward(const StepInputs& in, const StepState& st, DeviceBuffer& gra
   if (weights_.get(kEmbed).in_graph) {
     const size_t mark = arena_.mark();
     DTensor d_text = alloc(sd, {B, st.text_len, DV});
-    copy_tokens(d_text, st.text_len, 0, d_prefix, P, kCameras * T, st.text_len, DV, B);
+    copy_tokens(d_text, st.text_len, 0, d_prefix, P, config_.cameras * T, st.text_len, DV, B);
     const DTensor table_grad = grad_tensor(kEmbed);
     if (table_grad.dtype != sd) throw std::runtime_error("embedding gradient dtype must match the text stream");
     {  // the scatter writes the rows of the ids in the batch; the rest of the table's gradient is zero
@@ -2064,7 +2064,7 @@ void Step::backward(const StepInputs& in, const StepState& st, DeviceBuffer& gra
     const int64_t L = soft_len();
     const size_t mark = arena_.mark();
     DTensor d_soft = alloc(sd, {B, L, DV});
-    copy_tokens(d_soft, L, 0, d_prefix, P, kCameras * T + st.text_len, L, DV, B);
+    copy_tokens(d_soft, L, 0, d_prefix, P, config_.cameras * T + st.text_len, L, DV, B);
     const DTensor table_grad = grad_tensor(kSoftPrompt);
     if (table_grad.dtype != sd) throw std::runtime_error("soft prompt gradient dtype must match the text stream");
     if (touch(kSoftPrompt)) throw std::runtime_error("soft prompt gradient produced twice");
@@ -2086,12 +2086,12 @@ void Step::backward(const StepInputs& in, const StepState& st, DeviceBuffer& gra
   // under a trainable projector gets the projector's weight gradient alone; a frozen tower and projector get nothing.
   if (tower_backward_ || projector_backward_) {
     NvtxRange tower_range("bwd.siglip");
-    const int64_t BV = kCameras * B;
+    const int64_t BV = config_.cameras * B;
     const size_t mark = arena_.mark();
     // the image features are bf16 (the projector's output); their gradient leaves the fp32 prefix stream through that cast
     DTensor d_features = alloc(DType::BF16, {BV, T, DV});
     const DTensor d_prefix_b = as_dtype(d_prefix, DType::BF16);
-    for (int cam = 0; cam < kCameras; ++cam) {
+    for (int cam = 0; cam < config_.cameras; ++cam) {
       DTensor d_cam = view(d_features, cam * B * T * DV, {B, T, DV});
       copy_tokens(d_cam, T, 0, d_prefix_b, P, cam * T, T, DV, B);
       if (capture) capture("grad.image_features.cam" + std::to_string(cam), d_cam);
@@ -2159,7 +2159,7 @@ void Step::backward(const StepInputs& in, const StepState& st, DeviceBuffer& gra
       const std::string patch_embedding = kVision + "embeddings.patch_embedding";
       const DType patch_dtype = compute_dtype(patch_embedding);
       const DTensor d_embedded = as_dtype(d_h, patch_dtype);
-      for (int cam = 0; cam < kCameras; ++cam) {
+      for (int cam = 0; cam < config_.cameras; ++cam) {
         const size_t cam_mark = arena_.mark();
         DTensor patches = alloc(patch_dtype, {BF, T, 3 * kPatch * kPatch});
         kernels::im2col_patches(in.images[cam], patches, BF, 3, kImage, kPatch);
@@ -2374,7 +2374,7 @@ void Step::policy_allocate(int64_t B, PolicyState& ps) {
 // A record: every layer's keys then values ([prefix + suffix, 256] bf16 each, the action rows as the last evaluation
 // left them and rewritten by the next), the action tokens' mask, the two rotary tables.
 int64_t Step::policy_record_bytes() const {
-  const int64_t P = kCameras * kVisionTokens + config_.text_tokens, S = config_.suffix_len, HD = kHeadDim, K_A = P + S;
+  const int64_t P = config_.cameras * kVisionTokens + config_.text_tokens, S = config_.suffix_len, HD = kHeadDim, K_A = P + S;
   int64_t K_P = K_A;  // key_pitch() at the full text layout
   if (aligned_key_pitch_) {
     K_P = (K_A + 7) / 8 * 8;
@@ -2429,7 +2429,7 @@ void Step::policy_prefix(const StepInputs& in, PolicyState& ps) {
   text_len_ = config_.text_tokens;
   const int64_t P = prefix_len(), S = config_.suffix_len, HD = kHeadDim, DV = kVlmDim, K_A = P + S, K_P = key_pitch();
   if (static_cast<int64_t>(in.lang_masks.size()) != B * config_.text_tokens) throw std::runtime_error("policy schedule: lang_masks must be [batch, text_tokens]");
-  if (!in.image_masks.empty() && static_cast<int64_t>(in.image_masks.size()) != B * arch::kCameras) {
+  if (!in.image_masks.empty() && static_cast<int64_t>(in.image_masks.size()) != B * config_.cameras) {
     throw std::runtime_error("policy schedule: image_masks must be [batch, cameras]");
   }
   NvtxRange range("policy.prefix");
