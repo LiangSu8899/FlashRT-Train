@@ -4,7 +4,7 @@ Every task runs `--episodes` initial states over `--envs` simulator processes; t
 episodes in one batch (with width-invariant GEMMs an episode's actions do not depend on how many others share the batch,
 so the result does not depend on --envs).
 
-    PYTHONPATH=<FlashRT-Train>:<openpi>/src FRT_TRAIN_LIB=<libflashrt_train.so> python examples/policy_libero/eval_libero.py \
+    PYTHONPATH=<FlashRT-Train>:<openpi>/src FRT_TRAIN_LIB=<libflashrt_train.so> python examples/eval_libero.py \
         --checkpoint-dir <dir with model.safetensors and assets/> --libero <LIBERO checkout> --sim-python <simulator venv>/bin/python \
         --libero-config <dir with config.yaml> --suite libero_10 --envs 10 --episodes 10
 """
@@ -17,8 +17,8 @@ import time
 import numpy as np
 import torch
 
-sys.path.insert(0, __import__("os").path.dirname(__import__("os").path.abspath(__file__)))
-from libero_policy import MAX_STEPS, EnvPool, Policy, Tasks, flow_schedule  # noqa: E402
+from flashrt_train.rl.envs.libero import MAX_STEPS, EnvPool, Policy, Tasks
+from flashrt_train.rl.flow import flow_schedule
 
 
 def parse():

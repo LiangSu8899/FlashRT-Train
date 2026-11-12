@@ -1,0 +1,112 @@
+"""The flow policy as a stochastic policy: the sampler's schedule and a transition's log-probability.
+
+Convention (the checkpoint's own, openpi's): time runs from t = 1, noise, to t = 0, the action; a point on the path is
+x_t = (1 - t) x_0 + t eps, the model's velocity is v = eps - x_0, and one deterministic step of size d is the Euler
+step x' = x - d v. From a point and its velocity, x_0 = x - t v is the action the model points at and x_1 = x + (1 - t) v
+the noise it sees.
+
+Every step is written x' = a x + b v + s eps, which is the form the engine's sampler takes
+(`Trainer.policy_sample_schedule`) and the form the log-probability below is evaluated in: the mean is `a * x + b * v`
+in the engine and in the host, operation for operation.
+
+The stochastic step is the flow-SDE transition of Flow-GRPO as piRL (arXiv 2510.25889, eq. 8-9) uses it for policy
+gradients. The SDE dx = [v + sigma^2 / (2 t) (x + (1 - t) v)] dt + sigma dw has the ODE's marginals for any sigma(t);
+with sigma = noise_level * sqrt(t / (1 - t)) and one Euler-Maruyama step of size d towards t = 0,
+
+    mean = x - d v - sigma^2 d / (2 t) x_1          a = 1 - sigma^2 d / (2 t)
+    std  = sigma sqrt(d)                            b = -d - (1 - t) sigma^2 d / (2 t)
+
+(piRL's text states the opposite time direction for its preliminaries; its eq. 8-9 are in this one.) sigma is singular
+at t = 1, the first step; the reference implementation takes that step's denominator at the second time, and so does
+`flow_schedule`.
+
+The Euler-Maruyama step keeps the marginal only to first order in d. In terms of the path's noise coefficient, a step
+from t to t' = t - d leaves (t' - sigma^2 d / (2 t)) on x_1 and adds sigma sqrt(d) of fresh noise, a variance of
+t'^2 + d^2 (sigma^2 / t + sigma^4 / (4 t^2)) where the path has t'^2: `excess_noise_variance` is that surplus. At five
+steps it is not small, and the last step's share lands on the action itself.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import NamedTuple
+
+import numpy as np
+import torch
+
+
+class Schedule(NamedTuple):
+    """Per-step times and coefficients of x' = a x + b v + s eps; `sigma` is None for the deterministic schedule."""
+
+    times: np.ndarray
+    a: np.ndarray
+    b: np.ndarray
+    sigma: np.ndarray | None
+
+
+def _times(steps: int):
+    t = np.linspace(1.0, 1.0 / steps, steps, dtype=np.float32)
+    t_next = np.concatenate([t[1:], np.zeros(1, dtype=np.float32)])
+    return t, (t - t_next).astype(np.float32)
+
+
+def _sde_sigma(t: np.ndarray, noise_level: float) -> np.ndarray:
+    den = np.where(t == 1.0, t[1], t)  # the first step's denominator, taken at the second time
+    return (noise_level * np.sqrt(t / (1.0 - den))).astype(np.float32)
+
+
+def flow_schedule(steps: int, noise_level: float = 0.0) -> Schedule:
+    """`steps` uniform steps from t = 1 to 0. noise_level 0 is the Euler step (a = 1, b = -1/steps, no noise); otherwise
+    every step is the flow-SDE transition at that noise level (two steps at least)."""
+    t, d = _times(steps)
+    if noise_level == 0.0:
+        return Schedule(t, np.ones(steps, dtype=np.float32), (-d).astype(np.float32), None)
+    sigma = _sde_sigma(t, noise_level)
+    w0 = 1.0 - (t - d)  # on x_0
+    w1 = (t - d) - sigma * sigma * d / (2.0 * t)  # on x_1
+    a = (w0 + w1).astype(np.float32)
+    b = ((1.0 - t) * w1 - t * w0).astype(np.float32)
+    return Schedule(t, a, b, (np.sqrt(d) * sigma).astype(np.float32))
+
+
+def one_stochastic_step(ode: Schedule, sde: Schedule, k: int) -> Schedule:
+    """The deterministic schedule with step k replaced by the stochastic one: the transition a policy-gradient update
+    scores, one per environment step (piRL's hybrid ODE-SDE sampling)."""
+    sigma = np.zeros(len(ode.times), dtype=np.float32)
+    sigma[k] = sde.sigma[k]
+    a, b = ode.a.copy(), ode.b.copy()
+    a[k], b[k] = sde.a[k], sde.b[k]
+    return Schedule(ode.times, a, b, sigma)
+
+
+def excess_noise_variance(steps: int, noise_level: float) -> np.ndarray:
+    """Per step, the variance the Euler-Maruyama transition carries beyond the path's own at the time it lands on
+    (float64; see the module's note)."""
+    t, d = _times(steps)
+    sigma = _sde_sigma(t, noise_level).astype(np.float64)
+    t, d = t.astype(np.float64), d.astype(np.float64)
+    return d * d * (sigma**2 / t + sigma**4 / (4.0 * t * t))
+
+
+def log_prob_elements(v, x, x_next, a, b, s, horizon: int, dims: int):
+    """A transition's Gaussian log-probability, element by element, over the first `horizon` actions and `dims`
+    dimensions (the ones the environment executes): [batch, horizon, dims]. a, b, s are per-sample coefficients; the
+    mean is formed as the engine forms it."""
+    mean = a[:, None, None] * x + b[:, None, None] * v
+    z = (x_next - mean) / s[:, None, None]
+    lp = -torch.log(s)[:, None, None] - 0.5 * math.log(2.0 * math.pi) - 0.5 * z * z
+    return lp[:, :horizon, :dims]
+
+
+def joint_log_prob(elements):
+    """A transition's log-probability: its elements added one after the other.
+
+    torch's own `sum` over a [batch, ...] tensor adds a row's elements in an order that depends on the batch (on CUDA,
+    below 16 rows a row's sum is not always the bits the same row has inside a larger tensor), so a rollout summed over
+    its whole store and an update summed over a short last micro-batch would differ in the last place, and the ratio of
+    an untouched policy would not be exactly 1. The rollout and the update both use this function."""
+    flat = elements.reshape(elements.shape[0], -1)
+    total = flat[:, 0]
+    for j in range(1, flat.shape[1]):
+        total = total + flat[:, j]
+    return total

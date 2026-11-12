@@ -1,0 +1,169 @@
+# On-policy improvement (`flashrt_train.rl`)
+
+The engine's policy schedule ([POLICY.md](POLICY.md)) gives a rollout and an
+update that share one arithmetic. `flashrt_train.rl` is the host side built on
+it: the algorithm, the buffers, the checks an iteration runs on itself. It
+uses nothing of the engine but `flashrt_train.native.Trainer`.
+
+This page states which paper each piece comes from, where the papers are
+silent or disagree with themselves, and what this package does there.
+
+## Sources
+
+| | what is taken from it |
+|---|---|
+| π0 (arXiv 2410.24164), π0.5 (arXiv 2504.16054) | the flow policy itself: the path, the velocity, the Euler sampler, a prefix whose keys and values are computed once per observation, a missing camera as masked tokens |
+| πRL (arXiv 2510.25889) | policy gradients for a flow policy: the flow-SDE transition as the stochastic step, one scored step per environment step, PPO over action chunks, a critic on the language model's output |
+| π\*0.6 (arXiv 2511.14759) | the other family, not implemented yet: advantage-conditioned supervised improvement from collected experience (a distributional value function, an improvement indicator in the prompt) |
+
+The two families answer different settings. Likelihood-ratio updates need
+fresh on-policy data and an exact log-probability of what the rollout did;
+they fit simulation. Advantage conditioning needs neither and fits experience
+that is expensive to collect. The package is laid out so that the improvement
+step is one module among the others.
+
+## Conventions
+
+Time runs from t = 1, noise, to t = 0, the action (the checkpoints' own
+convention): `x_t = (1 - t) x_0 + t ε`, `v = ε - x_0`, the Euler step is
+`x' = x - d v`. From a point and its velocity, `x_0 = x - t v` and
+`x_1 = x + (1 - t) v`.
+
+π0 writes the opposite direction (τ = 0 noise, target `A - ε`); π0.5 writes
+the target as `ω - a`. πRL states the π0 direction in its preliminaries, but
+its flow-SDE equations (score, noise schedule, eq. 8–9) are in the direction
+used here; read with its stated direction the noise schedule would diverge at
+the action. `flashrt_train/rl/flow.py` carries the derivation in one direction
+and `tests/rl/test_flow.py` checks the coefficients against it.
+
+## From the equations to the code
+
+| statement | where |
+|---|---|
+| Euler step of the flow ODE | `flow.flow_schedule(steps)`: `a = 1`, `b = -d` |
+| flow-SDE transition (πRL eq. 8–9): mean `x - d v - σ² d / (2t) · x_1`, std `σ √d`, `σ = level · √(t / (1 - t))` | `flow.flow_schedule(steps, level)` as `x' = a x + b v + s ε` |
+| one stochastic step per environment step, the rest deterministic (πRL § 4.2.3) | `flow.one_stochastic_step`, drawn in `collect.Collector.episodes` |
+| log-probability of the scored transition | `flow.log_prob_elements`, `flow.joint_log_prob` |
+| a chunk is one decision; its reward is the chunk's (πRL § 4.3.1) | `collect.Collector.episodes`, `buffer.RolloutBuffer` |
+| GAE (πRL eq. 13) | `returns.gae` |
+| clipped objective and ratio (πRL eq. 14–15) | `ppo.surrogate` |
+| critic on the language model's output (πRL § 4.3.2, π0.5) | `Trainer.policy_prefix_features`, `value.ValueHead` |
+| the action expert trains, the prefix does not (πRL app. B.2) | `Trainer(frozen=["paligemma."])` |
+| the prefix computed once per observation (π0 app.) | kept through the update as well: `records.Records`, `ppo.Transitions.forward` |
+
+## What the papers leave open
+
+πRL does not state these; its reference implementation chooses, and the
+defaults here follow that implementation until a test here decides otherwise.
+Each is an argument or a small function, not a property of the engine.
+
+| choice | default here | alternatives to test |
+|---|---|---|
+| scored elements of a chunk | the executed actions × the environment's dimensions | the whole horizon |
+| which step is stochastic | one index for the whole batch, uniform | one per sample |
+| the first step's σ (singular at t = 1) | its denominator taken at the second time | exclude the first step |
+| discretization of the SDE step | Euler–Maruyama | a step that keeps the path's marginal exactly |
+| advantage normalization | over the iteration, `std + 1e-5` | none; per task |
+| an episode cut by the step limit | an end (no bootstrap) | bootstrap from the critic (`returns.gae(bootstrap=)`) |
+| weighting of decisions | every episode weighs the same | every decision weighs the same |
+| value loss | Huber, clipped to the rollout's value | plain squared error |
+| critic head | MLP (1024, 512, 256) on the mean valid prefix token | distributional |
+| gradient clipping | policy and critic each at norm 1 | jointly |
+| reward at success | 5 (the paper states 1) | 1 |
+| optimizer precision | fp32 master weights under the bf16 model | the host's in-place bf16 AdamW |
+
+Two of these deserve a note.
+
+*Optimizer precision.* At the learning rates of this recipe an AdamW step is
+far below half the spacing of most bf16 weights, and an in-place bf16 update
+rounds it away at every step; `tools/policy_accumulation.py` reports the share
+of stored values a step changes for either optimizer. With fp32 master weights
+every step accumulates.
+
+*The SDE step's discretization.* The Euler–Maruyama step keeps the path's
+marginal only to first order in the step size. A step from t to t' leaves
+`t' - σ² d / (2t)` on the model's noise and adds `σ √d` of fresh noise:
+`d² (σ² / t + σ⁴ / (4 t²))` more variance than the path has at t'
+(`flow.excess_noise_variance`). The last step's surplus lands on the action.
+Whether that surplus is an error or useful exploration is an empirical
+question; πRL reports a drop of the policy's success when the noise is turned
+on and better final results at higher noise levels.
+
+## The contract: a ratio of exactly one
+
+With `gemm_algo = "invariant"` the update's forward returns the rollout's
+velocity bit for bit ([POLICY.md](POLICY.md)). The reference the update
+divides by is then the rollout's own log-probability, and nothing is rescored
+or reweighted. The host keeps its half of that:
+
+- the mean of the transition is formed as the engine forms it, `a x + b v`;
+- a transition's log-probability is added up in a fixed order
+  (`flow.joint_log_prob`), in the rollout and in the update alike. A
+  framework's own reduction over a short batch is not always the bits of the
+  same rows reduced inside a long one;
+- the readings use the quantity the update consumes, not a quantity upstream
+  of it.
+
+`readings.replay_check` runs before the first step of every iteration:
+velocity elements that differ, and the log-ratio as the update forms it. Both
+are zero, so any other reading is a defect. `readings.first_step_gradients`
+puts the first step's gradient under the rollout's reference next to the one
+under a rescored reference; on the invariant arm they are the same bits, on
+the control arm (`gemm_algo = "heuristic"`) their cosine and norms say what a
+framework's shape-dependent arithmetic does to the step.
+
+## Failure modes this is built against
+
+Each of these has been reported against public implementations of on-policy
+VLA fine-tuning, with a loss that looked healthy. The left column is the
+defect; the right is where it cannot happen here, or the check that shows it.
+
+| defect | here |
+|---|---|
+| the rollout's log-probability and the update's differ before a parameter moves, because a GEMM or a reduction depends on the batch | invariant GEMM algorithms in the engine; fixed-order sums in the host; `readings.replay_check` every iteration |
+| optimizer steps smaller than half a bf16 spacing are rounded away, so most of the trained weights never move while the loss and the gradients look normal | fp32 master weights by default; `tools/policy_accumulation.py` and the first iteration's line report the share of stored values that changed |
+| a learning rate or noise level tuned while most weights were frozen by rounding is carried over to an optimizer that moves them | the two optimizers are separate arms, never one recipe; a recipe is quoted with its optimizer |
+| the critic's gradient reaches features the policy shares | the critic reads features the engine returned as values; there is no graph between them |
+| conditional log-probabilities of a denoising chain are averaged instead of added, which takes a root of the ratio and loosens the clip | one scored transition per decision, its elements added; a chain's joint probability, when a method needs it, is the sum of its transitions and is tested as such |
+| a trajectory's noise depends on a global stream's position, so it changes with the batch it was merged into | open: the collector still draws per batch from one generator (see below) |
+| the training loss converges and the policy fails in the environment | the same adapter and schedule serve evaluation and rollout; an evaluation runs before the first update |
+
+**Randomness (open).** A rollout's draws (the initial noise, which step is
+stochastic, that step's noise) should be functions of the run's seed and of
+the decision's identity (episode, decision index), not of a stream's
+position. With a width-invariant engine a trajectory is then a function of
+the weights and its key alone, whatever shares its batch, and a reordered or
+pipelined collection can be checked against the plain one bit for bit.
+
+## Layout
+
+```
+flashrt_train/rl/
+  flow.py       schedule, flow-SDE transition, log-probability
+  collect.py    episodes from a pool of environments
+  records.py    kept prefixes between the rollout and the update
+  buffer.py     an iteration's transitions, GAE at episode end
+  returns.py    GAE, advantage normalization
+  value.py      critic head, value loss
+  ppo.py        the likelihood-ratio update
+  readings.py   replay check, first-step gradients, what moved
+  envs/libero/  simulator processes behind pipes; pi0.5's LIBERO conventions
+examples/
+  ppo_libero.py   arguments and wiring
+  eval_libero.py  success rate of a checkpoint
+tests/rl/         closed-form tests of the pieces above (CPU)
+```
+
+`flashrt_train.rl` imports torch and nothing of a simulator;
+`flashrt_train.rl.envs.libero` adds SentencePiece in the trainer's process,
+and the simulator runs in its own Python (`envs/libero/server.py`).
+
+## Checks
+
+```
+PYTHONPATH=. python -m pytest tests/rl          # formulas, CPU
+```
+
+The gates that need a checkpoint and a device are the policy schedule's
+([POLICY.md](POLICY.md), `tools/policy_loop.py`, `tools/policy_accumulation.py`);
+the loop's own check is the replay reading every iteration prints.

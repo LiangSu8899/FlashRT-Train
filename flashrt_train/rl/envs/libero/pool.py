@@ -1,0 +1,71 @@
+"""LIBERO environments as processes of the simulator's own Python, and a suite's files.
+
+The trainer's process holds the policy; every environment is a process of the simulator's Python (server.py), since
+the simulator pins a numerical stack the trainer does not share. Commands go to some or all of them at once and the
+replies are gathered in order.
+"""
+
+import os
+import pathlib
+import runpy
+import subprocess
+
+import numpy as np
+import torch
+
+from . import wire
+
+MAX_STEPS = {"libero_spatial": 220, "libero_object": 280, "libero_goal": 300, "libero_10": 520, "libero_90": 400}
+
+
+class Tasks:
+    """A LIBERO suite's task names and initial states, read from its files (the simulator package is not imported here)."""
+
+    def __init__(self, libero_root, suite):
+        root = pathlib.Path(libero_root) / "libero" / "libero"
+        self.suite = suite
+        self.names = runpy.run_path(str(root / "benchmark" / "libero_suite_task_map.py"))["libero_task_map"][suite]
+        self._init_dir = root / "init_files" / suite
+
+    def init_states(self, task):
+        states = torch.load(self._init_dir / (self.names[task] + ".pruned_init"), weights_only=False)
+        return np.asarray(states, dtype=np.float64)
+
+
+class EnvPool:
+    """N simulator processes; commands go to all (or some) of them at once and the replies are gathered in order."""
+
+    def __init__(self, n, python, libero_config, egl_device=0, server=None, log=None):
+        server = server or str(pathlib.Path(__file__).with_name("server.py"))
+        env = dict(os.environ, LIBERO_CONFIG_PATH=str(libero_config), MUJOCO_GL="egl", PYOPENGL_PLATFORM="egl",
+                   MUJOCO_EGL_DEVICE_ID=str(egl_device), OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", NUMBA_NUM_THREADS="1")
+        for k in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "CUDA_VISIBLE_DEVICES"):
+            env.pop(k, None)
+        self._log = open(log, "ab") if log else subprocess.DEVNULL  # the simulator's own output (it warns on every start)
+        self.procs = [subprocess.Popen([python, server], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self._log, env=env)
+                      for _ in range(n)]
+        self.n = n
+
+    def _call(self, ids, headers, arrays=None):
+        for k, i in enumerate(ids):
+            wire.send(self.procs[i].stdin, headers[k], arrays[k] if arrays else None)
+        return [wire.recv(self.procs[i].stdout) for i in ids]
+
+    def make(self, suite, task_name, seed=0, ids=None):
+        ids = list(range(self.n)) if ids is None else ids
+        replies = self._call(ids, [{"cmd": "make", "suite": suite, "task": task_name, "seed": seed + i} for i in ids])
+        return replies[0][0]["language"]
+
+    def reset(self, ids, init_states):
+        return self._call(ids, [{"cmd": "reset"}] * len(ids), [{"init_state": s} for s in init_states])
+
+    def step(self, ids, actions):
+        return self._call(ids, [{"cmd": "step"}] * len(ids), [{"actions": np.asarray(a, dtype=np.float32)} for a in actions])
+
+    def close(self):
+        for p in self.procs:
+            try:
+                wire.send(p.stdin, {"cmd": "close"})
+                p.wait(timeout=20)
+            except Exception:
+                p.kill()

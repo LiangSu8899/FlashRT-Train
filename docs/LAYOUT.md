@@ -35,10 +35,14 @@ toolchain under `native/targets/<target>/`, a model's bundle under
 | `flashrt_train/frontends/<framework>/<model>.py` | `loss = step(batch)`; weights in and out of the host checkpoint; class `<Model><Framework>Frontend` | host patches, hardware names | frontend equivalence tests |
 | `flashrt_train/hosts/<host>/` | host adapters and the production-form probe (`form.py`: backend, precision profile, optimizer implementation, clipping, batch, devices, sequence length, features, and a `verify()` against the launcher's real configuration) | private checkpoints, private data | the probe's own tests; the verifier's host-form gate |
 | `flashrt_train/ops/` | T1 autograd operators and T2 region bindings | the T3 step | per-op and per-region gates |
+| `flashrt_train/rl/` | the host side of on-policy improvement ([RL.md](RL.md)): schedule and log-probability, collection, kept-prefix records, returns, critic head, updates, the checks an iteration runs on itself | engine internals (it uses `native.Trainer` only), simulator imports | `tests/rl` closed forms; the replay reading every iteration prints (zero, or a defect) |
+| `flashrt_train/rl/envs/<env>/` | one environment's processes and a model's observation and action conventions for it | algorithm code | an evaluation of a public checkpoint next to its published success rate |
 | `tests/native/kernels/` | kernel-level tests, each with a negative control | checkpoints | GPU, no checkpoint |
 | `tests/native/reference/` | m0 load, m1 forward, m2 backward, m3 step, reduction order, activation policy, C ABI | timing | public checkpoint and reference dump |
 | `tests/native/targets/<target>/` | platform voting, target-specialized kernel comparisons | shared tests | the target's hardware |
 | `tests/python/` | frontend, host adapter and probe tests | GPU-heavy runs | CPU or small GPU |
+| `tests/rl/` | closed-form tests of `flashrt_train/rl` | checkpoints, simulators | CPU |
+| `examples/` | arguments and wiring of a loop over the packages | algorithm code, measured numbers | a same-seed run equal, field for field, to the run before the change |
 | `benchmarks/` | step, GEMM, optimizer, softmax benchmarks and the interleaved A/B driver; every run prints the receipt lines below | correctness tests | same-window interleaved A/B only |
 | `tools/hosts/<host>/dump_reference.py` | the host's reference dump with the doubled-batch arm and one-code draws | private hosts | prints the determinism receipt line |
 | `tools/` | `sigma_assess.py`, `kernel_provenance.py`, `cross_device_gate.py`, `privacy_scan.sh` | experiment logs, measured numbers | CI |

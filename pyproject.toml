@@ -27,6 +27,8 @@ dependencies = [
 [project.optional-dependencies]
 torch = ["torch", "safetensors"]
 jax = ["jax", "safetensors"]
+rl = ["torch"]
+libero = ["torch", "sentencepiece"]
 dev = ["ruff", "pytest"]
 
 [project.urls]

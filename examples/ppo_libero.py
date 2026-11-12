@@ -1,0 +1,259 @@
+"""On-policy fine-tuning of pi0.5 on LIBERO with the rollout and the update on one arithmetic.
+
+PPO over the flow policy's denoising chain (piRL, arXiv 2510.25889, Flow-SDE): at every environment step one
+denoising step, drawn for the batch, is the flow-SDE transition and the others are deterministic; the policy's
+log-probability is that transition's over the executed part of the action chunk; the action expert trains, the vision
+tower and the language model do not; a value head reads the language model's features. Where the paper is silent the
+defaults follow its reference implementation (RLinf): GAE over chunks without a bootstrap past the episode's end,
+advantages normalized over the iteration, every episode weighing the same in the loss, a clipped Huber value loss, one
+optimizer step per global batch accumulated over micro-batches, a few epochs over the same batches. The scale is that
+implementation's small recipe (global batch 256, learning rate 1e-6).
+
+The rollout is FlashRT-Train's policy schedule and so is the update: every transition's prefix is kept as a record,
+and the update evaluates the action expert against it without running the vision tower and the language model again.
+With `--gemm-algo invariant` the update's forward returns the rollout's velocity bit for bit, so every probability
+ratio is exactly 1 before a parameter moves. With `--gemm-algo heuristic` the same engine picks its GEMM algorithms
+per call shape, as a framework does: the control arm.
+
+Each iteration prints what the update's forward makes of the fresh rollout before any step, then the update's
+statistics, the success rates and where the time went; `--mismatch-gradient` adds the first global batch's gradient
+under the rollout's log-probabilities next to the one under a rescored reference.
+
+    PYTHONPATH=<FlashRT-Train> FRT_TRAIN_LIB=<libflashrt_train.so> python examples/ppo_libero.py \
+        --checkpoint-dir <dir> --libero <LIBERO> --sim-python <sim venv>/bin/python --libero-config <dir> \
+        --suite libero_10 --tasks 0,7 --iterations 100 --json run.jsonl
+"""
+
+import argparse
+import json
+import time
+
+import numpy as np
+import torch
+
+from flashrt_train.rl import ppo, readings, returns
+from flashrt_train.rl.buffer import RolloutBuffer
+from flashrt_train.rl.collect import Collector
+from flashrt_train.rl.envs.libero import ACTION_DIM, ENV_ACTION_DIM, EnvPool, Policy, Tasks
+from flashrt_train.rl.records import Records
+from flashrt_train.rl.value import ValueHead
+
+
+def parse():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--checkpoint-dir", required=True)
+    ap.add_argument("--libero", required=True)
+    ap.add_argument("--sim-python", required=True)
+    ap.add_argument("--libero-config", required=True)
+    ap.add_argument("--suite", default="libero_10")
+    ap.add_argument("--tasks", default="0", help="comma-separated task indices; the environments are dealt round robin")
+    ap.add_argument("--envs", type=int, default=32)
+    ap.add_argument("--rollouts", type=int, default=2, help="episodes per environment per iteration")
+    ap.add_argument("--iterations", type=int, default=100)
+    ap.add_argument("--steps", type=int, default=5, help="denoising steps")
+    ap.add_argument("--execute", type=int, default=10, help="actions executed per chunk")
+    ap.add_argument("--max-steps", type=int, default=480, help="episode length in environment steps")
+    ap.add_argument("--noise-level", type=float, default=0.5, help="the flow-SDE transition's noise level")
+    ap.add_argument("--update-epochs", type=int, default=4)
+    ap.add_argument("--global-batch", type=int, default=256, help="rollout slots (environments x episodes x chunks) per optimizer step")
+    ap.add_argument("--micro-batch", type=int, default=64, help="transitions per backward; a global batch accumulates over them")
+    ap.add_argument("--lr", type=float, default=1e-6)
+    ap.add_argument("--value-lr", type=float, default=1e-4)
+    ap.add_argument("--lr-iterations", type=int, default=1000, help="the cosine schedule's length in iterations")
+    ap.add_argument("--min-lr-rate", type=float, default=0.1)
+    ap.add_argument("--adamw", default="fused_fp32_master", choices=("fused_fp32_master", "foreach", "fused_bf16"),
+                    help="fp32 master weights under the bf16 model, or the host's in-place bf16 AdamW")
+    ap.add_argument("--gamma", type=float, default=0.99)
+    ap.add_argument("--lam", type=float, default=0.95)
+    ap.add_argument("--clip", type=float, default=0.2)
+    ap.add_argument("--value-clip", type=float, default=0.2)
+    ap.add_argument("--huber-delta", type=float, default=10.0)
+    ap.add_argument("--reward", type=float, default=5.0, help="reward at success")
+    ap.add_argument("--gemm-algo", default="invariant", choices=("invariant", "heuristic"))
+    ap.add_argument("--text-tokens", type=int, default=40)
+    ap.add_argument("--tokenizer", default=None)
+    ap.add_argument("--eval-every", type=int, default=5, help="iterations between deterministic evaluations (0: never)")
+    ap.add_argument("--eval-rounds", type=int, default=1, help="evaluation episodes per environment (the first initial states)")
+    ap.add_argument("--buffer-device", default="cpu", help="where the prefix records wait for the update: cpu or cuda:N")
+    ap.add_argument("--full-records", action="store_true", help="keep the absent camera's columns in the stored records")
+    ap.add_argument("--replay-check", type=int, default=1024, help="transitions the update's forward re-reads before the first step")
+    ap.add_argument("--mismatch-gradient", action="store_true",
+                    help="per iteration, the first global batch's gradient from the rollout's log-probabilities against the one "
+                         "from the update forward's own (the reference a rescoring pass would give): their cosine and norms")
+    ap.add_argument("--save", default=None, help="file for the trained parameters and the value head after the last iteration")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--egl-device", type=int, default=0)
+    ap.add_argument("--arena-gib", type=float, default=16.0)
+    ap.add_argument("--sim-log", default=None, help="file for the simulator processes' own output (default: dropped)")
+    ap.add_argument("--json", default=None)
+    return ap.parse_args()
+
+
+def resident_gib(pids):
+    total = 0
+    for pid in pids:
+        try:
+            with open(f"/proc/{pid}/status") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        total += int(line.split()[1])
+        except OSError:
+            pass
+    return total / 2**20
+
+
+def main():
+    args = parse()
+    rng = np.random.default_rng(args.seed)
+    tasks = Tasks(args.libero, args.suite)
+    which = [int(t) for t in args.tasks.split(",")]
+    horizon_chunks = args.max_steps // args.execute
+    slots = args.envs * args.rollouts * horizon_chunks
+    if slots % args.global_batch:
+        raise SystemExit(f"{slots} rollout slots are not a multiple of the global batch {args.global_batch}")
+    global_batches = slots // args.global_batch
+    policy = Policy(args.checkpoint_dir, tokenizer=args.tokenizer, text_tokens=args.text_tokens, trainable=True, arena_gib=args.arena_gib,
+                    trainer_kwargs={"gemm_algo": args.gemm_algo, "adamw": args.adamw, "beta1": 0.9, "beta2": 0.95, "eps": 1e-8,
+                                    "weight_decay": 0.01, "max_grad_norm": 1.0})
+    trainer, dev = policy.trainer, policy.device
+    trainer.set_gradient_accumulation(True)
+    gen = torch.Generator(device=dev).manual_seed(args.seed)
+
+    pool = EnvPool(args.envs, args.sim_python, args.libero_config, egl_device=args.egl_device, log=args.sim_log)
+    env_task = [which[i % len(which)] for i in range(args.envs)]
+    prompts, inits = [None] * args.envs, {}
+    for task in which:
+        ids = [i for i in range(args.envs) if env_task[i] == task]
+        language = pool.make(args.suite, tasks.names[task], seed=args.seed, ids=ids)
+        inits[task] = tasks.init_states(task)
+        for i in ids:
+            prompts[i] = language
+    print(f"{args.suite} tasks {which}: {args.envs} environments x {args.rollouts} episodes per iteration, up to {horizon_chunks} chunks each "
+          f"({slots} slots); {args.steps} denoising steps, noise level {args.noise_level}; GEMM algorithms: {args.gemm_algo}; "
+          f"{args.update_epochs} epochs x {global_batches} global batches of {args.global_batch} slots, micro-batch {args.micro_batch}, "
+          f"lr {args.lr:g} / value {args.value_lr:g}, AdamW {args.adamw}", flush=True)
+
+    collector = Collector(policy, pool, prompts, action_dim=ACTION_DIM, steps=args.steps, noise_level=args.noise_level,
+                          execute=args.execute, max_steps=args.max_steps, generator=gen, rng=rng, reward=args.reward)
+    clock, feature_dim = collector.clock, collector.feature_dim
+    torch.manual_seed(args.seed)  # the value head's initialization
+    value_head = ValueHead(feature_dim).to(dev)
+    value_opt = torch.optim.AdamW(value_head.parameters(), lr=args.value_lr, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.01)
+    buf_dev = torch.device(args.buffer_device)
+    records = Records(trainer.policy_record_bytes(), slots, horizon=policy.horizon, text_tokens=args.text_tokens, absent_cameras=[2],
+                      device=dev, buffer_device=buf_dev, full=args.full_records)
+    if not args.full_records and not records.known_layout:
+        print(f"records of {records.bytes} bytes are not the layout this package knows: stored whole", flush=True)
+    print(f"prefix records: {records.bytes / 2**20:.1f} MiB each, {records.stored / 2**20:.1f} MiB stored"
+          f"{' (the absent camera left out)' if records.compact else ''}; room for {slots} on {buf_dev} "
+          f"({slots * records.stored / 2**30:.1f} GiB); simulators hold {resident_gib([p.pid for p in pool.procs]):.1f} GiB", flush=True)
+    trained = [p for p in trainer.params() if p.grad is not None]
+
+    def initial_states(init_ids):
+        return [inits[env_task[i]][init_ids[i] % len(inits[env_task[i]])] for i in range(args.envs)]
+
+    def evaluate(rounds):
+        won = {task: 0 for task in which}
+        for r in range(rounds):
+            per_task = {task: 0 for task in which}
+            init_ids = []
+            for i in range(args.envs):  # every task's environments walk its initial states from the first
+                init_ids.append(r * sum(1 for e in env_task if e == env_task[i]) + per_task[env_task[i]])
+                per_task[env_task[i]] += 1
+            success, _, _ = collector.episodes(initial_states(init_ids))
+            for i, ok in success.items():
+                won[env_task[i]] += int(ok)
+        count = {task: rounds * sum(1 for e in env_task if e == task) for task in which}
+        return {task: (won[task], count[task]) for task in which}
+
+    for iteration in range(args.iterations + 1):
+        row = {"iteration": iteration, "gemm_algo": args.gemm_algo, "adamw": args.adamw, "noise_level": args.noise_level, "tasks": which,
+               "seed": args.seed}
+        if args.eval_every and iteration % args.eval_every == 0:
+            te = time.time()
+            ev = evaluate(args.eval_rounds)
+            row["eval"] = {str(k): v for k, v in ev.items()}
+            row["eval_s"] = time.time() - te
+            print(f"[{iteration:3d}] eval (deterministic): " + "  ".join(f"task {k}: {w}/{c}" for k, (w, c) in ev.items())
+                  + f"   ({row['eval_s']:.0f} s)", flush=True)
+        if iteration == args.iterations:
+            if args.json:
+                with open(args.json, "a") as f:
+                    f.write(json.dumps(row) + "\n")
+            break
+
+        # ---- rollouts ----
+        t0 = time.time()
+        clock["policy"] = clock["sim"] = 0.0
+        buffer = RolloutBuffer(slots, policy.horizon, ACTION_DIM, feature_dim, dev)
+        wins = episodes = 0
+        for _ in range(args.rollouts):
+            init_ids = [int(rng.integers(0, len(inits[env_task[i]]))) for i in range(args.envs)]
+            success, rows_of, steps = collector.episodes(initial_states(init_ids), buffer, records, value_head)
+            wins, episodes = wins + sum(success.values()), episodes + args.envs
+            buffer.close_episodes(rows_of, steps, gamma=args.gamma, lam=args.lam, max_steps=args.max_steps)
+        n = buffer.n
+        t_roll = time.time() - t0
+        adv, ret, weight = buffer.advantage.to(dev), buffer.returns.to(dev), buffer.weight.to(dev)
+        transitions = ppo.Transitions(trainer, buffer, records, collector.ode, collector.sde, horizon=args.execute, dims=ENV_ACTION_DIM)
+        adv_n = returns.normalize(adv[:n])
+
+        # ---- what the update's forward makes of this rollout, before any step ----
+        t1 = time.time()
+        order = torch.randperm(n, generator=torch.Generator().manual_seed(args.seed * 1000 + iteration)).to(dev)
+        check = readings.replay_check(transitions, order, micro_batch=args.micro_batch, limit=args.replay_check, clip=args.clip)
+        row.update({"transitions": n, "train_success": wins / episodes, "rollout_s": t_roll, "policy_s": clock["policy"], "sim_s": clock["sim"]})
+        row.update(check)
+        t_check = time.time() - t1
+
+        # ---- updates: an optimizer step per global batch, the same batches every epoch ----
+        t2 = time.time()
+        lr_scale = ppo.cosine_scale(iteration, args.lr_iterations, args.min_lr_rate)
+        for group in value_opt.param_groups:
+            group["lr"] = args.value_lr * lr_scale
+        order = torch.randperm(n, generator=torch.Generator().manual_seed(args.seed * 1000 + iteration * 10 + 1)).to(dev)
+        parts = [p for p in torch.tensor_split(order, global_batches) if p.numel()]
+        if args.mismatch_gradient:  # what the rollout's reference does to the first step's direction, before anything moves
+            g = readings.first_step_gradients(transitions, parts[0], adv_n, weight, trained, clip=args.clip,
+                                              global_batch=args.global_batch, micro_batch=args.micro_batch)
+            row.update(g)
+            print(f"[{iteration:3d}] first global batch, gradient from the rollout's log-probabilities against the rescored reference: "
+                  f"cosine {g['gradient_cosine']:.6f}, norms {g['gradient_norm_rollout']:.4f} / {g['gradient_norm_rescored']:.4f}, "
+                  f"{g['gradient_elements_differing']} elements differ", flush=True)
+        before = readings.stored_values(trainer, trained, dev) if iteration == 0 else None
+        stats = ppo.update(trainer, value_head, value_opt, transitions, adv_n, ret, weight, parts, lr=args.lr * lr_scale,
+                           epochs=args.update_epochs, global_batch=args.global_batch, micro_batch=args.micro_batch, clip=args.clip,
+                           value_clip=args.value_clip, huber_delta=args.huber_delta)
+        t_update = time.time() - t2
+        with torch.no_grad():
+            residual = ret[:n] - value_head(buffer.feat[:n])
+            explained = 1.0 - float(residual.var() / ret[:n].var().clamp_min(1e-12))
+        row.update({"update_s": t_update, "check_s": t_check, "optimizer_steps": len(stats["loss"]), "lr": args.lr * lr_scale,
+                    "loss": float(np.mean(stats["loss"])), "clip_fraction": float(np.mean(stats["clipped"])),
+                    "approx_kl": float(np.mean(stats["kl"])), "approx_kl_last": stats["kl"][-1], "value_loss": float(np.mean(stats["vloss"])),
+                    "grad_norm": float(np.mean(stats["grad_norm"])), "clip_coefficient": float(np.mean(stats["clip_coefficient"])),
+                    "explained_variance": explained, "advantage_std": float(adv[:n].std())})
+        if before is not None:  # what the first iteration's steps moved, among the stored values
+            row["moved"] = readings.moved(trained, before, readings.stored_values(trainer, trained, dev))
+            print(f"[{iteration:3d}] stored parameter values changed by this iteration's {len(stats['loss'])} steps: "
+                  + ", ".join(f"{m} of {c} {dt} = {100.0 * m / c:.2f}%" for dt, (m, c) in sorted(row["moved"].items())), flush=True)
+            del before
+        replay = (f"replay: {check['replay_differing']} of {check['replay_elements']} velocity elements differ, log-prob gap "
+                  f"{check['logprob_gap']:.2e} per element, {check['joint_logprob_gap_max']:.2e} at most per sample, ratio in "
+                  f"[{check['ratio_min']:.4f}, {check['ratio_max']:.4f}]; ") if check else ""
+        print(f"[{iteration:3d}] train success {wins}/{episodes} = {wins / episodes:.2f}; {n} transitions; {replay}"
+              f"update: {len(stats['loss'])} steps, kl {row['approx_kl']:+.2e} (last {row['approx_kl_last']:+.2e}), clip fraction "
+              f"{row['clip_fraction']:.3f}, grad norm {row['grad_norm']:.3f}, value loss {row['value_loss']:.4f}, explained variance "
+              f"{explained:+.2f}; rollout {t_roll:.0f} s (policy {clock['policy']:.0f}, simulators {clock['sim']:.0f}), update {t_update:.0f} s",
+              flush=True)
+        if args.json:
+            with open(args.json, "a") as f:
+                f.write(json.dumps(row) + "\n")
+    if args.save:
+        state = {p.name: x.cpu() for p, x in zip(trained, readings.stored_values(trainer, trained, dev))}
+        torch.save({"parameters": state, "value_head": value_head.state_dict(), "args": vars(args)}, args.save)
+    pool.close()
+
+
+if __name__ == "__main__":
+    main()

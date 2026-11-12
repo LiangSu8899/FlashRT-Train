@@ -1,6 +1,6 @@
 """One LIBERO environment behind a pipe (run with the simulator's Python).
 
-Commands on stdin, replies on stdout (pipes.py). The observation is what the openpi LIBERO policies are trained on: the
+Commands on stdin, replies on stdout (wire.py). The observation is what the openpi LIBERO policies are trained on: the
 agent view and the wrist view rotated by 180 degrees and resized to 224 x 224, and the 8-dim state (end-effector
 position, axis-angle orientation, gripper joints).
 
@@ -18,7 +18,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import pipes  # noqa: E402
+import wire  # noqa: E402  (a sibling file: this process is not the trainer's environment)
 
 NOOP = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0]
 
@@ -59,12 +59,12 @@ def main():
         return {"image": view("agentview_image"), "wrist_image": view("robot0_eye_in_hand_image"), "state": state}
 
     while True:
-        head, arrays = pipes.recv(inp)
+        head, arrays = wire.recv(inp)
         cmd = head["cmd"]
         if cmd == "close":
             if env is not None:
                 env.close()
-            pipes.send(out, {"ok": True})
+            wire.send(out, {"ok": True})
             return
         if cmd == "make":
             if env is not None:
@@ -73,13 +73,13 @@ def main():
             env = OffScreenRenderEnv(bddl_file_name=bddl, camera_heights=head.get("resolution", 256), camera_widths=head.get("resolution", 256))
             env.seed(int(head.get("seed", 0)))
             size = int(head.get("size", 224))
-            pipes.send(out, {"language": language_of(bddl)})
+            wire.send(out, {"language": language_of(bddl)})
         elif cmd == "reset":
             env.reset()
             obs = env.set_init_state(arrays["init_state"])
             for _ in range(int(head.get("settle", 15))):
                 obs, _, _, _ = env.step(NOOP)
-            pipes.send(out, {"success": bool(env.check_success())}, observe(obs))
+            wire.send(out, {"success": bool(env.check_success())}, observe(obs))
         elif cmd == "step":
             steps, success, obs = 0, False, None
             for action in arrays["actions"]:
@@ -88,7 +88,7 @@ def main():
                 if done:
                     success = True
                     break
-            pipes.send(out, {"steps": steps, "success": success}, observe(obs))
+            wire.send(out, {"steps": steps, "success": success}, observe(obs))
         else:
             raise ValueError(f"unknown command {cmd!r}")
 
