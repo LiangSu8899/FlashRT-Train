@@ -101,42 +101,58 @@ def checksums(trainer, device):
     return out
 
 
-def rank_main(rank, world, device_index, form, args, inbox, outbox):
-    try:
-        import torch
+def open_trainer(rank, world, device_index, form, args, inbox, outbox):
+    """This rank's trainer in the given form, joined to its group when there is one: (trainer, torch device)."""
+    import torch
 
-        from flashrt_train.native import Trainer, comm_unique_id
+    from flashrt_train.native import Trainer, comm_unique_id
 
-        device = torch.device(f"cuda:{device_index}")
-        trainer = Trainer(args.checkpoint, objective="flow_matching", adamw=args.adamw, text_tokens=args.text_tokens, device=device_index,
-                          arena_margin_bytes=int(args.margin_gib * (1 << 30)), **form)
+    trainer = Trainer(args.checkpoint, objective="flow_matching", text_tokens=args.text_tokens, device=device_index,
+                      arena_margin_bytes=int(args.margin_gib * (1 << 30)), **{"adamw": args.adamw, **form})
+    if world > 1:
         if rank == 0:
             outbox.put(("id", rank, comm_unique_id()))
         trainer.set_comm(world, rank, inbox.get())
+    return trainer, torch.device(f"cuda:{device_index}")
+
+
+def take_steps(trainer, device, rank, args, first, last):
+    """Steps `first` to `last` - 1 on this rank's samples (a step's samples depend on the step and the rank alone)."""
+    out = []
+    for step in range(first, last):
+        images, tokens, mask, actions, noise, t = sample(args.batch, args.text_tokens, trainer.suffix_len, args.seed + 1000 * step + rank, device)
+        r = trainer.step(images, tokens, mask, actions, noise, lr=args.lr, actions_dtype="f32", time=t)
+        out.append((r.loss_mean, r.grad_total_norm, r.clip_coefficient))
+    trainer.synchronize()
+    return out
+
+
+def leave(outbox, rank, error):
+    """A failing rank must not leave its peers waiting in the reduction: it reports and exits, and the parent stops them."""
+    traceback.print_exc()
+    outbox.put(("error", rank, f"{type(error).__name__}: {error}"))
+    outbox.close()
+    outbox.join_thread()
+    os._exit(1)
+
+
+def rank_main(rank, world, device_index, form, args, inbox, outbox):
+    try:
+        trainer, device = open_trainer(rank, world, device_index, form, args, inbox, outbox)
         before = checksums(trainer, device)
-        steps = []
-        for step in range(args.steps):
-            images, tokens, mask, actions, noise, t = sample(args.batch, args.text_tokens, trainer.suffix_len,
-                                                             args.seed + 1000 * step + rank, device)
-            r = trainer.step(images, tokens, mask, actions, noise, lr=args.lr, actions_dtype="f32", time=t)
-            steps.append((r.loss_mean, r.grad_total_norm, r.clip_coefficient))
-        trainer.synchronize()
+        steps = take_steps(trainer, device, rank, args, 0, args.steps)
         outbox.put(("done", rank, {"before": before, "after": checksums(trainer, device), "steps": steps}))
         inbox.get()  # every rank has reported: leave the group together
         trainer.close()
-    except BaseException as e:  # a failing rank must not leave its peers waiting in the reduction: the parent stops them
-        traceback.print_exc()
-        outbox.put(("error", rank, f"{type(e).__name__}: {e}"))
-        outbox.close()
-        outbox.join_thread()
-        os._exit(1)
+    except BaseException as e:
+        leave(outbox, rank, e)
 
 
-def run_form(ctx, form, args, devices):
-    """One form in fresh processes: ({rank: result}, [errors])."""
+def run_group(ctx, target, devices, payload, args):
+    """One process per device running `target(rank, world, device, *payload, args, inbox, outbox)`: ({rank: result}, [errors])."""
     world = len(devices)
     outbox, inboxes = ctx.Queue(), [ctx.Queue() for _ in devices]
-    procs = [ctx.Process(target=rank_main, args=(rank, world, devices[rank], form, args, inboxes[rank], outbox)) for rank in range(world)]
+    procs = [ctx.Process(target=target, args=(rank, world, devices[rank], *payload, args, inboxes[rank], outbox)) for rank in range(world)]
     for p in procs:
         p.start()
     done, errors, deadline = {}, [], time.time() + args.timeout
@@ -199,7 +215,7 @@ def main():
     for name in names:
         title, form = FORMS[name]
         t0 = time.time()
-        done, errors = run_form(ctx, form, args, devices)
+        done, errors = run_group(ctx, rank_main, devices, (form,), args)
         row = {"form": form, "errors": errors, "seconds": time.time() - t0}
         if not errors:
             first = done[0]

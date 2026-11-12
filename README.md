@@ -236,6 +236,16 @@ optimizer's step. `tools/data_parallel_check.py` runs a few steps in each of
 these forms on two or more GPUs and checks that every rank ends on the same
 parameters.
 
+A run resumes on the same bits from its trained parameters, the optimizer's
+state of each and the step count. The optimizer's state is addressed by
+parameter and byte, the same for any group: `Trainer.state_range` gives the
+bytes a trainer holds (all of a state, or its rank's slice once the optimizer
+is sharded), and `read_state` / `write_state`, `read_param_bytes` /
+`write_param_bytes` move ranges of them through host memory. The files a
+sharded group's ranks write can therefore be restored into a group that shares
+the state differently. `tools/resume_check.py` checks a run stopped and
+resumed against the run that did not stop, on one device and in a group.
+
 ## Layout
 
 ```
