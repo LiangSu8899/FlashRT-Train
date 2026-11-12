@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define FRT_TRAIN_ABI_VERSION 16
+#define FRT_TRAIN_ABI_VERSION 17
 
 typedef struct frt_trainer frt_trainer;
 
@@ -170,6 +170,20 @@ int64_t frt_trainer_param_index(const frt_trainer* trainer, const char* name);
    writing parameters of a profile with bf16 shadows, the shadows are refreshed. */
 int frt_trainer_read_param(const frt_trainer* trainer, int64_t index, void* dst_device, size_t nbytes);
 int frt_trainer_write_param(frt_trainer* trainer, int64_t index, const void* src_device, size_t nbytes);
+/* The optimizer's state, for a checkpoint that resumes exactly. Per trained parameter, three states: FRT_STATE_EXP_AVG and
+   FRT_STATE_EXP_AVG_SQ (AdamW's moments, in the parameter's dtype, or fp32 under adamw "fused_fp32_master"), and
+   FRT_STATE_MASTER (the fp32 master copy the stored parameter is the rounding of; "fused_fp32_master" only).
+   frt_trainer_state_bytes is a state's size, 0 where it does not exist (a parameter out of the graph or frozen, no
+   optimizer, no master, a parameter another rank owns). Reads and writes are device-to-device copies of exactly that
+   size. A resume writes the parameters (frt_trainer_write_param), every state and the step count; the next step's
+   bias correction follows from the count. */
+enum frt_state { FRT_STATE_EXP_AVG = 0, FRT_STATE_EXP_AVG_SQ = 1, FRT_STATE_MASTER = 2 };
+size_t frt_trainer_state_bytes(const frt_trainer* trainer, int64_t index, int which);
+int frt_trainer_read_state(const frt_trainer* trainer, int64_t index, int which, void* dst_device, size_t nbytes);
+int frt_trainer_write_state(frt_trainer* trainer, int64_t index, int which, const void* src_device, size_t nbytes);
+int64_t frt_trainer_optimizer_steps(const frt_trainer* trainer);
+int frt_trainer_set_optimizer_steps(frt_trainer* trainer, int64_t steps);
+
 /* Device-to-device copy of a parameter's gradient from the last backward (its dtype), for gates and inspection. */
 int frt_trainer_read_grad(const frt_trainer* trainer, int64_t index, void* dst_device, size_t nbytes);
 

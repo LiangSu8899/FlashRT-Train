@@ -16,7 +16,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
-ABI_VERSION = 16
+ABI_VERSION = 17
 BF16, F32, I64 = 0, 1, 2
 _DTYPE_NAMES = {BF16: "bf16", F32: "f32", I64: "i64"}
 
@@ -139,6 +139,13 @@ def _load():
     lib.frt_trainer_optimizer_step.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.POINTER(_Result)]
     lib.frt_trainer_set_gradient_accumulation.argtypes = [ctypes.c_void_p, ctypes.c_int]
     lib.frt_trainer_zero_gradients.argtypes = [ctypes.c_void_p]
+    lib.frt_trainer_state_bytes.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_int]
+    lib.frt_trainer_state_bytes.restype = ctypes.c_size_t
+    lib.frt_trainer_read_state.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
+    lib.frt_trainer_write_state.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
+    lib.frt_trainer_optimizer_steps.argtypes = [ctypes.c_void_p]
+    lib.frt_trainer_optimizer_steps.restype = ctypes.c_int64
+    lib.frt_trainer_set_optimizer_steps.argtypes = [ctypes.c_void_p, ctypes.c_int64]
     lib.frt_profile_enabled.restype = ctypes.c_int
     lib.frt_profile_reset.restype = None
     lib.frt_profile_report.argtypes = [ctypes.c_double]
@@ -639,6 +646,31 @@ class Trainer:
         """Copies a parameter's gradient from the last backward into `dst` (a device tensor of the gradient's size)."""
         nbytes = int(dst.numel() * dst.element_size()) if hasattr(dst, "element_size") else int(dst.nbytes)
         self._check(self._lib.frt_trainer_read_grad(self._h, index, ctypes.c_void_p(_device_ptr(dst)), nbytes))
+
+    # the optimizer's states of a parameter, for a checkpoint that resumes exactly
+    STATE_EXP_AVG, STATE_EXP_AVG_SQ, STATE_MASTER = 0, 1, 2
+
+    def state_bytes(self, index: int, which: int) -> int:
+        """A state's size in bytes; 0 where it does not exist (a frozen parameter, no optimizer, no fp32 master)."""
+        return int(self._lib.frt_trainer_state_bytes(self._h, index, which))
+
+    def read_state(self, index: int, which: int, dst: Any) -> None:
+        """Copies a parameter's optimizer state into `dst` (a device tensor of exactly `state_bytes` bytes)."""
+        nbytes = int(dst.numel() * dst.element_size())
+        self._check(self._lib.frt_trainer_read_state(self._h, index, which, ctypes.c_void_p(_device_ptr(dst)), nbytes))
+
+    def write_state(self, index: int, which: int, src: Any) -> None:
+        nbytes = int(src.numel() * src.element_size())
+        self._check(self._lib.frt_trainer_write_state(self._h, index, which, ctypes.c_void_p(_device_ptr(src)), nbytes))
+
+    @property
+    def optimizer_steps(self) -> int:
+        """Optimizer steps taken (AdamW's bias correction follows from it)."""
+        return int(self._lib.frt_trainer_optimizer_steps(self._h))
+
+    @optimizer_steps.setter
+    def optimizer_steps(self, steps: int) -> None:
+        self._check(self._lib.frt_trainer_set_optimizer_steps(self._h, int(steps)))
 
     def write_param(self, index: int, src: Any) -> None:
         nbytes = int(src.numel() * src.element_size()) if hasattr(src, "element_size") else int(src.nbytes)

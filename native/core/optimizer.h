@@ -72,6 +72,12 @@ class FlatAdamW {
   void step_finish(DeviceBuffer& grads);
 
   int64_t steps() const { return step_; }
+  // For a checkpoint that resumes exactly: the step count (the next step's bias correction follows from it) and, per
+  // parameter this optimizer owns, the bytes of one of its states (0 exp_avg, 1 exp_avg_sq, 2 the fp32 master copy,
+  // which exists under kFusedFp32Master only). state_data is null where the state does not exist.
+  void set_steps(int64_t steps) { step_ = steps; }
+  size_t state_nbytes(const ParamView& p) const { return p.nbytes * state_factor(p.dtype); }
+  void* state_data(int which, const ParamView& p);
   // Optimizer states in the state layout: the owned gradient bytes in order, each parameter's state in state_dtype()
   // (the parameter's dtype, or fp32 for every parameter under kFusedFp32Master, where a bf16 parameter's state takes
   // twice its gradient bytes and an fp32 parameter's the same). state_offset() gives a parameter's byte offset.

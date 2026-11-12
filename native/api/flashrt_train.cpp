@@ -1009,6 +1009,67 @@ int frt_trainer_set_comm(frt_trainer* trainer, int world, int rank, const void* 
 
 int frt_trainer_comm_world(const frt_trainer* trainer) { return trainer && trainer->comm ? trainer->comm->world() : 1; }
 
+namespace {
+// A state's device pointer and size; null and 0 where it does not exist.
+void* state_of(const frt_trainer* trainer, int64_t index, int which, size_t* nbytes) {
+  *nbytes = 0;
+  if (!trainer || !trainer->optimizer || which < 0 || which > 2) return nullptr;
+  const auto& params = trainer->weights->params();
+  if (index < 0 || index >= static_cast<int64_t>(params.size())) return nullptr;
+  const ParamView& p = params[static_cast<size_t>(index)];
+  void* data = trainer->optimizer->state_data(which, p);
+  if (data) *nbytes = trainer->optimizer->state_nbytes(p);
+  return data;
+}
+}  // namespace
+
+size_t frt_trainer_state_bytes(const frt_trainer* trainer, int64_t index, int which) {
+  size_t nbytes = 0;
+  state_of(trainer, index, which, &nbytes);
+  return nbytes;
+}
+
+int frt_trainer_read_state(const frt_trainer* trainer, int64_t index, int which, void* dst_device, size_t nbytes) {
+  if (!trainer || !dst_device) return fail("trainer and dst are required");
+  size_t have = 0;
+  void* data = state_of(trainer, index, which, &have);
+  if (!data) return fail("no such optimizer state");
+  if (nbytes != have) return fail("size mismatch for an optimizer state");
+  try {
+    trainer->make_current();
+    copy_device_to_device(dst_device, data, nbytes);
+    trainer->finish();
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+int frt_trainer_write_state(frt_trainer* trainer, int64_t index, int which, const void* src_device, size_t nbytes) {
+  if (!trainer || !src_device) return fail("trainer and src are required");
+  size_t have = 0;
+  void* data = state_of(trainer, index, which, &have);
+  if (!data) return fail("no such optimizer state");
+  if (nbytes != have) return fail("size mismatch for an optimizer state");
+  try {
+    trainer->make_current();
+    copy_device_to_device(data, src_device, nbytes);
+    trainer->finish();
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+int64_t frt_trainer_optimizer_steps(const frt_trainer* trainer) { return trainer && trainer->optimizer ? trainer->optimizer->steps() : 0; }
+
+int frt_trainer_set_optimizer_steps(frt_trainer* trainer, int64_t steps) {
+  if (!trainer || !trainer->optimizer) return fail("the trainer has no optimizer");
+  if (steps < 0) return fail("the step count must not be negative");
+  trainer->optimizer->set_steps(steps);
+  return 0;
+}
+
 int frt_trainer_read_grad(const frt_trainer* trainer, int64_t index, void* dst_device, size_t nbytes) {
   if (!trainer || !dst_device) return fail("trainer and dst are required");
   const auto& params = trainer->weights->params();

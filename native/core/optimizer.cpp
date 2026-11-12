@@ -71,6 +71,12 @@ std::pair<size_t, size_t> shard_bounds(size_t total, int shards, int shard) {
 }
 }  // namespace
 
+void* FlatAdamW::state_data(int which, const ParamView& p) {
+  if (!p.in_graph || !owns(p)) return nullptr;
+  DeviceBuffer* buffer = which == 0 ? &exp_avg_ : which == 1 ? &exp_avg_sq_ : which == 2 && has_master() ? &master_ : nullptr;
+  return buffer ? static_cast<char*>(buffer->data()) + state_byte(p.grad_offset) : nullptr;
+}
+
 size_t FlatAdamW::state_byte(size_t grad_offset) const {
   auto it = std::upper_bound(segments_.begin(), segments_.end(), grad_offset,
                              [](size_t g, const StateSegment& seg) { return g < seg.grad_lo; });
