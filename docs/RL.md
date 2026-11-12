@@ -203,6 +203,10 @@ order one group would have written them, and an episode is the same episode.
 `--batch-check` collects a round both ways and compares it row for row. How
 much time the overlap saves depends on what else the device does: simulators
 that render on the policy's device take their turns on it.
+It pays in full when a group's policy time is about the time its simulators
+need for a chunk: with too few environments a turn still waits for the
+simulators, and with more groups than that the batches get small and the
+policy slower per sample.
 
 The critic's values are set after a round (`buffer.RolloutBuffer.set_values`),
 from the stored features in chunks of a fixed size, so a value does not depend

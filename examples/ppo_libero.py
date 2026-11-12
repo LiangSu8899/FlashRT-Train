@@ -91,8 +91,9 @@ def parse():
     ap.add_argument("--phases", action="store_true",
                     help="time the rollout and the update phase by phase, each closed by a device synchronization (the run is "
                          "slower for it); with FRT_TRAIN_SYNC_PROFILE set, the engine's own ranges and operations as well")
-    ap.add_argument("--groups", type=int, default=1,
-                    help="groups of environments that take turns: a group simulates its chunk while the policy serves the next")
+    ap.add_argument("--groups", type=int, default=2,
+                    help="groups of environments that take turns: a group simulates its chunk while the policy serves the next "
+                         "(1: every environment in one batch, the device idle while they simulate; the transitions are the same)")
     ap.add_argument("--batch-check", action="store_true",
                     help="before the first iteration, on one recorded stochastic round: the policy on every decision's batch "
                          "against its two halves, the simulator on the round's own actions again, and the round collected "
