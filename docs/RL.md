@@ -149,10 +149,17 @@ kept apart on purpose:
   control arm differs from the first decision on;
 - the simulator: the round's own actions again from the same initial states,
   every observation against the first time. This is a property of the
-  environment, not of this package. A simulator that keeps solver state
-  across resets returns other observations a few decisions into an episode,
-  and then an end-to-end comparison of two collections says nothing about the
-  policy; the first part is the one that does.
+  environment, not of this package, and an end-to-end comparison of two
+  collections says nothing about the policy unless it holds; the first part
+  is the one that does.
+
+LIBERO rebuilds the scene at every reset and draws from the process's global
+generator while it does, so the same initial state reset twice is not the
+same scene, and the difference shows a few decisions into the episode, at the
+first contacts. `envs/libero` therefore sends a scene seed with every reset
+(the run's seed, the task, the initial state): the same start is the same
+scene, an evaluation episode is the same episode at every evaluation, and the
+simulator part of the check reads zero.
 
 Still open: the stochastic step's index is one per round and decision, shared
 by the batch (the sampler takes one schedule per call); one per episode needs
@@ -171,6 +178,7 @@ flashrt_train/rl/
   value.py      critic head, value loss
   ppo.py        the likelihood-ratio update
   readings.py   replay check, first-step gradients, what moved
+  phases.py     wall time by phase
   envs/libero/  simulator processes behind pipes; pi0.5's LIBERO conventions
 examples/
   ppo_libero.py   arguments and wiring
@@ -181,6 +189,14 @@ tests/rl/         closed-form tests of the pieces above (CPU)
 `flashrt_train.rl` imports torch and nothing of a simulator;
 `flashrt_train.rl.envs.libero` adds SentencePiece in the trainer's process,
 and the simulator runs in its own Python (`envs/libero/server.py`).
+
+## Where the time goes
+
+`examples/ppo_libero.py --phases` times the rollout and the update phase by
+phase (`phases.Phases`: a lap ends with a device synchronization, so a phase
+is charged what it enqueued, and the run is slower for it). With
+`FRT_TRAIN_SYNC_PROFILE` set in the environment the engine's own ranges and
+leaf operations are printed under each table (`native.profile_report`).
 
 ## Checks
 

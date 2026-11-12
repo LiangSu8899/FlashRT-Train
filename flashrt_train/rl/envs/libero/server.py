@@ -5,8 +5,10 @@ agent view and the wrist view rotated by 180 degrees and resized to 224 x 224, a
 position, axis-angle orientation, gripper joints).
 
     make   {suite, task, resolution, seed}            -> {language}
-    reset  + init_state f64 [n]                       -> observation            (the scene set to an initial state, then
-                                                                                 `settle` steps of a no-op with the gripper open)
+    reset  {scene_seed?} + init_state f64 [n]         -> observation            (the scene set to an initial state, then
+                                                                                 `settle` steps of a no-op with the gripper open;
+                                                                                 with `scene_seed` the scene's own draws are
+                                                                                 that seed's: the same reset, the same scene)
     step   + actions f32 [k, 7]                       -> observation, {steps, success}   (stops at success)
     close
 """
@@ -75,6 +77,8 @@ def main():
             size = int(head.get("size", 224))
             wire.send(out, {"language": language_of(bddl)})
         elif cmd == "reset":
+            if "scene_seed" in head:  # the reset rebuilds the scene and draws from the global generator while it does
+                np.random.seed(int(head["scene_seed"]) % 2**32)
             env.reset()
             obs = env.set_init_state(arrays["init_state"])
             for _ in range(int(head.get("settle", 15))):

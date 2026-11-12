@@ -64,11 +64,15 @@ class Policy:
         blank = torch.full_like(base, -1.0)
         return [base, wrist, blank], np.tile(np.asarray([[1, 1, 0]], dtype=np.uint8), (len(observations), 1))
 
-    def prefix(self, observations, prompts):
+    def observation(self, observations, prompts):
+        """The engine's inputs for a batch of observations, on the device. They must outlive the calls that read them."""
         images, cameras = self.images(observations)
         tokens, masks = self.tokens(prompts)
-        self.trainer.policy_prefix(images, tokens, masks, image_masks=cameras)
         return {"images": images, "tokens": tokens, "masks": masks, "cameras": cameras}
+
+    def prefix(self, inputs):
+        """The kept prefix of `observation`'s result."""
+        self.trainer.policy_prefix(inputs["images"], inputs["tokens"], inputs["masks"], image_masks=inputs["cameras"])
 
     def env_actions(self, raw):
         """The simulator's actions [B, horizon, 7] from the model's normalized output (the checkpoint's quantile statistics)."""

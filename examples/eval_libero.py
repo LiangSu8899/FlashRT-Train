@@ -61,7 +61,8 @@ def main():
                 ids = list(range(min(args.envs, args.episodes - first)))
                 starts = [(first + i) % len(inits) for i in ids]
                 keys = [(0, task * 1_000_000 + start) for start in starts]  # an episode's noise goes with its task and initial state
-                success, _, steps = collector.episodes(ids, [inits[start] for start in starts], keys)
+                scenes = [(args.seed * 1_000_003 + task * 10_007 + start) % 2**32 for start in starts]
+                success, _, steps = collector.episodes(ids, [inits[start] for start in starts], keys, scene_seeds=scenes)
                 successes += sum(success.values())
                 episodes += len(ids)
                 chunks += max(-(-n // args.execute) for n in steps.values())

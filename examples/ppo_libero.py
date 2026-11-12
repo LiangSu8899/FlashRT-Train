@@ -31,11 +31,13 @@ import time
 import numpy as np
 import torch
 
+from flashrt_train import native
 from flashrt_train.rl import ppo, readings, returns
 from flashrt_train.rl.buffer import RolloutBuffer
 from flashrt_train.rl.collect import Collector
 from flashrt_train.rl.draws import Draws
 from flashrt_train.rl.envs.libero import ACTION_DIM, ENV_ACTION_DIM, EnvPool, Policy, Tasks
+from flashrt_train.rl.phases import Phases
 from flashrt_train.rl.records import Records
 from flashrt_train.rl.value import ValueHead
 
@@ -83,6 +85,9 @@ def parse():
     ap.add_argument("--mismatch-gradient", action="store_true",
                     help="per iteration, the first global batch's gradient from the rollout's log-probabilities against the one "
                          "from the update forward's own (the reference a rescoring pass would give): their cosine and norms")
+    ap.add_argument("--phases", action="store_true",
+                    help="time the rollout and the update phase by phase, each closed by a device synchronization (the run is "
+                         "slower for it); with FRT_TRAIN_SYNC_PROFILE set, the engine's own ranges and operations as well")
     ap.add_argument("--batch-check", action="store_true",
                     help="before the first iteration: one stochastic round with every environment in one batch, then the same "
                          "episodes in two halves; every stored element must be equal")
@@ -138,8 +143,25 @@ def main():
           f"{args.update_epochs} epochs x {global_batches} global batches of {args.global_batch} slots, micro-batch {args.micro_batch}, "
           f"lr {args.lr:g} / value {args.value_lr:g}, AdamW {args.adamw}", flush=True)
 
+    def synchronize():
+        trainer.synchronize()
+        torch.cuda.synchronize(dev)
+
+    phases = Phases(synchronize) if args.phases else Phases()
     collector = Collector(policy, pool, prompts, action_dim=ACTION_DIM, steps=args.steps, noise_level=args.noise_level,
-                          execute=args.execute, max_steps=args.max_steps, draws=Draws(args.seed), reward=args.reward)
+                          execute=args.execute, max_steps=args.max_steps, draws=Draws(args.seed), reward=args.reward, phases=phases)
+
+    def report_phases(title, per, unit):
+        seconds = phases.take()
+        if not seconds:
+            return {}
+        total = sum(seconds.values())
+        print(f"       {title}: {total:.2f} s synchronized, {1e3 * total / per:.2f} ms per {unit}: "
+              + ", ".join(f"{name} {1e3 * t / per:.2f}" for name, t in sorted(seconds.items(), key=lambda kv: -kv[1])), flush=True)
+        if native.profile_enabled():
+            native.profile_report(per)
+            native.profile_reset()
+        return seconds
     clock, feature_dim = collector.clock, collector.feature_dim
     torch.manual_seed(args.seed)  # the value head's initialization
     value_head = ValueHead(feature_dim).to(dev)
@@ -157,6 +179,10 @@ def main():
     def initial_states(init_ids):
         return [inits[env_task[i]][init_ids[i] % len(inits[env_task[i]])] for i in range(args.envs)]
 
+    def scene_seeds(init_ids):
+        """A scene's own draws go with the run, the task and the initial state: the same start is the same scene."""
+        return [(args.seed * 1_000_003 + env_task[i] * 10_007 + init_ids[i] % len(inits[env_task[i]])) % 2**32 for i in range(args.envs)]
+
     def evaluate(rounds):
         won = {task: 0 for task in which}
         for r in range(rounds):
@@ -166,7 +192,7 @@ def main():
                 init_ids.append(r * sum(1 for e in env_task if e == env_task[i]) + per_task[env_task[i]])
                 per_task[env_task[i]] += 1
             keys = [(EVALUATION, env_task[i] * 1_000_000 + init_ids[i]) for i in range(args.envs)]  # the same noise at every evaluation
-            success, _, _ = collector.episodes(range(args.envs), initial_states(init_ids), keys)
+            success, _, _ = collector.episodes(range(args.envs), initial_states(init_ids), keys, scene_seeds=scene_seeds(init_ids))
             for i, ok in success.items():
                 won[env_task[i]] += int(ok)
         count = {task: rounds * sum(1 for e in env_task if e == task) for task in which}
@@ -177,7 +203,8 @@ def main():
         observations, every decision's batch against the same decisions in two halves in the other order; and the
         simulator, the same initial state and the same first chunk twice."""
         everyone = list(range(args.envs))
-        states = initial_states([i // len(which) for i in everyone])
+        start = [i // len(which) for i in everyone]
+        states, scenes = initial_states(start), scene_seeds(start)
         keys = [(CHECK, i) for i in everyone]
         log, plain = [], collector.act
 
@@ -189,7 +216,7 @@ def main():
 
         collector.act = recording
         buf = RolloutBuffer(args.envs * horizon_chunks, policy.horizon, ACTION_DIM, feature_dim, dev)
-        collector.episodes(everyone, states, keys, (CHECK, 0), buf, None, value_head)
+        collector.episodes(everyone, states, keys, (CHECK, 0), buf, None, value_head, scene_seeds=scenes)
         collector.act = plain
         fields = {name: [0, 0] for name in ("feature", "x", "v", "actions")}
         first = {name: None for name in fields}
@@ -210,7 +237,7 @@ def main():
               + ", ".join(f"{name} {d} of {n}" + (f" (first at decision {first[name][0]}, {first[name][1]} -> {first[name][2]})" if d else "")
                           for name, (d, n) in fields.items()), flush=True)
         # the simulator: the logged episodes' own actions again, from the same initial states
-        replies = pool.reset(everyone, states)
+        replies = pool.reset(everyone, states, scenes)
         obs, steps = {i: r[1] for i, r in zip(everyone, replies)}, {i: 0 for i in everyone}
         sim, sim_first = [0, 0], None
         for obs_then, active, decision, _, _, out in log:
@@ -249,6 +276,10 @@ def main():
         # ---- rollouts ----
         t0 = time.time()
         clock["policy"] = clock["sim"] = 0.0
+        phases.take()
+        collector.calls = 0
+        if args.phases and native.profile_enabled():
+            native.profile_reset()
         buffer = RolloutBuffer(slots, policy.horizon, ACTION_DIM, feature_dim, dev)
         wins = episodes = 0
         for r in range(args.rollouts):
@@ -256,13 +287,16 @@ def main():
             first = (iteration * args.rollouts + r) * args.envs
             keys = [(TRAINING, first + i) for i in range(args.envs)]
             success, rows_of, steps = collector.episodes(range(args.envs), initial_states(init_ids), keys,
-                                                         (TRAINING, iteration * args.rollouts + r), buffer, records, value_head)
+                                                         (TRAINING, iteration * args.rollouts + r), buffer, records, value_head,
+                                                         scene_seeds=scene_seeds(init_ids))
             wins, episodes = wins + sum(success.values()), episodes + args.envs
             buffer.close_episodes(rows_of, steps, gamma=args.gamma, lam=args.lam, max_steps=args.max_steps)
         n = buffer.n
         t_roll = time.time() - t0
         adv, ret, weight = buffer.advantage.to(dev), buffer.returns.to(dev), buffer.weight.to(dev)
-        transitions = ppo.Transitions(trainer, buffer, records, collector.ode, collector.sde, horizon=args.execute, dims=ENV_ACTION_DIM)
+        row_phases = {"phases_rollout": report_phases(f"rollout phases, {collector.calls} batched decisions", collector.calls, "decision")}
+        transitions = ppo.Transitions(trainer, buffer, records, collector.ode, collector.sde, horizon=args.execute, dims=ENV_ACTION_DIM,
+                                      phases=phases)
         adv_n = returns.normalize(adv[:n])
 
         # ---- what the update's forward makes of this rollout, before any step ----
@@ -272,6 +306,9 @@ def main():
         row.update({"transitions": n, "train_success": wins / episodes, "rollout_s": t_roll, "policy_s": clock["policy"], "sim_s": clock["sim"]})
         row.update(check)
         t_check = time.time() - t1
+        phases.take()
+        if args.phases and native.profile_enabled():
+            native.profile_reset()
 
         # ---- updates: an optimizer step per global batch, the same batches every epoch ----
         t2 = time.time()
@@ -292,6 +329,9 @@ def main():
                            epochs=args.update_epochs, global_batch=args.global_batch, micro_batch=args.micro_batch, clip=args.clip,
                            value_clip=args.value_clip, huber_delta=args.huber_delta)
         t_update = time.time() - t2
+        if args.phases:
+            row_phases["phases_update"] = report_phases(f"update phases, {len(stats['loss'])} optimizer steps", len(stats["loss"]), "step")
+            row.update(row_phases)
         with torch.no_grad():
             residual = ret[:n] - value_head(buffer.feat[:n])
             explained = 1.0 - float(residual.var() / ret[:n].var().clamp_min(1e-12))

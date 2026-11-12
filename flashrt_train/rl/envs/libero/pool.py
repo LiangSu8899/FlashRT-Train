@@ -56,8 +56,12 @@ class EnvPool:
         replies = self._call(ids, [{"cmd": "make", "suite": suite, "task": task_name, "seed": seed + i} for i in ids])
         return replies[0][0]["language"]
 
-    def reset(self, ids, init_states):
-        return self._call(ids, [{"cmd": "reset"}] * len(ids), [{"init_state": s} for s in init_states])
+    def reset(self, ids, init_states, scene_seeds=None):
+        """Each environment to its initial state. With `scene_seeds`, the simulator's own draws while it rebuilds the
+        scene are those seeds', so an initial state reset twice is the same scene twice; without, they follow the
+        simulator's generator from wherever earlier resets left it."""
+        heads = [{"cmd": "reset"} if scene_seeds is None else {"cmd": "reset", "scene_seed": int(seed)} for seed in (scene_seeds or ids)]
+        return self._call(ids, heads, [{"init_state": s} for s in init_states])
 
     def step(self, ids, actions):
         return self._call(ids, [{"cmd": "step"}] * len(ids), [{"actions": np.asarray(a, dtype=np.float32)} for a in actions])
