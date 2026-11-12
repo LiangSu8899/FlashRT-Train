@@ -12,5 +12,7 @@ of the engine but that class:
     value      the critic head on the prefix features
     ppo        the likelihood-ratio update
     readings   what an iteration checks about itself: replay, the first step's gradient, what moved
+    checkpoint the run's state between two iterations, resumed on the same bits
+    phases     wall time by phase
     envs       environments it has been run against (each brings its own dependencies)
 """

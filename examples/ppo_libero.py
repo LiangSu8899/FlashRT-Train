@@ -32,7 +32,7 @@ import numpy as np
 import torch
 
 from flashrt_train import native
-from flashrt_train.rl import ppo, readings, returns
+from flashrt_train.rl import checkpoint, ppo, readings, returns
 from flashrt_train.rl.buffer import RolloutBuffer
 from flashrt_train.rl.collect import Collector
 from flashrt_train.rl.draws import Draws
@@ -41,7 +41,7 @@ from flashrt_train.rl.phases import Phases
 from flashrt_train.rl.records import RecordLayout, Records
 from flashrt_train.rl.value import ValueHead
 
-TRAINING, EVALUATION, CHECK = 0, 1, 2  # key spaces of episodes
+TRAINING, EVALUATION, CHECK, STARTS = 0, 1, 2, 3  # key spaces: episodes of each kind, and the rounds' initial states
 
 
 def parse():
@@ -99,6 +99,9 @@ def parse():
                          "against its two halves, the simulator on the round's own actions again, and the round collected "
                          "in one group against the same round collected in two")
     ap.add_argument("--save", default=None, help="file for the trained parameters and the value head after the last iteration")
+    ap.add_argument("--checkpoint", default=None, help="file for the run's state (parameters, optimizer, critic), rewritten as it goes")
+    ap.add_argument("--checkpoint-every", type=int, default=10, help="iterations between checkpoints")
+    ap.add_argument("--resume", default=None, help="a checkpoint to continue from: the run goes on as if it had not stopped")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--egl-device", type=int, default=0)
     ap.add_argument("--arena-gib", type=float, default=16.0)
@@ -122,7 +125,6 @@ def resident_gib(pids):
 
 def main():
     args = parse()
-    rng = np.random.default_rng(args.seed)
     tasks = Tasks(args.libero, args.suite)
     which = [int(t) for t in args.tasks.split(",")]
     horizon_chunks = args.max_steps // args.execute
@@ -156,8 +158,9 @@ def main():
         torch.cuda.synchronize(dev)
 
     phases = Phases(synchronize) if args.phases else Phases()
+    draws = Draws(args.seed)
     collector = Collector(policy, pool, prompts, action_dim=ACTION_DIM, steps=args.steps, noise_level=args.noise_level,
-                          execute=args.execute, max_steps=args.max_steps, draws=Draws(args.seed), reward=args.reward, phases=phases)
+                          execute=args.execute, max_steps=args.max_steps, draws=draws, reward=args.reward, phases=phases)
 
     def report_phases(title, per, unit):
         seconds = phases.take()
@@ -277,7 +280,11 @@ def main():
                 "turns_rows_equal": bool(same_rows), **{f"turns_{name}": d for name, d in turns.items()}}
 
     checked = batch_check() if args.batch_check else {}
-    for iteration in range(args.iterations + 1):
+    first_iteration = 0
+    if args.resume:
+        first_iteration = checkpoint.load(args.resume, trainer, trained, value_head, value_opt, dev)["iteration"]
+        print(f"resumed from {args.resume}: iteration {first_iteration}, {trainer.optimizer_steps} optimizer steps taken", flush=True)
+    for iteration in range(first_iteration, args.iterations + 1):
         row = {"iteration": iteration, "cameras": args.cameras, **(checked if iteration == 0 else {}), "gemm_algo": args.gemm_algo, "adamw": args.adamw, "noise_level": args.noise_level, "tasks": which,
                "seed": args.seed}
         if args.eval_every and iteration % args.eval_every == 0:
@@ -303,7 +310,8 @@ def main():
         buffer = RolloutBuffer(slots, policy.horizon, ACTION_DIM, feature_dim, dev)
         wins = episodes = 0
         for r in range(args.rollouts):
-            init_ids = [int(rng.integers(0, len(inits[env_task[i]]))) for i in range(args.envs)]
+            # where each episode starts is addressed like its noise: by the round and the environment
+            init_ids = [draws.index((STARTS, iteration * args.rollouts + r), i, len(inits[env_task[i]])) for i in range(args.envs)]
             first = (iteration * args.rollouts + r) * args.envs
             keys = [(TRAINING, first + i) for i in range(args.envs)]
             round_start = buffer.n
@@ -378,6 +386,8 @@ def main():
         if args.json:
             with open(args.json, "a") as f:
                 f.write(json.dumps(row) + "\n")
+        if args.checkpoint and ((iteration + 1) % args.checkpoint_every == 0 or iteration + 1 == args.iterations):
+            checkpoint.save(args.checkpoint, trainer, trained, value_head, value_opt, iteration + 1, dev)
     if args.save:
         state = {p.name: x.cpu() for p, x in zip(trained, readings.stored_values(trainer, trained, dev))}
         torch.save({"parameters": state, "value_head": value_head.state_dict(), "args": vars(args)}, args.save)

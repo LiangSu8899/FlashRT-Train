@@ -179,6 +179,7 @@ flashrt_train/rl/
   value.py      critic head, value loss
   ppo.py        the likelihood-ratio update
   readings.py   replay check, first-step gradients, what moved
+  checkpoint.py the run's state between two iterations
   phases.py     wall time by phase
   envs/libero/  simulator processes behind pipes; pi0.5's LIBERO conventions
 examples/
@@ -211,6 +212,17 @@ policy slower per sample.
 The critic's values are set after a round (`buffer.RolloutBuffer.set_values`),
 from the stored features in chunks of a fixed size, so a value does not depend
 on the batch its decision was served in.
+
+## Stopping and resuming
+
+`checkpoint.save` / `checkpoint.load` (`--checkpoint`, `--resume`) keep a run
+between two iterations: the trained parameters as stored, the optimizer's
+state of each (AdamW's two moments and, with fp32 master weights, the master
+copy the stored value is the rounding of; `Trainer.read_state`), the step
+count, the critic and its optimizer. There is no generator state to keep,
+because nothing in the loop draws from a stream: the noise, the stochastic
+step and the initial state of every episode are addressed. A run resumed at
+iteration k is the run that did not stop, field for field.
 
 ## Reading an evaluation
 
