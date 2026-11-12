@@ -282,7 +282,7 @@ def main():
     checked = batch_check() if args.batch_check else {}
     first_iteration = 0
     if args.resume:
-        first_iteration = checkpoint.load(args.resume, trainer, trained, value_head, value_opt, dev)["iteration"]
+        first_iteration = checkpoint.load(args.resume, trainer, trained, value_head, value_opt)["iteration"]
         print(f"resumed from {args.resume}: iteration {first_iteration}, {trainer.optimizer_steps} optimizer steps taken", flush=True)
     for iteration in range(first_iteration, args.iterations + 1):
         row = {"iteration": iteration, "cameras": args.cameras, **(checked if iteration == 0 else {}), "gemm_algo": args.gemm_algo, "adamw": args.adamw, "noise_level": args.noise_level, "tasks": which,
@@ -387,7 +387,7 @@ def main():
             with open(args.json, "a") as f:
                 f.write(json.dumps(row) + "\n")
         if args.checkpoint and ((iteration + 1) % args.checkpoint_every == 0 or iteration + 1 == args.iterations):
-            checkpoint.save(args.checkpoint, trainer, trained, value_head, value_opt, iteration + 1, dev)
+            checkpoint.save(args.checkpoint, trainer, trained, value_head, value_opt, iteration + 1)
     if args.save:
         state = {p.name: x.cpu() for p, x in zip(trained, readings.stored_values(trainer, trained, dev))}
         torch.save({"parameters": state, "value_head": value_head.state_dict(), "args": vars(args)}, args.save)

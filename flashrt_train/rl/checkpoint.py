@@ -6,7 +6,11 @@ count, the critic and its optimizer, and the number of the next iteration. The r
 (`draws.Draws`), so there is no generator state to keep: a run resumed at iteration k collects what the uninterrupted
 run collected at iteration k.
 
-The states are kept as raw bytes, whatever their dtype.
+The states are kept as raw bytes, whatever their dtype, and go between the device and the file through host memory
+(`Trainer.read_param_bytes`, `Trainer.read_state`): nothing is allocated on the device.
+
+This is one process's whole state. A rank of a data-parallel group with a sharded optimizer holds a slice of every
+state (`Trainer.state_range`), and its checkpoint is the group's to assemble; `save` refuses it.
 """
 
 from __future__ import annotations
@@ -18,22 +22,24 @@ import torch
 STATES = (("exp_avg", 0), ("exp_avg_sq", 1), ("master", 2))
 
 
-def _read(read, nbytes, device):
-    out = torch.empty(nbytes, dtype=torch.uint8, device=device)
+def _read(read, nbytes):
+    out = torch.empty(nbytes, dtype=torch.uint8)
     read(out)
-    return out.cpu()
+    return out
 
 
-def save(path, trainer, trained, value_head, value_opt, iteration: int, device, extra: dict | None = None) -> None:
+def save(path, trainer, trained, value_head, value_opt, iteration: int, extra: dict | None = None) -> None:
     """Writes the state before iteration `iteration` to `path` (through a temporary file, so an interrupted write
     leaves the previous checkpoint in place)."""
     parameters = {}
     for p in trained:
-        entry = {"value": _read(lambda t, p=p: trainer.read_param(p.index, t), p.nbytes, device)}
+        entry = {"value": _read(lambda t, p=p: trainer.read_param_bytes(p.index, t), p.nbytes)}
         for name, which in STATES:
             nbytes = trainer.state_bytes(p.index, which)
             if nbytes:
-                entry[name] = _read(lambda t, p=p, which=which: trainer.read_state(p.index, which, t), nbytes, device)
+                if trainer.state_range(p.index) != (0, nbytes):
+                    raise ValueError(f"{p.name}: this trainer holds a slice of the optimizer's state (a sharded rank)")
+                entry[name] = _read(lambda t, p=p, which=which: trainer.read_state(p.index, which, t), nbytes)
         parameters[p.name] = entry
     blob = {"iteration": int(iteration), "optimizer_steps": trainer.optimizer_steps, "parameters": parameters,
             "value_head": value_head.state_dict(), "value_opt": value_opt.state_dict(), "extra": extra or {}}
@@ -42,7 +48,7 @@ def save(path, trainer, trained, value_head, value_opt, iteration: int, device, 
     os.replace(tmp, path)
 
 
-def load(path, trainer, trained, value_head, value_opt, device) -> dict:
+def load(path, trainer, trained, value_head, value_opt) -> dict:
     """Restores what `save` wrote into a trainer of the same form; returns {"iteration", "extra"}. Every trained
     parameter and every state the trainer holds must be in the file at the trainer's size, and nothing else."""
     blob = torch.load(path, map_location="cpu", weights_only=False)
@@ -51,20 +57,22 @@ def load(path, trainer, trained, value_head, value_opt, device) -> dict:
     if names != set(parameters):
         missing, extra = sorted(names - set(parameters))[:3], sorted(set(parameters) - names)[:3]
         raise ValueError(f"the checkpoint's parameters are not the trainer's trained ones (missing {missing}, unknown {extra})")
-    for p in trained:
+    for p in trained:  # everything is checked before anything is written
         entry = parameters[p.name]
         if entry["value"].numel() != p.nbytes:
             raise ValueError(f"{p.name}: {entry['value'].numel()} bytes in the checkpoint, {p.nbytes} in the trainer")
-        value = entry["value"].to(device)
-        trainer.write_param(p.index, value)
         for name, which in STATES:
             nbytes = trainer.state_bytes(p.index, which)
             if (name in entry) != bool(nbytes) or (nbytes and entry[name].numel() != nbytes):
                 raise ValueError(f"{p.name}: state {name} of the checkpoint does not fit the trainer's optimizer")
-            if nbytes:
-                state = entry[name].to(device)
-                trainer.write_state(p.index, which, state)
-        trainer.synchronize()
+            if nbytes and trainer.state_range(p.index) != (0, nbytes):
+                raise ValueError(f"{p.name}: this trainer holds a slice of the optimizer's state (a sharded rank)")
+    for p in trained:
+        entry = parameters[p.name]
+        trainer.write_param_bytes(p.index, entry["value"].contiguous())
+        for name, which in STATES:
+            if name in entry:
+                trainer.write_state(p.index, which, entry[name].contiguous())
     trainer.optimizer_steps = blob["optimizer_steps"]
     value_head.load_state_dict(blob["value_head"])
     value_opt.load_state_dict(blob["value_opt"])

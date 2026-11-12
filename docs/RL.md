@@ -219,7 +219,8 @@ on the batch its decision was served in.
 between two iterations: the trained parameters as stored, the optimizer's
 state of each (AdamW's two moments and, with fp32 master weights, the master
 copy the stored value is the rounding of; `Trainer.read_state`), the step
-count, the critic and its optimizer. There is no generator state to keep,
+count, the critic and its optimizer. The bytes go between the device and the
+file through host memory, so a checkpoint allocates nothing on the device. There is no generator state to keep,
 because nothing in the loop draws from a stream: the noise, the stochastic
 step and the initial state of every episode are addressed. A run resumed at
 iteration k is the run that did not stop, field for field.

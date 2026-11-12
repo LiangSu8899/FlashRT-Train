@@ -21,13 +21,14 @@ class Trainer:
         self.values = [rand(n) for n in sizes]
         self.states = [{0: rand(2 * n), 1: rand(2 * n), **({2: rand(2 * n)} if master else {})} for n in sizes]
         self.optimizer_steps = 0
+        self.held = None  # a sharded rank's slice of every state, when set
 
-    def read_param(self, i, dst): dst.copy_(self.values[i])
-    def write_param(self, i, src): self.values[i] = src.clone()
+    def read_param_bytes(self, i, dst): dst.copy_(self.values[i])
+    def write_param_bytes(self, i, src): self.values[i] = src.clone()
     def state_bytes(self, i, which): return self.states[i][which].numel() if which in self.states[i] else 0
+    def state_range(self, i): return (0, self.states[i][0].numel()) if self.held is None else self.held
     def read_state(self, i, which, dst): dst.copy_(self.states[i][which])
     def write_state(self, i, which, src): self.states[i][which] = src.clone()
-    def synchronize(self): pass
 
 
 def critic(seed):
@@ -46,9 +47,9 @@ def test_round_trip(tmp_path, master):
     a, (head_a, opt_a) = Trainer(sizes, master, 1), critic(1)
     a.optimizer_steps = 48
     path = str(tmp_path / "run.ckpt")
-    checkpoint.save(path, a, trained, head_a, opt_a, 7, "cpu", extra={"note": "x"})
+    checkpoint.save(path, a, trained, head_a, opt_a, 7, extra={"note": "x"})
     b, (head_b, opt_b) = Trainer(sizes, master, 2), critic(2)
-    info = checkpoint.load(path, b, trained, head_b, opt_b, "cpu")
+    info = checkpoint.load(path, b, trained, head_b, opt_b)
     assert info == {"iteration": 7, "extra": {"note": "x"}} and b.optimizer_steps == 48
     for i in range(len(sizes)):
         assert torch.equal(a.values[i], b.values[i])
@@ -62,10 +63,26 @@ def test_a_checkpoint_of_another_form_is_refused(tmp_path):
     trained = [Param(i, f"layer{i}.weight", n) for i, n in enumerate(sizes)]
     a, (head, opt) = Trainer(sizes, True, 1), critic(1)
     path = str(tmp_path / "run.ckpt")
-    checkpoint.save(path, a, trained, head, opt, 1, "cpu")
+    checkpoint.save(path, a, trained, head, opt, 1)
     with pytest.raises(ValueError):  # another optimizer: no master copies to restore into
-        checkpoint.load(path, Trainer(sizes, False, 2), trained, head, opt, "cpu")
+        checkpoint.load(path, Trainer(sizes, False, 2), trained, head, opt)
     with pytest.raises(ValueError):  # another set of trained parameters
-        checkpoint.load(path, Trainer(sizes + [8], True, 2), trained + [Param(2, "extra.weight", 8)], head, opt, "cpu")
+        checkpoint.load(path, Trainer(sizes + [8], True, 2), trained + [Param(2, "extra.weight", 8)], head, opt)
     with pytest.raises(ValueError):  # another size
-        checkpoint.load(path, Trainer([64, 8], True, 2), [Param(0, "layer0.weight", 64), Param(1, "layer1.weight", 8)], head, opt, "cpu")
+        checkpoint.load(path, Trainer([64, 8], True, 2), [Param(0, "layer0.weight", 64), Param(1, "layer1.weight", 8)], head, opt)
+
+
+def test_a_sharded_rank_is_refused(tmp_path):
+    sizes = [64, 6]
+    trained = [Param(i, f"layer{i}.weight", n) for i, n in enumerate(sizes)]
+    whole, (head, opt) = Trainer(sizes, True, 1), critic(1)
+    path = str(tmp_path / "run.ckpt")
+    checkpoint.save(path, whole, trained, head, opt, 1)
+    slice_ = Trainer(sizes, True, 2)
+    slice_.held = (0, 64)
+    before = [v.clone() for v in slice_.values]
+    with pytest.raises(ValueError):
+        checkpoint.save(str(tmp_path / "slice.ckpt"), slice_, trained, head, opt, 1)
+    with pytest.raises(ValueError):
+        checkpoint.load(path, slice_, trained, head, opt)
+    assert all(torch.equal(x, y) for x, y in zip(before, slice_.values))  # refused before anything was written
