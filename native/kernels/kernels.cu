@@ -1369,10 +1369,13 @@ __device__ __forceinline__ WarpRowStats warp_softmax_load(const TL* row, const u
 }
 
 // Two blocks per SM at least (16 warps): the row's registers (up to 8 runs of 8 keys, their mask bits and gradients)
-// would otherwise leave an SM with one block of these latency-bound warps.
+// would otherwise leave an SM with one block of these latency-bound warps. Rows of up to four segments (1024 keys) fit
+// in fewer registers: four blocks for the forward (64 registers) and three for the backward (80), with no spills,
+// so more rows' loads are in flight. The same instructions in the same order; only their registers change.
+constexpr int softmax_min_blocks(int segments, bool backward) { return segments <= 4 ? (backward ? 3 : 4) : 2; }
 // AP: the fp32 probabilities' alignment (their rows have their own pitch p_pitch). TL: the logits' element type.
 template <int kSeg, Align A, Align AP, bool kProbs, typename TL>
-__global__ void __launch_bounds__(32 * kSoftmaxWarps, 2) k_softmax_warp(const TL* logits, const uint8_t* allowed, uint16_t* out, float* probs,
+__global__ void __launch_bounds__(32 * kSoftmaxWarps, softmax_min_blocks(kSeg, false)) k_softmax_warp(const TL* logits, const uint8_t* allowed, uint16_t* out, float* probs,
                                                                         float scale, int64_t q_len, int64_t heads, int64_t k_len, int64_t k_pitch,
                                                                         int64_t p_pitch, int64_t rows) {
   const int lane = threadIdx.x & 31;
@@ -1403,7 +1406,7 @@ __global__ void __launch_bounds__(32 * kSoftmaxWarps, 2) k_softmax_warp(const TL
 // p: the lane's probabilities (recomputed from the logits, or the kept fp32 ones); on: whether the key takes part
 // (k_softmax_bwd_out / k_softmax_bwd_from_probs's rule). dot = sum of p * dp over those keys in the stated order.
 template <int kSeg, Align A, Align AP, bool kFromProbs, typename TL>
-__global__ void __launch_bounds__(32 * kSoftmaxWarps, 2) k_softmax_bwd_warp(const TL* logits, const float* probs_in, const uint8_t* allowed,
+__global__ void __launch_bounds__(32 * kSoftmaxWarps, softmax_min_blocks(kSeg, true)) k_softmax_bwd_warp(const TL* logits, const float* probs_in, const uint8_t* allowed,
                                                                             const uint16_t* grad_probs, uint16_t* grad_logits, float scale,
                                                                             int64_t q_len, int64_t heads, int64_t k_len, int64_t k_pitch,
                                                                             int64_t p_pitch, int64_t rows) {
