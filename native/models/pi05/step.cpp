@@ -573,8 +573,7 @@ void Step::linear_backward(const DTensor& x, const std::string& prefix, bool has
   const Lora* l = lora(w.name);
   if (!w.in_graph) {
     if (dx) {
-      blas_.matmul(cd, false, dy.data, rows, out_features, false, operand_ptr(prefix + ".weight"), out_features, in_features, dx->data, 1, 1.0f,
-                   accumulate_dx ? 1.0f : 0.0f);
+      blas_.linear_input_grad(cd, dy.data, operand_ptr(prefix + ".weight"), dx->data, rows, in_features, out_features, accumulate_dx ? 1.0f : 0.0f);
     }
     if (l) lora_backward(x, *l, dy, dx);
     return;
@@ -598,8 +597,7 @@ void Step::linear_backward(const DTensor& x, const std::string& prefix, bool has
     arena_.release(mark);
   }
   if (dx) {
-    blas_.matmul(cd, false, dy.data, rows, out_features, false, operand_ptr(prefix + ".weight"), out_features, in_features, dx->data, 1, 1.0f,
-                 accumulate_dx ? 1.0f : 0.0f);
+    blas_.linear_input_grad(cd, dy.data, operand_ptr(prefix + ".weight"), dx->data, rows, in_features, out_features, accumulate_dx ? 1.0f : 0.0f);
   }
   if (l) lora_backward(x, *l, dy, dx);
 }

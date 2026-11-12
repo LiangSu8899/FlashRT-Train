@@ -10,12 +10,13 @@ from __future__ import annotations
 import ctypes
 import os
 import pathlib
+import sys
 from dataclasses import dataclass
 from typing import Any, Sequence
 
 import numpy as np
 
-ABI_VERSION = 14
+ABI_VERSION = 15
 BF16, F32, I64 = 0, 1, 2
 _DTYPE_NAMES = {BF16: "bf16", F32: "f32", I64: "i64"}
 
@@ -137,6 +138,10 @@ def _load():
     lib.frt_trainer_optimizer_step.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.POINTER(_Result)]
     lib.frt_trainer_set_gradient_accumulation.argtypes = [ctypes.c_void_p, ctypes.c_int]
     lib.frt_trainer_zero_gradients.argtypes = [ctypes.c_void_p]
+    lib.frt_profile_enabled.restype = ctypes.c_int
+    lib.frt_profile_reset.restype = None
+    lib.frt_profile_report.argtypes = [ctypes.c_double]
+    lib.frt_profile_report.restype = None
     lib.frt_trainer_unproduced_gradients.argtypes = [ctypes.c_void_p]
     lib.frt_trainer_unproduced_gradients.restype = ctypes.c_char_p
     lib.frt_trainer_param_count.argtypes = [ctypes.c_void_p]
@@ -196,6 +201,21 @@ def _host_array(a: Any, dtype) -> np.ndarray:
     if hasattr(a, "detach"):
         a = a.detach().cpu().numpy()
     return np.ascontiguousarray(np.asarray(a, dtype=dtype))
+
+
+def profile_enabled() -> bool:
+    """Whether the engine's synchronized profile is on (FRT_TRAIN_SYNC_PROFILE set before the library was loaded)."""
+    return bool(_load().frt_profile_enabled())
+
+
+def profile_reset() -> None:
+    _load().frt_profile_reset()
+
+
+def profile_report(per: float = 1.0) -> None:
+    """Prints the engine's ranges and leaf operations since the last reset to stdout, every figure divided by `per`."""
+    sys.stdout.flush()
+    _load().frt_profile_report(float(per))
 
 
 def comm_unique_id() -> bytes:

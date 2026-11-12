@@ -867,6 +867,16 @@ int frt_trainer_zero_gradients(frt_trainer* trainer) {
   return 0;
 }
 
+int frt_profile_enabled(void) { return flashrt_train::profile::enabled() ? 1 : 0; }
+
+void frt_profile_reset(void) { flashrt_train::profile::reset(); }
+
+void frt_profile_report(double per) {
+  if (!flashrt_train::profile::enabled()) return;
+  flashrt_train::profile::report(per > 0.0 ? per : 1.0);
+  std::fflush(stdout);
+}
+
 const char* frt_trainer_unproduced_gradients(frt_trainer* trainer) { return trainer ? trainer->unproduced.c_str() : ""; }
 
 int64_t frt_trainer_param_count(const frt_trainer* trainer) { return trainer ? static_cast<int64_t>(trainer->weights->params().size()) : 0; }

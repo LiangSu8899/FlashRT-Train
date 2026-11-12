@@ -130,7 +130,7 @@ void Blas::set_reference_width(int64_t samples) {
 // A linear's rows per sample under a reference width; 0: the fixed reference (not invariant, no reference width, a
 // batched product, the sample count unknown or not dividing the rows).
 int64_t Blas::width_unit(const PlanKey& key) const {
-  if (!invariant_ || reference_width_ <= 0 || samples_ <= 0 || std::get<0>(key) != 0) return 0;
+  if (!invariant_ || reference_width_ <= 0 || samples_ <= 0 || std::get<0>(key) == kProduct) return 0;
   const int64_t rows = std::get<9>(key);
   return rows % samples_ == 0 ? rows / samples_ : 0;
 }
@@ -156,7 +156,7 @@ void Blas::pin_reference(Plan& p, const PlanKey& key, int64_t unit) {
     // batched product, the fixed reference batch: its row count is not one number per operator, a joint attention
     // and its two halves are the same operator)
     const int64_t ref_rows = unit > 0 ? std::max(unit * reference_width_, min_reference_rows_) : reference_rows_;
-    const int64_t ref_batch = kind == 0 ? 1 : reference_batch_;
+    const int64_t ref_batch = kind == kProduct ? reference_batch_ : 1;
     cublasLtMatrixLayoutOpaque_t* first = make_layout(dtype, first_rows, first_cols, first_ld, first_ld * first_cols, ref_batch);
     cublasLtMatrixLayoutOpaque_t* second = make_layout(dtype, second_rows, ref_rows, second_ld, second_ld * ref_rows, ref_batch);
     cublasLtMatrixLayoutOpaque_t* out = make_layout(out_dtype, out_rows, ref_rows, out_ld, out_ld * ref_rows, ref_batch);
@@ -231,7 +231,7 @@ Blas::Plan& Blas::plan(const PlanKey& key) {
   // Row families: a linear, or a product whose first operand is not transposed, computes every row of its output from
   // one row of that operand. A product with the first operand transposed (the backward's sums over rows: weight and
   // key/value gradients) contracts the rows instead; its result is a batch's by nature and it keeps its own choice.
-  if (invariant_ && !(kind == 1 && transpose_second)) {
+  if (invariant_ && !(kind == kProduct && transpose_second)) {
     if (autotune_) throw std::runtime_error("Blas: invariant and autotune are exclusive (autotune picks per shape and per process)");
     pin_reference(*plan, key, unit);
     auto& pinned = *plan;
@@ -359,6 +359,19 @@ void Blas::matmul(DType dtype, bool transpose_a, const void* a, int64_t a_rows, 
 void Blas::matmul(DType dtype, DType out_dtype, bool transpose_a, const void* a, int64_t a_rows, int64_t a_cols, int64_t a_pitch, int64_t a_stride,
                   bool transpose_b, const void* b, int64_t b_rows, int64_t b_cols, int64_t b_pitch, int64_t b_stride, void* c, int64_t c_pitch,
                   int64_t c_stride, int64_t batch, float alpha, float beta) {
+  product(kProduct, dtype, out_dtype, transpose_a, a, a_rows, a_cols, a_pitch, a_stride, transpose_b, b, b_rows, b_cols, b_pitch, b_stride, c, c_pitch,
+          c_stride, batch, alpha, beta);
+}
+
+void Blas::linear_input_grad(DType dtype, const void* dy, const void* weight, void* dx, int64_t n, int64_t in_features, int64_t out_features,
+                             float beta) {
+  product(kLinearInputGrad, dtype, dtype, false, dy, n, out_features, out_features, n * out_features, false, weight, out_features, in_features,
+          in_features, out_features * in_features, dx, in_features, n * in_features, 1, 1.0f, beta);
+}
+
+void Blas::product(int kind, DType dtype, DType out_dtype, bool transpose_a, const void* a, int64_t a_rows, int64_t a_cols, int64_t a_pitch,
+                   int64_t a_stride, bool transpose_b, const void* b, int64_t b_rows, int64_t b_cols, int64_t b_pitch, int64_t b_stride, void* c,
+                   int64_t c_pitch, int64_t c_stride, int64_t batch, float alpha, float beta) {
   if (out_dtype != dtype && !(dtype == DType::BF16 && out_dtype == DType::F32)) throw std::runtime_error("matmul: unsupported output dtype");
   const int dtype_code = static_cast<int>(dtype) | (out_dtype != dtype ? kOutF32Flag : 0);
   const int64_t m = transpose_a ? a_cols : a_rows;
@@ -370,14 +383,14 @@ void Blas::matmul(DType dtype, DType out_dtype, bool transpose_a, const void* a,
   const bool pitched = a_pitch != a_cols || b_pitch != b_cols || c_pitch != n;
   char label[96] = "";
   if (profile::enabled()) {
-    std::snprintf(label, sizeof(label), "gemm.matmul %lldx%lldx%lld batch=%lld%s%s%s", static_cast<long long>(m),
+    std::snprintf(label, sizeof(label), "%s %lldx%lldx%lld batch=%lld%s%s%s", kind == kLinearInputGrad ? "gemm.linear_dx" : "gemm.matmul", static_cast<long long>(m),
                   static_cast<long long>(k), static_cast<long long>(n), static_cast<long long>(batch), beta != 0.0f ? " acc" : "",
                   dtype == DType::F32 ? " f32" : out_dtype == DType::F32 ? " f32out" : "", pitched ? " pitched" : "");
   }
   const profile::Scope scope("op:", label);
   // Column-major: C_cm (n x m) = op(B_cm) * op(A_cm), where X_cm = X^T and op flags carry over unchanged; a row-major
   // matrix's row pitch is its column-major view's leading dimension.
-  Plan& p = plan({1, dtype_code, transpose_b, transpose_a, b_cols, b_rows, a_cols, a_rows, n, m, batch, false, b_pitch, a_pitch,
+  Plan& p = plan({kind, dtype_code, transpose_b, transpose_a, b_cols, b_rows, a_cols, a_rows, n, m, batch, false, b_pitch, a_pitch,
                   c_pitch, b_stride, a_stride, c_stride});
   tuned(p, b, a, c, &alpha, &beta);
   check_cublas(cublasLtMatmul(handle_, p.desc, &alpha, b, p.first, a, p.second, &beta, c, p.out, c, p.out, &p.algo,

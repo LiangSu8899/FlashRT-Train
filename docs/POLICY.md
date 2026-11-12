@@ -80,6 +80,11 @@ a joint attention and its two halves are the same operator on different row
 counts and must stay one family. Reference rows below 32 are raised to 32;
 algorithms picked for fewer rows are special cases that refuse other row
 counts.
+A linear's input gradient in the backward (`dx = dy · W`) is a row from a
+row like the linear itself and is pinned the same way, by the linear's rows
+per sample; pinned at the batched products' reference instead, the few rows of
+a per-sample conditioning ran an algorithm picked for thousands of rows in
+batches.
 
 **The update on the rollout's prefix.** For the forms that freeze the prefix
 (the action expert trains, or adapters over it), a taped evaluation lays its
@@ -111,7 +116,7 @@ the prefix embedding and the rotary tables between the two schedules.
 
 ## 4. The API
 
-C ABI 14 (`native/api/flashrt_train.h`), wrapped by `flashrt_train.native.Trainer`:
+C ABI 15 (`native/api/flashrt_train.h`), wrapped by `flashrt_train.native.Trainer`:
 
 | call | what it does |
 |---|---|
@@ -126,6 +131,7 @@ C ABI 14 (`native/api/flashrt_train.h`), wrapped by `flashrt_train.native.Traine
 | `policy_forward(images, lang_tokens, lang_masks, x, t, v)` | the update's forward from the observation (any form) |
 | `policy_backward(d_v)` then `optimizer_step(lr)` | the backward from the host's d loss / d v; the loss is the host's (PPO surrogate, weighted regression, anything of v) |
 | `set_gradient_accumulation(on)`, `zero_gradients()` | every backward adds its gradients to a running sum in each gradient's dtype, the host's `.grad +=`; the optimizer step uses the sum and `zero_gradients()` starts the next. A global batch too large for one backward is then one step over several micro-batches, the loss scaled by the host |
+| `native.profile_reset()`, `native.profile_report(per)` | with `FRT_TRAIN_SYNC_PROFILE` set: wall time by range and by leaf operation since the last reset, each closed by a device synchronization, for a host that drives the engine call by call |
 
 The engine owns the forward, the backward and the optimizer; the host owns
 the environment, the noise, the loss and the replay buffer. After

@@ -55,6 +55,13 @@ class Blas {
     matmul(DType::BF16, transpose_a, a, a_rows, a_cols, transpose_b, b, b_rows, b_cols, c, batch, alpha, beta);
   }
 
+  // dx[n, in] = dy[n, out] * weight[out, in] + beta * dx: a linear's input gradient. A row of it comes from a row of
+  // dy alone, like the linear's own rows, and its row count is the linear's: under a reference width it is pinned the
+  // way the linear is (its rows per sample at that width), not at the batched products' fixed reference, which is a
+  // shape of thousands of rows in batches and a poor choice for the few rows of a per-sample conditioning.
+  void linear_input_grad(DType dtype, const void* dy, const void* weight, void* dx, int64_t n, int64_t in_features, int64_t out_features,
+                         float beta = 0.0f);
+
   size_t cached_plans() const { return plans_.size(); }
 
   // Use the rank-th heuristic algorithm (0 = best) for subsequent calls. Different algorithms compute the same product
@@ -117,6 +124,11 @@ class Blas {
   using PlanKey = std::tuple<int, int, bool, bool, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, bool, int64_t, int64_t, int64_t,
                              int64_t, int64_t, int64_t>;
 
+  // kinds of a plan: a linear, a (batched) product, a linear's input gradient (a product pinned as a linear)
+  static constexpr int kLinear = 0, kProduct = 1, kLinearInputGrad = 2;
+  void product(int kind, DType dtype, DType out_dtype, bool transpose_a, const void* a, int64_t a_rows, int64_t a_cols, int64_t a_pitch,
+               int64_t a_stride, bool transpose_b, const void* b, int64_t b_rows, int64_t b_cols, int64_t b_pitch, int64_t b_stride, void* c,
+               int64_t c_pitch, int64_t c_stride, int64_t batch, float alpha, float beta);
   Plan& plan(const PlanKey& key);
   // The plan after its first-call autotune (a no-op unless autotune is on): times the candidates with these operands.
   Plan& tuned(Plan& p, const void* first, const void* second, void* out, const float* alpha, const float* beta);

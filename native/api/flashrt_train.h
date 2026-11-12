@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define FRT_TRAIN_ABI_VERSION 14
+#define FRT_TRAIN_ABI_VERSION 15
 
 typedef struct frt_trainer frt_trainer;
 
@@ -144,6 +144,15 @@ int frt_trainer_optimizer_step(frt_trainer* trainer, double lr, frt_step_result*
 int frt_trainer_set_gradient_accumulation(frt_trainer* trainer, int on);
 /* Empties the running sum: the next backward starts a new one (the host's optimizer.zero_grad()). */
 int frt_trainer_zero_gradients(frt_trainer* trainer);
+
+/* The synchronized profile, for a host that drives the engine call by call. It is on when FRT_TRAIN_SYNC_PROFILE is set
+   in the environment as the library first asks (frt_profile_enabled: 1 or 0); then every range and leaf operation
+   synchronizes the device at entry and exit and accumulates wall time, process-wide, and the engine's timings are no
+   longer those of a normal run. frt_profile_reset empties the tables; frt_profile_report prints them to stdout,
+   ranges and operations apart, each sorted by time, every figure divided by `per` (decisions, optimizer steps). */
+int frt_profile_enabled(void);
+void frt_profile_reset(void);
+void frt_profile_report(double per);
 
 /* In-graph parameters whose gradient the last backward found no producer for (zeroed), newline-separated; "" if none. */
 const char* frt_trainer_unproduced_gradients(frt_trainer* trainer);
