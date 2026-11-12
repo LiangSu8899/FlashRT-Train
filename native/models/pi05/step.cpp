@@ -1280,7 +1280,11 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
   // ---- VLM post-attention ----
   const DType sd = d_prefix.dtype;  // the VLM's residual stream: fp32 under autocast, else bf16
   if (sd != prefix_in.dtype) throw std::runtime_error("joint_layer_backward: prefix stream dtype mismatch");
-  DTensor d_prefix_in = vlm ? zeros(sd, {B, P, DV}) : DTensor{};
+  // bf16 stream below the last layer: the post-attention residual sum and then the input norm's sum are written into
+  // d_prefix in place (it is read only by the MLP's backward before that), so the stream needs no copy and no zero
+  // buffer; the same values in the same order. The last layer and the fp32 stream keep d_prefix_in.
+  const bool in_place = vlm && !last && sd == DType::BF16;
+  DTensor d_prefix_in = vlm && !in_place ? zeros(sd, {B, P, DV}) : DTensor{};
   if (!last && vlm) {
     // MLP: recompute and backpropagate per forward chunk. prod is freed after down_proj's dW, before d_prod exists;
     // the GeGLU grads overwrite up and g_pre.
@@ -1342,8 +1346,8 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
       }
       arena_.release(mark);
     }
-    DTensor d_r1 = copy_of(d_prefix);
-    DTensor d_r1_norm = alloc(sd, {B, P, DV});
+    DTensor d_r1 = in_place ? d_prefix : copy_of(d_prefix);
+    DTensor d_r1_norm = in_place ? DTensor{} : alloc(sd, {B, P, DV});
     const std::string post_norm_w = layer_name(kVlm, layer, "post_attention_layernorm.weight");
     if (sd == DType::F32) {
       kernels::rms_norm_backward_f32(f32(c.r1_p), f32(c.inv2_p), static_cast<const float*>(param(post_norm_w)), f32(d_hn2), f32(d_r1_norm),
@@ -1356,7 +1360,7 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
     DTensor d_att_p = alloc(DType::BF16, {B, P, DV});
     linear_backward(c.att_p, layer_name(kVlm, layer, "self_attn.o_proj"), false, as_dtype(d_r1, DType::BF16), &d_att_p, false);
     copy_tokens(d_att, J, 0, d_att_p, P, 0, P, DV, B);
-    kernels::copy_rows(d_prefix_in.data, 0, d_r1.data, 0, static_cast<int64_t>(d_r1.nbytes()), 1);
+    if (!in_place) kernels::copy_rows(d_prefix_in.data, 0, d_r1.data, 0, static_cast<int64_t>(d_r1.nbytes()), 1);
   }
 
   // ---- attention, all samples as one strided batch per block, the probabilities recomputed with the forward's calls ----
@@ -1517,7 +1521,7 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
       linear_backward(c.hn_p, layer_name(kVlm, layer, "self_attn.k_proj"), false, d_k, &d_hn, true);
       linear_backward(c.hn_p, layer_name(kVlm, layer, "self_attn.v_proj"), false, d_v, &d_hn, true);
       kernels::rms_norm_backward_bf16(u16(prefix_in), f32(c.inv_p), param_tensor(in_norm_w), u16(d_hn), u16(d_prefix), grad_slot(in_norm_w), B * P, DV,
-                                      touch(in_norm_w), u16(d_prefix_in));  // d_prefix = d_prefix_in + the norm's input gradient
+                                      touch(in_norm_w), in_place ? u16(d_prefix) : u16(d_prefix_in));  // d_prefix = d_prefix_in + the norm's input gradient
     }
   }
 
