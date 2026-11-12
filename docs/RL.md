@@ -125,21 +125,45 @@ defect; the right is where it cannot happen here, or the check that shows it.
 | a learning rate or noise level tuned while most weights were frozen by rounding is carried over to an optimizer that moves them | the two optimizers are separate arms, never one recipe; a recipe is quoted with its optimizer |
 | the critic's gradient reaches features the policy shares | the critic reads features the engine returned as values; there is no graph between them |
 | conditional log-probabilities of a denoising chain are averaged instead of added, which takes a root of the ratio and loosens the clip | one scored transition per decision, its elements added; a chain's joint probability, when a method needs it, is the sum of its transitions and is tested as such |
-| a trajectory's noise depends on a global stream's position, so it changes with the batch it was merged into | open: the collector still draws per batch from one generator (see below) |
+| a trajectory's noise depends on a global stream's position, so it changes with the batch it was merged into | every draw is addressed by seed, purpose, episode and decision (`draws.Draws`); `examples/ppo_libero.py --batch-check` |
 | the training loss converges and the policy fails in the environment | the same adapter and schedule serve evaluation and rollout; an evaluation runs before the first update |
 
-**Randomness (open).** A rollout's draws (the initial noise, which step is
-stochastic, that step's noise) should be functions of the run's seed and of
-the decision's identity (episode, decision index), not of a stream's
-position. With a width-invariant engine a trajectory is then a function of
-the weights and its key alone, whatever shares its batch, and a reordered or
-pipelined collection can be checked against the plain one bit for bit.
+## Randomness
+
+A rollout's draws (the initial noise, which step is stochastic, that step's
+noise) are functions of the run's seed and of what they are for, not of a
+stream's position: `draws.Draws` addresses a counter-based generator by
+(seed, purpose) and (episode key, decision index). With a width-invariant
+engine the policy's part of a trajectory is then a function of the weights,
+the observations and the key alone, whatever shares the batch, and a
+reordered or pipelined collection can be checked against the plain one bit
+for bit. An evaluation episode's key is its task and initial state, so two
+evaluations differ by the policy and not by the noise.
+
+`--batch-check` reads this before the first iteration, in two parts that are
+kept apart on purpose:
+
+- the policy: every decision's batch of a recorded round against the same
+  decisions in two halves, in the other order, on the same observations
+  (features, the sampler's trace, actions). Zero on the invariant arm; the
+  control arm differs from the first decision on;
+- the simulator: the round's own actions again from the same initial states,
+  every observation against the first time. This is a property of the
+  environment, not of this package. A simulator that keeps solver state
+  across resets returns other observations a few decisions into an episode,
+  and then an end-to-end comparison of two collections says nothing about the
+  policy; the first part is the one that does.
+
+Still open: the stochastic step's index is one per round and decision, shared
+by the batch (the sampler takes one schedule per call); one per episode needs
+per-sample coefficients in the engine.
 
 ## Layout
 
 ```
 flashrt_train/rl/
   flow.py       schedule, flow-SDE transition, log-probability
+  draws.py      addressed random draws
   collect.py    episodes from a pool of environments
   records.py    kept prefixes between the rollout and the update
   buffer.py     an iteration's transitions, GAE at episode end

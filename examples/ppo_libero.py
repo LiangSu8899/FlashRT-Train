@@ -34,9 +34,12 @@ import torch
 from flashrt_train.rl import ppo, readings, returns
 from flashrt_train.rl.buffer import RolloutBuffer
 from flashrt_train.rl.collect import Collector
+from flashrt_train.rl.draws import Draws
 from flashrt_train.rl.envs.libero import ACTION_DIM, ENV_ACTION_DIM, EnvPool, Policy, Tasks
 from flashrt_train.rl.records import Records
 from flashrt_train.rl.value import ValueHead
+
+TRAINING, EVALUATION, CHECK = 0, 1, 2  # key spaces of episodes
 
 
 def parse():
@@ -80,6 +83,9 @@ def parse():
     ap.add_argument("--mismatch-gradient", action="store_true",
                     help="per iteration, the first global batch's gradient from the rollout's log-probabilities against the one "
                          "from the update forward's own (the reference a rescoring pass would give): their cosine and norms")
+    ap.add_argument("--batch-check", action="store_true",
+                    help="before the first iteration: one stochastic round with every environment in one batch, then the same "
+                         "episodes in two halves; every stored element must be equal")
     ap.add_argument("--save", default=None, help="file for the trained parameters and the value head after the last iteration")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--egl-device", type=int, default=0)
@@ -117,7 +123,6 @@ def main():
                                     "weight_decay": 0.01, "max_grad_norm": 1.0})
     trainer, dev = policy.trainer, policy.device
     trainer.set_gradient_accumulation(True)
-    gen = torch.Generator(device=dev).manual_seed(args.seed)
 
     pool = EnvPool(args.envs, args.sim_python, args.libero_config, egl_device=args.egl_device, log=args.sim_log)
     env_task = [which[i % len(which)] for i in range(args.envs)]
@@ -134,7 +139,7 @@ def main():
           f"lr {args.lr:g} / value {args.value_lr:g}, AdamW {args.adamw}", flush=True)
 
     collector = Collector(policy, pool, prompts, action_dim=ACTION_DIM, steps=args.steps, noise_level=args.noise_level,
-                          execute=args.execute, max_steps=args.max_steps, generator=gen, rng=rng, reward=args.reward)
+                          execute=args.execute, max_steps=args.max_steps, draws=Draws(args.seed), reward=args.reward)
     clock, feature_dim = collector.clock, collector.feature_dim
     torch.manual_seed(args.seed)  # the value head's initialization
     value_head = ValueHead(feature_dim).to(dev)
@@ -160,14 +165,73 @@ def main():
             for i in range(args.envs):  # every task's environments walk its initial states from the first
                 init_ids.append(r * sum(1 for e in env_task if e == env_task[i]) + per_task[env_task[i]])
                 per_task[env_task[i]] += 1
-            success, _, _ = collector.episodes(initial_states(init_ids))
+            keys = [(EVALUATION, env_task[i] * 1_000_000 + init_ids[i]) for i in range(args.envs)]  # the same noise at every evaluation
+            success, _, _ = collector.episodes(range(args.envs), initial_states(init_ids), keys)
             for i, ok in success.items():
                 won[env_task[i]] += int(ok)
         count = {task: rounds * sum(1 for e in env_task if e == task) for task in which}
         return {task: (won[task], count[task]) for task in which}
 
+    def batch_check():
+        """An episode must not depend on the batch it rides in. Two readings, kept apart: the policy on recorded
+        observations, every decision's batch against the same decisions in two halves in the other order; and the
+        simulator, the same initial state and the same first chunk twice."""
+        everyone = list(range(args.envs))
+        states = initial_states([i // len(which) for i in everyone])
+        keys = [(CHECK, i) for i in everyone]
+        log, plain = [], collector.act
+
+        def recording(obs, active, keys_, decision, schedule, eps_step=None, trace=False):
+            out = plain(obs, active, keys_, decision, schedule, eps_step, trace)
+            log.append(({i: obs[i] for i in active}, list(active), decision, schedule, eps_step,
+                        {"actions": out[0].clone(), "x": out[1][0].clone(), "v": out[1][1].clone(), "feature": out[2].clone()}))
+            return out
+
+        collector.act = recording
+        buf = RolloutBuffer(args.envs * horizon_chunks, policy.horizon, ACTION_DIM, feature_dim, dev)
+        collector.episodes(everyone, states, keys, (CHECK, 0), buf, None, value_head)
+        collector.act = plain
+        fields = {name: [0, 0] for name in ("feature", "x", "v", "actions")}
+        first = {name: None for name in fields}
+        for obs, active, decision, schedule, eps_step, want in log:
+            half = len(active) // 2
+            for part in ([active[half:][::-1], active[:half][::-1]] if half else [active]):
+                actions, (tx, tv), feat = plain(obs, part, dict(zip(everyone, keys)), decision, schedule, eps_step, True)
+                rows = torch.tensor([active.index(i) for i in part], device=dev)
+                got = {"actions": actions, "x": tx, "v": tv, "feature": feat}
+                for name, count in fields.items():
+                    ref = want[name][:, rows] if name in ("x", "v") else want[name][rows]
+                    d = int((got[name] != ref).sum())
+                    count[0], count[1] = count[0] + d, count[1] + ref.numel()
+                    if d and first[name] is None:
+                        first[name] = (decision, len(active), len(part))
+        print(f"batch check, policy: {len(log)} decisions of up to {args.envs} episodes, each batch against its two halves in the "
+              f"other order on the same observations; elements that differ: "
+              + ", ".join(f"{name} {d} of {n}" + (f" (first at decision {first[name][0]}, {first[name][1]} -> {first[name][2]})" if d else "")
+                          for name, (d, n) in fields.items()), flush=True)
+        # the simulator: the logged episodes' own actions again, from the same initial states
+        replies = pool.reset(everyone, states)
+        obs, steps = {i: r[1] for i, r in zip(everyone, replies)}, {i: 0 for i in everyone}
+        sim, sim_first = [0, 0], None
+        for obs_then, active, decision, _, _, out in log:
+            for i in active:  # what the policy saw at this decision, against what the simulator returns now
+                for key, ref in obs_then[i].items():
+                    d = int((obs[i][key] != ref).sum())
+                    sim[0], sim[1] = sim[0] + d, sim[1] + ref.size
+                    if d and sim_first is None:
+                        sim_first = (decision, i, key)
+            chunks = policy.env_actions(out["actions"])[:, : args.execute]
+            replies = pool.step(active, [chunks[j][: args.max_steps - steps[i]] for j, i in enumerate(active)])
+            for i, (head, arrays) in zip(active, replies):
+                obs[i], steps[i] = arrays, steps[i] + head["steps"]
+        print(f"batch check, simulator: the logged episodes' actions again from the same initial states; observation elements that "
+              f"differ from the first time: {sim[0]} of {sim[1]}"
+              + (f" (first at decision {sim_first[0]}, environment {sim_first[1]}, {sim_first[2]})" if sim[0] else ""), flush=True)
+        return {**{f"batch_check_{name}": d for name, (d, _) in fields.items()}, "sim_repeat": sim[0], "sim_repeat_elements": sim[1]}
+
+    checked = batch_check() if args.batch_check else {}
     for iteration in range(args.iterations + 1):
-        row = {"iteration": iteration, "gemm_algo": args.gemm_algo, "adamw": args.adamw, "noise_level": args.noise_level, "tasks": which,
+        row = {"iteration": iteration, **(checked if iteration == 0 else {}), "gemm_algo": args.gemm_algo, "adamw": args.adamw, "noise_level": args.noise_level, "tasks": which,
                "seed": args.seed}
         if args.eval_every and iteration % args.eval_every == 0:
             te = time.time()
@@ -187,9 +251,12 @@ def main():
         clock["policy"] = clock["sim"] = 0.0
         buffer = RolloutBuffer(slots, policy.horizon, ACTION_DIM, feature_dim, dev)
         wins = episodes = 0
-        for _ in range(args.rollouts):
+        for r in range(args.rollouts):
             init_ids = [int(rng.integers(0, len(inits[env_task[i]]))) for i in range(args.envs)]
-            success, rows_of, steps = collector.episodes(initial_states(init_ids), buffer, records, value_head)
+            first = (iteration * args.rollouts + r) * args.envs
+            keys = [(TRAINING, first + i) for i in range(args.envs)]
+            success, rows_of, steps = collector.episodes(range(args.envs), initial_states(init_ids), keys,
+                                                         (TRAINING, iteration * args.rollouts + r), buffer, records, value_head)
             wins, episodes = wins + sum(success.values()), episodes + args.envs
             buffer.close_episodes(rows_of, steps, gamma=args.gamma, lam=args.lam, max_steps=args.max_steps)
         n = buffer.n

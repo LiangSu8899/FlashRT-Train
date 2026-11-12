@@ -70,18 +70,6 @@ class Policy:
         self.trainer.policy_prefix(images, tokens, masks, image_masks=cameras)
         return {"images": images, "tokens": tokens, "masks": masks, "cameras": cameras}
 
-    def sample(self, batch, schedule, generator=None, trace=False):
-        """A rollout against the kept prefix: (raw actions f32 [B, horizon, 32], trace or None)."""
-        t, a, b, s = schedule
-        steps = len(t)
-        noise = torch.randn(batch, self.horizon, ACTION_DIM, device=self.device, generator=generator)
-        eps = torch.randn(steps, batch, self.horizon, ACTION_DIM, device=self.device, generator=generator) if s is not None else None
-        actions = torch.empty_like(noise)
-        tx = torch.empty(steps, batch, self.horizon, ACTION_DIM, device=self.device) if trace else None
-        tv = torch.empty_like(tx) if trace else None
-        self.trainer.policy_sample_schedule(noise, actions, times=t, a=a, b=b, sigma=s, step_noise=eps, trace_x=tx, trace_v=tv)
-        return actions, ({"x": tx, "v": tv, "noise": noise, "eps": eps} if trace else None)
-
     def env_actions(self, raw):
         """The simulator's actions [B, horizon, 7] from the model's normalized output (the checkpoint's quantile statistics)."""
         x = raw[..., :ENV_ACTION_DIM].float().cpu().numpy()

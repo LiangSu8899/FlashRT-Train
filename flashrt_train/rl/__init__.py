@@ -4,6 +4,7 @@ The engine side is `flashrt_train.native.Trainer`'s policy schedule; this packag
 of the engine but that class:
 
     flow       the sampler's schedule, the flow-SDE transition, its log-probability
+    draws      a rollout's random draws, addressed by episode and decision
     collect    episodes from a pool of environments; the scored transition of every decision
     records    the kept prefix of every transition, between the rollout and the update
     buffer     an iteration's transitions

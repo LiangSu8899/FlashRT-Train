@@ -8,34 +8,43 @@ The collector does not know the simulator. It needs
     `env_actions(raw)` (the environment's actions from the model's), `horizon`, `device`, `trainer`.
 
 Every environment step is one prefix and one sampled chunk. In a stochastic rollout one denoising step, drawn for the
-batch, is the flow-SDE transition and the others are deterministic; that transition, the prefix record and the
+round, is the flow-SDE transition and the others are deterministic; that transition, the prefix record and the
 critic's value go to the buffer.
+
+Nothing is drawn from a stream (`draws.Draws`): an episode's noise is addressed by the episode's key and the
+decision's index, and the stochastic step by the round's key and the decision's index. An episode therefore does not
+depend on which other episodes share its batch, on their number, or on when they end.
 """
 
 from __future__ import annotations
 
 import time
 
-import numpy as np
 import torch
 
+from .draws import NOISE, STEP_NOISE, Draws
 from .flow import flow_schedule, one_stochastic_step
 
 
 class Collector:
     def __init__(self, policy, pool, prompts, *, action_dim: int, steps: int, noise_level: float, execute: int, max_steps: int,
-                 generator, rng: np.random.Generator, reward: float = 1.0):
+                 draws: Draws, reward: float = 1.0):
         self.policy, self.pool, self.prompts = policy, pool, prompts
         self.trainer, self.dev = policy.trainer, policy.device
         self.action_dim, self.steps, self.execute, self.max_steps, self.reward = action_dim, steps, execute, max_steps, reward
-        self.gen, self.rng = generator, rng
+        self.draws = draws
         self.ode = flow_schedule(steps)
         self.sde = flow_schedule(steps, noise_level) if noise_level else None
         self.feature_dim = self.trainer.policy_feature_dim()
         self.clock = {"policy": 0.0, "sim": 0.0}
 
-    def act(self, obs, active, schedule, eps_step=None, trace=False):
-        """Prefix and one sampled chunk for the active environments: (raw actions, (trace x, trace v), prefix feature)."""
+    def _normals(self, stream, keys, decision):
+        block = self.draws.normals(stream, keys, [decision] * len(keys), (self.policy.horizon, self.action_dim))
+        return torch.from_numpy(block).to(self.dev)
+
+    def act(self, obs, active, keys, decision, schedule, eps_step=None, trace=False):
+        """Prefix and one sampled chunk for the active environments at their `decision`-th decision: (raw actions,
+        (trace x, trace v), prefix feature). `keys` maps an environment to its episode's key."""
         t0 = time.time()
         policy, trainer, dev = self.policy, self.trainer, self.dev
         held = policy.prefix([obs[i] for i in active], [self.prompts[i] for i in active])  # alive until the sampler has run
@@ -43,11 +52,11 @@ class Collector:
         trainer.policy_prefix_features(feat)
         t, a, b, s = schedule
         n = len(active)
-        noise = torch.randn(n, policy.horizon, self.action_dim, device=dev, generator=self.gen)
+        noise = self._normals(NOISE, [keys[i] for i in active], decision)
         eps = None
         if s is not None:  # noise only where the schedule has a nonzero sigma
             eps = torch.zeros(len(t), n, policy.horizon, self.action_dim, device=dev)
-            eps[eps_step] = torch.randn(n, policy.horizon, self.action_dim, device=dev, generator=self.gen)
+            eps[eps_step] = self._normals(STEP_NOISE, [keys[i] for i in active], decision)
         actions = torch.empty_like(noise)
         tx = torch.empty(len(t), n, policy.horizon, self.action_dim, device=dev) if trace else None
         tv = torch.empty_like(tx) if trace else None
@@ -57,32 +66,37 @@ class Collector:
         self.clock["policy"] += time.time() - t0
         return actions, (tx, tv), feat
 
-    def episodes(self, init_states, buffer=None, records=None, value_head=None):
-        """One episode per environment from the given initial states. With a buffer, the stochastic policy and its
-        transitions; without, the deterministic policy. Returns (success, buffer rows, environment steps), per environment."""
-        ids = list(range(len(init_states)))
+    def episodes(self, env_ids, init_states, episode_keys, round_key=None, buffer=None, records=None, value_head=None):
+        """One episode in each of the environments `env_ids`, from the given initial states and under the given
+        episode keys (aligned with `env_ids`). With a buffer, the stochastic policy and its transitions (and their
+        prefix records, when a store is given), the stochastic step addressed by `round_key`; without, the
+        deterministic policy. Returns (success, buffer rows, environment steps), per environment."""
+        ids = list(env_ids)
+        keys = dict(zip(ids, episode_keys))
         t0 = time.time()
         replies = self.pool.reset(ids, init_states)
         self.clock["sim"] += time.time() - t0
         obs = {i: r[1] for i, r in zip(ids, replies)}
         steps, success, active = {i: 0 for i in ids}, {i: False for i in ids}, list(ids)
         rows_of = {i: [] for i in ids}
+        decision = 0
         while active:
             if buffer is not None:
-                k = int(self.rng.integers(0, self.steps))
-                raw, (tx, tv), feat = self.act(obs, active, one_stochastic_step(self.ode, self.sde, k), eps_step=k, trace=True)
+                k = self.draws.index(round_key, decision, self.steps)
+                raw, (tx, tv), feat = self.act(obs, active, keys, decision, one_stochastic_step(self.ode, self.sde, k), eps_step=k, trace=True)
                 t0 = time.time()
                 with torch.no_grad():
                     value = value_head(feat)
                 n = len(active)
-                rec = torch.empty(n, records.bytes, dtype=torch.uint8, device=self.dev)
-                self.trainer.policy_export(rec)
-                records.put(slice(buffer.n, buffer.n + n), rec)
+                if records is not None:
+                    rec = torch.empty(n, records.bytes, dtype=torch.uint8, device=self.dev)
+                    self.trainer.policy_export(rec)
+                    records.put(slice(buffer.n, buffer.n + n), rec)
                 x_next = tx[k + 1] if k + 1 < self.steps else raw
                 row0 = buffer.append(tx[k], tv[k], x_next, k, feat, value)
                 self.clock["policy"] += time.time() - t0
             else:
-                raw, _, _ = self.act(obs, active, self.ode)
+                raw, _, _ = self.act(obs, active, keys, decision, self.ode)
             chunks = self.policy.env_actions(raw)[:, : self.execute]
             t0 = time.time()
             replies = self.pool.step(active, [chunks[j][: self.max_steps - steps[i]] for j, i in enumerate(active)])
@@ -96,4 +110,5 @@ class Collector:
                 if not success[i] and steps[i] < self.max_steps:
                     still.append(i)
             active = still
+            decision += 1
         return success, rows_of, steps
