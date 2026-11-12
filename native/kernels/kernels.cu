@@ -1753,6 +1753,29 @@ __global__ void k_geglu_bwd_rows_vec(const uint16_t* gate, const uint16_t* up, i
   Vec16<uint16_t>::store(grad_gate + r * grad_stride + c, g_gate);
 }
 
+// The GeGLU product and its backward in one pass for a backward that needs both (the product for down_proj's weight
+// gradient, the gradients for gate and up): prod as k_geglu_rows_vec, grad_up / grad_gate as k_geglu_bwd_rows_vec,
+// the same per-element arithmetic and rounding points. All inputs are read before any output is written, so grad_up
+// may alias up and grad_gate gate.
+__global__ void k_geglu_fwd_bwd_rows_vec(const uint16_t* gate, const uint16_t* up, int64_t in_stride, const uint16_t* grad_out, int64_t grad_out_stride,
+                                         uint16_t* prod, int64_t prod_stride, uint16_t* grad_up, uint16_t* grad_gate, int64_t grad_stride,
+                                         int64_t vec_width, int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  const int64_t r = j / vec_width, c = (j % vec_width) * 8, at = r * in_stride + c;
+  float x[8], u[8], d[8], pr[8], g_up[8], g_gate[8];
+  Vec16<uint16_t>::load(gate + at, x);
+  Vec16<uint16_t>::load(up + at, u);
+  Vec16<uint16_t>::load(grad_out + r * grad_out_stride + c, d);
+  for (int i = 0; i < 8; ++i) {
+    pr[i] = bf16_load(bf16_store(geglu_elem(x[i], u[i])));
+    geglu_bwd_elem(x[i], u[i], d[i], g_up[i], g_gate[i]);
+  }
+  Vec16<uint16_t>::store(prod + r * prod_stride + c, pr);
+  Vec16<uint16_t>::store(grad_up + r * grad_stride + c, g_up);
+  Vec16<uint16_t>::store(grad_gate + r * grad_stride + c, g_gate);
+}
+
 template <typename T>
 __global__ void k_silu_bwd(const T* x, const T* grad_out, T* grad_in, int64_t n) {
   const int64_t i = FRT_INDEX();
@@ -2288,6 +2311,18 @@ void geglu_backward_rows_bf16(const uint16_t* gate, const uint16_t* up, int64_t 
   } else {
     FRT_LAUNCH(k_geglu_bwd_rows, rows * width, gate, up, in_stride, grad_out, grad_out_stride, grad_up, grad_gate, grad_stride, width);
   }
+}
+
+bool geglu_forward_backward_rows_bf16(const uint16_t* gate, const uint16_t* up, int64_t in_stride, const uint16_t* grad_out, int64_t grad_out_stride,
+                                      uint16_t* prod, int64_t prod_stride, uint16_t* grad_up, uint16_t* grad_gate, int64_t grad_stride, int64_t rows,
+                                      int64_t width) {
+  if (!(width % 8 == 0 && in_stride % 8 == 0 && grad_out_stride % 8 == 0 && prod_stride % 8 == 0 && grad_stride % 8 == 0 && aligned_to(gate, 16) &&
+        aligned_to(up, 16) && aligned_to(grad_out, 16) && aligned_to(prod, 16) && aligned_to(grad_up, 16) && aligned_to(grad_gate, 16))) {
+    return false;
+  }
+  FRT_LAUNCH(k_geglu_fwd_bwd_rows_vec, rows * (width / 8), gate, up, in_stride, grad_out, grad_out_stride, prod, prod_stride, grad_up, grad_gate,
+             grad_stride, width / 8);
+  return true;
 }
 
 void geglu_backward_bf16(const uint16_t* gate, const uint16_t* up, const uint16_t* grad_out, uint16_t* grad_up, uint16_t* grad_gate,

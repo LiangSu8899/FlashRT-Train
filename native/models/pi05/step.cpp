@@ -44,6 +44,19 @@ const int64_t kMlpChunkSamples = [] {
   return env ? std::max<int64_t>(1, std::atoll(env)) : int64_t{8};
 }();
 
+// FRT_TRAIN_GEGLU_BACKWARD=one_pass (default): the fused gate | up MLP backward computes d_prod first and then the GeGLU
+// product (for down_proj's weight gradient) and the GeGLU gradients in one pass; =recompute recomputes the product in
+// its own pass before d_prod exists (one [rows, F] buffer less at the peak). The same bits either way.
+bool geglu_one_pass() {
+  static const bool one = [] {
+    const char* env = std::getenv("FRT_TRAIN_GEGLU_BACKWARD");
+    if (env == nullptr || std::string(env) == "one_pass") return true;
+    if (std::string(env) == "recompute") return false;
+    throw std::runtime_error(std::string("FRT_TRAIN_GEGLU_BACKWARD: expected one_pass or recompute, got ") + env);
+  }();
+  return one;
+}
+
 // The VLM MLP's gate and up projections as one GEMM over their adjacent weights (one [2F, D] matrix in the parameter
 // layout, one [2F, D] gradient): the same forward products; the input gradient is one fp32 accumulation over both
 // instead of two accumulated through bf16 (FRT_TRAIN_MLP_GATE_UP=split restores the two GEMMs).
@@ -1307,16 +1320,29 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
         if (!kept) blas_.linear_bf16(x.data, operand_ptr(gate_w.name), nullptr, gu.data, n * P, DV, 2 * kVlmMlp);
         uint16_t* gate = u16(gu);
         uint16_t* up = gate + kVlmMlp;
-        {
-          const size_t prod_mark = arena_.mark();
+        if (geglu_one_pass()) {
+          // d_prod first, then the product and the GeGLU gradients in one pass over gate | up (the product is the
+          // recompute's bits; one more [rows, F] buffer lives during the pass).
+          DTensor d_prod = alloc(DType::BF16, {n, P, kVlmMlp});
+          blas_.matmul_bf16(false, dy.data, n * P, DV, false, operand_ptr(down_w), DV, kVlmMlp, d_prod.data, 1);
           DTensor prod = alloc(DType::BF16, {n, P, kVlmMlp});
-          kernels::geglu_rows_bf16(gate, up, 2 * kVlmMlp, u16(prod), kVlmMlp, n * P, kVlmMlp);
+          if (!kernels::geglu_forward_backward_rows_bf16(gate, up, 2 * kVlmMlp, u16(d_prod), kVlmMlp, u16(prod), kVlmMlp, up, gate, 2 * kVlmMlp, n * P,
+                                                         kVlmMlp)) {
+            throw std::runtime_error("geglu one pass: unaligned gate | up rows");
+          }
           linear_backward(prod, layer_name(kVlm, layer, "mlp.down_proj"), false, dy, nullptr, false);
-          arena_.release(prod_mark);
+        } else {
+          {
+            const size_t prod_mark = arena_.mark();
+            DTensor prod = alloc(DType::BF16, {n, P, kVlmMlp});
+            kernels::geglu_rows_bf16(gate, up, 2 * kVlmMlp, u16(prod), kVlmMlp, n * P, kVlmMlp);
+            linear_backward(prod, layer_name(kVlm, layer, "mlp.down_proj"), false, dy, nullptr, false);
+            arena_.release(prod_mark);
+          }
+          DTensor d_prod = alloc(DType::BF16, {n, P, kVlmMlp});
+          blas_.matmul_bf16(false, dy.data, n * P, DV, false, operand_ptr(down_w), DV, kVlmMlp, d_prod.data, 1);
+          kernels::geglu_backward_rows_bf16(gate, up, 2 * kVlmMlp, u16(d_prod), kVlmMlp, up, gate, 2 * kVlmMlp, n * P, kVlmMlp);
         }
-        DTensor d_prod = alloc(DType::BF16, {n, P, kVlmMlp});
-        blas_.matmul_bf16(false, dy.data, n * P, DV, false, operand_ptr(down_w), DV, kVlmMlp, d_prod.data, 1);
-        kernels::geglu_backward_rows_bf16(gate, up, 2 * kVlmMlp, u16(d_prod), kVlmMlp, up, gate, 2 * kVlmMlp, n * P, kVlmMlp);
         const bool acc_gate = touch(gate_w.name), acc_up = touch(up_w.name);
         if (acc_gate != acc_up) throw std::runtime_error("fused gate/up gradients produced out of step");
         blas_.matmul_bf16(true, gu.data, n * P, 2 * kVlmMlp, false, x.data, n * P, DV, grad(gate_w.name), 1, 1.0f, acc_gate ? 1.0f : 0.0f);

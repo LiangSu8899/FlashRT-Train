@@ -180,6 +180,11 @@ void geglu_bf16(const uint16_t* gate, const uint16_t* up, uint16_t* out, int64_t
 // The same over `rows` rows of `width` elements with their own row strides (gate and up share in_stride): the gate and
 // up halves of one [rows, 2 * width] GEMM output.
 void geglu_rows_bf16(const uint16_t* gate, const uint16_t* up, int64_t in_stride, uint16_t* out, int64_t out_stride, int64_t rows, int64_t width);
+// geglu_rows_bf16's product (prod, prod_stride) and geglu_backward_rows_bf16's gradients in one pass, the same bits as the
+// two calls. Only the 16-byte-aligned form exists: returns false (and launches nothing) otherwise.
+bool geglu_forward_backward_rows_bf16(const uint16_t* gate, const uint16_t* up, int64_t in_stride, const uint16_t* grad_out, int64_t grad_out_stride,
+                                      uint16_t* prod, int64_t prod_stride, uint16_t* grad_up, uint16_t* grad_gate, int64_t grad_stride, int64_t rows,
+                                      int64_t width);
 // Backward of geglu_rows_bf16: grad_up / grad_gate with grad_stride (they may alias up / gate), grad_out with its stride.
 void geglu_backward_rows_bf16(const uint16_t* gate, const uint16_t* up, int64_t in_stride, const uint16_t* grad_out, int64_t grad_out_stride,
                               uint16_t* grad_up, uint16_t* grad_gate, int64_t grad_stride, int64_t rows, int64_t width);
