@@ -27,6 +27,9 @@ struct StepState {
   // The three cameras run through the SigLIP tower as one batch of 3 * B images (camera-major rows).
   // With image history the rows are (camera, sample, frame) for the layers that see every frame: 3 * B * frames.
   std::vector<DTensor> siglip_inputs;  // [layer] -> [3 * B (* frames), 256, 1152], after the temporal embedding
+  // [layer] the fused SigLIP attention's softmax rows' max and sum from the forward, for a layer whose cache is not
+  // kept (the backward's recompute reads them instead of recomputing them; empty where not kept)
+  std::vector<DTensor> siglip_att_m, siglip_att_l;
   DTensor siglip_outputs;              // tower output before post_layernorm, [3 * B, 256, 1152]
   DTensor frame_posemb;                // image history: bf16 [frames, 1152] temporal embedding
   DTensor causal_frames;               // image history: u8 [3 * B * 256 * heads, frames, frames] causal mask

@@ -174,6 +174,19 @@ void joint_softmax(const DTensor& logits, const uint8_t* mask, const DTensor& pr
   }
 }
 
+// FRT_TRAIN_VISION_STATS=kept (default): a SigLIP layer whose cache the plan does not keep keeps its fused attention
+// rows' max and sum from the forward, and the backward's recompute of the layer runs the attention's second pass only
+// (the same output bits); =recompute recomputes them.
+bool vision_stats_kept() {
+  static const bool on = [] {
+    const char* env = std::getenv("FRT_TRAIN_VISION_STATS");
+    if (env == nullptr || std::string(env) == "kept") return true;
+    if (std::string(env) == "recompute") return false;
+    throw std::runtime_error(std::string("FRT_TRAIN_VISION_STATS: expected kept or recompute, got ") + env);
+  }();
+  return on;
+}
+
 // FRT_TRAIN_SOFTMAX_BACKWARD=probs_out (default): the attention backward computes d_probs first and its softmax
 // backward also writes the bf16 probabilities dV needs (the forward softmax's bits) instead of a separate forward
 // softmax over the same logits; =separate keeps the two passes.
@@ -266,6 +279,7 @@ void silu_backward(const DTensor& x, const DTensor& grad_out, const DTensor& gra
 struct Step::SiglipCache {
   DTensor ln1_mean, ln1_inv, ln1, qh, kh, vh, logits, probs, attn, h_mid, ln2_mean, ln2_inv, ln2, fc1_pre, fc1_act;
   DTensor att_m, att_l;  // fused attention: the softmax rows' max and sum (fp32 [B * heads * T]), in place of the logits
+  bool att_stats_given = false;  // att_m / att_l were set from the forward's (a recompute skips computing them)
   // image history, temporal layers only: the causal attention over frames before the spatial attention (t_out = its
   // output, the spatial sub-layer's input)
   DTensor t_ln1_mean, t_ln1_inv, t_ln1, t_qh, t_kh, t_vh, t_logits, t_probs, t_attn, t_out;
@@ -724,11 +738,13 @@ void Step::siglip_layer(const DTensor& h_in_layer, DTensor& h_out, int64_t B, in
     c.qh = linear(c.ln1, base + "self_attn.q_proj", true, D);
     c.kh = linear(c.ln1, base + "self_attn.k_proj", true, D);
     c.vh = linear(c.ln1, base + "self_attn.v_proj", true, D);
-    c.att_m = alloc(DType::F32, {B * H * T});
-    c.att_l = alloc(DType::F32, {B * H * T});
+    if (!c.att_m.data) {
+      c.att_m = alloc(DType::F32, {B * H * T});
+      c.att_l = alloc(DType::F32, {B * H * T});
+    }
     c.attn = alloc(DType::BF16, {B, T, D});
     kernels::vision_attention_forward_bf16(u16(c.qh), u16(c.kh), u16(c.vh), u16(c.attn), f32(c.att_m), f32(c.att_l), scale, B, T, H, HD, D,
-                                           vision_fp32_scores_setting());
+                                           vision_fp32_scores_setting(), c.att_stats_given);
     c.h_mid = alloc(h_in.dtype, {B, T, D});
     const size_t mark = arena_.mark();
     DTensor attn_out = linear(c.attn, base + "self_attn.out_proj", true, D);
@@ -1894,10 +1910,16 @@ StepOutputs Step::forward(const StepInputs& in, StepState& st, const CaptureFn& 
       // the layer input is kept for the backward where the tower's backward walks; elsewhere it is layer scratch
       const bool keep_input = tower_backward_ && layer >= tower_backward_from_;
       if (keep_input) st.siglip_inputs.push_back(copy_of(h));
+      const bool keep = plan.siglip[layer];
+      // a layer the backward recomputes keeps its attention rows' max and sum (fp32, small): the recompute reads them
+      const bool keep_stats = keep_input && !keep && fused_vision_attention_ && vision_stats_kept();
+      st.siglip_att_m.push_back(keep_stats ? alloc(DType::F32, {BVl * kVisionHeads * T}) : DTensor{});
+      st.siglip_att_l.push_back(keep_stats ? alloc(DType::F32, {BVl * kVisionHeads * T}) : DTensor{});
       const size_t mark = arena_.mark();
       if (!keep_input) st.siglip_inputs.push_back(copy_of(h));
       SiglipCache cache;
-      const bool keep = plan.siglip[layer];
+      cache.att_m = st.siglip_att_m.back();
+      cache.att_l = st.siglip_att_l.back();
       // lean: the kept cache leaves out what the backward rebuilds; a layer no backward walks keeps nothing either way
       siglip_layer(st.siglip_inputs.back(), h, BVl, layer, cache, true, keep || !keep_input);
       if (keep) {
@@ -2272,6 +2294,11 @@ void Step::backward(const StepInputs& in, const StepState& st, DeviceBuffer& gra
       const SiglipCache* cache = saved && saved->siglip[layer].ln1.data ? &saved->siglip[layer] : nullptr;
       if (!cache) {
         DTensor h_out;  // not written by the recompute
+        if (layer < static_cast<int64_t>(st.siglip_att_m.size()) && st.siglip_att_m[layer].data) {
+          recomputed.att_m = st.siglip_att_m[layer];
+          recomputed.att_l = st.siglip_att_l[layer];
+          recomputed.att_stats_given = true;
+        }
         siglip_layer(st.siglip_inputs[layer], h_out, BVl, layer, recomputed, false);
         cache = &recomputed;
       }

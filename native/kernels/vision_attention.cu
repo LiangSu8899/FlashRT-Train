@@ -216,7 +216,9 @@ __device__ __forceinline__ void chunk_z(float (&s)[kTiles][4], float scale) {
     for (int i = 0; i < 4; ++i) s[n][i] = score_z<kF32>(s[n][i], scale);
 }
 
-template <bool kF32>
+// kStats: m and l come from row_m / row_l (a previous forward of the same inputs wrote them) and pass 1 is skipped;
+// pass 2 is unchanged, so the output is the same bits.
+template <bool kF32, bool kStats = false>
 __global__ void __launch_bounds__(kThreads, 2) k_vision_attention_fwd(const uint16_t* __restrict__ q, const uint16_t* __restrict__ k,
                                                                        const uint16_t* __restrict__ v, uint16_t* __restrict__ out,
                                                                        float* __restrict__ row_m, float* __restrict__ row_l, float scale,
@@ -229,14 +231,21 @@ __global__ void __launch_bounds__(kThreads, 2) k_vision_attention_fwd(const uint
   const int64_t head_off = b * kTokens * row_stride + h * kHeadDim;
   const uint16_t* kh = k + head_off;
   const uint16_t* vh = v + head_off;
-  load_head_rows_async<kQRows>(sm.q, q + head_off, q0, row_stride);
+  load_head_rows_async<kQRows>(sm.q, q + head_off, q0, row_stride);  // committed with the first K tile
+  float m_lo = kLowest, m_hi = kLowest, l_lo = 0.0f, l_hi = 0.0f;
+  if constexpr (kStats) {
+    const int64_t r = bh * kTokens + q0 + warp * 16 + g;
+    m_lo = row_m[r];
+    l_lo = row_l[r];
+    m_hi = row_m[r + 8];
+    l_hi = row_l[r + 8];
+  } else {
   load_head_rows_async<kKeyChunk>(sm.k[0], kh, 0, row_stride);
   cp_async_commit();
   load_head_rows_async<kKeyChunk>(sm.k[1], kh, kKeyChunk, row_stride);
   cp_async_commit();
 
   // pass 1: m and l per row, the K tiles streamed
-  float m_lo = kLowest, m_hi = kLowest, l_lo = 0.0f, l_hi = 0.0f;
   for (int c = 0; c < kChunks; ++c) {
     const int stage = c % kStages;
     tile_ready(c, kChunks);
@@ -272,6 +281,7 @@ __global__ void __launch_bounds__(kThreads, 2) k_vision_attention_fwd(const uint
     row_m[bh * kTokens + q0 + warp * 16 + g + 8] = m_hi;
     row_l[bh * kTokens + q0 + warp * 16 + g + 8] = l_hi;
   }
+  }  // !kStats
   // pass 2: p = bf16(exp(z - m) / l) as A fragments, out = P V, K and V tiles streamed
   float o[kDimTiles][4];
 #pragma unroll
@@ -532,13 +542,20 @@ void set_smem(K kernel, size_t bytes) {
 }  // namespace
 
 void vision_attention_forward_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out, float* row_m, float* row_l, float scale,
-                                   int64_t batch, int64_t tokens, int64_t heads, int64_t head_dim, int64_t row_stride, bool fp32_scores) {
+                                   int64_t batch, int64_t tokens, int64_t heads, int64_t head_dim, int64_t row_stride, bool fp32_scores,
+                                   bool stats_given) {
   check_shape(tokens, head_dim);
   if (batch <= 0) return;
   const ::flashrt_train::profile::Scope scope("op:", "vision_attention_fwd", batch * heads * tokens * tokens);
   const dim3 grid(kTokens / kQRows, static_cast<unsigned>(batch * heads));
   const auto stream = static_cast<cudaStream_t>(::flashrt_train::compute_stream());
-  if (fp32_scores) {
+  if (fp32_scores && stats_given) {
+    set_smem(k_vision_attention_fwd<true, true>, sizeof(FwdSmem));
+    k_vision_attention_fwd<true, true><<<grid, kThreads, sizeof(FwdSmem), stream>>>(q, k, v, out, row_m, row_l, scale, heads, row_stride);
+  } else if (stats_given) {
+    set_smem(k_vision_attention_fwd<false, true>, sizeof(FwdSmem));
+    k_vision_attention_fwd<false, true><<<grid, kThreads, sizeof(FwdSmem), stream>>>(q, k, v, out, row_m, row_l, scale, heads, row_stride);
+  } else if (fp32_scores) {
     set_smem(k_vision_attention_fwd<true>, sizeof(FwdSmem));
     k_vision_attention_fwd<true><<<grid, kThreads, sizeof(FwdSmem), stream>>>(q, k, v, out, row_m, row_l, scale, heads, row_stride);
   } else {
