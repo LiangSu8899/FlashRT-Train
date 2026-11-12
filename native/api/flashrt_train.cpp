@@ -1009,57 +1009,105 @@ int frt_trainer_set_comm(frt_trainer* trainer, int world, int rank, const void* 
 }
 
 int frt_trainer_comm_world(const frt_trainer* trainer) { return trainer && trainer->comm ? trainer->comm->world() : 1; }
+int frt_trainer_comm_rank(const frt_trainer* trainer) { return trainer && trainer->comm ? trainer->comm->rank() : 0; }
 
 namespace {
-// A state's device pointer and size; null and 0 where it does not exist.
-void* state_of(const frt_trainer* trainer, int64_t index, int which, size_t* nbytes) {
-  *nbytes = 0;
-  if (!trainer || !trainer->optimizer || which < 0 || which > 2) return nullptr;
+const ParamView* param_at(const frt_trainer* trainer, int64_t index) {
+  if (!trainer) return nullptr;
   const auto& params = trainer->weights->params();
-  if (index < 0 || index >= static_cast<int64_t>(params.size())) return nullptr;
-  const ParamView& p = params[static_cast<size_t>(index)];
-  void* data = trainer->optimizer->state_data(which, p);
-  if (data) *nbytes = trainer->optimizer->state_nbytes(p);
-  return data;
+  return index >= 0 && index < static_cast<int64_t>(params.size()) ? &params[static_cast<size_t>(index)] : nullptr;
+}
+
+// Bytes of a parameter to `dst` or from `src` (the other is null).
+int copy_param_bytes(const frt_trainer* trainer, int64_t index, uint64_t offset, void* dst, const void* src, uint64_t nbytes) {
+  const ParamView* p = param_at(trainer, index);
+  if (!p) return fail("trainer and a parameter index in range are required");
+  if (!dst && !src) return fail("a buffer is required");
+  if (offset > p->nbytes || nbytes > p->nbytes - offset) return fail("byte range outside parameter " + p->name);
+  try {
+    trainer->make_current();
+    char* data = static_cast<char*>(trainer->weights->device_ptr(*p)) + offset;
+    if (src) {
+      copy_bytes(data, src, nbytes);
+      if (p->shadow && nbytes && offset + nbytes == p->nbytes) {
+        trainer->weights->refresh_shadows();
+        cuda_synchronize();
+      }
+    } else {
+      copy_bytes(dst, data, nbytes);
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+// Bytes of a parameter's optimizer state to `dst` or from `src` (the other is null).
+int copy_state_bytes(const frt_trainer* trainer, int64_t index, int which, uint64_t offset, void* dst, const void* src, uint64_t nbytes) {
+  const ParamView* p = param_at(trainer, index);
+  if (!p) return fail("trainer and a parameter index in range are required");
+  if (!dst && !src) return fail("a buffer is required");
+  if (!trainer->optimizer) return fail("the trainer has no optimizer");
+  try {
+    const auto [lo, hi] = trainer->optimizer->state_held(*p);
+    if (offset < lo || offset > hi || nbytes > hi - offset) {
+      return fail("byte range outside the state this trainer holds of " + p->name + " (frt_trainer_state_range)");
+    }
+    if (nbytes == 0) return 0;
+    void* data = trainer->optimizer->state_data(which, *p, offset);
+    if (!data) return fail("no such optimizer state");
+    trainer->make_current();
+    if (src) {
+      copy_bytes(data, src, nbytes);
+    } else {
+      copy_bytes(dst, data, nbytes);
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
 }
 }  // namespace
 
+int frt_trainer_read_param_bytes(const frt_trainer* trainer, int64_t index, uint64_t offset, void* dst, uint64_t nbytes) {
+  if (!dst) return fail("dst is required");
+  return copy_param_bytes(trainer, index, offset, dst, nullptr, nbytes);
+}
+
+int frt_trainer_write_param_bytes(frt_trainer* trainer, int64_t index, uint64_t offset, const void* src, uint64_t nbytes) {
+  if (!src) return fail("src is required");
+  return copy_param_bytes(trainer, index, offset, nullptr, src, nbytes);
+}
+
 size_t frt_trainer_state_bytes(const frt_trainer* trainer, int64_t index, int which) {
-  size_t nbytes = 0;
-  state_of(trainer, index, which, &nbytes);
-  return nbytes;
+  const ParamView* p = param_at(trainer, index);
+  if (!p || !trainer->optimizer || which < 0 || which > 2 || (which == 2 && !trainer->optimizer->has_master())) return 0;
+  return trainer->optimizer->state_nbytes(*p);
 }
 
-int frt_trainer_read_state(const frt_trainer* trainer, int64_t index, int which, void* dst_device, size_t nbytes) {
-  if (!trainer || !dst_device) return fail("trainer and dst are required");
-  size_t have = 0;
-  void* data = state_of(trainer, index, which, &have);
-  if (!data) return fail("no such optimizer state");
-  if (nbytes != have) return fail("size mismatch for an optimizer state");
+int frt_trainer_state_range(const frt_trainer* trainer, int64_t index, uint64_t* begin, uint64_t* end) {
+  const ParamView* p = param_at(trainer, index);
+  if (!p || !begin || !end) return fail("trainer, a parameter index in range, begin and end are required");
+  *begin = *end = 0;
+  if (!trainer->optimizer) return 0;
   try {
-    trainer->make_current();
-    copy_device_to_device(dst_device, data, nbytes);
-    trainer->finish();
+    const auto [lo, hi] = trainer->optimizer->state_held(*p);
+    *begin = lo;
+    *end = hi;
     return 0;
   } catch (const std::exception& e) {
     return fail(e.what());
   }
 }
 
-int frt_trainer_write_state(frt_trainer* trainer, int64_t index, int which, const void* src_device, size_t nbytes) {
-  if (!trainer || !src_device) return fail("trainer and src are required");
-  size_t have = 0;
-  void* data = state_of(trainer, index, which, &have);
-  if (!data) return fail("no such optimizer state");
-  if (nbytes != have) return fail("size mismatch for an optimizer state");
-  try {
-    trainer->make_current();
-    copy_device_to_device(data, src_device, nbytes);
-    trainer->finish();
-    return 0;
-  } catch (const std::exception& e) {
-    return fail(e.what());
-  }
+int frt_trainer_read_state(const frt_trainer* trainer, int64_t index, int which, uint64_t offset, void* dst, uint64_t nbytes) {
+  if (!dst) return fail("dst is required");
+  return copy_state_bytes(trainer, index, which, offset, dst, nullptr, nbytes);
+}
+
+int frt_trainer_write_state(frt_trainer* trainer, int64_t index, int which, uint64_t offset, const void* src, uint64_t nbytes) {
+  if (!src) return fail("src is required");
+  return copy_state_bytes(trainer, index, which, offset, nullptr, src, nbytes);
 }
 
 int64_t frt_trainer_optimizer_steps(const frt_trainer* trainer) { return trainer && trainer->optimizer ? trainer->optimizer->steps() : 0; }
@@ -1069,6 +1117,18 @@ int frt_trainer_set_optimizer_steps(frt_trainer* trainer, int64_t steps) {
   if (steps < 0) return fail("the step count must not be negative");
   trainer->optimizer->set_steps(steps);
   return 0;
+}
+
+int frt_trainer_reset_optimizer_state(frt_trainer* trainer) {
+  if (!trainer || !trainer->optimizer) return fail("the trainer has no optimizer");
+  try {
+    trainer->make_current();
+    trainer->optimizer->reset_state();
+    trainer->finish();
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
 }
 
 int frt_trainer_read_grad(const frt_trainer* trainer, int64_t index, void* dst_device, size_t nbytes) {

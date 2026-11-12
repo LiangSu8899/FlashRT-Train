@@ -16,7 +16,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
-ABI_VERSION = 17
+ABI_VERSION = 18
 BF16, F32, I64 = 0, 1, 2
 _DTYPE_NAMES = {BF16: "bf16", F32: "f32", I64: "i64"}
 
@@ -141,8 +141,14 @@ def _load():
     lib.frt_trainer_zero_gradients.argtypes = [ctypes.c_void_p]
     lib.frt_trainer_state_bytes.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_int]
     lib.frt_trainer_state_bytes.restype = ctypes.c_size_t
-    lib.frt_trainer_read_state.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
-    lib.frt_trainer_write_state.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
+    lib.frt_trainer_state_range.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
+    for name in ("frt_trainer_read_state", "frt_trainer_write_state"):
+        getattr(lib, name).argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint64]
+    for name in ("frt_trainer_read_param_bytes", "frt_trainer_write_param_bytes"):
+        getattr(lib, name).argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint64]
+    lib.frt_trainer_reset_optimizer_state.argtypes = [ctypes.c_void_p]
+    lib.frt_trainer_comm_rank.argtypes = [ctypes.c_void_p]
+    lib.frt_trainer_comm_rank.restype = ctypes.c_int
     lib.frt_trainer_optimizer_steps.argtypes = [ctypes.c_void_p]
     lib.frt_trainer_optimizer_steps.restype = ctypes.c_int64
     lib.frt_trainer_set_optimizer_steps.argtypes = [ctypes.c_void_p, ctypes.c_int64]
@@ -203,6 +209,23 @@ def _device_ptr(t: Any) -> int:
     if iface is not None:
         return int(iface["data"][0])
     raise TypeError(f"not a device tensor: {type(t)}")
+
+
+def _bytes_ptr(t: Any) -> tuple[int, int]:
+    """Address and size in bytes of a contiguous buffer in device or host memory: a torch tensor on either, a numpy
+    array, or anything with the CUDA array interface."""
+    if hasattr(t, "data_ptr"):
+        if not t.is_contiguous():
+            raise ValueError("tensors must be contiguous")
+        return int(t.data_ptr()), int(t.numel() * t.element_size())
+    if isinstance(t, np.ndarray):
+        if not t.flags["C_CONTIGUOUS"]:
+            raise ValueError("arrays must be contiguous")
+        return int(t.ctypes.data), int(t.nbytes)
+    iface = getattr(t, "__cuda_array_interface__", None)
+    if iface is not None:
+        return int(iface["data"][0]), int(np.prod(iface["shape"], dtype=np.int64)) * np.dtype(iface["typestr"]).itemsize
+    raise TypeError(f"not a device or host buffer: {type(t)}")
 
 
 def _host_array(a: Any, dtype) -> np.ndarray:
@@ -614,6 +637,9 @@ class Trainer:
     def comm_world(self) -> int:
         return int(self._lib.frt_trainer_comm_world(self._h))
 
+    def comm_rank(self) -> int:
+        return int(self._lib.frt_trainer_comm_rank(self._h))
+
     def unproduced_gradients(self) -> list[str]:
         s = self._lib.frt_trainer_unproduced_gradients(self._h).decode()
         return [x for x in s.split("\n") if x]
@@ -654,14 +680,37 @@ class Trainer:
         """A state's size in bytes; 0 where it does not exist (a frozen parameter, no optimizer, no fp32 master)."""
         return int(self._lib.frt_trainer_state_bytes(self._h, index, which))
 
-    def read_state(self, index: int, which: int, dst: Any) -> None:
-        """Copies a parameter's optimizer state into `dst` (a device tensor of exactly `state_bytes` bytes)."""
-        nbytes = int(dst.numel() * dst.element_size())
-        self._check(self._lib.frt_trainer_read_state(self._h, index, which, ctypes.c_void_p(_device_ptr(dst)), nbytes))
+    def state_range(self, index: int) -> tuple[int, int]:
+        """The bytes [begin, end) of each of a parameter's states that this trainer holds: all of them on one device or
+        with a replicated optimizer, this rank's slice (maybe empty) once `set_comm` has sharded the optimizer."""
+        begin, end = ctypes.c_uint64(), ctypes.c_uint64()
+        self._check(self._lib.frt_trainer_state_range(self._h, index, ctypes.byref(begin), ctypes.byref(end)))
+        return int(begin.value), int(end.value)
 
-    def write_state(self, index: int, which: int, src: Any) -> None:
-        nbytes = int(src.numel() * src.element_size())
-        self._check(self._lib.frt_trainer_write_state(self._h, index, which, ctypes.c_void_p(_device_ptr(src)), nbytes))
+    def read_state(self, index: int, which: int, dst: Any, offset: int = 0) -> None:
+        """Copies the bytes of a parameter's optimizer state from `offset` on into `dst`, all of `dst`: a device or
+        host buffer (torch tensor, numpy array). The bytes must be among those the trainer holds (`state_range`)."""
+        ptr, nbytes = _bytes_ptr(dst)
+        self._check(self._lib.frt_trainer_read_state(self._h, index, which, int(offset), ctypes.c_void_p(ptr), nbytes))
+
+    def write_state(self, index: int, which: int, src: Any, offset: int = 0) -> None:
+        ptr, nbytes = _bytes_ptr(src)
+        self._check(self._lib.frt_trainer_write_state(self._h, index, which, int(offset), ctypes.c_void_p(ptr), nbytes))
+
+    def reset_optimizer_state(self) -> None:
+        """A new optimizer over the parameters as they are: zero moments, step count 0, fp32 masters widened from the
+        parameters (after writing parameters alone: a warm start from them)."""
+        self._check(self._lib.frt_trainer_reset_optimizer_state(self._h))
+
+    def read_param_bytes(self, index: int, dst: Any, offset: int = 0) -> None:
+        """Copies a parameter's bytes from `offset` on into `dst`, all of `dst`: a device or host buffer."""
+        ptr, nbytes = _bytes_ptr(dst)
+        self._check(self._lib.frt_trainer_read_param_bytes(self._h, index, int(offset), ctypes.c_void_p(ptr), nbytes))
+
+    def write_param_bytes(self, index: int, src: Any, offset: int = 0) -> None:
+        """The reverse; the write that ends at the parameter's last byte refreshes its bf16 shadow, if it has one."""
+        ptr, nbytes = _bytes_ptr(src)
+        self._check(self._lib.frt_trainer_write_param_bytes(self._h, index, int(offset), ctypes.c_void_p(ptr), nbytes))
 
     @property
     def optimizer_steps(self) -> int:

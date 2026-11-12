@@ -73,11 +73,17 @@ class FlatAdamW {
 
   int64_t steps() const { return step_; }
   // For a checkpoint that resumes exactly: the step count (the next step's bias correction follows from it) and, per
-  // parameter this optimizer owns, the bytes of one of its states (0 exp_avg, 1 exp_avg_sq, 2 the fp32 master copy,
-  // which exists under kFusedFp32Master only). state_data is null where the state does not exist.
+  // parameter, its states (0 exp_avg, 1 exp_avg_sq, 2 the fp32 master copy, which exists under kFusedFp32Master only).
+  // A state has state_nbytes(p) bytes, and this optimizer holds the bytes state_held(p) of each: all of them, the part
+  // inside its owned ranges when a boundary cuts the parameter, or none. state_data points at one held byte of a
+  // state (the held bytes are contiguous from there), null where there is none.
   void set_steps(int64_t steps) { step_ = steps; }
-  size_t state_nbytes(const ParamView& p) const { return p.nbytes * state_factor(p.dtype); }
-  void* state_data(int which, const ParamView& p);
+  size_t state_nbytes(const ParamView& p) const { return p.in_graph ? p.nbytes * state_factor(p.dtype) : 0; }
+  std::pair<size_t, size_t> state_held(const ParamView& p) const;
+  void* state_data(int which, const ParamView& p, size_t offset);
+  // A new optimizer's state over the parameters as they are now: zero moments, step count 0, the fp32 masters widened
+  // from the parameters. Between steps.
+  void reset_state();
   // Optimizer states in the state layout: the owned gradient bytes in order, each parameter's state in state_dtype()
   // (the parameter's dtype, or fp32 for every parameter under kFusedFp32Master, where a bf16 parameter's state takes
   // twice its gradient bytes and an fp32 parameter's the same). state_offset() gives a parameter's byte offset.
@@ -135,6 +141,7 @@ class FlatAdamW {
   size_t state_bytes_ = 0;
   // Byte offset in exp_avg() / exp_avg_sq() / master() of a gradient byte this optimizer owns.
   size_t state_byte(size_t grad_offset) const;
+  void fill_masters();  // the owned parameters, widened to fp32
   std::function<void(std::vector<double>&)> norm_reducer_;
   size_t state_factor(DType param_dtype) const { return config_.impl == AdamWImpl::kFusedFp32Master && param_dtype == DType::BF16 ? 2 : 1; }
   int64_t step_ = 0;

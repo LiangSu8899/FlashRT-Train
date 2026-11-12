@@ -250,6 +250,60 @@ int main(int argc, char** argv) {
     expect(frt_trainer_write_param(trainer, idx, copy.data(), nbytes) == 0, "write_param");
     expect(device_hash(info.data, nbytes) == before, "read/write round trip restores the parameter");
   }
+  // a parameter's bytes in ranges through host memory
+  {
+    const int64_t idx = frt_trainer_param_index(trainer, "model.action_out_proj.bias");
+    frt_param_info info;
+    frt_trainer_param_info(trainer, idx, &info);
+    const size_t nbytes = static_cast<size_t>(info.numel) * (info.dtype == FRT_BF16 ? 2 : 4), cut = nbytes / 3 / 4 * 4;
+    std::vector<unsigned char> host(nbytes);
+    expect(frt_trainer_read_param_bytes(trainer, idx, 0, host.data(), cut) == 0 &&
+               frt_trainer_read_param_bytes(trainer, idx, cut, host.data() + cut, nbytes - cut) == 0,
+           "read_param_bytes to host memory, in two ranges");
+    const uint64_t before = device_hash(info.data, nbytes);
+    kernels::zero_bytes(info.data, static_cast<int64_t>(nbytes));
+    expect(frt_trainer_write_param_bytes(trainer, idx, 0, host.data(), cut) == 0 &&
+               frt_trainer_write_param_bytes(trainer, idx, cut, host.data() + cut, nbytes - cut) == 0,
+           "write_param_bytes from host memory, in two ranges");
+    expect(device_hash(info.data, nbytes) == before, "the ranges restore the parameter");
+    expect(frt_trainer_read_param_bytes(trainer, idx, 4, host.data(), nbytes) != 0, "a range past the parameter is refused");
+  }
+  // the optimizer's state of a parameter: held whole on one device, read and written in ranges through host memory
+  {
+    const int64_t idx = frt_trainer_param_index(trainer, "model.action_out_proj.weight");
+    const size_t nbytes = frt_trainer_state_bytes(trainer, idx, FRT_STATE_EXP_AVG), cut = nbytes / 3 / 4 * 4;
+    uint64_t lo = 1, hi = 0;
+    expect(nbytes > 0 && frt_trainer_state_range(trainer, idx, &lo, &hi) == 0 && lo == 0 && hi == nbytes, "one device holds a parameter's whole state");
+    const int64_t steps = frt_trainer_optimizer_steps(trainer);
+    expect(steps > 0, "the optimizer has stepped");
+    const int moments[2] = {FRT_STATE_EXP_AVG, FRT_STATE_EXP_AVG_SQ};
+    std::vector<unsigned char> whole[2], parts(nbytes), back(nbytes, 1);
+    for (int m = 0; m < 2; ++m) {
+      whole[m].resize(nbytes);
+      expect(frt_trainer_read_state(trainer, idx, moments[m], 0, whole[m].data(), nbytes) == 0, "read_state to host memory");
+      expect(frt_trainer_read_state(trainer, idx, moments[m], 0, parts.data(), cut) == 0 &&
+                 frt_trainer_read_state(trainer, idx, moments[m], cut, parts.data() + cut, nbytes - cut) == 0 && parts == whole[m],
+             "a state read in two ranges is the state");
+      expect(std::any_of(whole[m].begin(), whole[m].end(), [](unsigned char b) { return b != 0; }), "a moment is not zero after a step");
+      expect(frt_trainer_read_state(trainer, idx, moments[m], 4, back.data(), nbytes) != 0, "a range past the state is refused");
+    }
+    expect(frt_trainer_reset_optimizer_state(trainer) == 0 && frt_trainer_optimizer_steps(trainer) == 0, "a reset optimizer has taken no step");
+    for (int m = 0; m < 2; ++m) {
+      expect(frt_trainer_read_state(trainer, idx, moments[m], 0, back.data(), nbytes) == 0 &&
+                 std::all_of(back.begin(), back.end(), [](unsigned char b) { return b == 0; }),
+             "a reset optimizer's moments are zero");
+      expect(frt_trainer_write_state(trainer, idx, moments[m], cut, whole[m].data() + cut, nbytes - cut) == 0 &&
+                 frt_trainer_write_state(trainer, idx, moments[m], 0, whole[m].data(), cut) == 0 &&
+                 frt_trainer_read_state(trainer, idx, moments[m], 0, back.data(), nbytes) == 0 && back == whole[m],
+             "a state written in two ranges reads back");
+    }
+    expect(frt_trainer_set_optimizer_steps(trainer, steps) == 0 && frt_trainer_optimizer_steps(trainer) == steps, "the step count is restored");
+    expect(frt_trainer_set_optimizer_steps(trainer, -1) != 0, "a negative step count is refused");
+    if (frt_trainer_state_bytes(trainer, idx, FRT_STATE_MASTER) == 0) {
+      unsigned char byte = 0;
+      expect(frt_trainer_read_state(trainer, idx, FRT_STATE_MASTER, 0, &byte, 1) != 0, "no master state without fp32 master weights");
+    }
+  }
   frt_trainer_destroy(trainer);
   std::printf(failures ? "C ABI FAILED (%d failures)\n" : "C ABI OK (%d failures)\n", failures);
   return failures ? 1 : 0;

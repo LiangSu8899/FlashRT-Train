@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define FRT_TRAIN_ABI_VERSION 17
+#define FRT_TRAIN_ABI_VERSION 18
 
 typedef struct frt_trainer frt_trainer;
 
@@ -170,19 +170,36 @@ int64_t frt_trainer_param_index(const frt_trainer* trainer, const char* name);
    writing parameters of a profile with bf16 shadows, the shadows are refreshed. */
 int frt_trainer_read_param(const frt_trainer* trainer, int64_t index, void* dst_device, size_t nbytes);
 int frt_trainer_write_param(frt_trainer* trainer, int64_t index, const void* src_device, size_t nbytes);
+/* Bytes [offset, offset + nbytes) of a parameter to `dst` / from `src`, which may be device memory or host memory
+   (page-locked or not): a checkpoint streams through a small host buffer instead of a device copy of its largest
+   parameter. Between steps; the copy is complete when the call returns. The write that ends at the parameter's last
+   byte refreshes its bf16 shadow, if it has one; like frt_trainer_write_param it leaves the optimizer's state alone. */
+int frt_trainer_read_param_bytes(const frt_trainer* trainer, int64_t index, uint64_t offset, void* dst, uint64_t nbytes);
+int frt_trainer_write_param_bytes(frt_trainer* trainer, int64_t index, uint64_t offset, const void* src, uint64_t nbytes);
+
 /* The optimizer's state, for a checkpoint that resumes exactly. Per trained parameter, three states: FRT_STATE_EXP_AVG and
    FRT_STATE_EXP_AVG_SQ (AdamW's moments, in the parameter's dtype, or fp32 under adamw "fused_fp32_master"), and
    FRT_STATE_MASTER (the fp32 master copy the stored parameter is the rounding of; "fused_fp32_master" only).
    frt_trainer_state_bytes is a state's size, 0 where it does not exist (a parameter out of the graph or frozen, no
-   optimizer, no master, a parameter another rank owns). Reads and writes are device-to-device copies of exactly that
-   size. A resume writes the parameters (frt_trainer_write_param), every state and the step count; the next step's
-   bias correction follows from the count. */
+   optimizer, no master). The state is addressed by parameter and byte, the same on every rank and for any number of
+   ranks; what differs is which bytes a trainer holds. frt_trainer_state_range gives them, [*begin, *end) of each of the
+   parameter's states: all of them on one device or with a replicated optimizer; once frt_trainer_set_comm has sharded
+   the optimizer, this rank's slice (the ranks' slices partition the state; a slice may be empty). Reads and writes
+   take a range inside the held bytes, to or from device or host memory, between steps, complete on return.
+   A resume builds the trainer as the saving run did, joins the group, then writes the parameters, the held bytes of
+   every state and the step count (the next step's bias correction follows from it); given the same inputs it then
+   takes the saving run's steps bit for bit. Because the addressing does not depend on the ranks, states saved by one
+   group can be restored into a group of another size, each rank writing the bytes it holds from whichever file has them.
+   frt_trainer_reset_optimizer_state is a new optimizer over the parameters as they are (zero moments, step count 0,
+   masters widened from the parameters): after writing parameters alone, a warm start from them. */
 enum frt_state { FRT_STATE_EXP_AVG = 0, FRT_STATE_EXP_AVG_SQ = 1, FRT_STATE_MASTER = 2 };
 size_t frt_trainer_state_bytes(const frt_trainer* trainer, int64_t index, int which);
-int frt_trainer_read_state(const frt_trainer* trainer, int64_t index, int which, void* dst_device, size_t nbytes);
-int frt_trainer_write_state(frt_trainer* trainer, int64_t index, int which, const void* src_device, size_t nbytes);
+int frt_trainer_state_range(const frt_trainer* trainer, int64_t index, uint64_t* begin, uint64_t* end);
+int frt_trainer_read_state(const frt_trainer* trainer, int64_t index, int which, uint64_t offset, void* dst, uint64_t nbytes);
+int frt_trainer_write_state(frt_trainer* trainer, int64_t index, int which, uint64_t offset, const void* src, uint64_t nbytes);
 int64_t frt_trainer_optimizer_steps(const frt_trainer* trainer);
 int frt_trainer_set_optimizer_steps(frt_trainer* trainer, int64_t steps);
+int frt_trainer_reset_optimizer_state(frt_trainer* trainer);
 
 /* Device-to-device copy of a parameter's gradient from the last backward (its dtype), for gates and inspection. */
 int frt_trainer_read_grad(const frt_trainer* trainer, int64_t index, void* dst_device, size_t nbytes);
@@ -195,6 +212,7 @@ size_t frt_comm_unique_id_size(void);
 int frt_comm_unique_id(void* out);
 int frt_trainer_set_comm(frt_trainer* trainer, int world, int rank, const void* unique_id);
 int frt_trainer_comm_world(const frt_trainer* trainer);  /* 1 without a communicator */
+int frt_trainer_comm_rank(const frt_trainer* trainer);   /* 0 without a communicator */
 
 /* ---- The policy: rollouts and on-policy updates on one arithmetic ----
    The same forward on the inference schedule. frt_policy_prefix runs an observation's prefix through the vision tower

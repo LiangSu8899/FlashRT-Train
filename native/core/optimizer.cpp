@@ -71,10 +71,56 @@ std::pair<size_t, size_t> shard_bounds(size_t total, int shards, int shard) {
 }
 }  // namespace
 
-void* FlatAdamW::state_data(int which, const ParamView& p) {
-  if (!p.in_graph || !owns(p)) return nullptr;
+std::pair<size_t, size_t> FlatAdamW::state_held(const ParamView& p) const {
+  if (!p.in_graph) return {0, 0};
+  const size_t begin = p.grad_offset, end = p.grad_offset + p.nbytes, factor = state_factor(p.dtype);
+  bool any = false;
+  size_t lo = 0, hi = 0;
+  for (const auto& [olo, ohi] : owned_) {
+    const size_t a = std::max(begin, olo), b = std::min(end, ohi);
+    if (a >= b) continue;
+    if (any && a != hi) throw std::runtime_error("FlatAdamW: the owned ranges hold " + p.name + " in separate pieces");
+    if (!any) lo = a;
+    hi = b;
+    any = true;
+  }
+  if (!any) return {0, 0};
+  return {(lo - begin) * factor, (hi - begin) * factor};
+}
+
+void* FlatAdamW::state_data(int which, const ParamView& p, size_t offset) {
+  const auto [lo, hi] = state_held(p);
+  if (offset < lo || offset >= hi) return nullptr;
   DeviceBuffer* buffer = which == 0 ? &exp_avg_ : which == 1 ? &exp_avg_sq_ : which == 2 && has_master() ? &master_ : nullptr;
-  return buffer ? static_cast<char*>(buffer->data()) + state_byte(p.grad_offset) : nullptr;
+  if (!buffer) return nullptr;
+  const size_t factor = state_factor(p.dtype);
+  return static_cast<char*>(buffer->data()) + state_byte(p.grad_offset + offset / factor) + offset % factor;
+}
+
+void FlatAdamW::fill_masters() {
+  zero_device(master_.data(), master_.nbytes());
+  for (const auto& p : weights_.params()) {
+    if (!p.in_graph) continue;
+    for (const auto& [olo, ohi] : owned_) {
+      const size_t lo = std::max(p.grad_offset, olo), hi = std::min(p.grad_offset + p.nbytes, ohi);
+      if (lo >= hi) continue;
+      const char* src = static_cast<const char*>(weights_.device_ptr(p)) + (lo - p.grad_offset);
+      if (p.dtype == DType::BF16) {
+        kernels::cast_bf16_to_f32(static_cast<const uint16_t*>(static_cast<const void*>(src)),
+                                  static_cast<float*>(static_cast<void*>(byte_at(master_, state_byte(lo)))), static_cast<int64_t>((hi - lo) / 2));
+      } else {
+        copy_device_to_device(byte_at(master_, state_byte(lo)), src, hi - lo);  // an fp32 parameter is its own master: a copy
+      }
+    }
+  }
+}
+
+void FlatAdamW::reset_state() {
+  if (!updated_.empty()) throw std::runtime_error("FlatAdamW::reset_state: a step is in progress");
+  zero_device(exp_avg_.data(), exp_avg_.nbytes());
+  zero_device(exp_avg_sq_.data(), exp_avg_sq_.nbytes());
+  if (has_master()) fill_masters();
+  step_ = 0;
 }
 
 size_t FlatAdamW::state_byte(size_t grad_offset) const {
@@ -146,25 +192,13 @@ FlatAdamW::FlatAdamW(ModelWeights& weights, const AdamWConfig& config) : weights
   param_base_ = static_cast<char*>(weights_.device_ptr(first)) - first.offset;
   if (config_.impl == AdamWImpl::kFusedFp32Master) {
     // fp32 masters start as the bf16 parameters widened (DeepSpeed: the bf16 partition cloned and cast to fp32)
-    master_ = DeviceBuffer(std::max<size_t>(state_bytes_, 1));
-    zero_device(master_.data(), master_.nbytes());
     for (const auto& p : weights_.params()) {
-      if (!p.in_graph) continue;
-      if (p.dtype != DType::BF16 && p.dtype != DType::F32) {
+      if (p.in_graph && p.dtype != DType::BF16 && p.dtype != DType::F32) {
         throw std::runtime_error("FlatAdamW: the fp32-master implementation needs bf16 or fp32 parameters (" + p.name + " is " + dtype_name(p.dtype) + ")");
       }
-      for (const auto& [olo, ohi] : owned_) {
-        const size_t lo = std::max(p.grad_offset, olo), hi = std::min(p.grad_offset + p.nbytes, ohi);
-        if (lo >= hi) continue;
-        const char* src = static_cast<const char*>(weights_.device_ptr(p)) + (lo - p.grad_offset);
-        if (p.dtype == DType::BF16) {
-          kernels::cast_bf16_to_f32(static_cast<const uint16_t*>(static_cast<const void*>(src)),
-                                    static_cast<float*>(static_cast<void*>(byte_at(master_, state_byte(lo)))), static_cast<int64_t>((hi - lo) / 2));
-        } else {
-          copy_device_to_device(byte_at(master_, state_byte(lo)), src, hi - lo);  // an fp32 parameter is its own master: a copy
-        }
-      }
     }
+    master_ = DeviceBuffer(std::max<size_t>(state_bytes_, 1));
+    fill_masters();
   }
 
   // AdamW launches: maximal runs of consecutive in-graph parameters of one dtype (params() is in layout order).
