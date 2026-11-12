@@ -1,0 +1,29 @@
+{
+  "title": "π0.5 training step, H100 80GB HBM3, one GPU: openpi PyTorch host vs FlashRT-Train",
+  "subtitle": "same window, three interleaved rounds, median over all timed steps (6 per round); host TF32 on, foreach AdamW; engine openpi_bf16 profile, auto activation budget, cuda_sm90 wgmma kernels",
+  "receipt": "H1, 2026-11-12, engine at ebf99b9 (target cuda_sm90, built with -DFRT_TRAIN_CUTLASS_DIR)",
+  "labels": {
+    "host_ckpt": "openpi PyTorch, gradient checkpointing on (its training form)",
+    "host_nockpt": "openpi PyTorch, gradient checkpointing off",
+    "engine": "FlashRT-Train"
+  },
+  "step": {
+    "batch": [1, 4, 8, 16, 32],
+    "host_ckpt": [492.7, 496.4, 684.2, 1130.8, 2094.2],
+    "host_nockpt": [364.2, 375.8, 525.2, 888.4, 1646.3],
+    "engine": [62.8, 137.1, 244.3, 464.0, 921.7]
+  },
+  "envelope": {
+    "note": "ms per step; null = out of device memory at that batch or not run past the first out-of-memory batch",
+    "batch": [1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 160, 192, 224, 256],
+    "host_ckpt": [492.7, 490.6, 496.4, 684.2, 1130.8, 2094.2, 3075.4, 4088.4, 6021.6, null, null, null, null, null],
+    "host_nockpt": [364.2, 363.6, 375.8, 525.2, 888.4, 1646.3, null, null, null, null, null, null, null, null],
+    "engine": [62.8, 86.8, 137.1, 244.3, 464.0, 921.7, 1480.8, 1983.8, 3031.9, 4100.4, 5164.2, 6243.5, 7343.6, null],
+    "first_oom_batch": {"host_ckpt": 128, "host_nockpt": 48, "engine": 256}
+  },
+  "engine_profile_b32": {
+    "note": "engine kernel time per step at batch 32 (nsys CUDA trace, 3 steps after 2 warm-up, bench_step, auto activation budget); span 933.1 ms",
+    "names": ["dense GEMMs", "GeGLU / GELU", "joint softmax", "SigLIP attention", "copies, adds, RoPE", "bias and column sums", "row reductions", "norms", "AdamW", "other kernels", "idle gaps"],
+    "ms": [658.4, 67.4, 43.7, 39.1, 27.3, 19.1, 18.3, 18.2, 17.6, 12.2, 11.9]
+  }
+}

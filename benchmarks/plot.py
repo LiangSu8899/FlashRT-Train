@@ -1,8 +1,9 @@
 """Figures for docs/BENCHMARKS.md and the README from the same-window receipts in benchmarks/<gpu>/*.json.
 
 Usage: python benchmarks/plot.py benchmarks/a800/openpi_torch.json docs/assets
-Writes <name>_step_{light,dark}.svg and <name>_parts_{light,dark}.svg; for a file with "hosts": true (several hosts
-against the engine, benchmarks/a800/hosts.json) it writes <name>_step_{light,dark}.svg alone.
+Writes <name>_step_{light,dark}.svg and, when the file has "parts", <name>_parts_{light,dark}.svg; for a file
+with "hosts": true (several hosts against the engine, benchmarks/a800/hosts.json) it writes <name>_step_{light,dark}.svg
+alone.
 """
 
 import json
@@ -174,7 +175,9 @@ def main():
         fig.savefig(out / f"{name}_step_{theme}.png", facecolor=th["surface"])
         plt.close(fig)
         # ---- sub-structures ---------------------------------------------------------------------------------------
-        parts = d["parts"]
+        parts = d.get("parts")
+        if parts is None:  # no host breakdown on this device
+            continue
         fig, ax = plt.subplots(figsize=(9.0, 4.2), dpi=160)
         fig.patch.set_facecolor(th["surface"])
         style(ax, th)

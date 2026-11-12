@@ -535,7 +535,91 @@ Reading:
   and the batch's bookkeeping on the compute stream; the reads and the upload
   are hidden behind the step.
 
-## 7. Method notes
+## 7. H100
+
+Receipt H1 (2026-11-12, engine at `ebf99b9`, built for `cuda_sm90` with its
+wgmma kernels: `-DFRT_TRAIN_CUTLASS_DIR`, CUTLASS v4.4.2). One H100 80GB HBM3
+(SXM, 700 W cap); no other process on the timed GPU before or after the
+window. Three rounds with the arms interleaved
+in alternating order (`benchmarks/ab_openpi_torch.py`), 6 timed steps after
+2 warm-up per arm and round; the table gives, per arm and batch, the median
+over the timed steps of all three rounds. The forms and inputs are those of § 1; the engine uses driver
+590.48.01, nvcc 12.8 and the system cuBLASLt 12.8, the host torch
+2.7.1+cu126. Data: [benchmarks/h100/openpi_torch.json](../benchmarks/h100/openpi_torch.json).
+
+On this device the engine is judged at the sigma tier: the host's GEMMs are
+torch's cuBLAS 12.6 against the engine's cuBLASLt 12.8, and the host's SigLIP
+attention runs SDPA kernels. The engine's gradients are within the host's own
+one-code noise, with no recurring lead, on three batches with checkpointing
+and two without, two host draws each ([EQUIVALENCE.md](EQUIVALENCE.md)).
+
+### 7.1 The whole step
+
+| batch | host, checkpointing on | host, checkpointing off | engine | engine vs host (on / off) | engine per sample |
+|---|---|---|---|---|---|
+| 1 | 492.7 | 364.2 | 62.8 | 7.85× / 5.80× | 62.8 |
+| 2 | 490.6 | 363.6 | 86.8 | 5.65× / 4.19× | 43.4 |
+| 4 | 496.4 | 375.8 | 137.1 | 3.62× / 2.74× | 34.3 |
+| 8 | 684.2 | 525.2 | 244.3 | 2.80× / 2.15× | 30.5 |
+| 16 | 1130.8 | 888.4 | 464.0 | 2.44× / 1.91× | 29.0 |
+| 32 | 2094.2 | 1646.3 | 921.7 | 2.27× / 1.79× | 28.8 |
+| 48 | 3075.4 | out of memory | 1480.8 | 2.08× / – | 30.8 |
+| 64 | 4088.4 | – | 1983.8 | 2.06× / – | 31.0 |
+| 96 | 6021.6 | – | 3031.9 | 1.99× / – | 31.6 |
+| 128 | out of memory | – | 4100.4 | – | 32.0 |
+| 160 | – | – | 5164.2 | – | 32.3 |
+| 192 | – | – | 6243.5 | – | 32.5 |
+| 224 | – | – | 7343.6 | – | 32.8 |
+| 256 | – | – | out of memory | – | – |
+
+Batch 32 is the batch per device of openpi's single-GPU π0.5 configs. The
+host runs out of device memory at batch 128 with checkpointing and at 48
+without. The engine runs out of its arena at 256 (54.1 GiB needed, 51.8 GiB
+available), so 224 is its largest batch on this card.
+
+The engine's per-sample time is lowest near batch 32 and rises slowly after
+it: at larger batches the activation budget keeps fewer layers and the step
+recomputes more. The multiple is large at small batch because the host's
+fixed per-step costs dominate there (optimizer, clipping and the launch-bound
+SigLIP forward, as on the A800 in § 3); past batch 32 it settles near 2×.
+
+The board sits at its 700 W software power cap under load (clock-event
+reason 0x4 in every busy arm, no thermal or hardware slowdown), so every arm
+ran in that regime. A reference arm in the same window, an earlier engine of
+this branch (`bb2bfed`), was 1.09× / 1.17× / 1.22× / 1.23× slower than the
+receipt's engine at batch 1 / 8 / 32 / 128.
+
+![step time](assets/h100/openpi_torch_step_light.svg)
+
+### 7.2 Where the time goes
+
+Engine only: kernel time per step at batch 32 (`nsys` CUDA trace, 3 steps
+after 2 warm-up, `bench_step` at the auto activation budget; span 933.1 ms).
+The host's breakdown by sub-structure (§ 3) has not been taken on this
+device.
+
+| kernels | ms per step | of span |
+|---|---|---|
+| dense GEMMs (cuBLASLt Hopper kernels) | 658.4 | 70.6% |
+| GeGLU / GELU | 67.4 | 7.2% |
+| joint attention softmax | 43.7 | 4.7% |
+| SigLIP attention | 39.1 | 4.2% |
+| copies, adds, RoPE | 27.3 | 2.9% |
+| bias and column sums | 19.1 | 2.0% |
+| row reductions | 18.3 | 2.0% |
+| norms | 18.2 | 2.0% |
+| AdamW | 17.6 | 1.9% |
+| other kernels (clipping, small GEMMs) | 12.2 | 1.3% |
+| idle gaps | 11.9 | 1.3% |
+
+At an earlier commit of this branch with the same GEMM calls, the dense GEMMs
+ran at 0.96–0.97 of the sustained bf16 GEMM rate measured on this board under its
+power cap (671–688 TFLOPS); the GeGLU kernels run at HBM bandwidth. The
+GeGLU, joint softmax and SigLIP attention rows are where the remaining
+non-GEMM time is; each needs a fused or Hopper-specific kernel that is not in
+this receipt.
+
+## 8. Method notes
 
 - Interleaving order and timestamps are in the logs named by each receipt
   (`s29.log`, `s30.log`, `s31.log`, `s46.log`, `s47a.log`–`s47c.log`, `s48.log`, `s49.log`, `s49b.log`, `s50b.log`, `s50c.log`; the host JSON lines beside them). A run
@@ -551,5 +635,9 @@ Reading:
   the host. `profile_host_openpi.py` adds CUDA events only (no
   synchronization inside the step) and its step medians agree with
   `bench_host_openpi.py` within 2%.
+- On the H100 (§ 7) the A/B is `benchmarks/ab_openpi_torch.py`: it lists the
+  device's compute processes before and after the window and samples clocks,
+  power and throttle reasons during every arm; the receipt's lines say which
+  build, path and device ran.
 - Two-GPU data-parallel timings of the public form are not in this document
   yet; the production host's two-GPU receipts are private.

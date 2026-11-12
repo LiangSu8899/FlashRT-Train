@@ -114,6 +114,12 @@ Milliseconds behind every multiple, per-batch breakdowns, every host form
 and how to read the LeRobot rows (its bf16 form keeps the vision tower in fp32):
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
+On one H100 80 GB (`cuda_sm90`, with its wgmma kernels), against the openpi
+PyTorch host in the same window: 7.85× / 2.80× / 2.27× at batch 1 / 8 / 32
+with gradient checkpointing, 5.80× / 2.15× / 1.79× without. On that card the
+engine trains up to batch 224; the host runs out of memory at 128 with
+checkpointing and at 48 without ([docs/BENCHMARKS.md](docs/BENCHMARKS.md) § 7).
+
 A step this fast can be fed slower than it runs: LeRobot datasets store the
 cameras as AV1 video and every training sample decodes one frame per camera
 on the CPU. `flashrt_train.data` is an opt-in feed for that case: the videos
