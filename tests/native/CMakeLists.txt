@@ -37,3 +37,8 @@ frt_train_test(bench_softmax bench_softmax.cpp)
 frt_train_test(bench_row_reduce bench_row_reduce.cpp)
 frt_train_test(bench_vision_attention bench_vision_attention.cpp)
 frt_train_test(probe_batched_gemm probe_batched_gemm.cpp)
+
+# Target-specialized kernels against the shared ones (tests/native/targets/<target>/), where the build has them.
+if(FRT_TRAIN_TARGET_WGMMA_SOURCES AND FRT_TRAIN_TARGETS STREQUAL "cuda_sm90")
+  frt_train_test(test_vision_attention_cuda_sm90 targets/cuda_sm90/test_vision_attention_cuda_sm90.cpp)
+endif()

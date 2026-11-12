@@ -174,6 +174,18 @@ void joint_softmax(const DTensor& logits, const uint8_t* mask, const DTensor& pr
   }
 }
 
+// FRT_TRAIN_VISION_ATTENTION_KERNEL=target (default) runs the target bundle's own SigLIP attention forward where it has
+// one (the same bits); =shared the shared kernel.
+VisionAttentionForward vision_attention_target_forward() {
+  static const VisionAttentionForward fn = [] {
+    const char* env = std::getenv("FRT_TRAIN_VISION_ATTENTION_KERNEL");
+    if (env == nullptr || std::string(env) == "target") return bundle_defaults().vision_attention_forward;
+    if (std::string(env) == "shared") return static_cast<VisionAttentionForward>(nullptr);
+    throw std::runtime_error(std::string("FRT_TRAIN_VISION_ATTENTION_KERNEL: expected target or shared, got ") + env);
+  }();
+  return fn;
+}
+
 // FRT_TRAIN_VISION_STATS=kept (default): a SigLIP layer whose cache the plan does not keep keeps its fused attention
 // rows' max and sum from the forward, and the backward's recompute of the layer runs the attention's second pass only
 // (the same output bits); =recompute recomputes them.
@@ -743,8 +755,12 @@ void Step::siglip_layer(const DTensor& h_in_layer, DTensor& h_out, int64_t B, in
       c.att_l = alloc(DType::F32, {B * H * T});
     }
     c.attn = alloc(DType::BF16, {B, T, D});
-    kernels::vision_attention_forward_bf16(u16(c.qh), u16(c.kh), u16(c.vh), u16(c.attn), f32(c.att_m), f32(c.att_l), scale, B, T, H, HD, D,
-                                           vision_fp32_scores_setting(), c.att_stats_given);
+    const VisionAttentionForward target_forward = vision_fp32_scores_setting() ? vision_attention_target_forward() : nullptr;
+    if (!target_forward || !target_forward(u16(c.qh), u16(c.kh), u16(c.vh), u16(c.attn), f32(c.att_m), f32(c.att_l), scale, B, T, H, HD, D,
+                                           c.att_stats_given)) {
+      kernels::vision_attention_forward_bf16(u16(c.qh), u16(c.kh), u16(c.vh), u16(c.attn), f32(c.att_m), f32(c.att_l), scale, B, T, H, HD, D,
+                                             vision_fp32_scores_setting(), c.att_stats_given);
+    }
     c.h_mid = alloc(h_in.dtype, {B, T, D});
     const size_t mark = arena_.mark();
     DTensor attn_out = linear(c.attn, base + "self_attn.out_proj", true, D);

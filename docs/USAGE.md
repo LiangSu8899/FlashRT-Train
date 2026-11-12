@@ -27,6 +27,12 @@ Build products: `build/libflashrt_train.so` (the C ABI,
 [native/api/flashrt_train.h](../native/api/flashrt_train.h)) and the binaries
 under `build/tests/`. `-DFRT_TRAIN_BUILD_TESTS=OFF` builds the library alone.
 
+On `cuda_sm90`, `-DFRT_TRAIN_CUTLASS_DIR=<CUTLASS 3.x source tree>` (for example a `git clone --depth 1 --branch v4.4.2
+https://github.com/NVIDIA/cutlass.git`) also builds the target's Hopper (wgmma) kernels under
+`native/kernels/<family>/cuda_sm90/` and their comparison tests; they compute the same bits as the shared kernels, and
+`FRT_TRAIN_VISION_ATTENTION_KERNEL=shared` selects the shared kernel at run time. Without it the target builds and runs
+the shared kernels.
+
 ## 2. Hosts
 
 The engine is tested against two public hosts of the same model, both from

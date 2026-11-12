@@ -14,6 +14,7 @@ const BundleDefaults& bundle_defaults() {
       /*padded_key_extent=*/true,  // an odd key count leaves cuBLASLt narrow-alignment kernels
       /*aligned_key_pitch=*/true,
       /*vision_fp32_scores=*/false,  // not assessed on this target in this campaign: the eager rounding points as before
+      /*vision_attention_forward=*/nullptr,
   };
   return defaults;
 }

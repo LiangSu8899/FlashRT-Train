@@ -87,6 +87,18 @@ add_library(flashrt_train_native STATIC
   models/pi05/targets/${FRT_TRAIN_TARGETS}/bundle.cpp
 )
 target_include_directories(flashrt_train_native PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${FRT_TRAIN_CUBLAS_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+if(FRT_TRAIN_TARGET_WGMMA_SOURCES)
+  # the target's wgmma kernels: their own object library, compiled for the architecture-specific variant
+  message(STATUS "Target wgmma kernels: ${FRT_TRAIN_TARGET_WGMMA_SOURCES} (sm_${FRT_TRAIN_TARGET_WGMMA_ARCH}, CUTLASS ${FRT_TRAIN_TARGET_CUTLASS_INCLUDE})")
+  add_library(flashrt_train_target_wgmma OBJECT ${FRT_TRAIN_TARGET_WGMMA_SOURCES})
+  set_target_properties(flashrt_train_target_wgmma PROPERTIES CUDA_ARCHITECTURES ${FRT_TRAIN_TARGET_WGMMA_ARCH} POSITION_INDEPENDENT_CODE ON
+                                                             CUDA_SEPARABLE_COMPILATION OFF)
+  target_include_directories(flashrt_train_target_wgmma PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${FRT_TRAIN_TARGET_CUTLASS_INCLUDE})
+  target_compile_definitions(flashrt_train_target_wgmma PRIVATE CUTE_SM90_EXTENDED_MMA_SHAPES_ENABLED NDEBUG)
+  target_compile_options(flashrt_train_target_wgmma PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
+  target_sources(flashrt_train_native PRIVATE $<TARGET_OBJECTS:flashrt_train_target_wgmma>)
+  target_compile_definitions(flashrt_train_native PRIVATE FRT_TRAIN_HAS_CUTLASS=1)
+endif()
 target_include_directories(flashrt_train_native PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 add_dependencies(flashrt_train_native flashrt_train_build_info)
 target_link_libraries(flashrt_train_native PUBLIC CUDA::cudart ${FRT_TRAIN_CUBLASLT_LIB} ${FRT_TRAIN_CUBLAS_LIB})
