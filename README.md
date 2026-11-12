@@ -230,7 +230,11 @@ rest of the backward. By default the optimizer is sharded like ZeRO: every rank
 owns one slice of every layer, the layer's gradient is reduce-scattered, each
 rank updates its slice (fp32 master and moments for its slice only) and the
 updated parameters are all-gathered; `shard_optimizer=False` keeps every rank
-updating everything after an all-reduce.
+updating everything after an all-reduce. With clipping, or a profile with bf16
+shadows, the update waits for the whole gradient and the gather follows the
+optimizer's step. `tools/data_parallel_check.py` runs a few steps in each of
+these forms on two or more GPUs and checks that every rank ends on the same
+parameters.
 
 ## Layout
 

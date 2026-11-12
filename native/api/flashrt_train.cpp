@@ -349,6 +349,7 @@ struct frt_trainer {
   void gather_all_units() {
     if (!sharded) return;
     cudaStream_t stream = static_cast<cudaStream_t>(compute_stream());
+    comm->group_begin();  // one group: the units' gathers are queued and launched together by group_end
     for (const GradRange& u : units) {
       const size_t elem = dtype_size(u.dtype), len = u.end - u.begin, piece = piece_bytes(u), body = piece * static_cast<size_t>(comm->world());
       if (piece) comm->all_gather(u.params, piece / elem, u.dtype, stream);
