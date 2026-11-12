@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 #include <type_traits>
 #include <limits>
@@ -436,6 +437,34 @@ __global__ void k_row_reduce_coop(Fn fn, bool vec) {
     }
     if (sub == kRowLanes - 1 && c < fn.chunks)
       for (int o = 0; o < Fn::kOut; ++o) parts[o * fn.chunks + c] = acc[o];
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) fn.finish(r, parts);
+}
+
+// k_row_reduce_coop with one lane per chunk: lane c loads its chunk's four eight-element runs and applies Fn::step to
+// the chunk's elements in element order, so every lane of a warp runs the chain at once instead of a quarter of the
+// lanes per pass. The same operations in the same order as k_row_reduce_coop (and Fn::chunk); the partials are combined
+// by Fn::finish in chunk order as there.
+template <typename Fn>
+__global__ void k_row_reduce_lane(Fn fn, bool vec) {
+  extern __shared__ float parts[];
+  const int64_t r = blockIdx.x, c = threadIdx.x;
+  if (c < fn.chunks) {
+    float acc[Fn::kOut];
+    for (int o = 0; o < Fn::kOut; ++o) acc[o] = 0.0f;
+#pragma unroll
+    for (int q = 0; q < kRowLanes; ++q) {
+      const int64_t k0 = c * kReduceChunk + q * kRowRun;
+      const int64_t left = fn.dim - k0;
+      const int n = left <= 0 ? 0 : (left < kRowRun ? static_cast<int>(left) : kRowRun);
+      float in[Fn::kIn][kRowRun];
+      fn.run(r, k0, n, vec, in);
+#pragma unroll
+      for (int i = 0; i < kRowRun; ++i)
+        if (i < n) fn.step(r, k0 + i, in, i, acc);
+    }
+    for (int o = 0; o < Fn::kOut; ++o) parts[o * fn.chunks + c] = acc[o];
   }
   __syncthreads();
   if (threadIdx.x == 0) fn.finish(r, parts);
@@ -2317,6 +2346,18 @@ void col_reduce(const char* name, int64_t cols, const Fn& fn) {
   }
 }
 
+// FRT_TRAIN_ROW_REDUCE=lane (default) runs the lane-cooperative row reductions with one lane per chunk; =quarter keeps
+// four lanes per chunk (k_row_reduce_coop). The same bits either way.
+inline bool row_reduce_lane() {
+  static const bool lane = [] {
+    const char* v = std::getenv("FRT_TRAIN_ROW_REDUCE");
+    if (v == nullptr || std::strcmp(v, "lane") == 0) return true;
+    if (std::strcmp(v, "quarter") == 0) return false;
+    throw std::runtime_error(std::string("FRT_TRAIN_ROW_REDUCE: expected lane or quarter, got ") + v);
+  }();
+  return lane;
+}
+
 // Launches k_row_reduce<Fn> over `rows` rows with fn.chunks partials of Fn::kOut values each.
 template <typename Fn>
 void row_reduce(const char* name, int64_t rows, const Fn& fn) {
@@ -2334,8 +2375,16 @@ void row_reduce(const char* name, int64_t rows, const Fn& fn) {
   };
   if constexpr (Fn::kCoop) {
     if (fn.chunks * kRowLanes <= 1024) {
-      const int64_t threads = (fn.chunks * kRowLanes + 31) / 32 * 32;
       const bool vec = fn.dim % kRowRun == 0 && fn.aligned();
+      if (row_reduce_lane()) {
+        const int64_t threads = (fn.chunks + 31) / 32 * 32;
+        allow_shared(reinterpret_cast<const void*>(&k_row_reduce_lane<Fn>), k_row_reduce_lane<Fn>);
+        const ::flashrt_train::profile::Scope scope("op:", name, rows * fn.chunks);
+        k_row_reduce_lane<Fn><<<static_cast<unsigned>(rows), static_cast<unsigned>(threads), shared, static_cast<cudaStream_t>(::flashrt_train::compute_stream())>>>(fn, vec);
+        check_launch(name);
+        return;
+      }
+      const int64_t threads = (fn.chunks * kRowLanes + 31) / 32 * 32;
       allow_shared(reinterpret_cast<const void*>(&k_row_reduce_coop<Fn>), k_row_reduce_coop<Fn>);
       const ::flashrt_train::profile::Scope scope("op:", name, rows * fn.chunks);
       k_row_reduce_coop<Fn><<<static_cast<unsigned>(rows), static_cast<unsigned>(threads), shared, static_cast<cudaStream_t>(::flashrt_train::compute_stream())>>>(fn, vec);
