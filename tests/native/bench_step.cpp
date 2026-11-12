@@ -227,8 +227,11 @@ int main(int argc, char** argv) {
       const size_t margin = static_cast<size_t>(512) << 20;
       const size_t budget = arena.capacity() > arena.peak() + margin ? arena.capacity() - arena.peak() - margin : 0;
       trainer.set_activation_budget(budget);
-      std::printf("auto activation budget %.2f GiB (plan keeps %.2f GiB)\n", budget / 1073741824.0,
-                  trainer.plan_activations(batch).bytes / 1073741824.0);
+      const auto plan = trainer.plan_activations(batch);
+      const auto kept = [](const std::vector<bool>& v) { return static_cast<int>(std::count(v.begin(), v.end(), true)); };
+      std::printf("auto activation budget %.2f GiB (plan keeps %.2f GiB: joint cores %d/%zu, VLM MLPs %d/%zu, SigLIP layers %d/%zu, logits %d/%zu)\n",
+                  budget / 1073741824.0, plan.bytes / 1073741824.0, kept(plan.joint_core), plan.joint_core.size(), kept(plan.joint_mlp),
+                  plan.joint_mlp.size(), kept(plan.siglip), plan.siglip.size(), kept(plan.joint_logits), plan.joint_logits.size());
     }
     if (step + 1 == warmup) profile::reset();
     if (graph ? step > warmup : step >= warmup) {

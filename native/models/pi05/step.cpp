@@ -1968,8 +1968,12 @@ StepOutputs Step::forward(const StepInputs& in, StepState& st, const CaptureFn& 
   // joint layers
   for (int64_t layer = 0; layer < kLayers; ++layer) {
     NvtxRange layer_range("fwd.joint." + std::to_string(layer));
-    st.joint_prefix_inputs.push_back(copy_of(prefix));
-    st.joint_suffix_inputs.push_back(copy_of(suffix));
+    // The streams' current buffers become the layer's kept inputs and the layer writes its outputs into fresh ones
+    // (allocated where the input copies were): the same buffers, without the copies.
+    st.joint_prefix_inputs.push_back(prefix);
+    st.joint_suffix_inputs.push_back(suffix);
+    prefix = alloc(prefix.dtype, prefix.shape);
+    suffix = alloc(suffix.dtype, suffix.shape);
     const size_t mark = arena_.mark();
     JointCache cache;
     const bool keep = plan.joint_core[layer];
