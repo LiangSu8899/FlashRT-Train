@@ -828,7 +828,7 @@ void Step::siglip_layer_backward(const DTensor& h_in_layer, const SiglipCache& c
     const size_t mark = arena_.mark();
     DTensor row_dot = alloc(DType::F32, {B * H * T});
     kernels::vision_attention_backward_bf16(u16(c.qh), u16(c.kh), u16(c.vh), u16(d_attn), f32(c.att_m), f32(c.att_l), f32(row_dot), u16(d_q), u16(d_k),
-                                            u16(d_v), scale, B, T, H, HD, D, vision_fp32_scores_setting());
+                                            u16(d_v), scale, B, T, H, HD, D, vision_fp32_scores_setting(), u16(c.attn));
     arena_.release(mark);
   } else {
     DTensor d_mixed = alloc(DType::BF16, {B * H, T, HD});

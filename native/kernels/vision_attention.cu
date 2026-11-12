@@ -344,9 +344,14 @@ __global__ void __launch_bounds__(kThreads, 2) k_vision_attention_bwd_q(const ui
   for (int n = 0; n < kDimTiles; ++n)
 #pragma unroll
     for (int i = 0; i < 4; ++i) o[n][i] = 0.0f;
-  // sweep 0: dot_i = sum_j p_ij bf16(dp_ij); sweep 1: g and d_q
-  for (int sweep = 0; sweep < 2; ++sweep) {
-    if (sweep == 1) {
+  // sweep 0: dot_i = sum_j p_ij bf16(dp_ij); sweep 1: g and d_q. With fp32 scores dot_i is the fused SDPA kernels'
+  // D_i = sum_d dO_id O_id, computed beforehand (k_vision_row_dot) from the forward's output: no sweep 0, and the K / V
+  // tiles queued above serve sweep 1.
+  for (int sweep = kF32 ? 1 : 0; sweep < 2; ++sweep) {
+    if (sweep == 1 && kF32) {
+      dot_lo = row_dot[r_lo];
+      dot_hi = row_dot[r_hi];
+    } else if (sweep == 1) {
       dot_lo = quad_sum(dot_lo);
       dot_hi = quad_sum(dot_hi);
       if (t == 0) {
@@ -395,6 +400,18 @@ __global__ void __launch_bounds__(kThreads, 2) k_vision_attention_bwd_q(const ui
     }
   }
   store_rows(o, d_q + head_off, q0 + warp * 16, row_stride, lane);
+}
+
+// D_i = sum_d dO_id O_id in fp32 in head-dimension order, one thread per (batch * head, token) row.
+__global__ void k_vision_row_dot(const uint16_t* __restrict__ out, const uint16_t* __restrict__ d_out, float* __restrict__ row_dot, int64_t heads,
+                                 int64_t row_stride, int64_t rows) {
+  const int64_t r = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (r >= rows) return;
+  const int64_t bh = r / kTokens, tok = r % kTokens, b = bh / heads, h = bh % heads;
+  const int64_t off = (b * kTokens + tok) * row_stride + h * kHeadDim;
+  float acc = 0.0f;
+  for (int d = 0; d < kHeadDim; ++d) acc = fmaf(__bfloat162float(__ushort_as_bfloat16(d_out[off + d])), __bfloat162float(__ushort_as_bfloat16(out[off + d])), acc);
+  row_dot[r] = acc;
 }
 
 struct Bwd2Smem {
@@ -533,7 +550,7 @@ void vision_attention_forward_bf16(const uint16_t* q, const uint16_t* k, const u
 
 void vision_attention_backward_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v, const uint16_t* d_out, const float* row_m,
                                     const float* row_l, float* row_dot, uint16_t* d_q, uint16_t* d_k, uint16_t* d_v, float scale, int64_t batch,
-                                    int64_t tokens, int64_t heads, int64_t head_dim, int64_t row_stride, bool fp32_scores) {
+                                    int64_t tokens, int64_t heads, int64_t head_dim, int64_t row_stride, bool fp32_scores, const uint16_t* out) {
   check_shape(tokens, head_dim);
   if (batch <= 0) return;
   const ::flashrt_train::profile::Scope scope("op:", "vision_attention_bwd", batch * heads * tokens * tokens);
@@ -550,7 +567,13 @@ void vision_attention_backward_bf16(const uint16_t* q, const uint16_t* k, const 
                                                                                     row_stride);
     check_vision_launch("k_vision_attention_bwd_kv");
   };
-  if (fp32_scores) run(std::true_type{});
+  if (fp32_scores) {
+    if (!out) throw std::runtime_error("vision_attention_backward_bf16: fp32 scores need the forward's output (D = rowsum(dO * O))");
+    const int64_t rows = batch * heads * kTokens;
+    k_vision_row_dot<<<static_cast<unsigned>((rows + 255) / 256), 256, 0, stream>>>(out, d_out, row_dot, heads, row_stride, rows);
+    check_vision_launch("k_vision_row_dot");
+    run(std::true_type{});
+  }
   else run(std::false_type{});
 }
 

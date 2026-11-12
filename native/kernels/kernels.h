@@ -322,7 +322,8 @@ void vision_attention_forward_bf16(const uint16_t* q, const uint16_t* k, const u
                                    int64_t batch, int64_t tokens, int64_t heads, int64_t head_dim, int64_t row_stride, bool fp32_scores = false);
 void vision_attention_backward_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v, const uint16_t* d_out, const float* row_m,
                                     const float* row_l, float* row_dot, uint16_t* d_q, uint16_t* d_k, uint16_t* d_v, float scale, int64_t batch,
-                                    int64_t tokens, int64_t heads, int64_t head_dim, int64_t row_stride, bool fp32_scores = false);
+                                    int64_t tokens, int64_t heads, int64_t head_dim, int64_t row_stride, bool fp32_scores = false,
+                                    const uint16_t* out = nullptr);  // fp32 scores: the forward's output, for D = rowsum(dO * O)
 
 void adamw_step_fused_master(uint16_t* param, const uint16_t* grad, float* master, float* exp_avg, float* exp_avg_sq, int64_t n, float grad_scale,
                              double lr, double beta1, double beta2, double eps, double weight_decay, double bias_correction1,

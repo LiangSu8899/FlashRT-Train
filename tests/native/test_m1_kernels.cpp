@@ -605,7 +605,8 @@ VisionAttentionResult run_vision_attention(bool f32, bool ref_f32) {
   Dev<float> dm(B * H * T), dl(B * H * T), ddot(B * H * T);
   kernels::vision_attention_forward_bf16(dq.ptr(), dk.ptr(), dv.ptr(), dres.ptr(), dm.ptr(), dl.ptr(), scale, B, T, H, HD, D, f32);
   kernels::vision_attention_backward_bf16(dq.ptr(), dk.ptr(), dv.ptr(), ddout.ptr(), dm.ptr(), dl.ptr(), ddot.ptr(), gq.ptr(), gk.ptr(), gv.ptr(), scale, B,
-                                          T, H, HD, D, f32);
+                                          T, H, HD, D, f32, dres.ptr());
+  const std::vector<uint16_t> kernel_out = dres.download();  // the backward's D is formed from the forward's actual output
   const auto rb = [](float x) { return bf16_to_f32(f32_to_bf16(x)); };
   const auto row = [&](int64_t b, int64_t t, int64_t h) { return (b * T + t) * D + h * HD; };
   std::vector<uint16_t> out_ref(R * D), dq_ref(R * D), dk_ref(R * D), dv_ref(R * D);
@@ -639,12 +640,17 @@ VisionAttentionResult run_vision_attention(bool f32, bool ref_f32) {
           dp[j] = ref_f32 ? dot : rb(dot);
           sum_pdp = std::fma(p[j], dp[j], sum_pdp);
         }
+        if (ref_f32) {  // D = sum_d dO_d O_d from the forward's bf16 output, as the fused SDPA kernels' backward forms it
+          sum_pdp = 0.0f;
+          for (int64_t d = 0; d < HD; ++d) sum_pdp = std::fma(bf16_to_f32(di[d]), bf16_to_f32(kernel_out[row(b, i, h) + d]), sum_pdp);
+        }
         for (int64_t d = 0; d < HD; ++d) {
           float o = 0.0f, gq_d = 0.0f;
           for (int64_t j = 0; j < T; ++j) {
-            const float pb = rb(p[j]);
+            const float pb = rb(p[j]);  // the backward's bf16 probabilities
+            const float pf = pb;  // the forward's bf16 probabilities: the normalized ones (two passes)
             const float g = ref_f32 ? rb(p[j] * (dp[j] - sum_pdp) * scale) : rb(rb(p[j] * (dp[j] - sum_pdp)) * scale);
-            o = std::fma(pb, bf16_to_f32(v[row(b, j, h) + d]), o);
+            o = std::fma(pf, bf16_to_f32(v[row(b, j, h) + d]), o);
             gq_d = std::fma(g, bf16_to_f32(k[row(b, j, h) + d]), gq_d);
             dk_acc[j * HD + d] = std::fma(g, bf16_to_f32(qi[d]), dk_acc[j * HD + d]);
             dv_acc[j * HD + d] = std::fma(pb, bf16_to_f32(di[d]), dv_acc[j * HD + d]);
