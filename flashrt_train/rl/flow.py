@@ -99,14 +99,17 @@ def log_prob_elements(v, x, x_next, a, b, s, horizon: int, dims: int):
 
 
 def joint_log_prob(elements):
-    """A transition's log-probability: its elements added one after the other.
+    """A transition's log-probability: its elements added in a fixed order, pair by pair (neighbours, then the sums'
+    neighbours, an odd one carried to the next round).
 
     torch's own `sum` over a [batch, ...] tensor adds a row's elements in an order that depends on the batch (on CUDA,
     below 16 rows a row's sum is not always the bits the same row has inside a larger tensor), so a rollout summed over
     its whole store and an update summed over a short last micro-batch would differ in the last place, and the ratio of
-    an untouched policy would not be exactly 1. The rollout and the update both use this function."""
+    an untouched policy would not be exactly 1. Here every addition is elementwise over the batch, so a row's sum is the
+    same bits in any batch; the rollout and the update both use this function."""
     flat = elements.reshape(elements.shape[0], -1)
-    total = flat[:, 0]
-    for j in range(1, flat.shape[1]):
-        total = total + flat[:, j]
-    return total
+    while flat.shape[1] > 1:
+        n = flat.shape[1]
+        pairs = flat[:, 0 : n - n % 2 : 2] + flat[:, 1::2]
+        flat = torch.cat([pairs, flat[:, n - 1 :]], dim=1) if n % 2 else pairs
+    return flat[:, 0]

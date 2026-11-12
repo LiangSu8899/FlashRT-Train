@@ -2,14 +2,15 @@
 
 The collector does not know the simulator. It needs
 
-  * a pool: `reset(ids, initial_states, scene_seeds)` and `step(ids, action_chunks)`, each returning one `(header, observation)`
-    per environment, the step's header carrying `steps` (environment steps taken) and `success`;
-  * a policy adapter over a `Trainer`: `prefix(observations, prompts)` (the engine's kept prefix for a batch),
-    `env_actions(raw)` (the environment's actions from the model's), `horizon`, `device`, `trainer`.
+  * a pool: `reset(ids, initial_states, scene_seeds)`, and a step in two halves, `send_step(ids, action_chunks)` and
+    `receive(ids)`; reset and receive return one `(header, observation)` per environment, a step's header carrying
+    `steps` (environment steps taken) and `success`;
+  * a policy adapter over a `Trainer`: `observation(observations, prompts)` (the engine's inputs for a batch, on the
+    device), `prefix(inputs)` (the kept prefix), `env_actions(raw)` (the environment's actions from the model's), `horizon`, `device`, `trainer`.
 
 Every environment step is one prefix and one sampled chunk. In a stochastic rollout one denoising step, drawn for the
-round, is the flow-SDE transition and the others are deterministic; that transition, the prefix record and the
-critic's value go to the buffer.
+round, is the flow-SDE transition and the others are deterministic; that transition, the prefix feature and the prefix
+record go to the buffer.
 
 Nothing is drawn from a stream (`draws.Draws`): an episode's noise is addressed by the episode's key and the
 decision's index, and the stochastic step by the round's key and the decision's index. An episode therefore does not
@@ -77,58 +78,70 @@ class Collector:
         self.clock["policy"] += time.time() - t0
         return actions, (tx, tv), feat
 
-    def episodes(self, env_ids, init_states, episode_keys, round_key=None, buffer=None, records=None, value_head=None, scene_seeds=None):
+    def episodes(self, env_ids, init_states, episode_keys, round_key=None, buffer=None, records=None, scene_seeds=None, groups: int = 1):
         """One episode in each of the environments `env_ids`, from the given initial states and under the given
         episode keys (aligned with `env_ids`). With a buffer, the stochastic policy and its transitions (and their
         prefix records, when a store is given), the stochastic step addressed by `round_key`; without, the
-        deterministic policy. Returns (success, buffer rows, environment steps), per environment."""
+        deterministic policy. Returns (success, buffer rows, environment steps), per environment.
+
+        With `groups` > 1 the environments are dealt into that many contiguous groups that take turns: a group's
+        simulators run its chunk while the policy serves the next group, so the device and the simulators work at the
+        same time. The groups advance decision by decision in turn, which leaves the buffer's rows in the order one
+        group would have written them, and an episode is the same episode either way: its draws are addressed, and
+        the engine's result for it does not depend on the batch."""
         ids = list(env_ids)
         keys = dict(zip(ids, episode_keys))
         t0 = time.time()
         replies = self.pool.reset(ids, init_states, scene_seeds)
         self.clock["sim"] += time.time() - t0
         obs = {i: r[1] for i, r in zip(ids, replies)}
-        steps, success, active = {i: 0 for i in ids}, {i: False for i in ids}, list(ids)
+        steps, success = {i: 0 for i in ids}, {i: False for i in ids}
         rows_of = {i: [] for i in ids}
-        decision = 0
-        while active:
-            if buffer is not None:
-                k = self.draws.index(round_key, decision, self.steps)
-                raw, (tx, tv), feat = self.act(obs, active, keys, decision, one_stochastic_step(self.ode, self.sde, k), eps_step=k, trace=True)
+        size = -(-len(ids) // max(groups, 1))
+        turns = [{"active": ids[lo:lo + size], "decision": 0, "sent": None} for lo in range(0, len(ids), size)]
+        while any(g["active"] or g["sent"] for g in turns):
+            for g in turns:
+                if g["sent"] is not None:  # the chunk this group was sent on its last turn
+                    sent, row0 = g["sent"]
+                    t0 = time.time()
+                    replies = self.pool.receive(sent)
+                    self.clock["sim"] += time.time() - t0
+                    still = []
+                    for j, (i, (head, arrays)) in enumerate(zip(sent, replies)):
+                        obs[i], steps[i], success[i] = arrays, steps[i] + head["steps"], head["success"]
+                        if buffer is not None:
+                            rows_of[i].append(row0 + j)
+                            buffer.reward[row0 + j] = self.reward if head["success"] else 0.0
+                        if not success[i] and steps[i] < self.max_steps:
+                            still.append(i)
+                    g["active"], g["sent"], g["decision"] = still, None, g["decision"] + 1
+                active, decision = g["active"], g["decision"]
+                if not active:
+                    continue
+                row0 = None
+                if buffer is not None:
+                    k = self.draws.index(round_key, decision, self.steps)
+                    raw, (tx, tv), feat = self.act(obs, active, keys, decision, one_stochastic_step(self.ode, self.sde, k), eps_step=k, trace=True)
+                    t0 = time.time()
+                    self.phases.start()
+                    n = len(active)
+                    if records is not None:
+                        rec = torch.empty(n, records.bytes, dtype=torch.uint8, device=self.dev)
+                        self.trainer.policy_export(rec)
+                        self.phases.lap("record export")
+                        records.put(slice(buffer.n, buffer.n + n), rec)
+                        self.phases.lap("record store")
+                    x_next = tx[k + 1] if k + 1 < self.steps else raw
+                    row0 = buffer.append(tx[k], tv[k], x_next, k, feat)
+                    self.phases.lap("transition store")
+                    self.clock["policy"] += time.time() - t0
+                else:
+                    raw, _, _ = self.act(obs, active, keys, decision, self.ode)
                 t0 = time.time()
                 self.phases.start()
-                with torch.no_grad():
-                    value = value_head(feat)
-                self.phases.lap("value")
-                n = len(active)
-                if records is not None:
-                    rec = torch.empty(n, records.bytes, dtype=torch.uint8, device=self.dev)
-                    self.trainer.policy_export(rec)
-                    self.phases.lap("record export")
-                    records.put(slice(buffer.n, buffer.n + n), rec)
-                    self.phases.lap("record store")
-                x_next = tx[k + 1] if k + 1 < self.steps else raw
-                row0 = buffer.append(tx[k], tv[k], x_next, k, feat, value)
-                self.phases.lap("transition store")
+                chunks = self.policy.env_actions(raw)[:, : self.execute]
+                self.phases.lap("actions to host")
+                self.pool.send_step(active, [chunks[j][: self.max_steps - steps[i]] for j, i in enumerate(active)])
                 self.clock["policy"] += time.time() - t0
-            else:
-                raw, _, _ = self.act(obs, active, keys, decision, self.ode)
-            t0 = time.time()
-            self.phases.start()
-            chunks = self.policy.env_actions(raw)[:, : self.execute]
-            self.phases.lap("actions to host")
-            self.clock["policy"] += time.time() - t0
-            t0 = time.time()
-            replies = self.pool.step(active, [chunks[j][: self.max_steps - steps[i]] for j, i in enumerate(active)])
-            self.clock["sim"] += time.time() - t0
-            still = []
-            for j, (i, (head, arrays)) in enumerate(zip(active, replies)):
-                obs[i], steps[i], success[i] = arrays, steps[i] + head["steps"], head["success"]
-                if buffer is not None:
-                    rows_of[i].append(row0 + j)
-                    buffer.reward[row0 + j] = self.reward if head["success"] else 0.0
-                if not success[i] and steps[i] < self.max_steps:
-                    still.append(i)
-            active = still
-            decision += 1
+                g["sent"] = (list(active), row0)
         return success, rows_of, steps

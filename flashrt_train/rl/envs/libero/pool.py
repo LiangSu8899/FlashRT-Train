@@ -66,6 +66,15 @@ class EnvPool:
     def step(self, ids, actions):
         return self._call(ids, [{"cmd": "step"}] * len(ids), [{"actions": np.asarray(a, dtype=np.float32)} for a in actions])
 
+    def send_step(self, ids, actions) -> None:
+        """The first half of `step`: the environments start on their chunks and the call returns."""
+        for i, a in zip(ids, actions):
+            wire.send(self.procs[i].stdin, {"cmd": "step"}, {"actions": np.asarray(a, dtype=np.float32)})
+
+    def receive(self, ids):
+        """The second half: the replies of environments a `send_step` went to, in the order asked (blocks until each is in)."""
+        return [wire.recv(self.procs[i].stdout) for i in ids]
+
     def close(self):
         for p in self.procs:
             try:

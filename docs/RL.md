@@ -71,6 +71,7 @@ Each is an argument or a small function, not a property of the engine.
 | gradient clipping | policy and critic each at norm 1 | jointly |
 | reward at success | 5 (the paper states 1) | 1 |
 | optimizer precision | fp32 master weights under the bf16 model | the host's in-place bf16 AdamW |
+| a camera the robot does not have | left out: no tower rows, no prefix tokens (`cameras`) | a blank image with its mask off, the host policy's form |
 
 Two of these deserve a note.
 
@@ -181,14 +182,43 @@ flashrt_train/rl/
   phases.py     wall time by phase
   envs/libero/  simulator processes behind pipes; pi0.5's LIBERO conventions
 examples/
-  ppo_libero.py   arguments and wiring
-  eval_libero.py  success rate of a checkpoint
+  ppo_libero.py           arguments and wiring
+  eval_libero.py          success rate of a checkpoint, episode by episode
+  camera_slots_libero.py  two camera slots against three with the third masked
 tests/rl/         closed-form tests of the pieces above (CPU)
 ```
 
 `flashrt_train.rl` imports torch and nothing of a simulator;
 `flashrt_train.rl.envs.libero` adds SentencePiece in the trainer's process,
 and the simulator runs in its own Python (`envs/libero/server.py`).
+
+## Collection
+
+`collect.Collector.episodes` serves every environment's decision in one batch.
+With `groups` > 1 the environments are dealt into groups that take turns: a
+group's simulators run its chunk while the policy serves the next group, so
+the device and the simulators work at the same time. Nothing else changes:
+the groups advance decision by decision, the buffer's rows come out in the
+order one group would have written them, and an episode is the same episode.
+`--batch-check` collects a round both ways and compares it row for row. How
+much time the overlap saves depends on what else the device does: simulators
+that render on the policy's device take their turns on it.
+
+The critic's values are set after a round (`buffer.RolloutBuffer.set_values`),
+from the stored features in chunks of a fixed size, so a value does not depend
+on the batch its decision was served in.
+
+## Reading an evaluation
+
+An evaluation episode is addressed by its task and initial state (noise and
+scene alike), so two evaluations are paired, episode by episode. A policy of
+middling success is still chaotic at the level of an episode: another
+accumulation order of the same weights (`eval_libero.py --gemm-algo
+heuristic` against the default) flips a share of the episodes both ways. A
+difference between two policies, or two forms of one, is read against that:
+the episodes that flip in each direction, next to the flips between two
+arithmetic orders of the same policy. `examples/camera_slots_libero.py` reads
+the same question per decision, on shared observations and noise.
 
 ## Where the time goes
 

@@ -38,7 +38,7 @@ from flashrt_train.rl.collect import Collector
 from flashrt_train.rl.draws import Draws
 from flashrt_train.rl.envs.libero import ACTION_DIM, ENV_ACTION_DIM, EnvPool, Policy, Tasks
 from flashrt_train.rl.phases import Phases
-from flashrt_train.rl.records import Records
+from flashrt_train.rl.records import RecordLayout, Records
 from flashrt_train.rl.value import ValueHead
 
 TRAINING, EVALUATION, CHECK = 0, 1, 2  # key spaces of episodes
@@ -76,6 +76,9 @@ def parse():
     ap.add_argument("--reward", type=float, default=5.0, help="reward at success")
     ap.add_argument("--gemm-algo", default="invariant", choices=("invariant", "heuristic"))
     ap.add_argument("--text-tokens", type=int, default=40)
+    ap.add_argument("--cameras", type=int, default=2, choices=(2, 3),
+                    help="camera slots the model runs: 2 leaves the absent third out of the tower and the prefix, 3 feeds it a "
+                         "blank image with its mask off (the host policy's form)")
     ap.add_argument("--tokenizer", default=None)
     ap.add_argument("--eval-every", type=int, default=5, help="iterations between deterministic evaluations (0: never)")
     ap.add_argument("--eval-rounds", type=int, default=1, help="evaluation episodes per environment (the first initial states)")
@@ -88,9 +91,12 @@ def parse():
     ap.add_argument("--phases", action="store_true",
                     help="time the rollout and the update phase by phase, each closed by a device synchronization (the run is "
                          "slower for it); with FRT_TRAIN_SYNC_PROFILE set, the engine's own ranges and operations as well")
+    ap.add_argument("--groups", type=int, default=1,
+                    help="groups of environments that take turns: a group simulates its chunk while the policy serves the next")
     ap.add_argument("--batch-check", action="store_true",
-                    help="before the first iteration: one stochastic round with every environment in one batch, then the same "
-                         "episodes in two halves; every stored element must be equal")
+                    help="before the first iteration, on one recorded stochastic round: the policy on every decision's batch "
+                         "against its two halves, the simulator on the round's own actions again, and the round collected "
+                         "in one group against the same round collected in two")
     ap.add_argument("--save", default=None, help="file for the trained parameters and the value head after the last iteration")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--egl-device", type=int, default=0)
@@ -124,6 +130,7 @@ def main():
         raise SystemExit(f"{slots} rollout slots are not a multiple of the global batch {args.global_batch}")
     global_batches = slots // args.global_batch
     policy = Policy(args.checkpoint_dir, tokenizer=args.tokenizer, text_tokens=args.text_tokens, trainable=True, arena_gib=args.arena_gib,
+                    cameras=args.cameras,
                     trainer_kwargs={"gemm_algo": args.gemm_algo, "adamw": args.adamw, "beta1": 0.9, "beta2": 0.95, "eps": 1e-8,
                                     "weight_decay": 0.01, "max_grad_norm": 1.0})
     trainer, dev = policy.trainer, policy.device
@@ -139,7 +146,7 @@ def main():
         for i in ids:
             prompts[i] = language
     print(f"{args.suite} tasks {which}: {args.envs} environments x {args.rollouts} episodes per iteration, up to {horizon_chunks} chunks each "
-          f"({slots} slots); {args.steps} denoising steps, noise level {args.noise_level}; GEMM algorithms: {args.gemm_algo}; "
+          f"({slots} slots); {args.cameras} camera slots, {args.steps} denoising steps, noise level {args.noise_level}; GEMM algorithms: {args.gemm_algo}; "
           f"{args.update_epochs} epochs x {global_batches} global batches of {args.global_batch} slots, micro-batch {args.micro_batch}, "
           f"lr {args.lr:g} / value {args.value_lr:g}, AdamW {args.adamw}", flush=True)
 
@@ -167,8 +174,9 @@ def main():
     value_head = ValueHead(feature_dim).to(dev)
     value_opt = torch.optim.AdamW(value_head.parameters(), lr=args.value_lr, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.01)
     buf_dev = torch.device(args.buffer_device)
-    records = Records(trainer.policy_record_bytes(), slots, horizon=policy.horizon, text_tokens=args.text_tokens, absent_cameras=[2],
-                      device=dev, buffer_device=buf_dev, full=args.full_records)
+    records = Records(trainer.policy_record_bytes(), slots, horizon=policy.horizon, text_tokens=args.text_tokens,
+                      absent_cameras=[2] if args.cameras == 3 else [], device=dev, buffer_device=buf_dev, full=args.full_records,
+                      layout=RecordLayout(cameras=args.cameras))
     if not args.full_records and not records.known_layout:
         print(f"records of {records.bytes} bytes are not the layout this package knows: stored whole", flush=True)
     print(f"prefix records: {records.bytes / 2**20:.1f} MiB each, {records.stored / 2**20:.1f} MiB stored"
@@ -192,7 +200,8 @@ def main():
                 init_ids.append(r * sum(1 for e in env_task if e == env_task[i]) + per_task[env_task[i]])
                 per_task[env_task[i]] += 1
             keys = [(EVALUATION, env_task[i] * 1_000_000 + init_ids[i]) for i in range(args.envs)]  # the same noise at every evaluation
-            success, _, _ = collector.episodes(range(args.envs), initial_states(init_ids), keys, scene_seeds=scene_seeds(init_ids))
+            success, _, _ = collector.episodes(range(args.envs), initial_states(init_ids), keys, scene_seeds=scene_seeds(init_ids),
+                                               groups=args.groups)
             for i, ok in success.items():
                 won[env_task[i]] += int(ok)
         count = {task: rounds * sum(1 for e in env_task if e == task) for task in which}
@@ -216,7 +225,7 @@ def main():
 
         collector.act = recording
         buf = RolloutBuffer(args.envs * horizon_chunks, policy.horizon, ACTION_DIM, feature_dim, dev)
-        collector.episodes(everyone, states, keys, (CHECK, 0), buf, None, value_head, scene_seeds=scenes)
+        one_group = collector.episodes(everyone, states, keys, (CHECK, 0), buf, None, scene_seeds=scenes)
         collector.act = plain
         fields = {name: [0, 0] for name in ("feature", "x", "v", "actions")}
         first = {name: None for name in fields}
@@ -254,11 +263,21 @@ def main():
         print(f"batch check, simulator: the logged episodes' actions again from the same initial states; observation elements that "
               f"differ from the first time: {sim[0]} of {sim[1]}"
               + (f" (first at decision {sim_first[0]}, environment {sim_first[1]}, {sim_first[2]})" if sim[0] else ""), flush=True)
-        return {**{f"batch_check_{name}": d for name, (d, _) in fields.items()}, "sim_repeat": sim[0], "sim_repeat_elements": sim[1]}
+        # the collection: the same round in two groups that take turns, against the one-group round above, row by row
+        buf2 = RolloutBuffer(args.envs * horizon_chunks, policy.horizon, ACTION_DIM, feature_dim, dev)
+        two_groups = collector.episodes(everyone, states, keys, (CHECK, 0), buf2, None, scene_seeds=scenes, groups=2)
+        turns = {name: int((getattr(buf, name)[: buf.n] != getattr(buf2, name)[: buf.n]).sum()) if buf.n == buf2.n else -1
+                 for name in ("x", "v", "x_next", "feat", "k", "reward")}
+        same_rows = one_group == two_groups and buf.n == buf2.n
+        print(f"batch check, collection: the round in two groups taking turns against the round in one, {buf.n} rows: "
+              f"outcomes, lengths and rows {'equal' if same_rows else 'DIFFER'}; elements that differ: "
+              + ", ".join(f"{name} {d}" for name, d in turns.items()), flush=True)
+        return {**{f"batch_check_{name}": d for name, (d, _) in fields.items()}, "sim_repeat": sim[0], "sim_repeat_elements": sim[1],
+                "turns_rows_equal": bool(same_rows), **{f"turns_{name}": d for name, d in turns.items()}}
 
     checked = batch_check() if args.batch_check else {}
     for iteration in range(args.iterations + 1):
-        row = {"iteration": iteration, **(checked if iteration == 0 else {}), "gemm_algo": args.gemm_algo, "adamw": args.adamw, "noise_level": args.noise_level, "tasks": which,
+        row = {"iteration": iteration, "cameras": args.cameras, **(checked if iteration == 0 else {}), "gemm_algo": args.gemm_algo, "adamw": args.adamw, "noise_level": args.noise_level, "tasks": which,
                "seed": args.seed}
         if args.eval_every and iteration % args.eval_every == 0:
             te = time.time()
@@ -286,10 +305,12 @@ def main():
             init_ids = [int(rng.integers(0, len(inits[env_task[i]]))) for i in range(args.envs)]
             first = (iteration * args.rollouts + r) * args.envs
             keys = [(TRAINING, first + i) for i in range(args.envs)]
+            round_start = buffer.n
             success, rows_of, steps = collector.episodes(range(args.envs), initial_states(init_ids), keys,
-                                                         (TRAINING, iteration * args.rollouts + r), buffer, records, value_head,
-                                                         scene_seeds=scene_seeds(init_ids))
+                                                         (TRAINING, iteration * args.rollouts + r), buffer, records,
+                                                         scene_seeds=scene_seeds(init_ids), groups=args.groups)
             wins, episodes = wins + sum(success.values()), episodes + args.envs
+            buffer.set_values(value_head, first=round_start)
             buffer.close_episodes(rows_of, steps, gamma=args.gamma, lam=args.lam, max_steps=args.max_steps)
         n = buffer.n
         t_roll = time.time() - t0

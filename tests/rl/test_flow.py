@@ -102,8 +102,18 @@ def test_joint_log_probability_of_a_row_does_not_depend_on_the_batch(device):
     for width in [1, 2, 3, 7, 9, 11, 15, 16, 64]:
         idx = torch.randperm(513, generator=g)[:width].to(device)
         assert torch.equal(joint_log_prob(x[idx]), whole[idx])
-    first = x.reshape(513, -1)[0]
-    acc = first[0]
-    for j in range(1, 70):
-        acc = acc + first[j]
-    assert whole[0] == acc and math.isfinite(float(acc))
+    row = [np.float32(v) for v in x.reshape(513, -1)[0].tolist()]  # the definition, one row in float32 by hand
+    while len(row) > 1:
+        carry = [row[-1]] if len(row) % 2 else []
+        row = [np.float32(row[i] + row[i + 1]) for i in range(0, len(row) - len(carry), 2)] + carry
+    assert float(whole[0]) == float(row[0]) and math.isfinite(float(row[0]))
+
+
+def test_joint_log_probability_is_the_sum():
+    g = torch.Generator().manual_seed(3)
+    for width in (1, 2, 3, 7, 64, 69, 70, 71):
+        x = torch.randn(5, width, generator=g, dtype=torch.float64)
+        torch.testing.assert_close(joint_log_prob(x), x.sum(1), rtol=1e-13, atol=1e-13)
+    y = torch.randn(4, 10, 7, generator=g, dtype=torch.float64, requires_grad=True)
+    joint_log_prob(y).sum().backward()
+    assert torch.equal(y.grad, torch.ones_like(y))
