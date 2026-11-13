@@ -16,7 +16,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
-ABI_VERSION = 18
+ABI_VERSION = 19
 BF16, F32, I64 = 0, 1, 2
 _DTYPE_NAMES = {BF16: "bf16", F32: "f32", I64: "i64"}
 
@@ -466,7 +466,9 @@ class Trainer:
 
     def set_gradient_accumulation(self, on: bool = True) -> None:
         """While on, every backward adds its gradients to a running sum (the host's `.grad +=`), which the optimizer
-        step and read_grad then use; zero_gradients() starts a new sum. The loss scale is the host's."""
+        step and read_grad then use; zero_gradients() starts a new sum. The loss scale is the host's. In a group
+        (`set_comm`) each rank sums its own backwards, any number of them, and `optimizer_step`, called on every rank,
+        reduces the sums once (each divided by the world size, then summed); zero_gradients() before the next backward."""
         self._check(self._lib.frt_trainer_set_gradient_accumulation(self._h, int(bool(on))))
 
     def zero_gradients(self) -> None:

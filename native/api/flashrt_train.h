@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define FRT_TRAIN_ABI_VERSION 18
+#define FRT_TRAIN_ABI_VERSION 19
 
 typedef struct frt_trainer frt_trainer;
 
@@ -137,15 +137,21 @@ int frt_trainer_step(frt_trainer* trainer, const frt_step_inputs* inputs, double
 /* Forward and backward only (gradients left in the buffers), whatever the optimizer setting. */
 int frt_trainer_forward_backward(frt_trainer* trainer, const frt_step_inputs* inputs, frt_step_result* result);
 
-/* Clip and AdamW on the gradients of the last forward_backward (requires the optimizer). */
+/* Clip and AdamW on the gradients of the last forward_backward, or on the accumulated ones (requires the optimizer).
+   In a group with a sharded optimizer the updated parameters are gathered from their owners before it returns. */
 int frt_trainer_optimizer_step(frt_trainer* trainer, double lr, frt_step_result* result);
 
 /* Gradient accumulation (off at creation). While on, every backward (frt_trainer_forward_backward, frt_policy_backward)
    adds its gradients to a running sum, parameter by parameter in the gradient's dtype: the host's `.grad = new` on the
    first backward after frt_trainer_zero_gradients and `.grad += new` on the following ones. The optimizer step and
    frt_trainer_read_grad then use the sum, and the step leaves it in place, as the host's optimizer does. The host
-   scales its loss by the number of backwards it averages. Without a communicator of more than one rank;
-   frt_trainer_step refuses while it is on. Turning it off drops the sum. */
+   scales its loss by the number of backwards it averages. frt_trainer_step refuses while it is on. Turning it off
+   drops the sum.
+   In a group (frt_trainer_set_comm, more than one rank) the backwards are not reduced one by one: every rank
+   accumulates its own, any number of them, of any batch, none included, and frt_trainer_optimizer_step, called on
+   every rank, reduces the sums once (each divided by the world size, then summed over the ranks) before it clips and
+   updates. The sum is then the group's, and frt_trainer_zero_gradients must come before the next backward. A host
+   whose ranks hold different shares of one batch scales each rank's loss by world / (the whole batch). */
 int frt_trainer_set_gradient_accumulation(frt_trainer* trainer, int on);
 /* Empties the running sum: the next backward starts a new one (the host's optimizer.zero_grad()). */
 int frt_trainer_zero_gradients(frt_trainer* trainer);

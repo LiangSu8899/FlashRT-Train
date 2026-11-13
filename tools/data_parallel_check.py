@@ -9,12 +9,16 @@ join it (`Trainer.set_comm`). What a step does with the ranks' gradients depends
   * clipping: the update waits for the whole gradient's norm, so the layers are all-reduced behind the backward and the
     optimizer steps afterwards; sharded, the norm is summed across the ranks' slices and every layer's updated
     parameters are gathered from their owners after the step;
-  * a profile with bf16 shadows of fp32 parameters (`f32_autocast`): the same path as clipping, whatever the clipping.
+  * a profile with bf16 shadows of fp32 parameters (`f32_autocast`): the same path as clipping, whatever the clipping;
+  * gradient accumulation (`Trainer.set_gradient_accumulation`): nothing is reduced behind a backward; every rank sums
+    its own backwards, as many as it has, and the optimizer step reduces the sums once. The ranks may run different
+    numbers of backwards, one of them none.
 
 Each form runs a few steps from the checkpoint in fresh processes. It passes when every rank finishes, the ranks start
 from the same bits, end on the same bits (two position-weighted integer sums over every parameter's stored bits, per
 parameter) and the parameters moved. For two forms that differ only in where the optimizer's state lives, the tool also
 reads whether they end on the same parameters: they need not under clipping (the norm's sum runs in another order).
+One pair must: a sum of one backward per rank is that backward, so accumulating one and stepping is the plain step.
 
     PYTHONPATH=<repo> FRT_TRAIN_LIB=build/libflashrt_train.so python tools/data_parallel_check.py \
         --checkpoint model.safetensors [--devices 0,1] [--forms clip,shadows]
@@ -40,8 +44,18 @@ FORMS = {
     "clip": ("clipping, sharded optimizer", {"profile": "openpi_bf16", "max_grad_norm": 1.0, "shard_optimizer": True}),
     "clip-replicated": ("clipping, replicated optimizer", {"profile": "openpi_bf16", "max_grad_norm": 1.0, "shard_optimizer": False}),
     "shadows": ("bf16 shadows (f32_autocast), sharded optimizer", {"profile": "f32_autocast", "max_grad_norm": 0.0, "shard_optimizer": True}),
+    # "backwards": accumulated backwards per step, by rank (not a Trainer argument)
+    "accumulated-one": ("one accumulated backward per rank, clipping, sharded optimizer",
+                        {"profile": "openpi_bf16", "max_grad_norm": 1.0, "shard_optimizer": True, "backwards": (1, 1)}),
+    "accumulated": ("two accumulated backwards on rank 0 and one on the others, clipping, sharded optimizer",
+                    {"profile": "openpi_bf16", "max_grad_norm": 1.0, "shard_optimizer": True, "backwards": (2, 1)}),
+    "accumulated-replicated": ("two accumulated backwards on rank 0 and one on the others, clipping, replicated optimizer",
+                               {"profile": "openpi_bf16", "max_grad_norm": 1.0, "shard_optimizer": False, "backwards": (2, 1)}),
+    "accumulated-idle": ("two accumulated backwards on rank 0 and none on the others, clipping, sharded optimizer",
+                         {"profile": "openpi_bf16", "max_grad_norm": 1.0, "shard_optimizer": True, "backwards": (2, 0)}),
 }
-PAIRS = (("noclip", "noclip-replicated"), ("clip", "clip-replicated"))
+PAIRS = (("noclip", "noclip-replicated"), ("clip", "clip-replicated"), ("accumulated", "accumulated-replicated"))
+SAME = (("clip", "accumulated-one"),)  # pairs that must end on the same parameters
 
 
 def parse():
@@ -56,6 +70,7 @@ def parse():
     ap.add_argument("--lr", type=float, default=2.5e-5)
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--margin-gib", type=float, default=4.0, help="device memory left outside the engine's arena, for this tool's tensors")
+    ap.add_argument("--sum-gib", type=float, default=12.0, help="more device memory left outside the arena in the accumulated forms, for the running sum of the gradients")
     ap.add_argument("--timeout", type=float, default=900.0, help="seconds a form may take")
     ap.add_argument("--json", default=None)
     return ap.parse_args()
@@ -107,8 +122,10 @@ def open_trainer(rank, world, device_index, form, args, inbox, outbox):
 
     from flashrt_train.native import Trainer, comm_unique_id
 
+    margin = args.margin_gib + (getattr(args, "sum_gib", 0.0) if "backwards" in form else 0.0)  # the running sum is a second gradient
+    form = {k: v for k, v in form.items() if k != "backwards"}
     trainer = Trainer(args.checkpoint, objective="flow_matching", text_tokens=args.text_tokens, device=device_index,
-                      arena_margin_bytes=int(args.margin_gib * (1 << 30)), **{"adamw": args.adamw, **form})
+                      arena_margin_bytes=int(margin * (1 << 30)), **{"adamw": args.adamw, **form})
     if world > 1:
         if rank == 0:
             outbox.put(("id", rank, comm_unique_id()))
@@ -116,13 +133,27 @@ def open_trainer(rank, world, device_index, form, args, inbox, outbox):
     return trainer, torch.device(f"cuda:{device_index}")
 
 
-def take_steps(trainer, device, rank, args, first, last):
-    """Steps `first` to `last` - 1 on this rank's samples (a step's samples depend on the step and the rank alone)."""
+def take_steps(trainer, device, rank, args, first, last, backwards=None):
+    """Steps `first` to `last` - 1 on this rank's samples (a step's samples depend on the step and the rank alone). With
+    `backwards` (a count per rank), a step is that many accumulated backwards, each on its own samples (the first on the
+    plain step's), and the optimizer step that reduces the ranks' sums."""
     out = []
+    if backwards is not None:
+        trainer.set_gradient_accumulation(True)
     for step in range(first, last):
-        images, tokens, mask, actions, noise, t = sample(args.batch, args.text_tokens, trainer.suffix_len, args.seed + 1000 * step + rank, device)
-        r = trainer.step(images, tokens, mask, actions, noise, lr=args.lr, actions_dtype="f32", time=t)
-        out.append((r.loss_mean, r.grad_total_norm, r.clip_coefficient))
+        seed = args.seed + 1000 * step + rank
+        if backwards is None:
+            images, tokens, mask, actions, noise, t = sample(args.batch, args.text_tokens, trainer.suffix_len, seed, device)
+            r = trainer.step(images, tokens, mask, actions, noise, lr=args.lr, actions_dtype="f32", time=t)
+            loss = r.loss_mean
+        else:
+            trainer.zero_gradients()
+            loss = 0.0
+            for j in range(backwards[min(rank, len(backwards) - 1)]):
+                images, tokens, mask, actions, noise, t = sample(args.batch, args.text_tokens, trainer.suffix_len, seed + 100 * j, device)
+                loss = trainer.forward_backward(images, tokens, mask, actions, noise, actions_dtype="f32", time=t).loss_mean
+            r = trainer.optimizer_step(args.lr)
+        out.append((loss, r.grad_total_norm, r.clip_coefficient))
     trainer.synchronize()
     return out
 
@@ -140,7 +171,7 @@ def rank_main(rank, world, device_index, form, args, inbox, outbox):
     try:
         trainer, device = open_trainer(rank, world, device_index, form, args, inbox, outbox)
         before = checksums(trainer, device)
-        steps = take_steps(trainer, device, rank, args, 0, args.steps)
+        steps = take_steps(trainer, device, rank, args, 0, args.steps, form.get("backwards"))
         outbox.put(("done", rank, {"before": before, "after": checksums(trainer, device), "steps": steps}))
         inbox.get()  # every rank has reported: leave the group together
         trainer.close()
@@ -249,6 +280,13 @@ def main():
             d = differing(finals[a], finals[b])
             pairs[f"{a} / {b}"] = len(d)
             print(f"  {FORMS[a][0]} and {FORMS[b][0]}: " + ("the same parameters" if not d else f"{len(d)} of {len(finals[a])} parameters differ"), flush=True)
+    for a, b in SAME:
+        if a in finals and b in finals:
+            d = differing(finals[a], finals[b])
+            pairs[f"{a} / {b}"] = len(d)
+            failed = failed or bool(d)
+            print(f"  {'FAIL' if d else 'PASS'}  {FORMS[a][0]} and {FORMS[b][0]}: "
+                  + ("the same parameters" if not d else f"{len(d)} of {len(finals[a])} parameters differ"), flush=True)
     if args.json:
         with open(args.json, "a") as f:
             f.write(json.dumps({"devices": devices, "batch": args.batch, "steps": args.steps, "adamw": args.adamw, "forms": rows, "pairs": pairs}) + "\n")

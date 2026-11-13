@@ -305,6 +305,7 @@ struct frt_trainer {
   bool accumulate = false;
   std::unique_ptr<DeviceBuffer> grad_sum;
   int64_t accumulated = 0;
+  bool sum_reduced = false;  // in a group: the sum is the ranks' reduced one, and takes no further backward before a zero
   double step_lr = 0.0;
   bool shard_optimizer = true;
   size_t auto_arena_margin = 0;  // nonzero: the arena was sized from the free memory with this margin (it may grow later)
@@ -372,11 +373,14 @@ struct frt_trainer {
     arena->release(mark);
     unproduced.clear();
     for (const auto& name : step->unproduced_gradients()) unproduced += (unproduced.empty() ? "" : "\n") + name;
-    if ((comm && comm->world() > 1) || early_updates) finish_reduction();
+    if (reduces_each_backward() || early_updates) finish_reduction();
     accumulate_backward();
   }
 
-  bool overlap_enabled() const { return (comm && comm->world() > 1) || early_updates; }
+  // In a group every backward's gradient is reduced as it is produced, unless the backwards are being accumulated: the
+  // ranks then reduce their sums once, at the optimizer step.
+  bool reduces_each_backward() const { return comm && comm->world() > 1 && !accumulate; }
+  bool overlap_enabled() const { return reduces_each_backward() || early_updates; }
 
   // After a range's gradient is final (and reduced): update its parameters on `stream`.
   void update_on_stream(size_t begin, size_t end, cudaStream_t stream) {
@@ -388,9 +392,10 @@ struct frt_trainer {
   }
 
   // DeepSpeed's reduce: each rank divides its gradients by the world size in their dtype, then the ranks sum them.
-  void scale_and_reduce(size_t begin, size_t end, DType dt, cudaStream_t stream) {
+  void scale_and_reduce(size_t begin, size_t end, DType dt, cudaStream_t stream) { scale_and_reduce(*grads, begin, end, dt, stream); }
+  void scale_and_reduce(DeviceBuffer& buffer, size_t begin, size_t end, DType dt, cudaStream_t stream) {
     const float inv = 1.0f / static_cast<float>(comm->world());
-    void* g = static_cast<char*>(grads->data()) + begin;
+    void* g = static_cast<char*>(buffer.data()) + begin;
     const int64_t n = static_cast<int64_t>((end - begin) / dtype_size(dt));
     if (dt == DType::BF16) {
       kernels::scale_bf16(static_cast<uint16_t*>(g), static_cast<uint16_t*>(g), inv, n);
@@ -566,7 +571,7 @@ struct frt_trainer {
   // following are added in each gradient's dtype.
   void accumulate_backward() {
     if (!accumulate) return;
-    if (comm && comm->world() > 1) throw std::runtime_error("gradient accumulation needs a single rank");
+    if (sum_reduced) throw std::runtime_error("the accumulated gradients were reduced by an optimizer step: frt_trainer_zero_gradients before the next backward");
     if (!grad_sum) grad_sum = std::make_unique<DeviceBuffer>(grads->nbytes());
     if (accumulated == 0) {
       copy_device_to_device(grad_sum->data(), grads->data(), grads->nbytes());
@@ -587,6 +592,36 @@ struct frt_trainer {
       }
     }
     ++accumulated;
+  }
+
+  // Accumulation in a group, once per optimizer step: every rank's sum divided by the world size and summed over the
+  // ranks (DeepSpeed's reduce, applied to the sums). A rank that ran no backward since the last zero contributes
+  // zeros. Every rank then holds the same gradient, whatever each of them accumulated.
+  void reduce_accumulated() {
+    if (sum_reduced) throw std::runtime_error("the accumulated gradients were already reduced: frt_trainer_zero_gradients first");
+    if (!grad_sum) grad_sum = std::make_unique<DeviceBuffer>(grads->nbytes());
+    if (accumulated == 0) {
+      zero_device(grad_sum->data(), grads->nbytes());
+      accumulated = 1;
+    }
+    cudaStream_t stream = static_cast<cudaStream_t>(compute_stream());
+    const auto& params = weights->params();
+    size_t i = 0;
+    while (i < params.size()) {  // runs of in-graph parameters of one dtype, in the gradient layout
+      if (!params[i].in_graph) {
+        ++i;
+        continue;
+      }
+      const DType dt = params[i].dtype;
+      size_t j = i;
+      while (j + 1 < params.size() && params[j + 1].in_graph && params[j + 1].dtype == dt &&
+             params[j + 1].grad_offset == params[j].grad_offset + params[j].nbytes) {
+        ++j;
+      }
+      scale_and_reduce(*grad_sum, params[i].grad_offset, params[j].grad_offset + params[j].nbytes, dt, stream);
+      i = j + 1;
+    }
+    sum_reduced = true;
   }
 
   void optimizer_step(double lr, frt_step_result& result) {
@@ -843,7 +878,9 @@ int frt_trainer_optimizer_step(frt_trainer* trainer, double lr, frt_step_result*
   if (!trainer || !result) return fail("trainer and result are required");
   try {
     trainer->make_current();
+    if (trainer->accumulate && trainer->comm && trainer->comm->world() > 1) trainer->reduce_accumulated();
     trainer->optimizer_step(lr, *result);
+    trainer->gather_all_units();  // a sharded optimizer updated its slices: the parameters from their owners
     trainer->finish();
     return 0;
   } catch (const std::exception& e) {
@@ -854,10 +891,10 @@ int frt_trainer_optimizer_step(frt_trainer* trainer, double lr, frt_step_result*
 int frt_trainer_set_gradient_accumulation(frt_trainer* trainer, int on) {
   if (!trainer) return fail("trainer is null");
   try {
-    if (on && trainer->comm && trainer->comm->world() > 1) throw std::runtime_error("gradient accumulation needs a single rank");
     trainer->make_current();
     trainer->accumulate = on != 0;
     trainer->accumulated = 0;
+    trainer->sum_reduced = false;
     if (!trainer->accumulate) trainer->grad_sum.reset();
     return 0;
   } catch (const std::exception& e) {
@@ -868,6 +905,7 @@ int frt_trainer_set_gradient_accumulation(frt_trainer* trainer, int on) {
 int frt_trainer_zero_gradients(frt_trainer* trainer) {
   if (!trainer) return fail("trainer is null");
   trainer->accumulated = 0;
+  trainer->sum_reduced = false;
   return 0;
 }
 
@@ -1419,7 +1457,7 @@ int frt_policy_backward(frt_trainer* trainer, const float* cotangent, frt_step_r
     trainer->drop_update();
     trainer->unproduced.clear();
     for (const auto& name : trainer->step->unproduced_gradients()) trainer->unproduced += (trainer->unproduced.empty() ? "" : "\n") + name;
-    if (trainer->comm && trainer->comm->world() > 1) trainer->finish_reduction();
+    if (trainer->reduces_each_backward()) trainer->finish_reduction();
     trainer->accumulate_backward();
     if (trainer->optimizer) result->optimizer_steps = trainer->optimizer->steps();
     trainer->finish();

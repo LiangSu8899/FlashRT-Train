@@ -116,7 +116,7 @@ the prefix embedding and the rotary tables between the two schedules.
 
 ## 4. The API
 
-C ABI 18 (`native/api/flashrt_train.h`), wrapped by `flashrt_train.native.Trainer`:
+C ABI 19 (`native/api/flashrt_train.h`), wrapped by `flashrt_train.native.Trainer`:
 
 | call | what it does |
 |---|---|
@@ -130,7 +130,7 @@ C ABI 18 (`native/api/flashrt_train.h`), wrapped by `flashrt_train.native.Traine
 | `policy_forward_kept(x, t, v)` | the update's forward against the kept prefix (objective "policy", frozen prefix forms) |
 | `policy_forward(images, lang_tokens, lang_masks, x, t, v)` | the update's forward from the observation (any form) |
 | `policy_backward(d_v)` then `optimizer_step(lr)` | the backward from the host's d loss / d v; the loss is the host's (PPO surrogate, weighted regression, anything of v) |
-| `set_gradient_accumulation(on)`, `zero_gradients()` | every backward adds its gradients to a running sum in each gradient's dtype, the host's `.grad +=`; the optimizer step uses the sum and `zero_gradients()` starts the next. A global batch too large for one backward is then one step over several micro-batches, the loss scaled by the host |
+| `set_gradient_accumulation(on)`, `zero_gradients()` | every backward adds its gradients to a running sum in each gradient's dtype, the host's `.grad +=`; the optimizer step uses the sum and `zero_gradients()` starts the next. A global batch too large for one backward is then one step over several micro-batches, the loss scaled by the host. In a group (`set_comm`) each rank accumulates its own micro-batches, any number of them, and the optimizer step, called on every rank, reduces the sums once: the ranks may hold unequal shares of a global batch, each scaling its loss by world / (the global batch) |
 | `state_bytes(i, which)`, `state_range(i)`, `read_state` / `write_state`, `optimizer_steps`, `reset_optimizer_state()` | the optimizer's state of a parameter (AdamW's two moments and, with fp32 master weights, the master copy), the bytes of it this trainer holds (all, or a rank's slice of a sharded optimizer) and the step count: with `read_param_bytes` / `write_param_bytes`, everything a checkpoint needs to resume on the same bits, moved in ranges through host memory |
 | `native.profile_reset()`, `native.profile_report(per)` | with `FRT_TRAIN_SYNC_PROFILE` set: wall time by range and by leaf operation since the last reset, each closed by a device synchronization, for a host that drives the engine call by call |
 

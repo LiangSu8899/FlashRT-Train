@@ -232,7 +232,10 @@ rank updates its slice (fp32 master and moments for its slice only) and the
 updated parameters are all-gathered; `shard_optimizer=False` keeps every rank
 updating everything after an all-reduce. With clipping, or a profile with bf16
 shadows, the update waits for the whole gradient and the gather follows the
-optimizer's step. `tools/data_parallel_check.py` runs a few steps in each of
+optimizer's step. Under gradient accumulation nothing is reduced behind a
+backward: every rank sums its own backwards, as many as it has, and the
+optimizer step reduces the sums once, so the ranks of a group can hold unequal
+shares of one batch. `tools/data_parallel_check.py` runs a few steps in each of
 these forms on two or more GPUs and checks that every rank ends on the same
 parameters.
 
