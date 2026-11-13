@@ -483,12 +483,12 @@ def main():
         f"temp_c={temp:.0f} throttled={'true' if throttled else 'false'}"
     )
     rows = []
-    for h, f in pairs:
-        ef = MATCHED[h].get(f, "openpi")
+    for ph, f in pairs:
+        ef = MATCHED[ph].get(f, "openpi")
         for b in args.batches:
             h_vals, h_rounds = [], {}
             for r in records:
-                if r["kind"] == "host" and r["host"] == h and r["form"] == f:
+                if r["kind"] == "host" and r["host"] == ph and r["form"] == f:
                     text = pathlib.Path(r["log"]).read_text()
                     steps, _ = parse_host(text, args.warmup)
                     if b in steps:
@@ -504,8 +504,8 @@ def main():
             if not h_vals or not e_vals:
                 print(f"batch {b} {f}: no reading (host {len(h_vals)} steps, engine {len(e_vals)} steps)")
                 continue
+            matrix_name = HOSTS[ph].get("matrix_name", ph)
             h, e = statistics.median(h_vals), statistics.median(e_vals)
-            matrix_name = HOSTS[h].get("matrix_name", h)
             rows.append({"host": matrix_name, "host_form": f, "engine_form": ef, "batch": b, "host_ms": h, "engine_ms": e,
                          "ratio": h / e, "host_per_round": h_rounds, "engine_per_round": e_rounds,
                          "host_samples": len(h_vals), "engine_samples": len(e_vals)})
