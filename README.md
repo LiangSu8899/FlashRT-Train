@@ -142,11 +142,13 @@ Step-time multiples, host over engine, at batch 1 / 4 / 8:
 The dash is a measured boundary, not a missing run: openpi JAX's first step
 needs more than the 44.4 GiB this card reports at any batch, and the engine in
 the JAX host's own form stops there too. LeRobot's plain bf16 fits only
-through batch 2, which is why its checkpointed form is the one shown. At
-eight devices the margin narrows to 1.33× (openpi PyTorch, global batch 8) and
-the reason is the fabric: no NVLink, so the 6.7 GB gradient set all-reduces
-over PCIe at 11.4 GB/s bus bandwidth, a toll both implementations pay
-([docs/BENCHMARKS.md](docs/BENCHMARKS.md) § 8.8, § 9).
+through batch 2, which is why its checkpointed form is the one shown. As
+devices are added the margin narrows continuously - on the same global batch,
+1 GPU / 2 / 4 / 8 read **1.89× / 1.56× / 1.39× / 1.33×** - and the reason is
+the fabric: no NVLink, so the 6.7 GB gradient set all-reduces over PCIe at
+11.4 GB/s bus bandwidth, an exchange the engine's small per-rank compute
+cannot amortize away and the host's large one can
+([docs/BENCHMARKS.md](docs/BENCHMARKS.md) § 8.8, § 9.3).
 
 A step this fast can be fed slower than it runs: LeRobot datasets store the
 cameras as AV1 video and every training sample decodes one frame per camera

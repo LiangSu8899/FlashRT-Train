@@ -376,6 +376,49 @@
     "freeze_vision_encoder": 202.5,
     "note": "from Matrix A's matched-form windows. Read against the eight-rank column: LoRA costs the same on eight devices as on one (51.5 against 52.4 ms) because there is nothing to exchange that the arithmetic does not already dwarf, while the full-parameter step is 5x slower on eight devices than on one (1253.3 against 239.9) for the same reason read from the other side"
    }
+  },
+  "margin_curve": {
+   "note": "the paired host/engine windows at global batch 8 for worlds 1/2/4/8 (the figure's numbers); worlds 2/4/8 measured 2026-11-14 at 21161258d5b3 (two rounds each, host median over the round lines), world 1 from the final-tip window at 8758fd2bb42e. The delivered \u00a7 9.3 pair at 1e564bb (1666.7 against 1252.3, 1.331\u00d7) repeats inside window drift: 1671.0 against 1253.7 here.",
+   "cells": [
+    {
+     "world": 1,
+     "global_batch": 8,
+     "host_ms": 2465.7,
+     "engine_ms": 1304.3,
+     "ratio": 1.89,
+     "engine_build": "8758fd2bb42e"
+    },
+    {
+     "world": 2,
+     "global_batch": 8,
+     "host_ms": 1890.6,
+     "engine_ms": 1212.6,
+     "ratio": 1.559,
+     "engine_build": "21161258d5b3"
+    },
+    {
+     "world": 4,
+     "global_batch": 8,
+     "host_ms": 1735.2,
+     "engine_ms": 1244.8,
+     "ratio": 1.394,
+     "engine_build": "21161258d5b3"
+    },
+    {
+     "world": 8,
+     "global_batch": 8,
+     "host_ms": 1671.0,
+     "engine_ms": 1253.7,
+     "ratio": 1.333,
+     "engine_build": "21161258d5b3"
+    }
+   ],
+   "receipt_refs": [
+    "receipts/final_tip/openpi_torch.log",
+    "receipts/dp_margin/host_window_2.log",
+    "receipts/dp_margin/host_window_4.log",
+    "receipts/dp_margin/host_window_8.log"
+   ]
   }
  },
  "limits_of_this_reading": [
@@ -446,5 +489,38 @@
   "title": "\u03c00.5 training step on 8 RTX 6000 Ada: the batch envelope, replicated against sharded",
   "subtitle": "median over the eight ranks, two timed steps per arm, both optimizer shapes at every size, build 23fa3b2, 8 of 8 ranks reporting and agreeing throughout; global batch is 8 times the per-rank batch; toll = sharded \u00f7 replicated at the same size",
   "footnote": "everything fits through 8 samples per rank - global batch 64, 27.6 samples/s on the replicated arm - on a 44.42 GiB card. Sharding pays a second pass of the same bytes: gathering the updated states is another ~6.7 GB over the same PCIe fabric, a fixed cost a bigger batch dilutes, so the toll falls from +33% at global 16 to +18% at global 64. The one-sample-per-rank arm (published separately: 1253.3 against 1698.9 ms, +35%) sits on another build and is left out of this figure rather than mixed into it."
+ },
+ "margin": {
+  "worlds": [
+   1,
+   2,
+   4,
+   8
+  ],
+  "host_ms": [
+   2465.7,
+   1890.6,
+   1735.2,
+   1671.0
+  ],
+  "engine_ms": [
+   1304.3,
+   1212.6,
+   1244.8,
+   1253.7
+  ],
+  "ratio": [
+   "1.89\u00d7",
+   "1.56\u00d7",
+   "1.39\u00d7",
+   "1.33\u00d7"
+  ],
+  "labels": {
+   "host": "openpi PyTorch, DDP, gradient checkpointing",
+   "engine": "FlashRT-Train, data parallel"
+  },
+  "title": "\u03c00.5 training step, RTX 6000 Ada: the host-vs-engine margin as devices are added, global batch 8",
+  "subtitle": "each pair is one interleaved window, host and engine alternating rounds, medians over the ranks and rounds; the same eight samples per step at every world; builds: 1 GPU at 8758fd2bb42e, 2/4/8 GPUs at 21161258d5b3",
+  "footnote": "the margin narrows from 1.89\u00d7 on one GPU to 1.33\u00d7 on eight, passing 1.56\u00d7 at two and 1.39\u00d7 at four. Both arms now include the same ring all-reduce of the 6.70 GB gradient set - ~590 ms across two ranks, ~880 across four, 1027.5 measured across eight (11.4 GB/s bus bandwidth, no NVLink). The engine's step flattens against that floor (1304 / 1213 / 1245 / 1254 ms), because its per-rank compute is already small; the host's keeps falling as ranks slice a much larger compute (2466 / 1891 / 1735 / 1671 ms). A ratio whose denominator stops falling narrows - it is the fabric, not a regression. Each pair is same-window; the four pairs were not run in one window, so the bars of different worlds are read as a curve of ratios, not compared against each other."
  }
 }

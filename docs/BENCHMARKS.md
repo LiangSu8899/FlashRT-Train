@@ -1049,6 +1049,29 @@ arms shrinks any ratio it touches — which is the honest reading of what eight 
 comparison, and it is why the single-device matrix is the one that should be compared with the published A800
 and H100 rows.
 
+The same paired window at two and four devices - the missing middle of that sentence, measured at build
+`2116125` - shows the narrowing is continuous rather than a cliff at eight:
+
+| world, global batch 8 | host, ms per step | engine, ms per step | host ÷ engine |
+|---|---|---|---|
+| 1 GPU (the final-tip window of § 8.1) | 2465.7 | 1304.3 | **1.89×** |
+| 2 GPUs | 1890.6 | 1212.6 | **1.56×** |
+| 4 GPUs | 1735.2 | 1244.8 | **1.39×** |
+| 8 GPUs | 1671.0 | 1253.7 | **1.33×** |
+
+![margin curve](assets/ada6000/dp8_margin_light.svg)
+
+Read the two columns separately: the engine's step **flattens** against the exchange floor (1304 / 1213 /
+1245 / 1254 ms - the ring all-reduce of the 6.70 GB gradient set costs ~590 ms across two ranks, ~880 across
+four, 1027.5 measured across eight), because its per-rank compute is already small; the host's step keeps
+**falling** as ranks slice a much larger compute (2466 / 1891 / 1735 / 1671 ms). A ratio whose denominator
+stops falling narrows - it is the fabric, not a regression. The world-8 pair repeats the delivered
+`1e564bb` numbers (1666.7 against 1252.3, 1.331×) inside window drift, which is what four separate
+interleaved windows should produce. Each pair is same-window; the pairs share no window with each other, so
+the curve is read as a curve of ratios, not as one machine's timeline
+([`benchmarks/ada6000/dp8.json`](../benchmarks/ada6000/dp8.json) `host_cells.margin_curve`; logs under
+`receipts/dp_margin/`).
+
 LeRobot's own eight-device windows, measured the same way. The partial forms are paired **form against form** —
 the host's LoRA/expert-only/freeze-vision step against an engine arm in *that* form (`--frozen`, `--adapter`),
 not against the engine's full-parameter step; an earlier pass made that comparison and it measures the

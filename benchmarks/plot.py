@@ -181,6 +181,33 @@ def dp8_figure(d, out, name):
         fig.savefig(out / f"{name}_parts_{theme}.svg", facecolor=th["surface"])
         fig.savefig(out / f"{name}_parts_{theme}.png", facecolor=th["surface"])
         plt.close(fig)
+
+        # ---- the host-vs-engine margin as devices are added (one paired window per world)
+        if "margin" in d:
+            mg = d["margin"]
+            fig, ax = plt.subplots(figsize=(8.6, 4.6), dpi=160)
+            fig.patch.set_facecolor(th["surface"])
+            style(ax, th)
+            groups = [f"{w} GPU" + ("s" if w > 1 else "") for w in mg["worlds"]]
+            data = {"host": mg["host_ms"], "engine": mg["engine_ms"],
+                    "labels": {"host": mg["labels"]["host"], "engine": mg["labels"]["engine"]}}
+            th_m = dict(th, series={"host": th["series"]["host_ckpt"], "engine": th["series"]["engine"]})
+            grouped(ax, th_m, groups, ["host", "engine"], data, width=0.3)
+            ax.set_ylabel("ms per step, median over the ranks", fontsize=9)
+            ax.set_ylim(0, max(mg["host_ms"]) * 1.32)
+            ax.set_title(mg["title"], loc="left", fontsize=11, color=th["text"], pad=30)
+            ax.text(0, 1.015, mg["subtitle"], transform=ax.transAxes, fontsize=7.0, color=th["muted"],
+                    va="bottom", wrap=True)
+            trans = mtransforms.blended_transform_factory(ax.transData, ax.transAxes)
+            for i, r in enumerate(mg["ratio"]):
+                ax.text(i, -0.17, r, transform=trans, ha="center", va="top", fontsize=8.5, color=th["text"])
+            ax.text(0, -0.27, mg["footnote"], transform=ax.transAxes, fontsize=7.0, color=th["muted"],
+                    ha="left", va="top", wrap=True)
+            ax.legend(frameon=False, fontsize=8, loc="upper right", ncol=1, labelcolor=th["text"])
+            fig.tight_layout()
+            fig.savefig(out / f"{name}_margin_{theme}.svg", facecolor=th["surface"])
+            fig.savefig(out / f"{name}_margin_{theme}.png", facecolor=th["surface"])
+            plt.close(fig)
     print("wrote", sorted(p.name for p in out.iterdir() if p.name.startswith(name)))
 
 
