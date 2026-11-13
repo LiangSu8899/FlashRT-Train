@@ -67,6 +67,33 @@ def test_the_marginal_step_lands_on_the_paths_marginal(steps, level):
     assert stochastic_steps(s) == list(range(steps - 1)) and stochastic_steps(em) == list(range(steps))
 
 
+def test_a_rollout_may_draw_its_step_among_some_of_the_noisy_ones():
+    em, s = flow_schedule(5, 0.5), flow_schedule(5, 0.5, "marginal")
+    assert stochastic_steps(em, [4]) == [4] and stochastic_steps(em, [3, 1, 3]) == [1, 3]
+    for schedule, only in ((s, [4]), (em, [5]), (em, [])):  # a step without noise, a step that is not there, none
+        with pytest.raises(ValueError):
+            stochastic_steps(schedule, only)
+
+
+@pytest.mark.parametrize("step", ["euler-maruyama", "marginal"])
+def test_under_the_exact_velocity_of_one_action_only_the_last_steps_noise_reaches_it(step):
+    """Where the data is one action m, the velocity is (x - m) / t and the last deterministic step lands on m from
+    anywhere: noise a stochastic step put in before it is gone from what is executed. What a real policy keeps of it
+    is what its velocity departs from that one, and is a matter of measurement."""
+    steps, m = 5, 0.3
+    ode, sde = flow_schedule(steps), flow_schedule(steps, 0.5, step)
+    rng = np.random.default_rng(0)
+    for k in stochastic_steps(sde):
+        h = one_stochastic_step(ode, sde, k)
+        x = rng.standard_normal(4096)
+        for j, t in enumerate(h.times.astype(np.float64)):
+            x = h.a[j] * x + h.b[j] * (x - m) / t + h.sigma[j] * rng.standard_normal(4096)
+        if k < steps - 1:
+            np.testing.assert_allclose(x, m, atol=1e-5)
+        else:
+            assert x.std() == pytest.approx(float(sde.sigma[k]), rel=0.1)
+
+
 def test_the_marginal_step_refuses_noise_the_path_has_no_room_for():
     with pytest.raises(ValueError, match="exceeds"):
         flow_schedule(5, 1.5, "marginal")

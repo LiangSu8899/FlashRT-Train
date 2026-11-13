@@ -60,7 +60,7 @@ Each is an argument or a small function, not a property of the engine.
 | choice | default here | alternatives to test |
 |---|---|---|
 | scored elements of a chunk | the executed actions × the environment's dimensions | the whole horizon |
-| which step is stochastic | one index for the whole batch, uniform | one per sample |
+| which step is stochastic | one index for the whole batch, uniform over the steps that have noise | uniform over some of them (`Collector(scored_steps=...)`; the reference implementation has an option that leaves the last step out); one per sample |
 | the first step's σ (singular at t = 1) | its denominator taken at the second time | exclude the first step |
 | discretization of the SDE step | Euler–Maruyama | a step that keeps the path's marginal exactly (`flow_schedule(step="marginal")`; its last step has no noise and is never the scored one) |
 | advantage normalization | over the iteration, `std + 1e-5` | none; per task |

@@ -68,6 +68,8 @@ def parse():
     ap.add_argument("--sde-step", default="euler-maruyama", choices=SDE_STEPS,
                     help="the stochastic step's discretization: Euler-Maruyama, or the step that keeps the path's marginal "
                          "(its last step has no noise and is never the scored one)")
+    ap.add_argument("--scored-steps", default=None,
+                    help="comma-separated denoising steps the stochastic one is drawn among (default: every step that has noise)")
     ap.add_argument("--bootstrap", action="store_true",
                     help="an episode the step limit cut is valued past its last decision by the critic (default: the limit is an end)")
     ap.add_argument("--update-epochs", type=int, default=4)
@@ -148,6 +150,7 @@ def run(args, link):
     tasks = Tasks(args.libero, args.suite)
     which = [int(t) for t in args.tasks.split(",")]
     horizon_chunks = args.max_steps // args.execute
+    scored = sorted({int(k) for k in args.scored_steps.split(",")}) if args.scored_steps else None
     slots = args.envs * args.rollouts * horizon_chunks
     if slots % args.global_batch:
         raise SystemExit(f"{slots} rollout slots are not a multiple of the global batch {args.global_batch}")
@@ -178,7 +181,7 @@ def run(args, link):
         print(f"{world} ranks on devices {devices}, {len(mine)} environments each", flush=True)
     say = print if root else (lambda *a, **k: None)
     say(f"{args.suite} tasks {which}: {args.envs} environments x {args.rollouts} episodes per iteration, up to {horizon_chunks} chunks each "
-          f"({slots} slots); {args.cameras} camera slots, {args.steps} denoising steps, noise level {args.noise_level}{'' if args.sde_step == 'euler-maruyama' else ' (' + args.sde_step + ' step)'}; GEMM algorithms: {args.gemm_algo}; "
+          f"({slots} slots); {args.cameras} camera slots, {args.steps} denoising steps, noise level {args.noise_level}{'' if args.sde_step == 'euler-maruyama' else ' (' + args.sde_step + ' step)'}{', scored steps ' + str(scored) if scored else ''}; GEMM algorithms: {args.gemm_algo}; "
           f"{args.update_epochs} epochs x {global_batches} global batches of {args.global_batch} slots, micro-batch {args.micro_batch}, "
           f"lr {args.lr:g} / value {args.value_lr:g}, AdamW {args.adamw}", flush=True)
 
@@ -190,7 +193,8 @@ def run(args, link):
     draws = Draws(args.seed)
     collector = Collector(policy, pool, prompts, action_dim=ACTION_DIM, steps=args.steps, noise_level=args.noise_level,
                           execute=args.execute, max_steps=args.max_steps, draws=draws, reward=args.reward, phases=phases,
-                          sde_step=args.sde_step, bootstrap=args.bootstrap)
+                          sde_step=args.sde_step, bootstrap=args.bootstrap,
+                          scored_steps=scored)
 
     def report_phases(title, per, unit):
         seconds = phases.take()
@@ -395,7 +399,7 @@ def run(args, link):
                              joint_logprob_gap_max=max(c["joint_logprob_gap_max"] for c in checks),
                              ratio_min=min(c["ratio_min"] for c in checks), ratio_max=max(c["ratio_max"] for c in checks))
             row.update({"transitions": n, "train_success": wins / episodes, "rollout_s": t_roll, "policy_s": clock["policy"],
-                        "sim_s": clock["sim"], "sde_step": args.sde_step, "bootstrapped_episodes": len(ledger.after), "ranks": world})
+                        "sim_s": clock["sim"], "sde_step": args.sde_step, "scored_steps": collector.stochastic, "bootstrapped_episodes": len(ledger.after), "ranks": world})
             row.update(check)
         t_check = time.time() - t1
         phases.take()

@@ -9,7 +9,8 @@ The collector does not know the simulator. It needs
     device), `prefix(inputs)` (the kept prefix), `env_actions(raw)` (the environment's actions from the model's), `horizon`, `device`, `trainer`.
 
 Every environment step is one prefix and one sampled chunk. In a stochastic rollout one denoising step, drawn for the
-round among the steps that have noise, is the flow-SDE transition and the others are deterministic; that transition,
+round among the steps that have noise (or among `scored_steps` of them), is the flow-SDE transition and the others are
+deterministic; that transition,
 the prefix feature and the prefix record go to the buffer. With `bootstrap`, an episode the step limit cut also leaves
 the prefix feature of the observation after its last chunk (`buffer.after`), for the critic to value.
 
@@ -32,7 +33,7 @@ from .phases import Phases
 class Collector:
     def __init__(self, policy, pool, prompts, *, action_dim: int, steps: int, noise_level: float, execute: int, max_steps: int,
                  draws: Draws, reward: float = 1.0, phases: Phases | None = None, sde_step: str = "euler-maruyama",
-                 bootstrap: bool = False):
+                 bootstrap: bool = False, scored_steps=None):
         self.policy, self.pool, self.prompts = policy, pool, prompts
         self.trainer, self.dev = policy.trainer, policy.device
         self.action_dim, self.steps, self.execute, self.max_steps, self.reward = action_dim, steps, execute, max_steps, reward
@@ -40,7 +41,7 @@ class Collector:
         self.bootstrap = bootstrap  # an episode the step limit cut leaves the feature of its last observation
         self.ode = flow_schedule(steps)
         self.sde = flow_schedule(steps, noise_level, sde_step) if noise_level else None
-        self.stochastic = stochastic_steps(self.sde) if noise_level else []
+        self.stochastic = stochastic_steps(self.sde, scored_steps) if noise_level else []  # what a round's step is drawn among
         self.feature_dim = self.trainer.policy_feature_dim()
         self.clock = {"policy": 0.0, "sim": 0.0}
         self.phases = phases or Phases()

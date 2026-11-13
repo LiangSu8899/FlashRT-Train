@@ -92,9 +92,16 @@ def flow_schedule(steps: int, noise_level: float = 0.0, step: str = "euler-maruy
     return Schedule(t, a, b, s.astype(np.float32))
 
 
-def stochastic_steps(schedule: Schedule) -> list[int]:
-    """The steps of a stochastic schedule that have noise: the ones a transition's log-probability exists for."""
-    return [k for k, s in enumerate(schedule.sigma) if s > 0.0]
+def stochastic_steps(schedule: Schedule, only=None) -> list[int]:
+    """The steps of a stochastic schedule that have noise: the ones a transition's log-probability exists for. With
+    `only`, those of them a rollout may draw its stochastic step from (each must be one that has noise)."""
+    noisy = [k for k, s in enumerate(schedule.sigma) if s > 0.0]
+    if only is None:
+        return noisy
+    chosen = sorted(set(int(k) for k in only))
+    if not chosen or any(k not in noisy for k in chosen):
+        raise ValueError(f"steps {list(only)}: a rollout's stochastic step is one of {noisy}")
+    return chosen
 
 
 def one_stochastic_step(ode: Schedule, sde: Schedule, k: int) -> Schedule:
