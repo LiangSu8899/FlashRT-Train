@@ -1,0 +1,46 @@
+{
+ "hosts": true,
+ "title": "\u03c00.5 training step on one RTX 6000 Ada 48GB: two torch hosts in their training forms vs FlashRT-Train",
+ "subtitle": "one window, all three arms interleaved per round, medians; openpi PyTorch: gradient checkpointing, foreach AdamW; LeRobot: bf16 + gradient checkpointing (its plain bf16 fits only to batch 2 here); engine: openpi_bf16 profile, foreach AdamW, auto activation budget",
+ "receipts": "one window at build 19fbf07186e3 (dirty=0, cuda_archs=89, target=cuda_sm89): receipts/hosts_window/window.json, logs r{n}_host_gc_on / r{n}_host_bf16_gradient_checkpointing / r{n}_engine_b{1,4,8}. Boundaries from benchmarks/ada6000/openpi_jax.json (openpi JAX first_oom_batch 1, host and engine in its form) and lerobot.json (bf16 first_oom_batch 4)",
+ "batch": [
+  1,
+  4,
+  8
+ ],
+ "series": {
+  "openpi_torch": {
+   "label": "openpi PyTorch",
+   "ms": [
+    543.95,
+    1305.1,
+    2453.8
+   ]
+  },
+  "openpi_jax": {
+   "label": "openpi JAX (measured: does not fit)",
+   "ms": [
+    null,
+    null,
+    null
+   ]
+  },
+  "lerobot": {
+   "label": "LeRobot bf16 + GC",
+   "ms": [
+    585.55,
+    1407.95,
+    2677.95
+   ]
+  },
+  "engine": {
+   "label": "FlashRT-Train",
+   "ms": [
+    238.95,
+    658.9,
+    1303.5
+   ]
+  }
+ },
+ "footnote": "\u00d7 = host \u00f7 engine in the same window, in bar order. \u2014 = a measured memory boundary, not a missing run: openpi JAX's first step needs more than the 44.4 GiB this card reports at any batch, and its engine in the JAX form stops there too (benchmarks/ada6000/openpi_jax.json). This card sits at its 300 W cap; milliseconds travel between windows poorly, ratios inside one window travel well."
+}
