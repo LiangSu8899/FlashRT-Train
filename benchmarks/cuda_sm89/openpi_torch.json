@@ -1,0 +1,185 @@
+{
+  "title": "\u03c00.5 training step, RTX 6000 Ada (cuda_sm89), one GPU: openpi PyTorch host vs FlashRT-Train",
+  "subtitle": "same window, three interleaved rounds in alternating order, median over all timed steps (6 per round after 2 warm-up); host TF32 on as its constructor sets it, foreach AdamW, clip 1.0; engine profile openpi_bf16, foreach, automatic activation budget, native sm_89 SASS",
+  "receipt": "A1, 2026-11-13, engine at 32fcbcad2a4d (target cuda_sm89, shared kernels: Ada has no wgmma and no TMA). Window receipts: the window's own log and summary.json beside it. The branch then moved for two host-tool and launcher fixes; the LeRobot rows below are at b2f459b91b12",
+  "device": {
+    "name": "NVIDIA RTX 6000 Ada Generation",
+    "compute_capability": "8.9",
+    "memory_usable_gib": 44.42,
+    "power_limit_w": 300,
+    "compute_mode": "Exclusive_Process",
+    "driver": "610.57.04",
+    "toolchain": "nvcc 12.9 (CUDA 12.9.86), cuBLASLt 12.09.02, system NCCL, cmake 3.28.3, g++ 13.3.0",
+    "host_python": "torch 2.7.1+cu126, transformers 4.53.2 with the transformers_replace patch, openpi editable at 215abfb",
+    "state_under_load": "every timing window and every ceiling segment ran at the 300 W cap (clocks_event_reasons SW Power Cap), SM 780-990 MHz on the ceiling arms; absolute levels move with throttle state, so the portable number here is the ratio, measured inside one window"
+  },
+  "ceiling": {
+    "receipt": "three segments of 40 s, wall and CUDA events on the same loop, telemetry sampled during each segment",
+    "bf16_tflops_sustained": 97.37,
+    "fp16_tflops_sustained": 105.66,
+    "fp32_tf32_on_tflops": 59.03,
+    "fp32_tf32_off_tflops": 26.31,
+    "bandwidth_copy_tbs": 0.6252,
+    "bandwidth_read_reduce_tbs": 0.7034,
+    "bandwidth_triad_tbs": 0.6178,
+    "note": "measured on this device; the A800 and H100 ceilings in sections 2-7 are not used here"
+  },
+  "labels": {
+    "host_ckpt": "openpi PyTorch, gradient checkpointing on (its training form)",
+    "host_nockpt": "openpi PyTorch, gradient checkpointing off",
+    "engine": "FlashRT-Train"
+  },
+  "step": {
+    "batch": [
+      1,
+      4,
+      8
+    ],
+    "host_ckpt": [
+      547.7,
+      1316.2,
+      2466.2
+    ],
+    "host_nockpt": [
+      465.6,
+      1078.3,
+      1999.8
+    ],
+    "engine": [
+      239.9,
+      662.1,
+      1310.7
+    ],
+    "ratio_ckpt": [
+      2.28,
+      1.99,
+      1.88
+    ],
+    "ratio_nockpt": [
+      1.94,
+      1.63,
+      1.53
+    ]
+  },
+  "envelope": {
+    "note": "ms per step, one round of 4 timed steps per batch; null = out of device memory at that batch or not attempted past the first out-of-memory batch, which the arm reports itself",
+    "batch": [
+      1,
+      2,
+      4,
+      8,
+      12,
+      16,
+      24,
+      32
+    ],
+    "host_ckpt": [
+      550.0,
+      775.3,
+      1321.6,
+      2444.8,
+      3725.5,
+      4996.5,
+      7469.1,
+      9873.0
+    ],
+    "host_nockpt": [
+      461.9,
+      655.8,
+      1079.1,
+      1979.5,
+      2981.6,
+      3960.7,
+      null,
+      null
+    ],
+    "engine": [
+      244.1,
+      377.4,
+      665.1,
+      1306.0,
+      2049.4,
+      2880.5,
+      4498.4,
+      6058.5
+    ],
+    "first_oom_batch": {
+      "host_ckpt": null,
+      "host_nockpt": 24,
+      "engine": null
+    },
+    "per_sample_ms_engine": [
+      244.1,
+      188.7,
+      166.3,
+      163.3,
+      170.8,
+      180.0,
+      187.4,
+      189.3
+    ],
+    "per_sample_ms_host_ckpt": [
+      550.0,
+      387.6,
+      330.4,
+      305.6,
+      310.5,
+      312.3,
+      311.2,
+      308.5
+    ],
+    "note_per_sample": "the engine's per-sample cost is flat to about batch 8 and rises slowly after it; the host's falls from its batch-1 overhead and then flattens, which is why the ratio narrows from 2.28x to 1.63x across the envelope rather than holding"
+  },
+  "engine_profile_b8": {
+    "note": "engine kernel time per step at batch 8 (nsys CUDA trace of bench_step, 6 steps at the automatic activation budget); sum of kernel time 1272.3 ms against a measured step of 1310.7 ms, so 38.4 ms is gaps and launch overhead",
+    "names": [
+      "dense GEMMs (cuBLASLt)",
+      "AdamW",
+      "GeGLU / GELU",
+      "other kernels",
+      "SigLIP attention",
+      "joint attention softmax",
+      "copies, adds, RoPE, casts",
+      "row reductions",
+      "norms"
+    ],
+    "ms": [
+      1014.58,
+      70.09,
+      66.91,
+      42.63,
+      25.35,
+      25.28,
+      15.9,
+      9.7,
+      1.79
+    ],
+    "share": [
+      0.797,
+      0.055,
+      0.053,
+      0.034,
+      0.02,
+      0.02,
+      0.012,
+      0.008,
+      0.001
+    ]
+  },
+  "equivalence": {
+    "tier": "sigma",
+    "determinism": "the host run twice in two processes is bitwise equal at batch 1 and batch 4; the checkpointing and no-checkpointing forms are bitwise equal to each other (the reference-set stage log)",
+    "m1_forward": "M1 forward OK: 0 failures, 0 readings beyond 2 sigma (4 of 51,200 bf16 codes differ by one code in the action projection)",
+    "m2_gradients": "M2 backward OK: 0 failures of 805 parameters, 0 listed beyond 2 sigma, host's doubled batch as the yardstick",
+    "m3_step": "M3 step OK: median step-1 update distance within 4 sigma of the host's own, nothing beyond 8 sigma also off by more than half its own size",
+    "sigma_reading": "the engine's gradient distance has median 0.675 sigma against 1.075 sigma for a host one-code draw at batch 1 (the sigma assessment for batch 1): the engine is no further from the host than the host is from itself",
+    "exact_checks": [
+      "attention mask exact (0 mismatches of 1,036,324)",
+      "position ids exact",
+      "step-0 learning rate exact",
+      "in-graph parameters 805 on both sides, the 7 outside named in the campaign state",
+      "C ABI bitwise against the engine's own interface (loss, gradient buffer, total norm, updated parameters)"
+    ],
+    "platform_arithmetic": "narrow-row bf16 GEMMs exceed the analytic fp32-accumulation bound on this SKU in both implementations (engine 4.8x, torch 5.9-7.0x at the same shape; both within it at 2048 rows), which is recorded as a platform fault and is why nothing here claims bitwise parity with the other targets"
+  }
+}

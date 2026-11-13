@@ -1,0 +1,222 @@
+{
+  "title": "\u03c00.5 training step, RTX 6000 Ada (cuda_sm89), one GPU: LeRobot host in its training forms vs FlashRT-Train",
+  "receipt": "A2, 2026-11-13, engine at b2f459b91b12 (openpi_bf16, foreach, automatic activation budget, native sm_89 SASS); LeRobot checkout a16f34c0 in its own environment (torch 2.11.0+cu128, transformers 5.5.4, peft 0.21.2, accelerate 1.15.0). Envelope: one fresh process per arm and batch, one envelope log per host, with the arms' own headers. Windows: two interleaved rounds, 6 timed steps after 2 warm-up, two window summaries, one per group of forms",
+  "environment_drift": "the published A800 and H100 LeRobot rows ran torch 2.7.1+cu126 with transformers 5.16.1 at lerobot 3f797de. This box has a newer LeRobot and torch; the documented minimums hold (Python >= 3.12, transformers >= 5.4) and the measured peaks match the published ones to a tenth of a GiB, but the host's absolute milliseconds here are not the same instrument as the published rows, so only same-window ratios are claimed",
+  "labels": {
+    "engine": "FlashRT-Train, openpi form",
+    "lerobot": "LeRobot PI05Policy, its own form"
+  },
+  "step_ms": {
+    "batch": [
+      1,
+      2,
+      4,
+      8
+    ],
+    "engine_openpi": [
+      235.25,
+      369.3,
+      655.65,
+      1300.8
+    ],
+    "lerobot_bf16": [
+      461.25,
+      609.85,
+      null,
+      null
+    ],
+    "lerobot_bf16_gradient_checkpointing": [
+      580.6,
+      825.45,
+      1378.7,
+      2581.85
+    ],
+    "lerobot_fp32": [
+      null,
+      null,
+      null,
+      null
+    ],
+    "lerobot_bf16_lora": [
+      119.9,
+      217.45,
+      428.8,
+      886.0
+    ],
+    "lerobot_bf16_train_expert_only": [
+      149.75,
+      245.35,
+      456.95,
+      916.7
+    ],
+    "lerobot_bf16_freeze_vision_encoder": [
+      336.05,
+      465.5,
+      745.95,
+      null
+    ]
+  },
+  "peak_gib": {
+    "lerobot_bf16": [
+      36.95,
+      37.02,
+      null,
+      null
+    ],
+    "lerobot_bf16_gradient_checkpointing": [
+      36.95,
+      36.95,
+      36.97,
+      36.98
+    ],
+    "lerobot_bf16_lora": [
+      11.79,
+      15.06,
+      21.38,
+      33.92
+    ],
+    "lerobot_bf16_train_expert_only": [
+      13.93,
+      17.13,
+      23.49,
+      36.1
+    ],
+    "lerobot_bf16_freeze_vision_encoder": [
+      30.81,
+      30.82,
+      36.45,
+      null
+    ]
+  },
+  "first_oom_batch": {
+    "lerobot_bf16": 4,
+    "lerobot_bf16_gradient_checkpointing": null,
+    "lerobot_fp32": 1,
+    "lerobot_bf16_lora": null,
+    "lerobot_bf16_train_expert_only": null,
+    "lerobot_bf16_freeze_vision_encoder": 8,
+    "engine_f32_autocast": 1
+  },
+  "windows": {
+    "note": "the timed cells: host median over both rounds against the engine's median in the same window, at the batches the envelope showed to fit",
+    "batch": [
+      1,
+      2,
+      4
+    ],
+    "bf16": {
+      "host": [
+        457.7,
+        612.0,
+        null
+      ],
+      "engine": [
+        232.65,
+        364.0,
+        null
+      ],
+      "ratio": [
+        1.97,
+        1.68,
+        null
+      ]
+    },
+    "bf16_gradient_checkpointing": {
+      "host": [
+        590.35,
+        835.4,
+        null
+      ],
+      "engine": [
+        232.65,
+        364.0,
+        null
+      ],
+      "ratio": [
+        2.54,
+        2.3,
+        null
+      ]
+    },
+    "lora": {
+      "host": [
+        119.55,
+        null,
+        430.9
+      ],
+      "engine_matched_form": [
+        53.25,
+        null,
+        188.9
+      ],
+      "ratio": [
+        2.25,
+        null,
+        2.28
+      ]
+    },
+    "train_expert_only": {
+      "host": [
+        151.05,
+        null,
+        458.7
+      ],
+      "engine_matched_form": [
+        65.05,
+        null,
+        198.1
+      ],
+      "ratio": [
+        2.32,
+        null,
+        2.32
+      ]
+    },
+    "freeze_vision_encoder": {
+      "host": [
+        337.3,
+        null,
+        754.25
+      ],
+      "engine_matched_form": [
+        200.0,
+        null,
+        559.05
+      ],
+      "ratio": [
+        1.69,
+        null,
+        1.35
+      ]
+    }
+  },
+  "engine_partial_forms": {
+    "note": "the engine in the same three partial forms, timed and gated on this device (USAGE 2.4). The equivalence claim here is bit for bit against the engine's own full step, because freezing removes work from the graph without moving a rounding point; the numeric reading beside the host is the sigma one below",
+    "in_graph_parameters": {
+      "full": 805,
+      "frozen=vision_tower": 368,
+      "frozen=paligemma.": 208,
+      "PEFT adapter": 80
+    },
+    "bitwise_against_full_step": "loss identical (2.968581278) and 0 gradient elements differing across 427,932,672 / 1,877,022,720 / 528,813,088 for the frozen tower, and the trainable gradients identical for expert-only (the two partial-form probe runs)",
+    "vs_host_dump_of_same_form": {
+      "frozen=vision_tower": "M2 backward OK: 0 failures of 368 parameters, 0 beyond 2 sigma; population median 0.274 sigma against 1.024 for a host one-code draw",
+      "frozen=paligemma.": "M2 backward OK: 0 failures of 208 parameters; population median 0.271 sigma against 0.923",
+      "PEFT adapter": "M2 backward OK: 0 failures of 80 parameters; M3 step OK, 0 readings beyond 2 sigma; population median 0.136 sigma against 0.324"
+    },
+    "step_ms_batch_1": {
+      "engine_full": 235.25,
+      "engine_frozen_vision_tower": 202.45,
+      "engine_frozen_paligemma": 64.5,
+      "engine_adapter": 52.4
+    }
+  },
+  "sigma_note": "for the PEFT form, 40 of the 80 adapter gradients (every lora_A factor) are exactly zero in both the engine and the host on the first step, which is what PEFT's zero-initialised B factor implies; the 40 lora_B factors are nonzero in both",
+  "notes": [
+    "null = out of device memory at that batch, measured by running it, not inferred from the published 80 GB rows",
+    "the peaks reproduce the published rows on this box to within 0.1 GiB: bf16 36.95 against 37.0, bf16+checkpointing flat at 36.95 against 36.9, train_expert_only 13.93/23.49/36.10 against 13.9/23.5/36.1, freeze_vision_encoder 30.81/36.45 against 30.8/36.5, lora 11.79/21.38/33.92 against 11.8/21.4/34.0 - which is what says the forms measured here are the forms measured there",
+    "bf16 without checkpointing stops fitting at batch 4 here (it needs 45.1 GiB at that batch on an 80 GB card) and fp32 does not fit at batch 1 (64.0 GiB); neither is a claim about the form, both are the 44.42 GiB device",
+    "LeRobot's PEFT path refuses a policy that cannot name a base model ('Training from scratch using PEFT is unlikely to yield good results'); the bench now passes the checkpoint it loads as the host's own pretrained_path field, which is the trainer's spelling of the same thing",
+    "engine_f32_autocast (the engine in LeRobot's fp32 form: fp32 parameters, moments and gradients) does not fit either: 4.14 B parameters in fp32 with two fp32 moments is past the card before any activation"
+  ]
+}

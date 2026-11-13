@@ -1,0 +1,23 @@
+{
+  "title": "\u03c00.5 training step, RTX 6000 Ada (cuda_sm89), one GPU: openpi JAX host - a memory boundary, measured",
+  "receipt": "A3, 2026-11-13. The host was run, not assumed away: a single-batch probe and the driver's envelope, one fresh process per arm and batch, with the engine's arms in the openpi and in the JAX form. JAX 0.5.3 / jaxlib 0.5.3, torch 2.7.1+cu126 environment, XLA defaults",
+  "outcome": "no timing cell is available for this host on this device, and no ratio is claimed. Both the host and the engine in the host's own form stop at the device's memory at batch 1, which is the smallest batch the matrix asks for",
+  "measured": {
+    "host_train_step_batch_1": "fails inside the jitted initialization, before any step is timed: 'Can't reduce memory use below 0B by rematerialization; only reduced to 37.48GiB (40241207872 bytes)', then 'Allocator (GPU_0_bfc) ran out of memory trying to allocate 288.00MiB' and RESOURCE_EXHAUSTED. first_oom_batch = 1",
+    "host_train_step_no_augmentation_batch_1": "the same failure. first_oom_batch = 1",
+    "engine_in_jax_form_batch_1": "does not fit either. first_oom_batch = 1",
+    "engine_in_openpi_form_batch_1": "fits and runs: 241.15 ms, 43.68 GiB of the device in use",
+    "published_peak_for_reference": "53.68-54.05 GiB at batch 1-8 on an 80 GB A800 (benchmarks/a800/openpi_jax.json); this device has 44.42 GiB usable"
+  },
+  "arithmetic_of_the_boundary": "the JAX form holds fp32 parameters, fp32 gradients and two fp32 moment buffers for 4.14 B parameters - 43.5 GB of the published peak - before activations. XLA was given 0.9 of 44.42 GiB (40.0 GiB) and needed more at initialization. Raising the fraction cannot help: the optimizer state alone is past the whole card, and lowering it leaves less for the step",
+  "out_of_scope_alternatives_not_taken": [
+    "a precision change (bf16 moments, or an 8-bit optimizer) would fit and is exactly what host_precision_only forbids in this campaign",
+    "CPU offload of the optimizer state is a different form of the host's step, not the host's train_step form",
+    "sharding the JAX step across this box's 8 devices is a different form again, and its per-device parameters would still be 43.5 GB because the state is replicated by that configuration"
+  ],
+  "consequence_for_the_matrix": [
+    "the host_matrix cell openpi_jax/train_step is reported as a boundary with these receipts rather than as a missing row",
+    "the engine's JAX-form parity cannot be gated on this target: tools/dump_reference_openpi_jax.py writes the JAX host's step, and the JAX host cannot run here, so there is no reference dump of that form on this device. Nothing is carried from the A800's JAX dumps - a dump is a per-target artifact - so the engine's openpi_jax profile is timed only as far as it fits and its equivalence against its own host is left open on this target",
+    "the same limit is what the eight-device matrix would hit for this host, for the same reason: the state is replicated across ranks"
+  ]
+}

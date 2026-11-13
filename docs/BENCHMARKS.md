@@ -619,7 +619,146 @@ GeGLU, joint softmax and SigLIP attention rows are where the remaining
 non-GEMM time is; each needs a fused or Hopper-specific kernel that is not in
 this receipt.
 
-## 8. Method notes
+## 8. RTX 6000 Ada Generation (`cuda_sm89`), one GPU
+
+Receipt A (2026-11-13). Target `cuda_sm89`, added by this campaign: `-DFRT_TRAIN_TARGETS=cuda_sm89`,
+`arch=compute_89,code=sm_89`, and every run's own header prints `cc=sm_89 sass=sm_89 ptx=89 native=true`.
+Ada has no wgmma and no TMA, so this target builds the shared kernels only - no CUTLASS, and nothing taken
+from `cuda_sm90`'s bundle, including its `vision_fp32_scores` default, which starts here at the eager
+rounding points and is priced on this device rather than inherited. Eight cards of 46068 MiB (44.42 GiB
+usable), driver 610.57.04, CUDA 12.9.86, cuBLASLt 12.09.02, system NCCL, compute mode `Exclusive_Process`.
+
+The card is at its **300 W software power cap in every window and every ceiling segment measured here**:
+SM 780-990 MHz under load against a boost clock above 2200 MHz. Absolute milliseconds therefore move with
+how warm the machine is, and only same-window ratios travel. The ceiling was measured on this device, three
+segments of 40 s, wall clock and CUDA events on the same loop, telemetry sampled during each: **bf16 97.4
+TFLOP/s** (spread 97.3-99.6), fp16 105.7, fp32 with TF32 59.0, fp32 without TF32 26.3; memory bandwidth
+0.63 TB/s copy, 0.70 read-reduce, 0.62 triad. The A800 and H100 ceilings are not used anywhere in this
+section.
+
+Data and forms are the ones § 1 defines, from one generator, on the public `lerobot/pi05_base` checkpoint
+(revision `22c30e5b`, fp32 safetensors). The host is judged against dumps taken **here**: the reference step
+run twice in two processes is bitwise equal at batch 1 and batch 4, and the checkpointing and
+no-checkpointing forms are bitwise equal to each other, so the environment is deterministic and comparisons
+made in it are verdicts.
+
+### 8.1 The whole step
+
+`benchmarks/ab_openpi_torch.py`, three rounds with the arms alternating position, 6 timed steps after 2
+warm-up per arm and round, nothing else on the device before or after any arm
+([`benchmarks/cuda_sm89/openpi_torch.json`](../benchmarks/cuda_sm89/openpi_torch.json)).
+
+| batch | openpi PyTorch, checkpointing | openpi PyTorch, no checkpointing | engine | engine vs checkpointing | vs no-checkpointing |
+|---|---|---|---|---|---|
+| 1 | 547.7 ms | 465.6 ms | **239.9 ms** | **2.28×** | 1.94× |
+| 4 | 1316.2 ms | 1078.3 ms | **662.1 ms** | 1.99× | 1.63× |
+| 8 | 2466.2 ms | 1999.8 ms | **1310.7 ms** | 1.88× | 1.53× |
+
+The advantage narrows with the batch, as it does on the published devices, because the host's fixed dispatch
+overhead is what the engine's ratio is partly made of; per sample, the host falls from 547.7 to 308 ms and
+the engine from 239.9 to 163 ms by batch 8. Engine and host in this table are the same arithmetic: `openpi_bf16`,
+`foreach` AdamW, clip 1.0, TF32 as the host's constructor sets it.
+
+![step time](assets/cuda_sm89/openpi_torch_step_light.svg)
+
+### 8.2 The batch envelope, and where each arm stops fitting
+
+One round of 4 timed steps per batch, the whole envelope in the same window discipline; the arms report
+their own out-of-memory batch rather than having the row dropped.
+
+| batch | 1 | 2 | 4 | 8 | 12 | 16 | 24 | 32 |
+|---|---|---|---|---|---|---|---|---|
+| host, checkpointing | 550.0 | 775.3 | 1321.6 | 2444.8 | 3725.5 | 4996.5 | 7469.1 | 9873.0 |
+| host, no checkpointing | 461.9 | 655.8 | 1079.1 | 1979.5 | 2981.6 | 3960.7 | out of memory | not attempted |
+| engine | 244.1 | 377.4 | 665.1 | 1306.0 | 2049.4 | 2880.5 | 4498.4 | 6058.5 |
+
+`first_oom_batch`: 24 for the host without checkpointing; the host with checkpointing and the engine were
+still fitting at 32. On a 44.42 GiB device the envelope truncates well before the 80 GB receipts' 128 and
+256 - that is the device, not the step.
+
+### 8.3 The LeRobot host in its forms
+
+[`benchmarks/cuda_sm89/lerobot.json`](../benchmarks/cuda_sm89/lerobot.json). The envelope is one fresh
+process per arm and batch (neither host bench catches an out-of-memory, so one process walking the envelope
+could not tell "does not fit" from "crashed"); the windows are two interleaved rounds at the batches the
+envelope showed to fit.
+
+| LeRobot form | batch 1 | batch 2 | batch 4 | batch 8 | peak GiB (1/2/4/8) |
+|---|---|---|---|---|---|
+| `dtype=bfloat16` | 457.7 (1.97×) | 612.0 (1.68×) | out of memory | — | 37.0 / 37.0 / — / — |
+| `dtype=bfloat16`, checkpointing | 590.4 (2.54×) | 835.4 (2.30×) | 1378.7 | 2581.9 | 37.0 flat at every batch |
+| `dtype=float32` | out of memory | — | — | — | 44.3 reached at batch 1 |
+| PEFT LoRA | 119.6 (2.25×) | — | 430.9 (2.28×) | fits | 11.8 / 15.1 / 21.4 / 33.9 |
+| `train_expert_only` | 151.1 (2.32×) | — | 458.7 (2.32×) | fits | 13.9 / 17.1 / 23.5 / 36.1 |
+| `freeze_vision_encoder` | 337.3 (1.69×) | — | 754.3 (1.35×) | out of memory | 30.8 / 30.8 / 36.5 / — |
+
+The multiples are the host's median over the engine's in the same window. The peaks reproduce § 5's published
+A800 numbers to about a tenth of a GiB - 36.95 against 37.0, `train_expert_only` 13.93/23.49/36.10 against
+13.9/23.5/36.1, LoRA 11.79/21.38/33.92 against 11.8/21.4/34.0 - which is the evidence that these are the same
+forms measured on a smaller card, not different ones measured on this one. What does not fit here is what the
+published peaks say cannot fit in 44.42 GiB: fp32 (64.0 GiB at batch 1 there), `freeze_vision_encoder` at
+batch 8 (53.0), bf16 without checkpointing at batch 4 (45.1). Those are boundaries of the device and each was
+found by running it.
+
+The engine in the three partial forms, timed and gated on this device:
+
+| engine form | in-graph parameters | batch 1 | against the engine's own full step | against the host's dump of that form |
+|---|---|---|---|---|
+| `frozen=vision_tower` | 368 | 202.5 ms | identical loss, 0 of 2.83 B gradient elements differing | 0 failures of 368; population median 0.274 σ against 1.024 σ for a host draw |
+| `frozen=paligemma.` | 208 | 64.5 ms | identical loss, trainable gradients identical | 0 failures of 208; median 0.271 σ against 0.923 σ |
+| PEFT adapter | 80 | 52.4 ms | — (judged against the host, as an adapter form is) | 0 failures of 80; median 0.136 σ against 0.324 σ |
+
+### 8.4 The JAX host: a boundary, measured, and not carried over
+
+The JAX host was run here rather than assumed away, in one fresh process at batch 1 and again through the
+envelope driver. It fails **inside the jitted initialization**, before any step is timed: XLA reports that
+the compiled initialization needs 37.48 GiB and its allocator dies 288 MiB short of its grant, then
+`RESOURCE_EXHAUSTED`. Its step peaks at 53.7-54.1 GiB on an 80 GB device (§ 4), which is above this card
+before any activation is counted - the fp32 parameters, gradients and moments of 4.14 B parameters are 43.5
+GB on their own. `first_oom_batch = 1`.
+
+The **engine in the JAX host's own form** - fp32 masters and two fp32 moments, `openpi_jax` +
+`fused_fp32_master`, the shape that form has - does not fit here either: `first_oom_batch = 1`. The engine in
+the openpi form does, at 241 ms and 43.7 GiB in use.
+
+So this cell has no ratio on this device, and none is borrowed from the A800's row. Two consequences follow
+and are stated rather than smoothed: `tools/dump_reference_openpi_jax.py` cannot produce a reference dump of
+that form here, so the engine's `openpi_jax` profile has no host to be gated against on this target and its
+parity against the JAX host is not claimed; and the same limit applies per device to the eight-device matrix,
+because that form replicates the optimizer state across ranks.
+
+### 8.5 Where the time goes, and what the ceiling is at these shapes
+
+Engine only, `nsys` CUDA trace of `bench_step` at batch 8 with the automatic activation budget, 6 steps
+([`benchmarks/cuda_sm89/openpi_torch.json`](../benchmarks/cuda_sm89/openpi_torch.json)): 1272.3 ms of kernel
+time against a 1310.7 ms step, so 38.4 ms is gaps and launch overhead.
+
+| kernels | ms per step | of kernel time |
+|---|---|---|
+| dense GEMMs (cuBLASLt) | 1014.6 | 79.7% |
+| AdamW | 70.1 | 5.5% |
+| GeGLU / GELU | 66.9 | 5.3% |
+| other kernels | 42.6 | 3.4% |
+| SigLIP attention | 25.4 | 2.0% |
+| joint attention softmax | 25.3 | 2.0% |
+| copies, adds, RoPE, casts | 15.9 | 1.2% |
+| row reductions | 9.7 | 0.8% |
+| norms | 1.8 | 0.1% |
+
+The GEMM share here (79.7%) is larger than the H100's 70.6% and the A800's, which is what a bandwidth-poor,
+power-capped consumer-architecture card does to a ranking: the non-GEMM work is not slower, it is just a
+smaller part of a step whose GEMMs sit closer to the machine's limit. Reading that limit properly needs the
+ceiling **at the step's shapes**, not at a square matrix: summing the arithmetic from the engine's own GEMM
+range labels gives 108.4 TFLOP per batch-8 step through 1014.6 ms of kernel time, so **106.9 TFLOP/s** -
+which is above the 97.4 TFLOP/s sustained 8192³ ceiling, and that is not a contradiction but the point:
+measured alone at the shapes this step issues, the same capped card sustains 96.7 to 128.1 TFLOP/s depending
+on shape, because a power-limited device's rate is a property of the arithmetic intensity of the call, not a
+single number on a datasheet. Against the ceiling of its own shapes the step's GEMM time is at that rate, so
+the headroom in this step is not in the GEMMs. It is in the 20% that is not: the optimizer at 70.1 ms, GeGLU
+at 66.9, the two attention rows at 50.7, and the copies at 15.9 - each an obligation with a disposition in
+the campaign state, and none of them reachable by moving a precision point, which this campaign may not do.
+
+## 9. Method notes
 
 - Interleaving order and timestamps are in the logs named by each receipt
   (`s29.log`, `s30.log`, `s31.log`, `s46.log`, `s47a.log`–`s47c.log`, `s48.log`, `s49.log`, `s49b.log`, `s50b.log`, `s50c.log`; the host JSON lines beside them). A run
