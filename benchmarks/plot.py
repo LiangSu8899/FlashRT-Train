@@ -14,6 +14,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
+import matplotlib.transforms as mtransforms  # noqa: E402
 
 THEMES = {
     "light": dict(
@@ -97,6 +98,10 @@ def hosts_figure(d, out, name):
         ax.set_ylim(0, max(present) * 1.32)
         engine = d["series"]["engine"]["ms"]
         jax_form = d.get("engine_jax_form_ms")
+        # the strip and the footnote share one coordinate system (the footnote's axes fraction): a strip
+        # placed in points and a footnote placed in fractions drift into each other when tight_layout
+        # resizes the axes, which is how the batch labels got overwritten in the first rendering here
+        trans = mtransforms.blended_transform_factory(ax.transData, ax.transAxes)
         for i in range(len(d["batch"])):
             parts = []
             for k in series:
@@ -108,17 +113,11 @@ def hosts_figure(d, out, name):
                     continue
                 ref = jax_form[i] if (k == "openpi_jax" and jax_form) else engine[i]
                 parts.append(f"{ms / ref:.1f}×" + ("*" if k == "openpi_jax" and jax_form else ""))
-            ax.annotate(
-                " · ".join(parts),
-                (i, 0),
-                xytext=(0, -24),
-                textcoords="offset points",
-                ha="center",
-                va="top",
-                fontsize=8.5,
-                color=th["text"],
+            ax.text(
+                i, -0.17, " · ".join(parts), transform=trans, ha="center", va="top", fontsize=8.5, color=th["text"]
             )
-        ax.text(0, -0.25, d["footnote"], transform=ax.transAxes, fontsize=7.0, color=th["muted"], ha="left", wrap=True)
+        ax.text(0, -0.27, d["footnote"], transform=ax.transAxes, fontsize=7.0, color=th["muted"],
+                ha="left", va="top", wrap=True)
         ax.legend(frameon=False, fontsize=8, loc="upper left", ncol=1, labelcolor=th["text"])
         fig.tight_layout()
         fig.savefig(out / f"{name}_step_{theme}.svg", facecolor=th["surface"])
