@@ -32,7 +32,7 @@ Usage:
 
 Prints, besides the log (parent only):
   verifier device: target=<id> arch=<sm_xx> sm_mhz=<N> power_w=<N> temp_c=<N> throttled=<true|false>
-  verifier host_matrix: host=openpi_pytorch form=<form>_dp8 target=<id> engine=<commit> host_ms=<per-device> \
+  verifier host_matrix: host=openpi_pytorch form=<form>_dp<N> target=<id> engine=<commit> host_ms=<per-device> \
       engine_ms=<per-rank> interleaved=true batch=<global batch> world=<N>
   verifier experiment: target=<id> engine=<commit> path=... fallback_ops=<N> device_other_processes=<N> interleaved=true
 """
@@ -283,7 +283,7 @@ def parent(args):
                 if e is None:
                     continue
                 h, em = x["median_per_rank_ms"][b], e["median_per_rank_ms"][b]
-                print(f"verifier host_matrix: host=openpi_pytorch form={f}_dp8 target={args.target} engine={engine_id} "
+                print(f"verifier host_matrix: host=openpi_pytorch form={f}_dp{args.ranks} target={args.target} engine={engine_id} "
                       f"host_ms={h:.1f} engine_ms={em:.1f} interleaved={'true' if args.rounds > 1 else 'false'} "
                       f"batch={b} world={args.ranks}")
     others = max([x["others"] for x in records], default=0)
