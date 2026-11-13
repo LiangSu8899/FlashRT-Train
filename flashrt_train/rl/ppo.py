@@ -71,41 +71,62 @@ class Transitions:
 
 
 def update(trainer, value_head, value_opt, transitions: Transitions, advantage, returns, weight, parts, *, lr: float, epochs: int,
-           global_batch: int, micro_batch: int, clip: float, value_clip: float, huber_delta: float, value_max_grad_norm: float = 1.0):
-    """`epochs` passes over the same global batches `parts` (index tensors). Returns per-step statistics."""
+           global_batch: int, micro_batch: int, clip: float, value_clip: float, huber_delta: float, value_max_grad_norm: float = 1.0,
+           ledger=None, local_of=None, world: int = 1):
+    """`epochs` passes over the same global batches `parts` (index tensors). Returns per-step statistics.
+
+    In a data-parallel group (`group`), `parts` index the group's rows and every rank calls this with the same ones.
+    `local_of` maps a group row to this rank's row (-1: another rank's); `advantage` and `weight` are this rank's
+    rows'. A rank runs the backwards of the rows it holds, its loss scaled by `world` for the engine's reduction, and
+    the optimizer step reduces the ranks' sums. The critic is rank 0's alone: there `ledger` holds the group's features
+    and values, and `returns` and `ledger.weight` are the group's; on the other ranks `value_head` is None. The
+    statistics that are sums over decisions (loss, clipped, kl) are then this rank's part."""
     buffer, phases = transitions.buffer, transitions.phases
+    ledger = buffer if ledger is None else ledger
+    critic_weight = weight if local_of is None else ledger.weight.to(returns.device) if value_head is not None else None
     stats = {"loss": [], "clipped": [], "kl": [], "vloss": [], "grad_norm": [], "clip_coefficient": [], "value_grad_norm": []}
     for _ in range(epochs):
         for part in parts:
             trainer.zero_gradients()
-            value_opt.zero_grad(set_to_none=True)
+            if value_head is not None:
+                value_opt.zero_grad(set_to_none=True)
             sums = {"loss": 0.0, "clipped": 0.0, "kl": 0.0, "vloss": 0.0}
             for lo in range(0, part.numel(), micro_batch):
-                idx = part[lo:lo + micro_batch]
-                v, x, _keep = transitions.forward(idx)
-                leaf = v.clone().requires_grad_(True)
-                logp = transitions.log_prob(leaf, x, idx)
-                per_decision, unclipped, clipped = surrogate(logp, transitions.old[idx], advantage[idx], clip)
-                loss = (per_decision * weight[idx]).sum() / global_batch
-                loss.backward()
-                phases.lap("host loss")
-                trainer.policy_backward(leaf.grad.contiguous())
-                phases.lap("backward")
-                value = value_head(buffer.feat[idx])
-                vloss = clipped_value_loss(value, buffer.value[idx], returns[idx], value_clip, huber_delta)
-                vloss = (vloss * weight[idx]).sum() / global_batch
-                vloss.backward()
-                phases.lap("critic")
+                rows = part[lo:lo + micro_batch]
+                idx = rows
+                if local_of is not None:
+                    idx = local_of[rows]
+                    idx = idx[idx >= 0]
+                if idx.numel():
+                    v, x, _keep = transitions.forward(idx)
+                    leaf = v.clone().requires_grad_(True)
+                    logp = transitions.log_prob(leaf, x, idx)
+                    per_decision, unclipped, clipped = surrogate(logp, transitions.old[idx], advantage[idx], clip)
+                    loss = (per_decision * weight[idx]).sum() / global_batch
+                    (loss if world == 1 else loss * world).backward()
+                    phases.lap("host loss")
+                    trainer.policy_backward(leaf.grad.contiguous())
+                    phases.lap("backward")
+                if value_head is not None:
+                    value = value_head(ledger.feat[rows])
+                    vloss = clipped_value_loss(value, ledger.value[rows], returns[rows], value_clip, huber_delta)
+                    vloss = (vloss * critic_weight[rows]).sum() / global_batch
+                    vloss.backward()
+                    phases.lap("critic")
                 with torch.no_grad():
-                    sums["loss"] += float(loss)
-                    sums["vloss"] += float(vloss)
-                    sums["clipped"] += float((unclipped < clipped).float().sum())
-                    sums["kl"] += float((transitions.old[idx] - logp).sum())
+                    if idx.numel():
+                        sums["loss"] += float(loss)
+                        sums["clipped"] += float((unclipped < clipped).float().sum())
+                        sums["kl"] += float((transitions.old[idx] - logp).sum())
+                    if value_head is not None:
+                        sums["vloss"] += float(vloss)
                 phases.lap("statistics")
             result = trainer.optimizer_step(lr)
             phases.lap("optimizer step")
-            value_norm = torch.nn.utils.clip_grad_norm_(value_head.parameters(), value_max_grad_norm)  # the norm before clipping
-            value_opt.step()
+            value_norm = 0.0
+            if value_head is not None:
+                value_norm = torch.nn.utils.clip_grad_norm_(value_head.parameters(), value_max_grad_norm)  # the norm before clipping
+                value_opt.step()
             phases.lap("critic step")
             stats["loss"].append(sums["loss"])
             stats["vloss"].append(sums["vloss"])

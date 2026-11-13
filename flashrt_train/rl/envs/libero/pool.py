@@ -35,7 +35,7 @@ class Tasks:
 class EnvPool:
     """N simulator processes; commands go to all (or some) of them at once and the replies are gathered in order."""
 
-    def __init__(self, n, python, libero_config, egl_device=0, server=None, log=None):
+    def __init__(self, n, python, libero_config, egl_device=0, server=None, log=None, first=0):
         server = server or str(pathlib.Path(__file__).with_name("server.py"))
         env = dict(os.environ, LIBERO_CONFIG_PATH=str(libero_config), MUJOCO_GL="egl", PYOPENGL_PLATFORM="egl",
                    MUJOCO_EGL_DEVICE_ID=str(egl_device), OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", NUMBA_NUM_THREADS="1")
@@ -45,6 +45,7 @@ class EnvPool:
         self.procs = [subprocess.Popen([python, server], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self._log, env=env)
                       for _ in range(n)]
         self.n = n
+        self.first = first  # where this pool's environments start among a group's: an environment's seed goes with its name there
 
     def _call(self, ids, headers, arrays=None):
         for k, i in enumerate(ids):
@@ -53,7 +54,7 @@ class EnvPool:
 
     def make(self, suite, task_name, seed=0, ids=None):
         ids = list(range(self.n)) if ids is None else ids
-        replies = self._call(ids, [{"cmd": "make", "suite": suite, "task": task_name, "seed": seed + i} for i in ids])
+        replies = self._call(ids, [{"cmd": "make", "suite": suite, "task": task_name, "seed": seed + self.first + i} for i in ids])
         return replies[0][0]["language"]
 
     def reset(self, ids, init_states, scene_seeds=None):

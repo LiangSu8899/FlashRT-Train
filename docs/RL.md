@@ -180,6 +180,7 @@ flashrt_train/rl/
   ppo.py        the likelihood-ratio update
   readings.py   replay check, first-step gradients, what moved
   checkpoint.py the run's state between two iterations
+  group.py      the loop on several devices: what the ranks tell each other
   phases.py     wall time by phase
   envs/libero/  simulator processes behind pipes; pi0.5's LIBERO conventions
 examples/
@@ -228,6 +229,38 @@ gigabyte). There is no generator state to keep,
 because nothing in the loop draws from a stream: the noise, the stochastic
 step and the initial state of every episode are addressed. A run resumed at
 iteration k is the run that did not stop, field for field.
+
+## On several devices
+
+What does not fit on one device is the iteration's prefix records. With
+`--devices 0,1` the loop is a data-parallel group (`group.py`): a process per
+device, each with the whole policy, its share of the environments and the
+records of the transitions it collected. The records never move.
+
+- **Collection.** An episode is addressed and the engine's result for it does
+  not depend on its batch, so the ranks together collect the episodes one
+  device would have collected.
+- **Critic.** What is small goes to rank 0: the prefix features, the rewards,
+  how each episode ended. Rank 0 keeps the group's rows in the order one
+  process would have written them (by round, by decision, by environment) and
+  does on them what one process does: the values, GAE, the normalization of
+  the advantages, the critic's update. A rank gets back, for each of its rows,
+  the row's place in that order, its advantage and its loss weight.
+- **Policy.** The global batches are drawn over the group's rows, the same on
+  every rank. A rank runs the backwards of the rows it holds, as many per
+  batch as fall to it, and the optimizer step reduces the ranks' accumulated
+  gradients once (gradient accumulation in a group, [POLICY.md](POLICY.md)).
+  Every rank keeps the whole optimizer state, so the checkpoint is rank 0's
+  and a run resumes on any number of devices.
+
+Against one device, then: the same episodes, the same critic, and a policy
+gradient that is the same sum in another order. What to check, in that order,
+on a short run of each: the first evaluation, the number of transitions, the
+replay check and the value loss are equal; the first optimizer step's loss and
+gradient norm agree to rounding; from the second step on the two runs drift
+apart as two runs of one device do when the same global batch is accumulated
+over another micro-batch size (`--micro-batch`), which is the reading to put
+beside it.
 
 ## Reading an evaluation
 

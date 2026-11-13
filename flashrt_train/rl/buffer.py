@@ -38,6 +38,14 @@ class RolloutBuffer:
         self.n = row0 + n
         return row0
 
+    def append_features(self, feat, reward) -> int:
+        """Rows that carry only what the critic reads, their features and rewards (a group's rows on rank 0, where the
+        transitions themselves stay with the ranks that collected them); returns the first row."""
+        row0, n = self.n, feat.shape[0]
+        self.feat[row0:row0 + n], self.reward[row0:row0 + n] = feat, reward
+        self.n = row0 + n
+        return row0
+
     @torch.no_grad()
     def set_values(self, value_head, first: int = 0, chunk: int = 1024) -> None:
         """The critic's values of rows `first` on, from the stored features in chunks of a fixed size counted from
