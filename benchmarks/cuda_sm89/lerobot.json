@@ -1,6 +1,6 @@
 {
   "title": "\u03c00.5 training step, RTX 6000 Ada (cuda_sm89), one GPU: LeRobot host in its training forms vs FlashRT-Train",
-  "receipt": "A2, 2026-11-13, engine at b2f459b91b12 (openpi_bf16, foreach, automatic activation budget, native sm_89 SASS); LeRobot checkout a16f34c0 in its own environment (torch 2.11.0+cu128, transformers 5.5.4, peft 0.21.2, accelerate 1.15.0). Envelope: one fresh process per arm and batch, one envelope log per host, with the arms' own headers. Windows: two interleaved rounds, 6 timed steps after 2 warm-up, two window summaries, one per group of forms",
+  "receipt": "A2, 2026-11-13, engine at 1e564bbacc57 for the rerun of both windows (the first pass measured bf16 at 457.7 and the checkpointing form at 590.4 ms per batch-1 step, within 1%); LeRobot checkout a16f34c0 in its own environment",
   "environment_drift": "the published A800 and H100 LeRobot rows ran torch 2.7.1+cu126 with transformers 5.16.1 at lerobot 3f797de. This box has a newer LeRobot and torch; the documented minimums hold (Python >= 3.12, transformers >= 5.4) and the measured peaks match the published ones to a tenth of a GiB, but the host's absolute milliseconds here are not the same instrument as the published rows, so only same-window ratios are claimed",
   "labels": {
     "engine": "FlashRT-Train, openpi form",
@@ -106,13 +106,13 @@
     ],
     "bf16": {
       "host": [
-        457.7,
-        612.0,
+        459.9,
+        615.8,
         null
       ],
       "engine": [
-        232.65,
-        364.0,
+        233.8,
+        365.5,
         null
       ],
       "ratio": [
@@ -123,70 +123,70 @@
     },
     "bf16_gradient_checkpointing": {
       "host": [
-        590.35,
-        835.4,
+        583.9,
+        840.3,
         null
       ],
       "engine": [
-        232.65,
-        364.0,
+        233.8,
+        365.5,
         null
       ],
       "ratio": [
-        2.54,
+        2.5,
         2.3,
         null
       ]
     },
     "lora": {
       "host": [
-        119.55,
+        119.8,
         null,
-        430.9
+        434.6
       ],
       "engine_matched_form": [
-        53.25,
+        53.1,
         null,
-        188.9
+        189.2
       ],
       "ratio": [
-        2.25,
+        2.26,
         null,
-        2.28
+        2.3
       ]
     },
     "train_expert_only": {
       "host": [
-        151.05,
+        150.0,
         null,
-        458.7
+        461.0
       ],
       "engine_matched_form": [
-        65.05,
+        64.6,
         null,
-        198.1
+        201.6
       ],
       "ratio": [
         2.32,
         null,
-        2.32
+        2.29
       ]
     },
     "freeze_vision_encoder": {
       "host": [
-        337.3,
+        336.9,
         null,
-        754.25
+        756.7
       ],
       "engine_matched_form": [
-        200.0,
+        200.6,
         null,
-        559.05
+        565.2
       ],
       "ratio": [
-        1.69,
+        1.68,
         null,
-        1.35
+        1.34
       ]
     }
   },

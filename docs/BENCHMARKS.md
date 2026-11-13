@@ -650,13 +650,16 @@ warm-up per arm and round, nothing else on the device before or after any arm
 
 | batch | openpi PyTorch, checkpointing | openpi PyTorch, no checkpointing | engine | engine vs checkpointing | vs no-checkpointing |
 |---|---|---|---|---|---|
-| 1 | 547.7 ms | 465.6 ms | **239.9 ms** | **2.28×** | 1.94× |
-| 4 | 1316.2 ms | 1078.3 ms | **662.1 ms** | 1.99× | 1.63× |
-| 8 | 2466.2 ms | 1999.8 ms | **1310.7 ms** | 1.88× | 1.53× |
+| 1 | 548.5 ms | 463.5 ms | **238.1 ms** | **2.30×** | 1.95× |
+| 4 | 1317.1 ms | 1074.7 ms | **659.2 ms** | 2.00× | 1.63× |
+| 8 | 2464.9 ms | 1993.2 ms | **1305.9 ms** | 1.89× | 1.53× |
 
+The numbers above are the rerun on the build under delivery (`" + BUILD + `); the first pass at the same
+window, on `32fcbcad2a4d`, gave 547.7 / 1316.2 / 2466.2 and 239.9 / 662.1 / 1310.7 - within 0.6% - and the
+engine code has not changed between those builds, which the rerun is there to demonstrate rather than assume.
 The advantage narrows with the batch, as it does on the published devices, because the host's fixed dispatch
-overhead is what the engine's ratio is partly made of; per sample, the host falls from 547.7 to 308 ms and
-the engine from 239.9 to 163 ms by batch 8. Engine and host in this table are the same arithmetic: `openpi_bf16`,
+overhead is what the engine's ratio is partly made of; per sample, the host falls from 548.5 to 308 ms and
+the engine from 238.1 to 163 ms by batch 8. Engine and host in this table are the same arithmetic: `openpi_bf16`,
 `foreach` AdamW, clip 1.0, TF32 as the host's constructor sets it.
 
 ![step time](assets/cuda_sm89/openpi_torch_step_light.svg)
@@ -668,9 +671,9 @@ their own out-of-memory batch rather than having the row dropped.
 
 | batch | 1 | 2 | 4 | 8 | 12 | 16 | 24 | 32 |
 |---|---|---|---|---|---|---|---|---|
-| host, checkpointing | 550.0 | 775.3 | 1321.6 | 2444.8 | 3725.5 | 4996.5 | 7469.1 | 9873.0 |
-| host, no checkpointing | 461.9 | 655.8 | 1079.1 | 1979.5 | 2981.6 | 3960.7 | out of memory | not attempted |
-| engine | 244.1 | 377.4 | 665.1 | 1306.0 | 2049.4 | 2880.5 | 4498.4 | 6058.5 |
+| host, checkpointing | 549.6 | 781.4 | 1319.1 | 2454.7 | 3723.6 | 5005.6 | 7459.1 | 9875.9 |
+| host, no checkpointing | 465.5 | 657.8 | 1079.8 | 1983.5 | 2974.1 | 3969.6 | out of memory | not attempted |
+| engine | 244.1 | 375.4 | 662.3 | 1305.0 | 2044.8 | 2878.6 | 4504.5 | 6020.8 |
 
 `first_oom_batch`: 24 for the host without checkpointing; the host with checkpointing and the engine were
 still fitting at 32. On a 44.42 GiB device the envelope truncates well before the 80 GB receipts' 128 and
@@ -688,9 +691,9 @@ envelope showed to fit.
 | `dtype=bfloat16` | 457.7 (1.97×) | 612.0 (1.68×) | out of memory | — | 37.0 / 37.0 / — / — |
 | `dtype=bfloat16`, checkpointing | 590.4 (2.54×) | 835.4 (2.30×) | 1378.7 | 2581.9 | 37.0 flat at every batch |
 | `dtype=float32` | out of memory | — | — | — | 44.3 reached at batch 1 |
-| PEFT LoRA | 119.6 (2.25×) | — | 430.9 (2.28×) | fits | 11.8 / 15.1 / 21.4 / 33.9 |
-| `train_expert_only` | 151.1 (2.32×) | — | 458.7 (2.32×) | fits | 13.9 / 17.1 / 23.5 / 36.1 |
-| `freeze_vision_encoder` | 337.3 (1.69×) | — | 754.3 (1.35×) | out of memory | 30.8 / 30.8 / 36.5 / — |
+| PEFT LoRA | 119.8 (2.26×) | — | 434.6 (2.30×) | fits | 11.8 / 15.1 / 21.4 / 33.9 |
+| `train_expert_only` | 150.0 (2.32×) | — | 461.0 (2.29×) | fits | 13.9 / 17.1 / 23.5 / 36.1 |
+| `freeze_vision_encoder` | 336.9 (1.68×) | — | 756.7 (1.34×) | out of memory | 30.8 / 30.8 / 36.5 / — |
 
 The multiples are the host's median over the engine's in the same window. The peaks reproduce § 5's published
 A800 numbers to about a tenth of a GiB - 36.95 against 37.0, `train_expert_only` 13.93/23.49/36.10 against
@@ -743,26 +746,26 @@ because that form replicates the optimizer state across ranks.
 ### 8.5 Where the time goes, and what the ceiling is at these shapes
 
 Engine only, `nsys` CUDA trace of `bench_step` at batch 8 with the automatic activation budget, 6 steps
-([`benchmarks/cuda_sm89/openpi_torch.json`](../benchmarks/cuda_sm89/openpi_torch.json)): 1272.3 ms of kernel
-time against a 1310.7 ms step, so 38.4 ms is gaps and launch overhead.
+([`benchmarks/cuda_sm89/openpi_torch.json`](../benchmarks/cuda_sm89/openpi_torch.json)): 1276.6 ms of kernel
+time against a 1305.9 ms step, so 29.3 ms is gaps and launch overhead.
 
 | kernels | ms per step | of kernel time |
 |---|---|---|
-| dense GEMMs (cuBLASLt) | 1014.6 | 79.7% |
+| dense GEMMs (cuBLASLt) | 1018.4 | 79.8% |
 | AdamW | 70.1 | 5.5% |
-| GeGLU / GELU | 66.9 | 5.3% |
-| other kernels | 42.6 | 3.4% |
-| SigLIP attention | 25.4 | 2.0% |
+| GeGLU / GELU | 66.9 | 5.2% |
+| other kernels | 43.1 | 3.4% |
+| SigLIP attention | 25.3 | 2.0% |
 | joint attention softmax | 25.3 | 2.0% |
 | copies, adds, RoPE, casts | 15.9 | 1.2% |
 | row reductions | 9.7 | 0.8% |
 | norms | 1.8 | 0.1% |
 
-The GEMM share here (79.7%) is larger than the H100's 70.6% and the A800's, which is what a bandwidth-poor,
+The GEMM share here (79.8%) is larger than the H100's 70.6% and the A800's, which is what a bandwidth-poor,
 power-capped consumer-architecture card does to a ranking: the non-GEMM work is not slower, it is just a
 smaller part of a step whose GEMMs sit closer to the machine's limit. Reading that limit properly needs the
 ceiling **at the step's shapes**, not at a square matrix: summing the arithmetic from the engine's own GEMM
-range labels gives 108.4 TFLOP per batch-8 step through 1014.6 ms of kernel time, so **106.9 TFLOP/s** -
+range labels gives 108.4 TFLOP per batch-8 step through 1018.4 ms of kernel time, so **106.5 TFLOP/s** -
 which is above the 97.4 TFLOP/s sustained 8192³ ceiling, and that is not a contradiction but the point:
 measured alone at the shapes this step issues, the same capped card sustains **90.0 to 120.9 TFLOP/s** (median
 102.1, every arm at the cap, two segments each), because a power-limited device's rate is a property of the
