@@ -54,7 +54,9 @@ def grouped(ax, th, groups, series, data, width=0.22, fmt="{:.0f}"):
     n = len(series)
     for j, key in enumerate(series):
         xs = [i + (j - (n - 1) / 2) * (width + 0.02) for i in range(len(groups))]
-        vals = [v if v is not None else 0 for v in data[key]]
+        # a host that has no bar at this batch is absent, not instantaneous: drawing 0 on a chart about
+        # speed is the one error a reader cannot spot. nan leaves the slot empty and the ratio strip says "—"
+        vals = [v if v is not None else float("nan") for v in data[key]]
         bars = ax.bar(xs, vals, width=width, color=th["series"][key], label=data["labels"][key], zorder=3)
         for b, v in zip(bars, data[key], strict=True):
             if v is None:
@@ -91,7 +93,8 @@ def hosts_figure(d, out, name):
         ax.text(
             0, 1.015, d["subtitle"], transform=ax.transAxes, fontsize=7.0, color=th["muted"], va="bottom", wrap=True
         )
-        ax.set_ylim(0, max(max(v) for v in data.values() if isinstance(v, list)) * 1.32)
+        present = [x for v in data.values() if isinstance(v, list) for x in v if x is not None]
+        ax.set_ylim(0, max(present) * 1.32)
         engine = d["series"]["engine"]["ms"]
         jax_form = d.get("engine_jax_form_ms")
         for i in range(len(d["batch"])):
@@ -99,8 +102,12 @@ def hosts_figure(d, out, name):
             for k in series:
                 if k == "engine":
                     continue
+                ms = d["series"][k]["ms"][i]
+                if ms is None:  # measured, and measured as not fitting: no bar and no multiple
+                    parts.append("—")
+                    continue
                 ref = jax_form[i] if (k == "openpi_jax" and jax_form) else engine[i]
-                parts.append(f"{d['series'][k]['ms'][i] / ref:.1f}×" + ("*" if k == "openpi_jax" and jax_form else ""))
+                parts.append(f"{ms / ref:.1f}×" + ("*" if k == "openpi_jax" and jax_form else ""))
             ax.annotate(
                 " · ".join(parts),
                 (i, 0),
