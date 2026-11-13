@@ -688,8 +688,8 @@ envelope showed to fit.
 
 | LeRobot form | batch 1 | batch 2 | batch 4 | batch 8 | peak GiB (1/2/4/8) |
 |---|---|---|---|---|---|
-| `dtype=bfloat16` | 457.7 (1.97×) | 612.0 (1.68×) | out of memory | — | 37.0 / 37.0 / — / — |
-| `dtype=bfloat16`, checkpointing | 590.4 (2.54×) | 835.4 (2.30×) | 1378.7 | 2581.9 | 37.0 flat at every batch |
+| `dtype=bfloat16` | 459.9 (1.97×) | 615.8 (1.68×) | out of memory | — | 37.0 / 37.0 / — / — |
+| `dtype=bfloat16`, checkpointing | 583.9 (2.50×) | 840.3 (2.30×) | 1378.7 | 2581.9 | 37.0 flat at every batch |
 | `dtype=float32` | out of memory | — | — | — | 44.3 reached at batch 1 |
 | PEFT LoRA | 119.8 (2.26×) | — | 434.6 (2.30×) | fits | 11.8 / 15.1 / 21.4 / 33.9 |
 | `train_expert_only` | 150.0 (2.32×) | — | 461.0 (2.29×) | fits | 13.9 / 17.1 / 23.5 / 36.1 |
@@ -702,6 +702,11 @@ forms measured on a smaller card, not different ones measured on this one. What 
 published peaks say cannot fit in 44.42 GiB: fp32 (64.0 GiB at batch 1 there), `freeze_vision_encoder` at
 batch 8 (53.0), bf16 without checkpointing at batch 4 (45.1). Those are boundaries of the device and each was
 found by running it.
+
+Every timed row in this section comes from the same pass on the build under delivery: the envelope's per-arm
+medians and both windows are `receipts/timing_final/`, measured on `1e564bbacc57` and reproduced on the branch tip
+within 1.2% (§ 9's step-17 note). The envelope rows for checkpointing at batches 4 and 8 are from the envelope pass
+itself, which is the only pass that reached those batches.
 
 The engine in the three partial forms, timed and gated on this device:
 
