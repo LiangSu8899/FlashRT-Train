@@ -17,6 +17,7 @@ state (`Trainer.state_range`), and its checkpoint is the group's to assemble; `s
 
 from __future__ import annotations
 
+import gc
 import os
 
 import torch
@@ -48,6 +49,8 @@ def save(path, trainer, trained, value_head, value_opt, iteration: int, extra: d
     tmp = f"{path}.tmp"
     torch.save(blob, tmp)
     os.replace(tmp, path)
+    del blob, parameters, view, whole
+    gc.collect()  # some torch versions leave the saved storage in a reference cycle: released now, not at a later collection
 
 
 def load(path, trainer, trained, value_head, value_opt) -> dict:
