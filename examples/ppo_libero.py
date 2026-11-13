@@ -95,6 +95,8 @@ def parse():
     ap.add_argument("--tokenizer", default=None)
     ap.add_argument("--eval-every", type=int, default=5, help="iterations between deterministic evaluations (0: never)")
     ap.add_argument("--eval-rounds", type=int, default=1, help="evaluation episodes per environment (the first initial states)")
+    ap.add_argument("--eval-episodes", type=int, default=0,
+                    help="evaluation episodes per task instead: exactly its first initial states, whatever the number of environments")
     ap.add_argument("--buffer-device", default="cpu", help="where the prefix records wait for the update: cpu or cuda:N")
     ap.add_argument("--full-records", action="store_true", help="keep the absent camera's columns in the stored records")
     ap.add_argument("--replay-check", type=int, default=1024, help="transitions the update's forward re-reads before the first step")
@@ -229,23 +231,27 @@ def run(args, link):
         """A scene's own draws go with the run, the task and the initial state: the same start is the same scene."""
         return [(args.seed * 1_000_003 + env_task[i] * 10_007 + init_ids[i] % len(inits[env_task[i]])) % 2**32 for i in range(args.envs)]
 
-    def evaluate(rounds):
+    def evaluate(rounds, episodes=0):
         won = {task: 0 for task in which}
+        envs_of = {task: sum(1 for e in env_task if e == task) for task in which}
+        if episodes:  # the last round's environments past a task's count run along and are not counted
+            rounds = max(-(-episodes // envs_of[task]) for task in which)
         for r in range(rounds):
             per_task = {task: 0 for task in which}
             init_ids = []
             for i in range(args.envs):  # every task's environments walk its initial states from the first
-                init_ids.append(r * sum(1 for e in env_task if e == env_task[i]) + per_task[env_task[i]])
+                init_ids.append(r * envs_of[env_task[i]] + per_task[env_task[i]])
                 per_task[env_task[i]] += 1
             keys = [(EVALUATION, env_task[i] * 1_000_000 + init_ids[i]) for i in range(args.envs)]  # the same noise at every evaluation
             success, _, _ = collector.episodes(range(len(mine)), own(initial_states(init_ids)), own(keys),
                                                scene_seeds=own(scene_seeds(init_ids)), groups=args.groups)
             for j, ok in success.items():
-                won[env_task[mine[j]]] += int(ok)
+                if not episodes or init_ids[mine[j]] < episodes:
+                    won[env_task[mine[j]]] += int(ok)
         every = link.gather(won)
         if not root:
             return None
-        count = {task: rounds * sum(1 for e in env_task if e == task) for task in which}
+        count = {task: episodes or rounds * envs_of[task] for task in which}
         return {task: (sum(w[task] for w in every), count[task]) for task in which}
 
     def batch_check():
@@ -326,7 +332,7 @@ def run(args, link):
                "seed": args.seed}
         if args.eval_every and iteration % args.eval_every == 0:
             te = time.time()
-            ev = evaluate(args.eval_rounds)
+            ev = evaluate(args.eval_rounds, args.eval_episodes)
             if root:
                 row["eval"] = {str(k): v for k, v in ev.items()}
                 row["eval_s"] = time.time() - te
