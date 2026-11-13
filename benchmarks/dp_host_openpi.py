@@ -273,7 +273,10 @@ def parent(args):
         for x in records:
             if x["arm"] != "host" or x["form"] != f:
                 continue
-            b = next((str(bb) for bb in args.batches if bb in x["median_per_rank_ms"]), None)
+            # the batch keys come back from the ranks as strings, so the membership test has to use the same
+            # spelling the arm wrote; comparing an int against a str-keyed dict matches nothing, which is how
+            # a complete, clean window printed no host_matrix lines at all
+            b = next((str(bb) for bb in args.batches if str(bb) in x["median_per_rank_ms"]), None)
             if b is None:
                 continue
             e = next((y for y in eng if b in y["median_per_rank_ms"]), None)
