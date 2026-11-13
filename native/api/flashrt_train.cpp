@@ -163,6 +163,13 @@ struct frt_trainer {
   void gather_all_units() {
     if (!sharded) return;
     cudaStream_t stream = static_cast<cudaStream_t>(compute_stream());
+    // Open the group that the end below closes. The end has been here since this path was written and nothing
+    // ever opened it, so every data-parallel step that reaches it - the optimizer sharded, with clipping on,
+    // which is both the openpi and the LeRobot form - failed on every rank with
+    // "ncclGroupEnd: not in a group call", and the failure surfaced at the next collective that bothered to
+    // check rather than here. The collectives in this loop are issued in the same order on every rank on one
+    // stream, so the group is not what makes them safe; it is what makes the call legal.
+    comm->group_begin();
     for (const GradRange& u : units) {
       const size_t elem = dtype_size(u.dtype), len = u.end - u.begin, piece = piece_bytes(u), body = piece * static_cast<size_t>(comm->world());
       if (piece) comm->all_gather(u.params, piece / elem, u.dtype, stream);
