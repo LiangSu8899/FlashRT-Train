@@ -70,11 +70,21 @@ def fnv1a(data: bytes) -> int:
 
 
 def sample_digest(tensor):
-    """FNV-1a over a strided sample of a tensor's bytes, on the device it lives on."""
+    """FNV-1a over a strided sample of a tensor's bytes, on the device it lives on.
+
+    bf16 has no numpy dtype and torch refuses to convert it, so the sample is reinterpreted as bytes first:
+    the digest is then over exactly the bits the gate compares. The indices are gathered rather than sliced -
+    a slice of a small parameter can hold a single element, and torch calls a size-1 dimension contiguous at
+    any stride, which leaves the stride in the tensor and makes the byte view fail. index_select always
+    returns a contiguous result."""
+    import torch
+
     flat = tensor.reshape(-1)
     n = flat.numel()
-    picked = flat[:: max(1, SAMPLE_STRIDE)][: 1 << 18]
-    return fnv1a(picked.cpu().numpy().tobytes()), int(n)
+    step = max(1, min(SAMPLE_STRIDE, n // (1 << 16) + 1))
+    idx = torch.arange(0, n, step, device=flat.device, dtype=torch.long)[: 1 << 18]
+    picked = flat.index_select(0, idx).cpu()
+    return fnv1a(picked.view(torch.uint8).numpy().tobytes()), int(n)
 
 
 def rank_main(cfg):
@@ -106,6 +116,9 @@ def rank_main(cfg):
         text_tokens=cfg["text_tokens"],
         max_grad_norm=cfg["max_grad_norm"],
         device=cfg["device"],
+        # the arena wants the device; the reader below wants a few gigabytes of it, and the margin is the
+        # honest way to ask for both rather than hoping the largest parameter fits in what is left
+        arena_margin_bytes=int(cfg["arena_margin_gib"] * 2**30),
         shard_optimizer=cfg["shard"],
     )
     if world > 1:
@@ -166,19 +179,26 @@ def rank_main(cfg):
 
     rows = []
     grad_host, param_host = {}, {}
+    # One buffer at a time, and a margin on the engine's arena: the trainer sizes its arena to the device it
+    # was given, so a reader that wants a gigabyte of scratch for the largest parameter has to be told to ask
+    # for the room before the arena takes it - and the gradient's digest has to be finished, and its buffer
+    # freed, before the parameter's is allocated.
     for p in trainable:
         g = torch.empty(p.shape, dtype=torch_dtype(p.dtype), device=dev)
         trainer.read_grad(p.index, g)
-        v = torch.empty(p.shape, dtype=torch_dtype(p.dtype), device=dev)
-        trainer.read_param(p.index, v)
         dg, n_el = sample_digest(g)
-        dp, _ = sample_digest(v)
         rows.append({"index": p.index, "name": p.name, "dtype": p.dtype, "elements": n_el,
-                     "grad_digest": f"{dg:016x}", "param_digest": f"{dp:016x}"})
+                     "grad_digest": f"{dg:016x}"})
         if rank == 0 and cfg["dump"]:
             grad_host[p.name] = g.cpu()
+        del g
+        v = torch.empty(p.shape, dtype=torch_dtype(p.dtype), device=dev)
+        trainer.read_param(p.index, v)
+        dp, _ = sample_digest(v)
+        rows[-1]["param_digest"] = f"{dp:016x}"
+        if rank == 0 and cfg["dump"]:
             param_host[p.name] = v.cpu()
-        del g, v
+        del v
 
     # ---- the steady state: keep stepping the same weights, time it
     torch.cuda.synchronize()
@@ -237,8 +257,12 @@ def write_dump(cfg, out, grad_host, param_host, trainer, trainable):
     # non-owning rank holds are not observable from here - see the module docstring)
     states = {}
     for name, g in list(grad_host.items())[: cfg["state_subset"]]:
-        states[f"{name}.exp_avg"] = g.float().mul_(cfg["one_minus_beta1"]).to(g.dtype)
-        states[f"{name}.exp_avg_sq"] = g.float().pow_(2).mul_(cfg["one_minus_beta2"]).to(g.dtype)
+        # out-of-place on purpose: in-place math on a float() copy of the gradient makes the two states share
+        # one storage, and safetensors refuses to write aliased tensors into one file
+        gf = g.float()
+        states[f"{name}.exp_avg"] = (gf * cfg["one_minus_beta1"]).to(g.dtype)
+        states[f"{name}.exp_avg_sq"] = (gf.pow(2) * cfg["one_minus_beta2"]).to(g.dtype)
+        del gf
     save_file(states, str(d / "adam_state_step1.safetensors"))
     # step-1 inputs are the reference's; the second step's are assembled by the parent from the ranks
     meta = json.loads((pathlib.Path(cfg["inputs_from"]) / "meta.json").read_text()) if (
@@ -347,6 +371,51 @@ def device_lines(target, indices):
             f"temp_c={max(tc):.0f} throttled={'true' if throttled else 'false'}"), len(out)
 
 
+def assemble_dump_inputs(out, sdir, world):
+    """The dump's `inputs.safetensors`: the samples the ranks actually consumed, in rank order.
+
+    The gates run the engine over the dump's own batch, so the reference and the data-parallel result have
+    to be handed the same samples - which after tiling is not the file the campaign started from. Joined
+    here in rank order, which is the order the single-device run sees them in."""
+    import torch
+    from safetensors.torch import load_file, save_file
+
+    parts = [load_file(sdir / "rank_inputs" / f"rank{r}.safetensors") for r in range(world)]
+    keys = list(parts[0])
+    joined = {}
+    for k in keys:
+        tensors = [p[k] for p in parts]
+        if all(t.dim() >= 1 and t.shape[0] == tensors[0].shape[0] for t in tensors) and len(tensors) > 1:
+            joined[k] = torch.cat(tensors, dim=0).contiguous()
+        else:
+            joined[k] = tensors[0]
+    d = out / "dump"
+    d.mkdir(parents=True, exist_ok=True)
+    save_file(joined, str(d / "inputs.safetensors"))
+    return {k: list(v.shape) for k, v in joined.items()}
+
+
+def merge_step2_losses(sdir, world):
+    """The ranks' per-sample rows of the second step's loss, concatenated in rank order.
+
+    Each rank saw only its own slice, so the batch's per-sample losses are the slices; the order is the
+    batch order the single-device reference run uses, which is what makes the comparison a comparison."""
+    from safetensors.torch import load_file, save_file
+    import torch
+
+    rows = []
+    for r in range(world):
+        f = sdir / f"rank{r}" / "losses_step2.safetensors"
+        if not f.exists():
+            return None
+        rows.append(load_file(f)["losses_after_forward"])
+    d = sdir / "dump"
+    d.mkdir(parents=True, exist_ok=True)
+    merged = {"losses_after_forward": torch.cat(rows, dim=0).contiguous()}
+    save_file(merged, str(d / "losses_step2.safetensors"))
+    return list(merged["losses_after_forward"].shape)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--checkpoint", required=True, help="model.safetensors")
@@ -368,6 +437,8 @@ def main():
     ap.add_argument("--steps", type=int, default=6)
     ap.add_argument("--warmup", type=int, default=2)
     ap.add_argument("--state-subset", type=int, default=64)
+    ap.add_argument("--arena-margin-gib", type=float, default=6.0,
+                    help="device memory left out of the engine's arena so the rank can read parameters back")
     ap.add_argument("--comm-wait-s", type=int, default=240)
     ap.add_argument("--engine-bin", default="", help="an engine binary to read its own build header from")
     ap.add_argument("--no-nccl-sys", action="store_true",
@@ -416,7 +487,7 @@ def main():
                 "rank_inputs_step2": step2_files, "step2_inputs": bool(step2_files), "dump": True,
                 "id_file": str(sdir / "id_file"),
                 "comm_wait_s": args.comm_wait_s, "per_rank_batch": args.per_rank, "inputs_from": args.inputs_from,
-                "state_subset": args.state_subset,
+                "state_subset": args.state_subset, "arena_margin_gib": args.arena_margin_gib,
                 "one_minus_beta1": 1.0 - args.beta1, "one_minus_beta2": 1.0 - args.beta2,
             })
         env = dict(os.environ)
@@ -473,6 +544,13 @@ def main():
                 problems.append(f"{label}: rank {r} wrote no summary (see {sdir / f'rank{r}.log'})")
         if len(summaries) < args.world:
             problems.append(f"{label}: {args.world - len(summaries)} ranks did not finish")
+        # the dump has to carry the samples the ranks consumed, or the gate that reads it runs the engine over a
+        # different batch than the one that was reduced
+        try:
+            dump_shapes = assemble_dump_inputs(sdir, sdir, args.world)
+        except Exception as exc:
+            dump_shapes = None
+            problems.append(f"{label}: could not assemble the dump's inputs: {exc}")
         dev_line, _ = device_lines(args.target, devices)
         print(dev_line)
         grads0 = [row["grad_digest"] for row in summaries[0]["digest_rows"]] if summaries else []
@@ -511,6 +589,7 @@ def main():
             "step1_losses": [s["step1_loss_mean"] for s in summaries],
             "step1_grad_norms": [s["step1_grad_total_norm"] for s in summaries],
             "dump": str(sdir / "dump"),
+            "dump_input_shapes": dump_shapes,
         }
     (out / "dp_summary.json").write_text(json.dumps({"settings": per_setting, "problems": problems}, indent=1))
     print(f"complete: {len(per_setting)} settings, problems {problems}")
