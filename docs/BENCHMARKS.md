@@ -902,6 +902,22 @@ target's platform fault requires, 6 timed steps after 2 warm-up.
 Every row is the median over the ranks of the rerun at `1e564bbacc57`. The first pass at these arms was built
 from an uncommitted tree; its numbers are gone from this document rather than kept because they were close.
 
+The partial-parameter arms of the engine, measured on the same eight devices in the same shape, are the clearest
+evidence in this section that the step's eight-device cost is bytes rather than arithmetic - the trainable set
+shrinks, the exchange shrinks with it, and the step follows:
+
+| engine form on 8 ranks | trainable parameters | ms per rank | the same form on one device |
+|---|---|---|---|
+| full (openpi) | 805 | 1253.3 | 239.9 (§ 8.1) |
+| `frozen=vision_tower` | 368 | 1111.0 | 202.5 (§ 8.3) |
+| `frozen=paligemma.` | 208 | 228.0 | 64.5 (§ 8.3) |
+| PEFT adapter | 80 | 51.5 | 52.4 (§ 8.3) |
+
+The LoRA row is the one that makes the argument: with 80 trainable parameters the eight-device step costs
+51.5 ms, which is the **same** as the single-device step in that form, because there is nothing left to exchange
+that the arithmetic did not already dwarf. Between it and the full row sits exactly the gradient volume the
+fabric measurement prices at 11.4 GB/s.
+
 The reason is on the wire, not in the step. The gradient set every step must exchange is 6,736,578,240 bytes
 of bf16 - the number the engine's own C ABI reports - and measuring that all-reduce across these eight cards
 with **no engine in the loop** gives 1027.5 ms, a bus bandwidth of 11.4 GB/s, the same 11.4 GB/s at 1.7 GB and
@@ -950,6 +966,27 @@ on eight. A fixed cost shared by both
 arms shrinks any ratio it touches — which is the honest reading of what eight of these cards do to this
 comparison, and it is why the single-device matrix is the one that should be compared with the published A800
 and H100 rows.
+
+LeRobot's own eight-device windows, measured the same way. The partial forms are paired **form against form** —
+the host's LoRA/expert-only/freeze-vision step against an engine arm in *that* form (`--frozen`, `--adapter`),
+not against the engine's full-parameter step; an earlier pass made that comparison and it measures the
+difference between two forms rather than between two implementations, so those rows were rerun.
+
+| LeRobot form on 8 ranks | host, ms per rank | engine in the same form | ratio | rounds |
+|---|---|---|---|---|
+| bf16 | 1889.6 | 1248.7 (full form) | 1.51× | 2 |
+| bf16 + checkpointing | 2035.6 | 1248.5 (full form) | 1.63× | 2 |
+| PEFT LoRA | 120.8 | **51.5** | 2.35× | 2 |
+| `train_expert_only` | 401.3 | **228.0** | 1.76× | 2 |
+| `freeze_vision_encoder` | 1539.9 | **1111.0** | 1.39× | 2 |
+
+8 of 8 ranks reporting in every arm, `problems: []`, engine `1e564bbacc57`. Each row is the median over its two
+rounds (bf16 1908.3 and 1870.9; checkpointing 2083.8 and 1987.4; LoRA 119.9 and 121.7; expert-only 401.5 and
+401.1; freeze-vision 1539.2 and 1540.6). The first two rows are labelled as full-form comparisons because that
+is what their window measured. The LeRobot fp32 form is not on this list: it
+does not fit one device of this box (measured), and data parallelism replicates its fp32 parameters, gradients
+and two fp32 moments on every rank, so eight devices do not make it fit — that cell is a boundary, and it is
+stated as one rather than left as an empty row.
 
 ### 9.4 The same-batch control, which separates two questions
 

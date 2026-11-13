@@ -177,7 +177,59 @@
       "openpi_jax_dp8": "boundary: the form replicates fp32 parameters, gradients and two moments on every rank, and it does not fit one device of this box (measured), so eight of them do not make it fit",
       "lerobot_*_dp8": "not run in this campaign: LeRobot's eight-device path is its accelerate-orchestrated trainer, and driving it with this matrix's synthetic batch and its clipping form was not reached before the device time ran out. Recorded as not done; the single-device LeRobot rows above are unaffected"
     },
-    "spread_note": "the engine's batch-16 arm varied 1363.8-1422.8 ms across the rounds (4%); the batch-8 pair did not vary by more than 0.2%"
+    "spread_note": "the engine's batch-16 arm varied 1363.8-1422.8 ms across the rounds (4%); the batch-8 pair did not vary by more than 0.2%",
+    "lerobot_dp8": {
+      "engine_commit": "1e564bbacc57",
+      "world": 8,
+      "rounds": 2,
+      "ranks_reporting": "8 of 8 in every arm",
+      "problems": [],
+      "matched_form_cells": {
+        "lora_dp8": {
+          "host_ms_per_rank": 120.8,
+          "engine_same_form_ms_per_rank": 51.5,
+          "ratio": 2.35
+        },
+        "train_expert_only_dp8": {
+          "host_ms_per_rank": 401.3,
+          "engine_same_form_ms_per_rank": 228.0,
+          "ratio": 1.76
+        },
+        "freeze_vision_encoder_dp8": {
+          "host_ms_per_rank": 1539.9,
+          "engine_same_form_ms_per_rank": 1111.0,
+          "ratio": 1.39
+        }
+      },
+      "full_form_cells": {
+        "bf16_dp8": {
+          "host_ms_per_rank": 1889.6,
+          "engine_openpi_form_ms_per_rank": 1248.7,
+          "ratio": 1.51,
+          "rounds": [
+            1908.3,
+            1870.9
+          ]
+        },
+        "bf16_gradient_checkpointing_dp8": {
+          "host_ms_per_rank": 2035.6,
+          "engine_openpi_form_ms_per_rank": 1248.5,
+          "ratio": 1.63,
+          "rounds": [
+            2083.8,
+            1987.4
+          ]
+        }
+      },
+      "pairing_correction": "the first pass at these windows compared LeRobot's partial forms against the engine's FULL-parameter step. That measures the difference between two forms and labels it the difference between two implementations, so the three partial cells were rerun with the engine arm in the matching form - dp_host_lerobot.py now builds one engine arm per host form. The two full-parameter rows stay as full-form comparisons because that is what their windows measured",
+      "fp32_dp8": "boundary: the form does not fit one device of this box (measured first_oom_batch=1), and data parallelism replicates its fp32 parameters, gradients and two fp32 moments on every rank, so eight devices do not make it fit",
+      "engine_partial_forms_single_device_for_reference": {
+        "lora": 52.4,
+        "train_expert_only": 64.5,
+        "freeze_vision_encoder": 202.5,
+        "note": "from Matrix A's matched-form windows. Read against the eight-rank column: LoRA costs the same on eight devices as on one (51.5 against 52.4 ms) because there is nothing to exchange that the arithmetic does not already dwarf, while the full-parameter step is 5x slower on eight devices than on one (1253.3 against 239.9) for the same reason read from the other side"
+      }
+    }
   },
   "limits_of_this_reading": [
     "the C ABI returns a step's mean loss, not its per-element losses, so a dump written by ranks cannot carry the second step's per-sample losses and test_step_reference is unreachable for it; the step-level comparison is made directly on the reduced gradients and the updated parameters, in the campaign's comparison tool, beside the engine's own noise columns from the batch-8 gate rows",
