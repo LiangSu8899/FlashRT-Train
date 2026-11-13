@@ -8,7 +8,8 @@ byte, the same for any group; a trainer holds all of a state, or its rank's slic
 
 For each form this tool runs, in fresh processes every time,
   * the run that does not stop;
-  * the same run stopped part way, every rank writing the bytes it holds to its own file, and resumed from the files;
+  * the same run stopped part way, every rank saving the bytes it holds (`flashrt_train.train_state`), and resumed
+    from the files;
   * a control resumed from the parameters alone with a new optimizer, which must not end where the first two do
     (else the check would not see the optimizer's state);
 and, for a sharded group without clipping, the files its ranks wrote restored into a replicated group, where every rank
@@ -25,7 +26,6 @@ model, 46 GB under fp32 master weights. They are removed after each form.
 """
 
 import argparse
-import glob
 import json
 import multiprocessing
 import os
@@ -34,9 +34,6 @@ import sys
 import time
 
 from data_parallel_check import CHUNK, MASK64, checksums, leave, open_trainer, run_group, take_steps
-
-STATES = (("exp_avg", 0), ("exp_avg_sq", 1), ("master", 2))
-BUFFER = 64 << 20
 
 # name: (title, a group or one device, the trainer's form)
 FORMS = {
@@ -72,95 +69,13 @@ def parse():
     return ap.parse_args()
 
 
-def trained(trainer):
-    return [p for p in trainer.params() if p.grad is not None]
-
-
-def save_state(trainer, directory, rank):
-    """This rank's file: the bytes it holds of every optimizer state, by parameter and byte range; rank 0 also writes
-    the trained parameters, which every rank holds alike."""
-    import numpy as np
-
-    buffer = np.empty(BUFFER, dtype=np.uint8)
-    pieces = []
-    with open(os.path.join(directory, f"rank{rank}.bin"), "wb") as f:
-        def put(kind, name, lo, hi, read):
-            pieces.append([kind, name, lo, hi, f.tell()])
-            for at in range(lo, hi, BUFFER):
-                view = buffer[: min(BUFFER, hi - at)]
-                read(view, at)
-                f.write(view)
-
-        for p in trained(trainer):
-            if rank == 0:
-                put("value", p.name, 0, p.nbytes, lambda view, at, p=p: trainer.read_param_bytes(p.index, view, at))
-            lo, hi = trainer.state_range(p.index)
-            for kind, which in STATES:
-                if hi > lo and trainer.state_bytes(p.index, which):
-                    put(kind, p.name, lo, hi, lambda view, at, p=p, which=which: trainer.read_state(p.index, which, view, at))
-        f.flush()
-        os.fsync(f.fileno())
-    with open(os.path.join(directory, f"rank{rank}.json"), "w") as f:
-        json.dump({"rank": rank, "optimizer_steps": trainer.optimizer_steps, "pieces": pieces}, f)
-
-
-def load_state(trainer, directory, optimizer=True):
-    """Into a trainer that has not stepped: the trained parameters and the bytes it holds of every optimizer state,
-    from whichever ranks' files have them (the saving group may have shared the state differently), and the step count.
-    `optimizer=False`: the parameters alone, under a new optimizer."""
-    import numpy as np
-
-    indexes = [json.load(open(path)) for path in sorted(glob.glob(os.path.join(directory, "rank*.json")))]
-    if not indexes or len({i["optimizer_steps"] for i in indexes}) != 1:
-        raise ValueError(f"{directory}: no state, or ranks stopped at different steps")
-    pieces, files = {}, {}
-    for index in indexes:
-        files[index["rank"]] = open(os.path.join(directory, f"rank{index['rank']}.bin"), "rb")
-        for kind, name, lo, hi, offset in index["pieces"]:
-            pieces.setdefault((kind, name), []).append((lo, hi, index["rank"], offset))
-    buffer = np.empty(BUFFER, dtype=np.uint8)
-
-    def get(kind, name, lo, hi, write):
-        at = lo
-        for plo, phi, rank, offset in sorted(pieces.get((kind, name), ())):
-            if plo > at or at >= hi:
-                break
-            end = min(hi, phi)
-            if end <= at:
-                continue
-            f = files[rank]
-            f.seek(offset + at - plo)
-            while at < end:
-                view = buffer[: min(BUFFER, end - at)]
-                if f.readinto(view) != len(view):
-                    raise ValueError(f"{directory}: rank {rank}'s file is truncated")
-                write(view, at)
-                at += len(view)
-        if at < hi:
-            raise ValueError(f"{directory}: bytes {at} to {hi} of {name}'s {kind} are in no rank's file")
-
-    try:
-        for p in trained(trainer):
-            get("value", p.name, 0, p.nbytes, lambda view, at, p=p: trainer.write_param_bytes(p.index, view, at))
-        if not optimizer:
-            trainer.reset_optimizer_state()
-            return
-        for p in trained(trainer):
-            lo, hi = trainer.state_range(p.index)
-            for kind, which in STATES:
-                if hi > lo and trainer.state_bytes(p.index, which):
-                    get(kind, p.name, lo, hi, lambda view, at, p=p, which=which: trainer.write_state(p.index, which, view, at))
-        trainer.optimizer_steps = indexes[0]["optimizer_steps"]
-    finally:
-        for f in files.values():
-            f.close()
-
-
 def state_sums(trainer, device):
     """Per trained parameter and state, two wrapping integer sums over the bytes this trainer holds, every byte weighted
     by its position in the state, and whether the trainer holds every state whole. The sums of a sharded group's ranks
     add up to the whole state's."""
     import torch
+
+    from flashrt_train.train_state import STATES, trained
 
     chunk = torch.empty(4 * CHUNK, dtype=torch.uint8, device=device)
     sums, whole = {}, True
@@ -185,12 +100,14 @@ def state_sums(trainer, device):
 
 def rank_main(rank, world, device_index, form, plan, args, inbox, outbox):
     try:
+        from flashrt_train.train_state import load_training_state, save_training_state
+
         trainer, device = open_trainer(rank, world, device_index, form, args, inbox, outbox)
         if plan["load"]:
-            load_state(trainer, plan["load"], optimizer=plan["optimizer"])
+            load_training_state(trainer, plan["load"], optimizer=plan["optimizer"])
         steps = take_steps(trainer, device, rank, args, plan["first"], plan["last"])
         if plan["save"]:
-            save_state(trainer, plan["save"], rank)
+            save_training_state(trainer, plan["save"], rank=rank)
         sums, whole = state_sums(trainer, device)
         outbox.put(("done", rank, {"params": checksums(trainer, device), "states": sums, "whole": whole,
                                    "optimizer_steps": trainer.optimizer_steps, "steps": steps}))

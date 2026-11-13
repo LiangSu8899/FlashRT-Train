@@ -246,8 +246,11 @@ bytes a trainer holds (all of a state, or its rank's slice once the optimizer
 is sharded), and `read_state` / `write_state`, `read_param_bytes` /
 `write_param_bytes` move ranges of them through host memory. The files a
 sharded group's ranks write can therefore be restored into a group that shares
-the state differently. `tools/resume_check.py` checks a run stopped and
-resumed against the run that did not stop, on one device and in a group.
+the state differently. `flashrt_train.train_state` saves a run this way
+(`save_training_state` on every rank into one directory, `load_training_state`
+into a trainer that has not stepped); `tools/resume_check.py` checks a run
+stopped and resumed through it against the run that did not stop, on one
+device and in a group.
 
 ## Layout
 
