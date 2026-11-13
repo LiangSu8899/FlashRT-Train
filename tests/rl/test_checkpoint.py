@@ -40,6 +40,24 @@ def critic(seed):
     return head, opt
 
 
+def test_the_states_are_one_storage_and_a_file_of_separate_ones_still_loads(tmp_path):
+    sizes = [64, 6, 128]
+    trained = [Param(i, f"layer{i}.weight", n) for i, n in enumerate(sizes)]
+    a, (head, opt) = Trainer(sizes, True, 1), critic(1)
+    path = str(tmp_path / "run.ckpt")
+    checkpoint.save(path, a, trained, head, opt, 3)
+    blob = torch.load(path, weights_only=False)
+    entries = [t for entry in blob["parameters"].values() for t in entry.values()]
+    assert len(entries) == 4 * len(sizes) and len({t.untyped_storage().data_ptr() for t in entries}) == 1
+    assert entries[0].untyped_storage().nbytes() == sum(t.numel() for t in entries) == 7 * sum(sizes)
+    blob["parameters"] = {name: {k: t.clone() for k, t in entry.items()} for name, entry in blob["parameters"].items()}
+    torch.save(blob, path)  # the form an earlier version wrote
+    b = Trainer(sizes, True, 2)
+    assert checkpoint.load(path, b, trained, *critic(2))["iteration"] == 3
+    assert all(torch.equal(a.values[i], b.values[i]) and all(torch.equal(a.states[i][k], b.states[i][k]) for k in a.states[i])
+               for i in range(len(sizes)))
+
+
 @pytest.mark.parametrize("master", [True, False])
 def test_round_trip(tmp_path, master):
     sizes = [64, 6, 128]

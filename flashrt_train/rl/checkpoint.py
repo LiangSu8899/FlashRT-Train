@@ -7,7 +7,9 @@ count, the critic and its optimizer, and the number of the next iteration. The r
 run collected at iteration k.
 
 The states are kept as raw bytes, whatever their dtype, and go between the device and the file through host memory
-(`Trainer.read_param_bytes`, `Trainer.read_state`): nothing is allocated on the device.
+(`Trainer.read_param_bytes`, `Trainer.read_state`): nothing is allocated on the device. On the host they are ranges of
+one buffer, in the file one storage: a single allocation of that size goes back to the system when it is released,
+where thousands of parameter-sized ones would stay with the process's allocator.
 
 This is one process's whole state. A rank of a data-parallel group with a sharded optimizer holds a slice of every
 state (`Trainer.state_range`), and its checkpoint is the group's to assemble; `save` refuses it.
@@ -22,25 +24,25 @@ import torch
 STATES = (("exp_avg", 0), ("exp_avg_sq", 1), ("master", 2))
 
 
-def _read(read, nbytes):
-    out = torch.empty(nbytes, dtype=torch.uint8)
-    read(out)
-    return out
-
-
 def save(path, trainer, trained, value_head, value_opt, iteration: int, extra: dict | None = None) -> None:
     """Writes the state before iteration `iteration` to `path` (through a temporary file, so an interrupted write
     leaves the previous checkpoint in place)."""
-    parameters = {}
+    pieces = []  # (parameter, entry name, reader, bytes)
     for p in trained:
-        entry = {"value": _read(lambda t, p=p: trainer.read_param_bytes(p.index, t), p.nbytes)}
+        pieces.append((p.name, "value", lambda t, p=p: trainer.read_param_bytes(p.index, t), p.nbytes))
         for name, which in STATES:
             nbytes = trainer.state_bytes(p.index, which)
             if nbytes:
                 if trainer.state_range(p.index) != (0, nbytes):
                     raise ValueError(f"{p.name}: this trainer holds a slice of the optimizer's state (a sharded rank)")
-                entry[name] = _read(lambda t, p=p, which=which: trainer.read_state(p.index, which, t), nbytes)
-        parameters[p.name] = entry
+                pieces.append((p.name, name, lambda t, p=p, which=which: trainer.read_state(p.index, which, t), nbytes))
+    whole = torch.empty(sum(nbytes for *_, nbytes in pieces), dtype=torch.uint8)
+    parameters, at = {p.name: {} for p in trained}, 0
+    for parameter, name, read, nbytes in pieces:
+        view = whole[at:at + nbytes]
+        read(view)
+        parameters[parameter][name] = view
+        at += nbytes
     blob = {"iteration": int(iteration), "optimizer_steps": trainer.optimizer_steps, "parameters": parameters,
             "value_head": value_head.state_dict(), "value_opt": value_opt.state_dict(), "extra": extra or {}}
     tmp = f"{path}.tmp"
