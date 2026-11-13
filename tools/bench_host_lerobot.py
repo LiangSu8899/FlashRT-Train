@@ -102,6 +102,11 @@ def main():
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
     if args.lora:
+        # This host refuses to wrap a model it does not know is pretrained ("Training from scratch using PEFT is
+        # unlikely to yield good results"), and the trainer's way of saying so is policy.pretrained_path. The bench
+        # loads that same checkpoint below, so the field is set to it: the form is fine-tuning the public base,
+        # which is what the row in docs/BENCHMARKS.md measures. Without it the arm dies before a single step.
+        config.pretrained_path = args.checkpoint
         policy = policy.wrap_with_peft()
     trainable = [p for p in policy.parameters() if p.requires_grad]
     n_train = sum(p.numel() for p in trainable)

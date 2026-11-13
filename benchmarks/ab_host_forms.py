@@ -368,8 +368,13 @@ def main():
         for f in forms:
             entries = [(b, r) for b in args.batches for r in records
                        if r["kind"] == "host" and r["form"] == f and r["arm"].endswith(f"b{b}")]
-            oom = [b for b, r in entries if r["status"].get(b) != "ok"]
+            # an arm can stop fitting (a device fact) or fail for a reason that has nothing to do with memory
+            # (a host that refuses a configuration). Reporting the second as the first teaches a wrong lesson.
+            oom = [b for b, r in entries if r["status"].get(b) == "oom"]
+            err = [b for b, r in entries if r["status"].get(b) == "error"]
             first_oom[f"host_{f}"] = min(oom) if oom else None
+            if err:
+                first_oom[f"host_{f} error_at"] = min(err)
             for (b, r) in entries:
                 lines.append(
                     f"arm=host_{f} batch={b} status={r['status'].get(b)} median_ms={fmt(r['medians'].get(b))} "
