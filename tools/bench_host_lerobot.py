@@ -79,7 +79,15 @@ def main():
     torch.manual_seed(args.seed)
     device = torch.device("cuda")
     config = PI05Config.from_pretrained(args.checkpoint)
-    config.dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float32
+    # The host's own spelling of the form, read from what it declares rather than guessed: this checkout's
+    # PI05Config.dtype is `dtype: str = "float32"`, validated against the strings "bfloat16"/"float32", and
+    # PI05Pytorch passes it to to_bfloat16_for_selected_params(precision), which compares against the same
+    # two strings - handing it a torch.dtype fails with "Invalid precision: torch.bfloat16". Older checkouts
+    # declared the torch dtype object, so the field's own annotation decides which spelling the host gets.
+    field = getattr(config, "__dataclass_fields__", {}).get("dtype")
+    declared = str(getattr(field, "type", "str"))
+    wants_string = "torch.dtype" not in declared
+    config.dtype = args.dtype if wants_string else (torch.bfloat16 if args.dtype == "bfloat16" else torch.float32)
     config.gradient_checkpointing = args.gradient_checkpointing
     config.compile_model = args.compile
     config.freeze_vision_encoder = args.freeze_vision_encoder
