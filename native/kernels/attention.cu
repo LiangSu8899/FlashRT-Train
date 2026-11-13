@@ -369,7 +369,15 @@ void launch(const uint16_t* q, const uint16_t* k, const uint16_t* v, const uint8
   if (!attribute_set) {
     if (cudaFuncSetAttribute(k_attention_fwd<kRows, kWriteStats>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmemBytes)) !=
         cudaSuccess) {
-      throw std::runtime_error("fused attention: cannot reserve " + std::to_string(kSmemBytes) + " bytes of shared memory");
+      int grant = 0, device = 0;
+      cudaGetDevice(&device);
+      cudaDeviceGetAttribute(&grant, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+      cudaGetLastError();  // the failed attribute call left an error on the thread: clear it before anything else reads it
+      throw std::runtime_error("fused attention: this shape needs " + std::to_string(kSmemBytes) +
+                               " bytes of shared memory per block and device " + std::to_string(device) +
+                               " grants at most " + std::to_string(grant) +
+                               " (both block widths of this kernel are above that: the widths differ in how many query "
+                               "rows a block holds, not in how a row is accumulated)");
     }
     attribute_set = true;
   }
@@ -383,9 +391,6 @@ void launch(const uint16_t* q, const uint16_t* k, const uint16_t* v, const uint8
   if (err != cudaSuccess) throw std::runtime_error(std::string("fused attention launch failed: ") + cudaGetErrorString(err));
 }
 
-// 128-row blocks halve the K/V streaming and give every scheduler two warps; 64-row blocks when 128-row ones would not
-// fill the device (one block per SM either way).
-template <bool kWriteStats>
 // The largest dynamic shared-memory block this device will grant on opt-in. It decides whether the 128-row
 // shape can run at all: that shape asks for 102400 bytes, and an Ada (sm_89) device caps an opt-in block at
 // 101376, so on it cudaFuncSetAttribute fails and the fused path would throw instead of computing. The block
@@ -404,6 +409,9 @@ inline int shared_memory_optin_limit() {
   return limit;
 }
 
+// 128-row blocks halve the K/V streaming and give every scheduler two warps; 64-row blocks when 128-row ones would not
+// fill the device (one block per SM either way), and only where the device will grant that shape's shared memory.
+template <bool kWriteStats>
 void launch_shape(const uint16_t* q, const uint16_t* k, const uint16_t* v, const uint8_t* mask, uint16_t* out, float* row_max, float* row_sum,
                   float* row_count, float scale, int64_t batch, int64_t q_tokens, int64_t heads, int64_t k_len) {
   static int sms = 0;
