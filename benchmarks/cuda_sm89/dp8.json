@@ -52,42 +52,42 @@
     }
   },
   "scale": {
-    "note": "one process per rank, one device per rank (this box runs in Exclusive_Process compute mode), NCCL_P2P_LEVEL=SYS as the target header requires; per-rank medians of 6 timed steps after 2 warm-up",
+    "note": "one process per rank, one device per rank (Exclusive_Process compute mode), NCCL_P2P_LEVEL=SYS as the target's platform fault requires, 6 timed steps after 2 warm-up (3 for the eight-rank rerun of the partial-form arms), medians over the ranks. Engine 1e564bbacc57 for these arms; the windows re-measured on the branch tip reproduce the single-device comparators within 1.2%",
     "worlds": [
       {
         "world": 1,
         "per_rank": 1,
         "global_batch": 1,
-        "per_rank_ms": 228.8,
-        "samples_per_s": 4.37
+        "per_rank_ms": 230.0,
+        "samples_per_s": 4.35
       },
       {
         "world": 2,
         "per_rank": 1,
         "global_batch": 2,
-        "per_rank_ms": 823.6,
-        "samples_per_s": 2.43
+        "per_rank_ms": 821.0,
+        "samples_per_s": 2.44
       },
       {
         "world": 4,
         "per_rank": 1,
         "global_batch": 4,
-        "per_rank_ms": 1116.4,
+        "per_rank_ms": 1116.2,
         "samples_per_s": 3.58
       },
       {
         "world": 8,
         "per_rank": 1,
         "global_batch": 8,
-        "per_rank_ms": 1250.1,
-        "samples_per_s": 6.4
+        "per_rank_ms": 1253.3,
+        "samples_per_s": 6.38
       },
       {
         "world": 8,
         "per_rank": 4,
         "global_batch": 32,
-        "per_rank_ms": 1622.8,
-        "samples_per_s": 19.72
+        "per_rank_ms": 1627.6,
+        "samples_per_s": 19.66
       },
       {
         "world": 8,
@@ -102,14 +102,15 @@
         "per_rank": 1,
         "clipping": "off (diagnostic arm: early updates, so the reduction is issued per layer during the backward)",
         "global_batch": 8,
-        "per_rank_ms": 1255.6,
-        "samples_per_s": 6.37
+        "per_rank_ms": 1249.9,
+        "samples_per_s": 6.4
       }
     ],
     "single_device_for_reference": {
-      "batch_1_ms": 239.9,
-      "batch_8_ms": 1310.7,
-      "batch_32_ms": 6058.5
+      "batch_1_ms": 238.1,
+      "batch_8_ms": 1305.9,
+      "batch_32_ms": 6020.8,
+      "source": "the same delivered build's single-device windows (receipts/timing_final), which is the comparator the ratios above are taken against; the first pass on an earlier build measured 239.9 / 1310.7 / 6058.5"
     }
   },
   "fabric": {
@@ -134,10 +135,10 @@
     "reading": "the gradient set the step must exchange is 6.70 GB of bf16 and it costs 1.03 s on this box at any size tested, i.e. a bus bandwidth of 11.4 GB/s: there is no NVLink on these cards and the transport is PCIe"
   },
   "why_eight_devices_buy_what_they_buy": {
-    "serial_model": "at one sample per rank: 229 ms of compute + 1027 ms of exchange = 1256 ms against 1250 ms measured, so about 6 ms of the reduction is hidden; at four samples per rank: 665 + 1027 = 1692 against 1623 measured, about 69 ms hidden",
+    "serial_model": "at one sample per rank: 230.0 ms of compute + 1027.5 ms of measured exchange = 1257.5 ms against 1253.3 ms measured, so about 4 ms of the reduction is hidden; at four samples per rank: 662.3 ms (the single-device batch-4 step) plus 1027.5 = 1689.8 against 1627.6 measured, about 62 ms hidden. Between 0.3% and 4% of the reduction overlaps the backward on this fabric, which is the whole of the hiding available",
     "consequence": "adding devices costs bytes before it saves arithmetic: two ranks are SLOWER than one (2.43 against 4.37 samples/s) and four ranks are still slower (3.58), because the exchange does not shrink with the per-rank batch. Eight ranks at one sample each reach parity with one device running the whole batch (6.40 against 6.39 samples/s); eight ranks at four samples each reach 19.7 samples/s, 3.73x the single device at the same global batch",
     "sharded_optimizer": "+35% at one sample per rank (1698.9 against 1250.1 ms), because the updated parameters are exchanged on top of the gradients - and the parameters are 7.47 GB, more than the gradients",
-    "no_clipping_diagnostic": "turning clipping off, which is what enables the engine's early per-layer reduce-and-update path, changes nothing measurable at one sample per rank (1255.6 against 1250.1 ms). The reduction was already being issued during the backward; what limits this box is the bytes on the wire, not where in the step they are issued"
+    "no_clipping_diagnostic": "turning clipping off enables the engine's early per-layer reduce-update-gather path, and measures 1249.9 ms against 1253.3 ms with clipping at one sample per rank - 0.3% apart. Where in the step the reduction is issued is not the limit on this box; the bytes on the wire are"
   },
   "host_cells": {
     "note": "the same window with the host at eight devices: openpi PyTorch under DistributedDataParallel, the same global batches, two rounds with the arms alternating position, 8 of 8 ranks reporting in every arm, no other processes on the devices, engine commit 1e564bbacc57, problems []. This is the run that printed one receipt line per form and batch; an earlier window measured the same thing and printed only the batch-8 lines",
