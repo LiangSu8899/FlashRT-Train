@@ -211,11 +211,16 @@ def parse_host(text, warmup):
     return steps, peaks
 
 
-def confirm(args, host, form, text):
+def confirm(args, host, form, text, oom):
     """The host's own header, read against the form it was asked to run. None means confirmed."""
     spec = HOSTS[host]
     head = spec["header"].search(text)
     if head is None:
+        # A host that dies of device memory before it prints its header did not fail to declare its form; it
+        # never got that far. Calling that a broken confirmation would hide the real reading (the arm does not
+        # fit this device) behind a formatting complaint.
+        if oom:
+            return None
         return f"no {host} header line: form {form} is not confirmed by the run's own output"
     fields = dict(zip(spec["fields"], head.groups()))
     want = dict(HOST_DEFAULTS[host])
@@ -308,7 +313,7 @@ def main():
                 rec["medians"][b] = statistics.median(v)
                 rec["status"][b] = "ok"
             rec["peaks"] = peaks
-            rec["problem"] = confirm(args, args.host, form, text)
+            rec["problem"] = confirm(args, args.host, form, text, bool(OOM_SIGNATURE.search(text)))
             # a batch the arm was asked to run but produced no timed step for: the process died there (the
             # host benches do not catch an out-of-memory), or it failed for another reason the signature names
             for b in asked:

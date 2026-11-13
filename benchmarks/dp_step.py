@@ -86,6 +86,16 @@ def rank_main(cfg):
     sys.path.insert(0, cfg["root"])
     from flashrt_train import native as n
 
+    # Fail here rather than in the collective: a rank that cannot reach its device leaves the others waiting
+    # in ncclCommInitRank for the whole timeout, which looks like a hang in the group and is a mistake in the
+    # ordinals. CUDA_VISIBLE_DEVICES remaps what this process can see, so the ordinal is checked against that.
+    if not torch.cuda.is_available():
+        raise RuntimeError(f"rank {rank}: no CUDA in this process (visible devices: {torch.cuda.device_count()})")
+    if cfg["device"] >= torch.cuda.device_count():
+        raise RuntimeError(
+            f"rank {rank}: device ordinal {cfg['device']} is not visible to this process, which sees "
+            f"{torch.cuda.device_count()} device(s) ({[torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())]}); "
+            "pass --devices as ordinals inside the job's CUDA_VISIBLE_DEVICES, or leave it unset")
     torch.cuda.set_device(cfg["device"])
     dev = torch.device(f"cuda:{cfg['device']}")
     trainer = n.Trainer(
@@ -116,7 +126,10 @@ def rank_main(cfg):
     assert trainer.comm_world() == world, f"rank {rank}: comm world {trainer.comm_world()} != {world}"
 
     def tensors(which):
-        d = load_file(cfg["rank_inputs"][rank])
+        # the second step's samples come from the dump's inputs_step2 file, sliced the same way: reading them
+        # from the step-1 file is a KeyError waiting on the first key that the prefix distinguishes
+        files = cfg["rank_inputs"] if not which else cfg["rank_inputs_step2"]
+        d = load_file(files[rank])
         images = [d[f"{which}image_{c}"].to(dev, torch.bfloat16).contiguous() for c in range(3)]
         tokens = d[f"{which}lang_tokens"].to(dev, torch.int64).contiguous()
         masks = d[f"{which}lang_masks"].to(torch.uint8).contiguous()  # a host array: _inputs copies it
@@ -126,7 +139,9 @@ def rank_main(cfg):
         extra = {}
         if f"{which}action_mask" in d:
             extra["loss_mask"] = d[f"{which}action_mask"].to(dev).contiguous()
-        return images, tokens, masks, actions, noise, t, extra, d[f"{which}actions"].dtype
+        ids = {"bfloat16": "bf16", "float32": "f32", "float16": "bf16"}
+        adt = ids[str(d[f"{which}actions"].dtype).replace("torch.", "")]
+        return images, tokens, masks, actions, noise, t, extra, adt
 
     images, tokens, masks, actions, noise, times, extra, actions_dtype = tensors("")
 
@@ -375,7 +390,8 @@ def main():
                       probe.stdout + probe.stderr, re.M)
         if m:
             engine_id, header = m.group(1), m.group(0)
-            if m.group(3) != "true" or m.group(2) != "0":
+            # commit, dirty, cuda_archs, target, native: native is group 5, not group 3
+            if m.group(2) != "0" or m.group(5) != "true":
                 print(f"PROBLEM: the engine run's own header is {header}", flush=True)
         else:
             print(f"PROBLEM: no engine header from {args.engine_bin}", flush=True)
@@ -397,7 +413,8 @@ def main():
                 "profile": args.profile, "objective": args.objective, "adamw": args.adamw,
                 "text_tokens": args.text_tokens, "max_grad_norm": args.max_grad_norm, "lr": args.lr,
                 "steps": args.steps, "warmup": args.warmup, "rank_inputs": rank_inputs,
-                "step2_inputs": bool(step2_files), "dump": True, "id_file": str(sdir / "id_file"),
+                "rank_inputs_step2": step2_files, "step2_inputs": bool(step2_files), "dump": True,
+                "id_file": str(sdir / "id_file"),
                 "comm_wait_s": args.comm_wait_s, "per_rank_batch": args.per_rank, "inputs_from": args.inputs_from,
                 "state_subset": args.state_subset,
                 "one_minus_beta1": 1.0 - args.beta1, "one_minus_beta2": 1.0 - args.beta2,
@@ -413,25 +430,40 @@ def main():
         print(f"### {label}: {args.world} ranks on devices {devices}, global batch {global_batch}, "
               f"shard_optimizer={shard}", flush=True)
         ctx = mp.get_context("spawn")
-        procs, logs = [], []
+        procs = []
         for cfg in cfgs:
-            log = open(sdir / f"rank{cfg['rank']}.log", "w")
-            logs.append(log)
-            p = ctx.Process(target=_rank_entry, args=(cfg, log), name=f"rank{cfg['rank']}")
+            # a spawn context pickles its arguments, so the rank gets the log's path and opens it itself
+            p = ctx.Process(target=_rank_entry, args=(cfg, str(sdir / f"rank{cfg['rank']}.log")), name=f"rank{cfg['rank']}")
             p.start()
             procs.append(p)
         deadline = time.time() + args.comm_wait_s + 3600
+        # Poll rather than join: a rank that dies (bad ordinal, missing library, an OOM) leaves the others in
+        # ncclCommInitRank until the driver's own timeout, and a window that hangs for an hour is not evidence
+        # of anything. The first rank to exit with a failure stops the rest and the log says who.
+        early_exit = None
+        while time.time() < deadline:
+            alive = [p for p in procs if p.is_alive()]
+            failed = [p for p in procs if not p.is_alive() and p.exitcode not in (0, None)]
+            if failed:
+                early_exit = f"ranks exited with rc {[p.exitcode for p in failed]}: {[p.name for p in failed]}"
+                for p in alive:
+                    p.terminate()
+                    p.join(timeout=60)
+                break
+            if not alive:
+                break
+            time.sleep(5)
+        else:
+            early_exit = "deadline exceeded"
+            for p in [q for q in procs if q.is_alive()]:
+                p.terminate()
+                p.join(timeout=60)
         for p in procs:
-            p.join(timeout=max(1.0, deadline - time.time()))
-        hung = [p.name for p in procs if p.is_alive()]
-        for p in procs:  # a rank that outlived its deadline is stopped, not waited on forever
             if p.is_alive():
                 p.terminate()
                 p.join(timeout=30)
-        if hung:
-            problems.append(f"{label}: ranks exceeded the deadline and were terminated: {hung}")
-        for log in logs:
-            log.close()
+        if early_exit:
+            problems.append(f"{label}: {early_exit}; rank logs in {sdir}")
         summaries = []
         for r in range(args.world):
             f = sdir / f"rank{r}" / "rank.json"
@@ -448,6 +480,11 @@ def main():
         agree_g = sum(1 for s in summaries[1:] if [r["grad_digest"] for r in s["digest_rows"]] == grads0)
         agree_p = sum(1 for s in summaries[1:] if [r["param_digest"] for r in s["digest_rows"]] == params0)
         med = [s["timed_median_ms"] for s in summaries]
+        if not summaries:
+            print(f"verifier dp: world={args.world} sharding={shard} engine={engine_id[:12]} batch={global_batch} "
+                  f"status=no_rank_completed logs={sdir}", flush=True)
+            per_setting[label] = {"global_batch": global_batch, "engine_commit": engine_id, "ranks": 0}
+            continue
         slowest = max(med) if med else float("nan")
         gsp = (global_batch * args.world / slowest * 1e3) if med else float("nan")
         print(
@@ -480,7 +517,8 @@ def main():
     return 1 if problems else 0
 
 
-def _rank_entry(cfg, log):
+def _rank_entry(cfg, log_path):
+    log = open(log_path, "w")
     sys.stdout, sys.stderr = log, log
     try:
         rank_main(cfg)
@@ -489,6 +527,8 @@ def _rank_entry(cfg, log):
 
         traceback.print_exc()
         raise SystemExit(1) from exc
+    finally:
+        log.flush()
 
 
 if __name__ == "__main__":
