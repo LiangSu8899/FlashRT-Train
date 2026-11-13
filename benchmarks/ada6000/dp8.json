@@ -1,241 +1,387 @@
 {
-  "title": "\u03c00.5 training step, 8\u00d7 RTX 6000 Ada (cuda_sm89), data parallel: the engine's DP step and the eight-device hosts",
-  "receipt": "B1, 2026-11-13, engine at 1e564bbacc57 (dirty=0, cuda_archs=89, target=cuda_sm89, cc=sm_89 sass=sm_89 native=true), ABI 9. Ranks are launched by benchmarks/dp_step.py (engine) and benchmarks/dp_host_openpi.py (host), both new in this campaign: the repository shipped multi-GPU code and no way to run it",
-  "what_did_not_work_first": {
-    "nccl_group_never_opened": "the sharded arm died on every rank with 'ncclGroupEnd: not in a group call': gather_all_units() closed a group that nothing opens (Comm::group_begin is declared and called nowhere). The path is the ordinary one - it is taken whenever the optimizer is sharded and early updates are off, and early updates are off whenever the step clips, which both hosts do. Fixed at fe43e46",
-    "split_step_never_gathered": "with the optimizer sharded, ranks agreed on the reduced gradients (7 of 7) and on none of the updated parameters (0 of 7), silently: the gather lives in frt_trainer_step and not in frt_trainer_optimizer_step, so a caller that splits the step to read the gradients before the clip scales them gets a half-finished step. Fixed by frt_trainer_gather_updates (ABI 8 -> 9) at a216535; after it, 7 of 7 agree on gradients and on parameters in both arms"
+ "title": "\u03c00.5 training step, 8\u00d7 RTX 6000 Ada (cuda_sm89), data parallel: the engine's DP step and the eight-device hosts",
+ "receipt": "B1, 2026-11-13, engine at 1e564bbacc57 (dirty=0, cuda_archs=89, target=cuda_sm89, cc=sm_89 sass=sm_89 native=true), ABI 9. Ranks are launched by benchmarks/dp_step.py (engine) and benchmarks/dp_host_openpi.py (host), both new in this campaign: the repository shipped multi-GPU code and no way to run it; the three-vote gate chain, the eight-device batch envelope and the two boundary confirmations were measured at build 23fa3b2a38fa on 2026-11-13 evening (receipts/dp_vote, receipts/dp8_envelope, receipts/boundary_confirm)",
+ "what_did_not_work_first": {
+  "nccl_group_never_opened": "the sharded arm died on every rank with 'ncclGroupEnd: not in a group call': gather_all_units() closed a group that nothing opens (Comm::group_begin is declared and called nowhere). The path is the ordinary one - it is taken whenever the optimizer is sharded and early updates are off, and early updates are off whenever the step clips, which both hosts do. Fixed at fe43e46",
+  "split_step_never_gathered": "with the optimizer sharded, ranks agreed on the reduced gradients (7 of 7) and on none of the updated parameters (0 of 7), silently: the gather lives in frt_trainer_step and not in frt_trainer_optimizer_step, so a caller that splits the step to read the gradients before the clip scales them gets a half-finished step. Fixed by frt_trainer_gather_updates (ABI 8 -> 9) at a216535; after it, 7 of 7 agree on gradients and on parameters in both arms"
+ },
+ "equivalence_m2": {
+  "reference": "the same launcher, the same samples, one rank, no group; bitwise reproducible between processes (805 of 805 gradients and 805 of 805 updated parameters identical when the control is run twice)",
+  "yardstick": "the engine's own accumulation noise measured at the same batch and on this device: the self_rel_l2 and algo_rel_l2 columns of the M2 gate's per-parameter rows over the control dump (one-code perturbation of the forward, and a different GEMM algorithm). No fixed threshold is used anywhere",
+  "global_batch": 8,
+  "replicated": {
+   "grads_bitwise_equal_to_one_device": "1 of 805",
+   "grad_rel_l2": {
+    "median": 0.02202,
+    "p99": 1.401,
+    "max": 1.653
+   },
+   "in_sigma_of_engine_own_noise": {
+    "median": 0.442,
+    "p90": 0.661,
+    "p99": 1.008,
+    "max": 1.418
+   },
+   "well_conditioned_beyond_2_sigma_plus_1e-2": 0,
+   "engine_gate": "M2 backward OK (0 failures of 805 parameters, 0 listed beyond 2 sigma)"
   },
-  "equivalence_m2": {
-    "reference": "the same launcher, the same samples, one rank, no group; bitwise reproducible between processes (805 of 805 gradients and 805 of 805 updated parameters identical when the control is run twice)",
-    "yardstick": "the engine's own accumulation noise measured at the same batch and on this device: the self_rel_l2 and algo_rel_l2 columns of the M2 gate's per-parameter rows over the control dump (one-code perturbation of the forward, and a different GEMM algorithm). No fixed threshold is used anywhere",
-    "global_batch": 8,
-    "replicated": {
-      "grads_bitwise_equal_to_one_device": "1 of 805",
-      "grad_rel_l2": {
-        "median": 0.02202,
-        "p99": 1.401,
-        "max": 1.653
-      },
-      "in_sigma_of_engine_own_noise": {
-        "median": 0.442,
-        "p90": 0.661,
-        "p99": 1.008,
-        "max": 1.418
-      },
-      "well_conditioned_beyond_2_sigma_plus_1e-2": 0,
-      "engine_gate": "M2 backward OK (0 failures of 805 parameters, 0 listed beyond 2 sigma)"
+  "sharded": {
+   "grads_bitwise_equal_to_one_device": "1 of 805",
+   "grad_rel_l2": {
+    "median": 0.02201,
+    "p99": 1.401,
+    "max": 1.655
+   },
+   "in_sigma_of_engine_own_noise": {
+    "median": 0.443,
+    "p99": 1.003,
+    "max": 1.389
+   },
+   "well_conditioned_beyond_2_sigma_plus_1e-2": 0,
+   "engine_gate": "M2 backward OK (0 failures of 805 parameters, 0 listed beyond 2 sigma)"
+  },
+  "verdict": "sigma, not bitwise, and inside the noise: each rank's bf16 gradient is divided by the world and the ranks' results are summed in bf16 (DeepSpeed's order), which is a different accumulation order from one device summing the batch, so 1 of 805 tensors agreeing bit for bit is the expected shape of the result, not a failure to reproduce it",
+  "same_batch_control": {
+   "world_2": "805 of 805 gradients bitwise equal to the one-device step, distance exactly 0",
+   "world_4": "805 of 805 bitwise, distance 0",
+   "world_8": "2 of 805 bitwise; relative distance median 3.83e-03 (p99 4.81e-03, max 8.11e-03), which is median 0.035 sigma and max 0.32 sigma of the engine's own accumulation noise at this batch; 0 well-conditioned parameters beyond 2 sigma; every rank agreeing with rank 0 on the gradients and the updated parameters, in both optimizer shapes",
+   "reading": "the deviation is a property of the eight-way reduction's partial sums, not of the launcher, the communicator, or the act of reducing: at two and four ranks the same reduction is exact. These arms ran one cold step each because the digest is what they measure, so their per-rank milliseconds are not step times and are not comparable with the scaling table",
+   "receipt_refs": [
+    "the same-batch control comparisons at world 2, 4 and 8, and the batch-1 yardstick rows the sigma figures divide by"
+   ]
+  },
+  "votes": {
+   "note": "delivered once per setting; on a card pinned at its power cap a gate is a reading, so the whole chain - fresh eight-rank dumps, the engine's own gate over each dump with the measured yardstick - ran three times at this build. The control was re-recorded first and is bitwise reproducible between processes.",
+   "control_rerun": "launcher control rerun: gradients bitwise equal 805/805, updated parameters bitwise equal 805/805",
+   "engine_build": "23fa3b2a38fa",
+   "per_arm": {
+    "v1_off": {
+     "grads_bitwise_equal_to_one_device": "1 of 805",
+     "sigma_median": 0.442,
+     "sigma_p90": 0.66,
+     "sigma_p99": 1.01,
+     "sigma_max": 1.42,
+     "well_conditioned_beyond_2_sigma_plus_1e-2": 0,
+     "ranks_agreeing_with_rank0": "7 of 7",
+     "param_digests_agreeing": "7 of 7"
     },
-    "sharded": {
-      "grads_bitwise_equal_to_one_device": "1 of 805",
-      "grad_rel_l2": {
-        "median": 0.02201,
-        "p99": 1.401,
-        "max": 1.655
-      },
-      "in_sigma_of_engine_own_noise": {
-        "median": 0.443,
-        "p99": 1.003,
-        "max": 1.389
-      },
-      "well_conditioned_beyond_2_sigma_plus_1e-2": 0,
-      "engine_gate": "M2 backward OK (0 failures of 805 parameters, 0 listed beyond 2 sigma)"
+    "v2_off": {
+     "grads_bitwise_equal_to_one_device": "1 of 805",
+     "sigma_median": 0.442,
+     "sigma_p90": 0.66,
+     "sigma_p99": 1.01,
+     "sigma_max": 1.42,
+     "well_conditioned_beyond_2_sigma_plus_1e-2": 0,
+     "ranks_agreeing_with_rank0": "7 of 7",
+     "param_digests_agreeing": "7 of 7"
     },
-    "verdict": "sigma, not bitwise, and inside the noise: each rank's bf16 gradient is divided by the world and the ranks' results are summed in bf16 (DeepSpeed's order), which is a different accumulation order from one device summing the batch, so 1 of 805 tensors agreeing bit for bit is the expected shape of the result, not a failure to reproduce it",
-    "same_batch_control": {
-      "world_2": "805 of 805 gradients bitwise equal to the one-device step, distance exactly 0",
-      "world_4": "805 of 805 bitwise, distance 0",
-      "world_8": "2 of 805 bitwise; relative distance median 3.83e-03 (p99 4.81e-03, max 8.11e-03), which is median 0.035 sigma and max 0.32 sigma of the engine's own accumulation noise at this batch; 0 well-conditioned parameters beyond 2 sigma; every rank agreeing with rank 0 on the gradients and the updated parameters, in both optimizer shapes",
-      "reading": "the deviation is a property of the eight-way reduction's partial sums, not of the launcher, the communicator, or the act of reducing: at two and four ranks the same reduction is exact. These arms ran one cold step each because the digest is what they measure, so their per-rank milliseconds are not step times and are not comparable with the scaling table",
-      "receipt_refs": [
-        "the same-batch control comparisons at world 2, 4 and 8, and the batch-1 yardstick rows the sigma figures divide by"
-      ]
+    "v3_off": {
+     "grads_bitwise_equal_to_one_device": "1 of 805",
+     "sigma_median": 0.442,
+     "sigma_p90": 0.66,
+     "sigma_p99": 1.01,
+     "sigma_max": 1.42,
+     "well_conditioned_beyond_2_sigma_plus_1e-2": 0,
+     "ranks_agreeing_with_rank0": "7 of 7",
+     "param_digests_agreeing": "7 of 7"
+    },
+    "v1_on": {
+     "grads_bitwise_equal_to_one_device": "1 of 805",
+     "sigma_median": 0.443,
+     "sigma_p90": 0.66,
+     "sigma_p99": 1.0,
+     "sigma_max": 1.39,
+     "well_conditioned_beyond_2_sigma_plus_1e-2": 0,
+     "ranks_agreeing_with_rank0": "7 of 7",
+     "param_digests_agreeing": "7 of 7"
+    },
+    "v2_on": {
+     "grads_bitwise_equal_to_one_device": "1 of 805",
+     "sigma_median": 0.443,
+     "sigma_p90": 0.66,
+     "sigma_p99": 1.0,
+     "sigma_max": 1.39,
+     "well_conditioned_beyond_2_sigma_plus_1e-2": 0,
+     "ranks_agreeing_with_rank0": "7 of 7",
+     "param_digests_agreeing": "7 of 7"
+    },
+    "v3_on": {
+     "grads_bitwise_equal_to_one_device": "1 of 805",
+     "sigma_median": 0.443,
+     "sigma_p90": 0.66,
+     "sigma_p99": 1.0,
+     "sigma_max": 1.39,
+     "well_conditioned_beyond_2_sigma_plus_1e-2": 0,
+     "ranks_agreeing_with_rank0": "7 of 7",
+     "param_digests_agreeing": "7 of 7"
     }
-  },
-  "scale": {
-    "note": "one process per rank, one device per rank (Exclusive_Process compute mode), NCCL_P2P_LEVEL=SYS as the target's platform fault requires, 6 timed steps after 2 warm-up (3 for the eight-rank rerun of the partial-form arms), medians over the ranks. Engine 1e564bbacc57 for these arms; the windows re-measured on the branch tip reproduce the single-device comparators within 1.2%",
-    "worlds": [
-      {
-        "world": 1,
-        "per_rank": 1,
-        "global_batch": 1,
-        "per_rank_ms": 230.0,
-        "samples_per_s": 4.35
-      },
-      {
-        "world": 2,
-        "per_rank": 1,
-        "global_batch": 2,
-        "per_rank_ms": 821.0,
-        "samples_per_s": 2.44
-      },
-      {
-        "world": 4,
-        "per_rank": 1,
-        "global_batch": 4,
-        "per_rank_ms": 1116.2,
-        "samples_per_s": 3.58
-      },
-      {
-        "world": 8,
-        "per_rank": 1,
-        "global_batch": 8,
-        "per_rank_ms": 1253.3,
-        "samples_per_s": 6.38
-      },
-      {
-        "world": 8,
-        "per_rank": 4,
-        "global_batch": 32,
-        "per_rank_ms": 1627.6,
-        "samples_per_s": 19.66
-      },
-      {
-        "world": 8,
-        "per_rank": 1,
-        "sharding": "on",
-        "global_batch": 8,
-        "per_rank_ms": 1698.9,
-        "samples_per_s": 4.71
-      },
-      {
-        "world": 8,
-        "per_rank": 1,
-        "clipping": "off (diagnostic arm: early updates, so the reduction is issued per layer during the backward)",
-        "global_batch": 8,
-        "per_rank_ms": 1249.9,
-        "samples_per_s": 6.4
-      }
+   },
+   "engine_gates": {
+    "gate_off_v1": [
+     true,
+     true
     ],
-    "single_device_for_reference": {
-      "batch_1_ms": 238.1,
-      "batch_8_ms": 1305.9,
-      "batch_32_ms": 6020.8,
-      "source": "the same delivered build's single-device windows (receipts/timing_final), which is the comparator the ratios above are taken against; the first pass on an earlier build measured 239.9 / 1310.7 / 6058.5"
-    }
-  },
-  "fabric": {
-    "receipt": "the same NCCL, the same all-reduce, no engine in the loop, five iterations per size",
-    "all_reduce": [
-      {
-        "bytes": 6700000000,
-        "median_ms": 1027.5,
-        "bus_gb_per_s": 11.41
-      },
-      {
-        "bytes": 1700000000,
-        "median_ms": 261.0,
-        "bus_gb_per_s": 11.4
-      },
-      {
-        "bytes": 200000000,
-        "median_ms": 30.9,
-        "bus_gb_per_s": 11.34
-      }
+    "gate_off_v2": [
+     true,
+     true
     ],
-    "reading": "the gradient set the step must exchange is 6.70 GB of bf16 and it costs 1.03 s on this box at any size tested, i.e. a bus bandwidth of 11.4 GB/s: there is no NVLink on these cards and the transport is PCIe"
-  },
-  "why_eight_devices_buy_what_they_buy": {
-    "serial_model": "at one sample per rank: 230.0 ms of compute + 1027.5 ms of measured exchange = 1257.5 ms against 1253.3 ms measured, so about 4 ms of the reduction is hidden; at four samples per rank: 662.3 ms (the single-device batch-4 step) plus 1027.5 = 1689.8 against 1627.6 measured, about 62 ms hidden. Between 0.3% and 4% of the reduction overlaps the backward on this fabric, which is the whole of the hiding available",
-    "consequence": "adding devices costs bytes before it saves arithmetic: two ranks are SLOWER than one (2.43 against 4.37 samples/s) and four ranks are still slower (3.58), because the exchange does not shrink with the per-rank batch. Eight ranks at one sample each reach parity with one device running the whole batch (6.40 against 6.39 samples/s); eight ranks at four samples each reach 19.7 samples/s, 3.73x the single device at the same global batch",
-    "sharded_optimizer": "+35% at one sample per rank (1698.9 against 1250.1 ms), because the updated parameters are exchanged on top of the gradients - and the parameters are 7.47 GB, more than the gradients",
-    "no_clipping_diagnostic": "turning clipping off enables the engine's early per-layer reduce-update-gather path, and measures 1249.9 ms against 1253.3 ms with clipping at one sample per rank - 0.3% apart. Where in the step the reduction is issued is not the limit on this box; the bytes on the wire are"
-  },
-  "host_cells": {
-    "note": "the same window with the host at eight devices: openpi PyTorch under DistributedDataParallel, the same global batches, two rounds with the arms alternating position, 8 of 8 ranks reporting in every arm, no other processes on the devices, engine commit 1e564bbacc57, problems []. This is the run that printed one receipt line per form and batch; an earlier window measured the same thing and printed only the batch-8 lines",
+    "gate_off_v3": [
+     true,
+     true
+    ],
+    "gate_on_v1": [
+     true,
+     true
+    ],
+    "gate_on_v2": [
+     true,
+     true
+    ],
+    "gate_on_v3": [
+     true,
+     true
+    ]
+   }
+  }
+ },
+ "scale": {
+  "note": "one process per rank, one device per rank (Exclusive_Process compute mode), NCCL_P2P_LEVEL=SYS as the target's platform fault requires, 6 timed steps after 2 warm-up (3 for the eight-rank rerun of the partial-form arms), medians over the ranks. Engine 1e564bbacc57 for these arms; the windows re-measured on the branch tip reproduce the single-device comparators within 1.2%",
+  "worlds": [
+   {
+    "world": 1,
+    "per_rank": 1,
+    "global_batch": 1,
+    "per_rank_ms": 230.0,
+    "samples_per_s": 4.35
+   },
+   {
+    "world": 2,
+    "per_rank": 1,
+    "global_batch": 2,
+    "per_rank_ms": 821.0,
+    "samples_per_s": 2.44
+   },
+   {
+    "world": 4,
+    "per_rank": 1,
+    "global_batch": 4,
+    "per_rank_ms": 1116.2,
+    "samples_per_s": 3.58
+   },
+   {
     "world": 8,
-    "rounds": 2,
-    "steps_per_arm": 4,
-    "warmup": 1,
-    "engine_commit": "1e564bbacc57",
-    "problems": [],
-    "cells": [
-      {
-        "global_batch": 8,
-        "host_gradient_checkpointing_ms": 1666.7,
-        "host_no_checkpointing_ms": 1609.5,
-        "engine_ms": 1252.3,
-        "ratio_gc": 1.331,
-        "ratio_nockpt": 1.285
-      },
-      {
-        "global_batch": 16,
-        "host_gradient_checkpointing_ms": 1878.5,
-        "host_no_checkpointing_ms": 1778.5,
-        "engine_ms": 1393.3,
-        "ratio_gc": 1.348,
-        "ratio_nockpt": 1.276
-      }
-    ],
-    "margin_narrows_and_why": {
-      "single_device_ratio_at_batch_8": 1.88,
-      "eight_device_ratio_at_batch_8": 1.33,
-      "explanation": "both arms now pay the same ~1027 ms gradient exchange per step, which does not depend on how the batch is split. host: 547.7 ms per-rank compute at one sample + 1027 = 1575 predicted against 1668 measured (6%); engine: 228.8 + 1027 = 1256 predicted against 1252 measured (0.4%). A fixed cost that both sides pay shrinks any ratio it touches, which is why the single-device matrix is the one comparable with the published A800 and H100 rows",
-      "receipt_refs": [
-        "the eight-device host window log and its dp_window.json"
-      ]
-    },
-    "cells_not_measured": {
-      "openpi_jax_dp8": "boundary: the form replicates fp32 parameters, gradients and two moments on every rank, and it does not fit one device of this box (measured), so eight of them do not make it fit",
-      "lerobot_*_dp8": "not run in this campaign: LeRobot's eight-device path is its accelerate-orchestrated trainer, and driving it with this matrix's synthetic batch and its clipping form was not reached before the device time ran out. Recorded as not done; the single-device LeRobot rows above are unaffected"
-    },
-    "spread_note": "the engine's batch-16 arm varied 1363.8-1422.8 ms across the rounds (4%); the batch-8 pair did not vary by more than 0.2%",
-    "lerobot_dp8": {
-      "engine_commit": "1e564bbacc57",
-      "world": 8,
-      "rounds": 2,
-      "ranks_reporting": "8 of 8 in every arm",
-      "problems": [],
-      "matched_form_cells": {
-        "lora_dp8": {
-          "host_ms_per_rank": 120.8,
-          "engine_same_form_ms_per_rank": 51.5,
-          "ratio": 2.35
-        },
-        "train_expert_only_dp8": {
-          "host_ms_per_rank": 401.3,
-          "engine_same_form_ms_per_rank": 228.0,
-          "ratio": 1.76
-        },
-        "freeze_vision_encoder_dp8": {
-          "host_ms_per_rank": 1539.9,
-          "engine_same_form_ms_per_rank": 1111.0,
-          "ratio": 1.39
-        }
-      },
-      "full_form_cells": {
-        "bf16_dp8": {
-          "host_ms_per_rank": 1889.6,
-          "engine_openpi_form_ms_per_rank": 1248.7,
-          "ratio": 1.51,
-          "rounds": [
-            1908.3,
-            1870.9
-          ]
-        },
-        "bf16_gradient_checkpointing_dp8": {
-          "host_ms_per_rank": 2035.6,
-          "engine_openpi_form_ms_per_rank": 1248.5,
-          "ratio": 1.63,
-          "rounds": [
-            2083.8,
-            1987.4
-          ]
-        }
-      },
-      "pairing_correction": "the first pass at these windows compared LeRobot's partial forms against the engine's FULL-parameter step. That measures the difference between two forms and labels it the difference between two implementations, so the three partial cells were rerun with the engine arm in the matching form - dp_host_lerobot.py now builds one engine arm per host form. The two full-parameter rows stay as full-form comparisons because that is what their windows measured",
-      "fp32_dp8": "boundary: the form does not fit one device of this box (measured first_oom_batch=1), and data parallelism replicates its fp32 parameters, gradients and two fp32 moments on every rank, so eight devices do not make it fit",
-      "engine_partial_forms_single_device_for_reference": {
-        "lora": 52.4,
-        "train_expert_only": 64.5,
-        "freeze_vision_encoder": 202.5,
-        "note": "from Matrix A's matched-form windows. Read against the eight-rank column: LoRA costs the same on eight devices as on one (51.5 against 52.4 ms) because there is nothing to exchange that the arithmetic does not already dwarf, while the full-parameter step is 5x slower on eight devices than on one (1253.3 against 239.9) for the same reason read from the other side"
-      }
-    }
+    "per_rank": 1,
+    "global_batch": 8,
+    "per_rank_ms": 1253.3,
+    "samples_per_s": 6.38
+   },
+   {
+    "world": 8,
+    "per_rank": 4,
+    "global_batch": 32,
+    "per_rank_ms": 1627.6,
+    "samples_per_s": 19.66
+   },
+   {
+    "world": 8,
+    "per_rank": 1,
+    "sharding": "on",
+    "global_batch": 8,
+    "per_rank_ms": 1698.9,
+    "samples_per_s": 4.71
+   },
+   {
+    "world": 8,
+    "per_rank": 1,
+    "clipping": "off (diagnostic arm: early updates, so the reduction is issued per layer during the backward)",
+    "global_batch": 8,
+    "per_rank_ms": 1249.9,
+    "samples_per_s": 6.4
+   }
+  ],
+  "single_device_for_reference": {
+   "batch_1_ms": 238.1,
+   "batch_8_ms": 1305.9,
+   "batch_32_ms": 6020.8,
+   "source": "the same delivered build's single-device windows (receipts/timing_final), which is the comparator the ratios above are taken against; the first pass on an earlier build measured 239.9 / 1310.7 / 6058.5"
   },
-  "limits_of_this_reading": [
-    "the C ABI returns a step's mean loss, not its per-element losses, so a dump written by ranks cannot carry the second step's per-sample losses and test_step_reference is unreachable for it; the step-level comparison is made directly on the reduced gradients and the updated parameters, in the campaign's comparison tool, beside the engine's own noise columns from the batch-8 gate rows",
-    "the optimizer-state bytes of a sharded rank are not readable through the ABI (parameters and gradients have reads, states do not), so the sharding is judged on what the step leaves visible: the reduced gradients, the updated parameters, and whether the ranks agree on them",
-    "the eight-rank arms consume the host's doubled batch-4 dump as their sample set: four distinct samples, each present twice, one per rank. That is a real batch split across the ranks rather than eight copies of one sample - stated precisely because a claim about a reduction order should not rest on a loose phrase about the data",
-    "the eight-rank data-parallel arm's sample set is the host's doubled batch-4 dump: four distinct samples, each held twice. That is a real batch split across ranks, not eight copies of one sample, and it is stated exactly because a claim about a reduction order should not rest on a loose phrase about the data"
-  ]
+  "batch_envelope_at_eight": {
+   "note": "existence at per-rank batches beyond 1 and 4, both optimizer shapes, one run each at build 23fa3b2a38fa; no timing is claimed from these arms",
+   "per_rank": {
+    "2": {
+     "shard_off": {
+      "fits": true,
+      "median_rank_ms": 1364.0,
+      "ranks": 8
+     },
+     "shard_on": {
+      "fits": true,
+      "median_rank_ms": 1810.2,
+      "ranks": 8
+     }
+    },
+    "4": {
+     "shard_off": {
+      "fits": true,
+      "median_rank_ms": 1616.6,
+      "ranks": 8
+     },
+     "shard_on": {
+      "fits": true,
+      "median_rank_ms": 2056.2,
+      "ranks": 8
+     }
+    },
+    "6": {
+     "shard_off": {
+      "fits": true,
+      "median_rank_ms": 1960.6,
+      "ranks": 8
+     },
+     "shard_on": {
+      "fits": true,
+      "median_rank_ms": 2403.4,
+      "ranks": 8
+     }
+    },
+    "8": {
+     "shard_off": {
+      "fits": true,
+      "median_rank_ms": 2322.5,
+      "ranks": 8
+     },
+     "shard_on": {
+      "fits": true,
+      "median_rank_ms": 2740.2,
+      "ranks": 8
+     }
+    }
+   }
+  }
+ },
+ "fabric": {
+  "receipt": "the same NCCL, the same all-reduce, no engine in the loop, five iterations per size",
+  "all_reduce": [
+   {
+    "bytes": 6700000000,
+    "median_ms": 1027.5,
+    "bus_gb_per_s": 11.41
+   },
+   {
+    "bytes": 1700000000,
+    "median_ms": 261.0,
+    "bus_gb_per_s": 11.4
+   },
+   {
+    "bytes": 200000000,
+    "median_ms": 30.9,
+    "bus_gb_per_s": 11.34
+   }
+  ],
+  "reading": "the gradient set the step must exchange is 6.70 GB of bf16 and it costs 1.03 s on this box at any size tested, i.e. a bus bandwidth of 11.4 GB/s: there is no NVLink on these cards and the transport is PCIe"
+ },
+ "why_eight_devices_buy_what_they_buy": {
+  "serial_model": "at one sample per rank: 230.0 ms of compute + 1027.5 ms of measured exchange = 1257.5 ms against 1253.3 ms measured, so about 4 ms of the reduction is hidden; at four samples per rank: 662.3 ms (the single-device batch-4 step) plus 1027.5 = 1689.8 against 1627.6 measured, about 62 ms hidden. Between 0.3% and 4% of the reduction overlaps the backward on this fabric, which is the whole of the hiding available",
+  "consequence": "adding devices costs bytes before it saves arithmetic: two ranks are SLOWER than one (2.43 against 4.37 samples/s) and four ranks are still slower (3.58), because the exchange does not shrink with the per-rank batch. Eight ranks at one sample each reach parity with one device running the whole batch (6.40 against 6.39 samples/s); eight ranks at four samples each reach 19.7 samples/s, 3.73x the single device at the same global batch",
+  "sharded_optimizer": "+35% at one sample per rank (1698.9 against 1250.1 ms), because the updated parameters are exchanged on top of the gradients - and the parameters are 7.47 GB, more than the gradients",
+  "no_clipping_diagnostic": "turning clipping off enables the engine's early per-layer reduce-update-gather path, and measures 1249.9 ms against 1253.3 ms with clipping at one sample per rank - 0.3% apart. Where in the step the reduction is issued is not the limit on this box; the bytes on the wire are"
+ },
+ "host_cells": {
+  "note": "the same window with the host at eight devices: openpi PyTorch under DistributedDataParallel, the same global batches, two rounds with the arms alternating position, 8 of 8 ranks reporting in every arm, no other processes on the devices, engine commit 1e564bbacc57, problems []. This is the run that printed one receipt line per form and batch; an earlier window measured the same thing and printed only the batch-8 lines",
+  "world": 8,
+  "rounds": 2,
+  "steps_per_arm": 4,
+  "warmup": 1,
+  "engine_commit": "1e564bbacc57",
+  "problems": [],
+  "cells": [
+   {
+    "global_batch": 8,
+    "host_gradient_checkpointing_ms": 1666.7,
+    "host_no_checkpointing_ms": 1609.5,
+    "engine_ms": 1252.3,
+    "ratio_gc": 1.331,
+    "ratio_nockpt": 1.285
+   },
+   {
+    "global_batch": 16,
+    "host_gradient_checkpointing_ms": 1878.5,
+    "host_no_checkpointing_ms": 1778.5,
+    "engine_ms": 1393.3,
+    "ratio_gc": 1.348,
+    "ratio_nockpt": 1.276
+   }
+  ],
+  "margin_narrows_and_why": {
+   "single_device_ratio_at_batch_8": 1.88,
+   "eight_device_ratio_at_batch_8": 1.33,
+   "explanation": "both arms now pay the same ~1027 ms gradient exchange per step, which does not depend on how the batch is split. host: 547.7 ms per-rank compute at one sample + 1027 = 1575 predicted against 1668 measured (6%); engine: 228.8 + 1027 = 1256 predicted against 1252 measured (0.4%). A fixed cost that both sides pay shrinks any ratio it touches, which is why the single-device matrix is the one comparable with the published A800 and H100 rows",
+   "receipt_refs": [
+    "the eight-device host window log and its dp_window.json"
+   ]
+  },
+  "cells_not_measured": {
+   "openpi_jax_dp8": "boundary: the form replicates fp32 parameters, gradients and two moments on every rank, and it does not fit one device of this box (measured), so eight of them do not make it fit - reconfirmed at 23fa3b2a38fa: the single-device probe still fails inside the jitted initialization at batch 1 (receipts/boundary_confirm/jax_b1.log)",
+   "lerobot_*_dp8": "not run in this campaign: LeRobot's eight-device path is its accelerate-orchestrated trainer, and driving it with this matrix's synthetic batch and its clipping form was not reached before the device time ran out. Recorded as not done; the single-device LeRobot rows above are unaffected"
+  },
+  "spread_note": "the engine's batch-16 arm varied 1363.8-1422.8 ms across the rounds (4%); the batch-8 pair did not vary by more than 0.2%",
+  "lerobot_dp8": {
+   "engine_commit": "1e564bbacc57",
+   "world": 8,
+   "rounds": 2,
+   "ranks_reporting": "8 of 8 in every arm",
+   "problems": [],
+   "matched_form_cells": {
+    "lora_dp8": {
+     "host_ms_per_rank": 120.8,
+     "engine_same_form_ms_per_rank": 51.5,
+     "ratio": 2.35
+    },
+    "train_expert_only_dp8": {
+     "host_ms_per_rank": 401.3,
+     "engine_same_form_ms_per_rank": 228.0,
+     "ratio": 1.76
+    },
+    "freeze_vision_encoder_dp8": {
+     "host_ms_per_rank": 1539.9,
+     "engine_same_form_ms_per_rank": 1111.0,
+     "ratio": 1.39
+    }
+   },
+   "full_form_cells": {
+    "bf16_dp8": {
+     "host_ms_per_rank": 1889.6,
+     "engine_openpi_form_ms_per_rank": 1248.7,
+     "ratio": 1.51,
+     "rounds": [
+      1908.3,
+      1870.9
+     ]
+    },
+    "bf16_gradient_checkpointing_dp8": {
+     "host_ms_per_rank": 2035.6,
+     "engine_openpi_form_ms_per_rank": 1248.5,
+     "ratio": 1.63,
+     "rounds": [
+      2083.8,
+      1987.4
+     ]
+    }
+   },
+   "pairing_correction": "the first pass at these windows compared LeRobot's partial forms against the engine's FULL-parameter step. That measures the difference between two forms and labels it the difference between two implementations, so the three partial cells were rerun with the engine arm in the matching form - dp_host_lerobot.py now builds one engine arm per host form. The two full-parameter rows stay as full-form comparisons because that is what their windows measured",
+   "fp32_dp8": "boundary: the form does not fit one device of this box (measured first_oom_batch=1), and data parallelism replicates its fp32 parameters, gradients and two fp32 moments on every rank, so eight devices do not make it fit - reconfirmed at 23fa3b2a38fa at eight ranks, global batch 8 (receipts/boundary_confirm/lerobot_fp32_dp8.log)",
+   "engine_partial_forms_single_device_for_reference": {
+    "lora": 52.4,
+    "train_expert_only": 64.5,
+    "freeze_vision_encoder": 202.5,
+    "note": "from Matrix A's matched-form windows. Read against the eight-rank column: LoRA costs the same on eight devices as on one (51.5 against 52.4 ms) because there is nothing to exchange that the arithmetic does not already dwarf, while the full-parameter step is 5x slower on eight devices than on one (1253.3 against 239.9) for the same reason read from the other side"
+   }
+  }
+ },
+ "limits_of_this_reading": [
+  "the C ABI returns a step's mean loss, not its per-element losses, so a dump written by ranks cannot carry the second step's per-sample losses and test_step_reference is unreachable for it; the step-level comparison is made directly on the reduced gradients and the updated parameters, in the campaign's comparison tool, beside the engine's own noise columns from the batch-8 gate rows",
+  "the optimizer-state bytes of a sharded rank are not readable through the ABI (parameters and gradients have reads, states do not), so the sharding is judged on what the step leaves visible: the reduced gradients, the updated parameters, and whether the ranks agree on them",
+  "the eight-rank arms consume the host's doubled batch-4 dump as their sample set: four distinct samples, each present twice, one per rank. That is a real batch split across the ranks rather than eight copies of one sample - stated precisely because a claim about a reduction order should not rest on a loose phrase about the data",
+  "the eight-rank data-parallel arm's sample set is the host's doubled batch-4 dump: four distinct samples, each held twice. That is a real batch split across ranks, not eight copies of one sample, and it is stated exactly because a claim about a reduction order should not rest on a loose phrase about the data"
+ ]
 }

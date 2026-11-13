@@ -922,6 +922,29 @@ losses and `test_step_reference` is unreachable for it - the step-level comparis
 reduced gradients and updated parameters instead. And the ABI has no read for optimizer-state bytes, so the
 sharding is judged on what a step leaves visible, not on the state bytes themselves.
 
+Because this target records platform faults, the contract asks a faulty-prone gate for a vote count, and one
+run per setting is a reading rather than a vote. The whole chain - fresh eight-rank dumps (new processes, new
+NCCL reductions, the engine drawing its own optimizer moments), the engine's own gate over each dump against
+the measured yardstick - was therefore run **three times** at build `23fa3b2`, after re-recording the control
+and checking it bitwise reproducible between processes (805 of 805 gradients and 805 of 805 updated
+parameters identical across two processes):
+
+| arm | bitwise of 805 | σ median | σ p99 | σ max | beyond 2σ + 1e-2 | ranks agreeing |
+|---|---|---|---|---|---|---|
+| vote 1, replicated | 1 | 0.442 | 1.01 | 1.42 | 0 | 7 of 7 |
+| vote 1, sharded | 1 | 0.443 | 1.00 | 1.39 | 0 | 7 of 7 |
+| vote 2, replicated | 1 | 0.442 | 1.01 | 1.42 | 0 | 7 of 7 |
+| vote 2, sharded | 1 | 0.443 | 1.00 | 1.39 | 0 | 7 of 7 |
+| vote 3, replicated | 1 | 0.442 | 1.01 | 1.42 | 0 | 7 of 7 |
+| vote 3, sharded | 1 | 0.443 | 1.00 | 1.39 | 0 | 7 of 7 |
+
+Three votes, six arms, unanimous: exactly one gradient tensor in 805 lands bitwise in every arm, the same
+distribution sits inside the engine's own noise, nothing crosses 2σ, and the engine's gate over every dump
+reported OK, 0 failures of 805. The votes reproduce the delivered single run to the third decimal - which is what a deterministic
+reduction over a fixed batch should do even on a power-capped card, since the noise here is arithmetic, not
+thermal. [`benchmarks/ada6000/dp8.json`](../benchmarks/ada6000/dp8.json) `equivalence_m2.votes`;
+logs, per-arm yardstick CSVs and the comparison under `receipts/dp_vote/`.
+
 ### 9.2 What eight devices buy, and what they cost
 
 One process per rank, one device per rank (`Exclusive_Process` compute mode), `NCCL_P2P_LEVEL=SYS` as this
@@ -938,6 +961,24 @@ target's platform fault requires, 6 timed steps after 2 warm-up.
 
 Every row is the median over the ranks of the rerun at `1e564bbacc57`. The first pass at these arms was built
 from an uncommitted tree; its numbers are gone from this document rather than kept because they were close.
+
+The batch envelope at eight devices, which that table probed only at one and four samples per rank, was then
+walked to per-rank 8 - global batch 64 - at build `23fa3b2`, two timed steps per arm, existence rather than
+timing, both optimizer shapes at every size. Everything fit; the sharded arm pays its known toll at every
+size, and rank agreement stays 7 of 7 throughout:
+
+| samples per rank | global batch | replicated ms/rank | sharded ms/rank | sharded toll |
+|---|---|---|---|---|
+| 2 | 16 | 1364.0 | 1810.2 | +33% |
+| 4 | 32 | 1616.6 | 2056.2 | +27% |
+| 6 | 48 | 1960.6 | 2403.4 | +23% |
+| 8 | 64 | 2322.5 | 2740.2 | +18% |
+
+At global batch 64 the replicated arm runs 27.6 samples/s against the single device's 5.3 samples/s at batch
+32 (§ 8.2) - the exchange is a fixed ~1030 ms, so the toll per sample keeps shrinking as the batch grows, and
+the sharding toll shrinks with it: the gather of sharded updates is the same 6.7 GB of bytes whatever the
+batch, spread over more compute. [`benchmarks/ada6000/dp8.json`](../benchmarks/ada6000/dp8.json)
+`scale.batch_envelope_at_eight`; logs under `receipts/dp8_envelope/`.
 
 The partial-parameter arms of the engine, measured on the same eight devices in the same shape, are the clearest
 evidence in this section that the step's eight-device cost is bytes rather than arithmetic - the trainable set
@@ -1023,7 +1064,12 @@ rounds (bf16 1908.3 and 1870.9; checkpointing 2083.8 and 1987.4; LoRA 119.9 and 
 is what their window measured. The LeRobot fp32 form is not on this list: it
 does not fit one device of this box (measured), and data parallelism replicates its fp32 parameters, gradients
 and two fp32 moments on every rank, so eight devices do not make it fit — that cell is a boundary, and it is
-stated as one rather than left as an empty row.
+stated as one rather than left as an empty row. Both boundary cells were re-probed at build `23fa3b2` on the
+eight-rank path: the fp32 window died on all eight ranks with `torch.OutOfMemoryError` at 62.75 MiB free per
+card (the engine's matched fp32 arm in the same window ran, 1584.5 ms per rank), and the openpi JAX single-
+device probe failed in the same place and the same way - rematerialization floor, then RESOURCE_EXHAUSTED at
+the same 288 MiB request. The boundaries are properties of the device, not of the day
+they were first measured (`receipts/boundary_confirm/`).
 
 ### 9.4 The same-batch control, which separates two questions
 
