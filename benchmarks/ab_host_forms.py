@@ -1,6 +1,9 @@
-"""Same-window interleaved A/B against the engine for the openpi JAX and LeRobot hosts, on one GPU.
+"""Same-window interleaved A/B against the engine for the openpi PyTorch, openpi JAX and LeRobot hosts.
 
-The sibling of ab_openpi_torch.py for the two hosts that file does not cover. The window discipline is
+The sibling of ab_openpi_torch.py. --host takes one or more hosts: a two-host window interleaves both
+against the engine inside the same rounds, so a figure of both hosts over one engine column is a set of
+same-window ratios, which on a power-capped device is the only kind a cross-host comparison can be.
+The window discipline is
 shared with it and imported rather than copied: the device sampler that reads only while an arm
 computes, the idle listing taken before each arm, the rounds whose arm order alternates (so no arm is
 always first, which is the artifact that inflated two ratios in an earlier line of this work), and the
@@ -30,6 +33,11 @@ Usage:
   python benchmarks/ab_host_forms.py --host lerobot --mode window --target cuda_sm89 \
       --checkpoint ... --host-checkpoint ... --host-python ... --engine-bin ... \
       --batches 1 4 --forms bf16 fp32 --rounds 2 --out out_dir
+  # 3) one window, two hosts: both interleave against the engine in the same rounds. --host-python is
+  #    then a map: "openpi=/py/for/openpi,lerobot=/py/for/lerobot".
+  python benchmarks/ab_host_forms.py --host openpi lerobot --mode window --target cuda_sm89 \
+      --checkpoint ... --host-checkpoint ... --host-python openpi=$OPENPI_PY,lerobot=$LEROBOT_PY \
+      --engine-bin ... --batches 1 4 8 --forms gc_on bf16_gradient_checkpointing --rounds 2 --out out_dir
 
 Prints, besides the log:
   verifier device: target=<id> arch=<sm_xx> sm_mhz=<N> power_w=<N> temp_c=<N> throttled=<true|false>
@@ -67,6 +75,22 @@ SUMMARY_LINE = re.compile(r"^batch (\d+): median [\d.]+ ms over \d+ steps.*peak 
 # back to another one (an argument swallowed by a newer host, a config default) is caught before its
 # milliseconds are used.
 HOSTS = {
+    # The openpi PyTorch host. The form names (gc_on, gc_off), the two header flags confirmed per form
+    # (the model and the vision tower must both carry the requested state, as in ab_openpi_torch.py) and
+    # the matrix name match that driver, so a receipt line from either file reads the same.
+    "openpi": {
+        "tool": "tools/bench_host_openpi.py",
+        "host_checkpoint": False,
+        "matrix_name": "openpi_pytorch",
+        "header": re.compile(r"gradient checkpointing \{[^}]*'model': (\w+)[^}]*'vision_tower': (\w+)"),
+        "fields": ("model", "vision_tower"),
+        "forms": {
+            "gc_on": [],
+            "gc_off": ["--no-gradient-checkpointing"],
+        },
+        "expect": {"gc_on": {"model": "True", "vision_tower": "True"},
+                   "gc_off": {"model": "False", "vision_tower": "False"}},
+    },
     "openpi_jax": {
         "tool": "tools/bench_host_openpi_jax.py",
         "host_checkpoint": False,
@@ -109,7 +133,7 @@ HOSTS = {
         },
     },
 }
-HOST_DEFAULTS = {"openpi_jax": {}, "lerobot": {"dtype": "bfloat16", "amp": "False", "checkpointing": "False",
+HOST_DEFAULTS = {"openpi": {}, "openpi_jax": {}, "lerobot": {"dtype": "bfloat16", "amp": "False", "checkpointing": "False",
                                                "compile": "False", "freeze_vision": "False", "expert_only": "False",
                                                "lora": "False"}}
 
@@ -145,6 +169,7 @@ ENGINE_FORMS = {
 # shape, the same trainable set. A host form with no entry is timed against the engine's openpi form,
 # as the published LeRobot table does.
 MATCHED = {
+    "openpi": {},  # every form of this host is timed against the engine's openpi form (the base)
     "openpi_jax": {"train_step": "openpi_jax"},
     "lerobot": {
         "fp32": "f32_autocast",
@@ -160,7 +185,7 @@ def host_command(args, host, form, batches):
     spec = HOSTS[host]
     ck = args.host_checkpoint if spec["host_checkpoint"] else args.checkpoint
     return [
-        args.host_python,
+        args.interp[host],
         str(ROOT / spec["tool"]),
         "--checkpoint",
         ck,
@@ -231,12 +256,15 @@ def confirm(args, host, form, text, oom):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--host", required=True, choices=sorted(HOSTS))
+    ap.add_argument("--host", required=True, choices=sorted(HOSTS), nargs="+",
+                    help="one host, or several whose arms interleave against the engine inside one window")
     ap.add_argument("--mode", required=True, choices=["envelope", "window"])
     ap.add_argument("--target", required=True, help="the campaign's target id, e.g. cuda_sm89")
     ap.add_argument("--checkpoint", required=True, help="model.safetensors, what the engine loads")
     ap.add_argument("--host-checkpoint", help="a LeRobot checkpoint directory (config.json + model.safetensors)")
-    ap.add_argument("--host-python", default=sys.executable, help="the interpreter the host is installed in")
+    ap.add_argument("--host-python", default=sys.executable,
+                    help="the interpreter the host is installed in; with several hosts, a map "
+                         "host=/exe,... (entries without = apply to every host not named)")
     ap.add_argument("--engine-bin", required=True, help="built tests/bench_step")
     ap.add_argument("--batches", type=int, nargs="+", default=[1, 4, 8])
     ap.add_argument("--forms", nargs="+", default=None, help="host forms to run (default: all of the host's)")
@@ -251,14 +279,34 @@ def main():
     ap.add_argument("--nvsmi-index", type=int, default=None)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
-    spec = HOSTS[args.host]
-    if spec["host_checkpoint"] and not args.host_checkpoint:
-        ap.error(f"--host {args.host} needs --host-checkpoint (its own checkpoint directory)")
-    forms = args.forms or list(spec["forms"])
-    unknown = [f for f in forms if f not in spec["forms"]]
-    if unknown:
-        ap.error(f"forms of {args.host} unknown: {unknown}")
-    needed = sorted({MATCHED[args.host].get(f, "openpi") for f in forms})
+    # --host-python is one interpreter, or a host=path map (comma separated) when several hosts share a
+    # window. A bare path for every host keeps every single-host invocation from before the map working.
+    args.interp = {}
+    bare = args.host_python
+    for item in args.host_python.split(","):
+        k, sep, v = item.partition("=")
+        if sep:
+            args.interp[k] = v
+        else:
+            bare = item
+    for h in args.host:
+        args.interp.setdefault(h, bare)
+    for h in args.host:
+        if HOSTS[h]["host_checkpoint"] and not args.host_checkpoint:
+            ap.error(f"--host {h} needs --host-checkpoint (its own checkpoint directory)")
+    if args.forms:
+        owners = {f: [h for h in args.host if f in HOSTS[h]["forms"]] for f in args.forms}
+        lost = [f for f, hs in owners.items() if not hs]
+        if lost:
+            ap.error(f"forms of {'/'.join(args.host)} unknown: {lost}")
+        twin = [f for f, hs in owners.items() if len(hs) > 1]
+        if twin:
+            ap.error(f"form {twin} is owned by two selected hosts; run them in separate windows")
+        pairs = [(owners[f][0], f) for f in args.forms]
+    else:
+        pairs = [(h, f) for h in args.host for f in HOSTS[h]["forms"]]
+    forms = [f for _, f in pairs]
+    needed = sorted({MATCHED[h].get(f, "openpi") for h, f in pairs})
     engine_forms = args.engine_forms or needed
     bad_forms = [f for f in engine_forms if f not in ENGINE_FORMS]
     if bad_forms:
@@ -281,12 +329,13 @@ def main():
     records = []
     engine_commits = set()
 
-    def arm(kind, name, cmd, env, form=None, engine_form=None, round_=None, asked=()):
+    def arm(kind, name, cmd, env, form=None, engine_form=None, round_=None, asked=(), host=None):
         a = run_arm(name, cmd, env, out, index, round_ if round_ is not None else 0)
         with open(a["log"], "a") as f:
             f.write("# form env: " + json.dumps({k: v for k, v in sorted(env.items()) if k.startswith("FRT_TRAIN_")}) + "\n")
         text = a["text"]
-        rec = {"kind": kind, "arm": name, "form": form, "engine_form": engine_form, "round": round_, "rc": a["rc"],
+        rec = {"kind": kind, "arm": name, "host": host, "form": form, "engine_form": engine_form,
+               "round": round_, "rc": a["rc"],
                "log": a["log"], "device": a["device"], "idle_before": a["idle_before"], "problem": None,
                "medians": {}, "peaks": {}, "status": {}}
         if kind == "engine":
@@ -313,7 +362,7 @@ def main():
                 rec["medians"][b] = statistics.median(v)
                 rec["status"][b] = "ok"
             rec["peaks"] = peaks
-            rec["problem"] = confirm(args, args.host, form, text, bool(OOM_SIGNATURE.search(text)))
+            rec["problem"] = confirm(args, host, form, text, bool(OOM_SIGNATURE.search(text)))
             # a batch the arm was asked to run but produced no timed step for: the process died there (the
             # host benches do not catch an out-of-memory), or it failed for another reason the signature names
             for b in asked:
@@ -341,10 +390,10 @@ def main():
                 if rec["status"]["*"] != "ok":
                     print(f"  engine_{ef}: stopping the envelope at batch {b} (memory grows with the batch)", flush=True)
                     break
-        for f in forms:
+        for h, f in pairs:
             for b in args.batches:
-                rec = arm("host", f"host_{f}_b{b}", host_command(args, args.host, f, [b]), dict(os.environ),
-                          form=f, asked=[b])
+                rec = arm("host", f"host_{f}_b{b}", host_command(args, h, f, [b]), dict(os.environ),
+                          form=f, asked=[b], host=h)
                 if rec["status"][b] != "ok":
                     print(f"  host_{f}: stopping the envelope at batch {b} (memory grows with the batch)", flush=True)
                     break
@@ -365,9 +414,9 @@ def main():
                 f"arm=engine_{ef} batches_attempted={[b for b, _ in entries]} "
                 f"first_oom_batch={first_oom['engine_' + ef]}"
             )
-        for f in forms:
+        for h, f in pairs:
             entries = [(b, r) for b in args.batches for r in records
-                       if r["kind"] == "host" and r["form"] == f and r["arm"].endswith(f"b{b}")]
+                       if r["kind"] == "host" and r["host"] == h and r["form"] == f and r["arm"].endswith(f"b{b}")]
             # an arm can stop fitting (a device fact) or fail for a reason that has nothing to do with memory
             # (a host that refuses a configuration). Reporting the second as the first teaches a wrong lesson.
             oom = [b for b, r in entries if r["status"].get(b) == "oom"]
@@ -394,13 +443,13 @@ def main():
 
     # ---- window: the batches that fit, arm order alternated by round
     for r in range(args.rounds):
-        order = [("host", f) for f in forms] + [("engine", ef) for ef in engine_forms]
+        order = [("host", h, f) for h, f in pairs] + [("engine", None, ef) for ef in engine_forms]
         if r % 2:
             order = order[::-1]
-        for kind, name in order:
+        for kind, h, name in order:
             if kind == "host":
-                arm("host", f"host_{name}", host_command(args, args.host, name, args.batches),
-                    dict(os.environ), form=name, round_=r, asked=args.batches)
+                arm("host", f"host_{name}", host_command(args, h, name, args.batches),
+                    dict(os.environ), form=name, round_=r, asked=args.batches, host=h)
             else:
                 for b in args.batches:
                     arm("engine", f"engine_{name}_b{b}", engine_command(args, b), engine_env(args, name),
@@ -422,7 +471,7 @@ def main():
     print(nvsmi())
     print(f"device listing after the window (nvidia-smi index {index}): {json.dumps(idle_listing(index))}")
     engine_id = sorted(engine_commits)[0][:12] if len(engine_commits) == 1 else "mixed"
-    host_tool = pathlib.Path(HOSTS[args.host]["tool"]).stem
+    host_tool = "+".join(sorted({pathlib.Path(HOSTS[h]["tool"]).stem for h, _ in pairs}))
     path = f"engine:bench_step({'+'.join(engine_forms)})|host:{host_tool}({'+'.join(forms)})"
     if args.form_probe:
         path += f"|engine-form-probe:{pathlib.Path(args.form_probe).name}"
@@ -434,12 +483,12 @@ def main():
         f"temp_c={temp:.0f} throttled={'true' if throttled else 'false'}"
     )
     rows = []
-    for f in forms:
-        ef = MATCHED[args.host].get(f, "openpi")
+    for h, f in pairs:
+        ef = MATCHED[h].get(f, "openpi")
         for b in args.batches:
             h_vals, h_rounds = [], {}
             for r in records:
-                if r["kind"] == "host" and r["form"] == f:
+                if r["kind"] == "host" and r["host"] == h and r["form"] == f:
                     text = pathlib.Path(r["log"]).read_text()
                     steps, _ = parse_host(text, args.warmup)
                     if b in steps:
@@ -456,16 +505,17 @@ def main():
                 print(f"batch {b} {f}: no reading (host {len(h_vals)} steps, engine {len(e_vals)} steps)")
                 continue
             h, e = statistics.median(h_vals), statistics.median(e_vals)
-            rows.append({"host_form": f, "engine_form": ef, "batch": b, "host_ms": h, "engine_ms": e,
+            matrix_name = HOSTS[h].get("matrix_name", h)
+            rows.append({"host": matrix_name, "host_form": f, "engine_form": ef, "batch": b, "host_ms": h, "engine_ms": e,
                          "ratio": h / e, "host_per_round": h_rounds, "engine_per_round": e_rounds,
                          "host_samples": len(h_vals), "engine_samples": len(e_vals)})
             print(
-                f"batch {b:3d} {f:28s} host {h:8.1f} ms | engine[{ef}] {e:7.1f} ms | host/engine {h / e:5.2f} | "
+                f"batch {b:3d} {matrix_name} {f:28s} host {h:8.1f} ms | engine[{ef}] {e:7.1f} ms | host/engine {h / e:5.2f} | "
                 f"per round host {json.dumps({k: round(v, 1) for k, v in h_rounds.items()})} "
                 f"engine {json.dumps({k: round(v, 1) for k, v in e_rounds.items()})}"
             )
             print(
-                f"verifier host_matrix: host={args.host} form={f} target={args.target} engine={engine_id} "
+                f"verifier host_matrix: host={matrix_name} form={f} target={args.target} engine={engine_id} "
                 f"host_ms={h:.1f} engine_ms={e:.1f} interleaved={'true' if args.rounds > 1 else 'false'} batch={b}"
             )
     print(
