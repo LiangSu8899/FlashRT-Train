@@ -74,7 +74,7 @@ def update(trainer, value_head, value_opt, transitions: Transitions, advantage, 
            global_batch: int, micro_batch: int, clip: float, value_clip: float, huber_delta: float, value_max_grad_norm: float = 1.0):
     """`epochs` passes over the same global batches `parts` (index tensors). Returns per-step statistics."""
     buffer, phases = transitions.buffer, transitions.phases
-    stats = {"loss": [], "clipped": [], "kl": [], "vloss": [], "grad_norm": [], "clip_coefficient": []}
+    stats = {"loss": [], "clipped": [], "kl": [], "vloss": [], "grad_norm": [], "clip_coefficient": [], "value_grad_norm": []}
     for _ in range(epochs):
         for part in parts:
             trainer.zero_gradients()
@@ -104,7 +104,7 @@ def update(trainer, value_head, value_opt, transitions: Transitions, advantage, 
                 phases.lap("statistics")
             result = trainer.optimizer_step(lr)
             phases.lap("optimizer step")
-            torch.nn.utils.clip_grad_norm_(value_head.parameters(), value_max_grad_norm)
+            value_norm = torch.nn.utils.clip_grad_norm_(value_head.parameters(), value_max_grad_norm)  # the norm before clipping
             value_opt.step()
             phases.lap("critic step")
             stats["loss"].append(sums["loss"])
@@ -113,4 +113,5 @@ def update(trainer, value_head, value_opt, transitions: Transitions, advantage, 
             stats["kl"].append(sums["kl"] / part.numel())
             stats["grad_norm"].append(result.grad_total_norm)
             stats["clip_coefficient"].append(result.clip_coefficient)
+            stats["value_grad_norm"].append(float(value_norm))
     return stats

@@ -37,6 +37,7 @@ from flashrt_train.rl.buffer import RolloutBuffer
 from flashrt_train.rl.collect import Collector
 from flashrt_train.rl.draws import Draws
 from flashrt_train.rl.envs.libero import ACTION_DIM, ENV_ACTION_DIM, EnvPool, Policy, Tasks
+from flashrt_train.rl.flow import SDE_STEPS
 from flashrt_train.rl.phases import Phases
 from flashrt_train.rl.records import RecordLayout, Records
 from flashrt_train.rl.value import ValueHead
@@ -59,6 +60,11 @@ def parse():
     ap.add_argument("--execute", type=int, default=10, help="actions executed per chunk")
     ap.add_argument("--max-steps", type=int, default=480, help="episode length in environment steps")
     ap.add_argument("--noise-level", type=float, default=0.5, help="the flow-SDE transition's noise level")
+    ap.add_argument("--sde-step", default="euler-maruyama", choices=SDE_STEPS,
+                    help="the stochastic step's discretization: Euler-Maruyama, or the step that keeps the path's marginal "
+                         "(its last step has no noise and is never the scored one)")
+    ap.add_argument("--bootstrap", action="store_true",
+                    help="an episode the step limit cut is valued past its last decision by the critic (default: the limit is an end)")
     ap.add_argument("--update-epochs", type=int, default=4)
     ap.add_argument("--global-batch", type=int, default=256, help="rollout slots (environments x episodes x chunks) per optimizer step")
     ap.add_argument("--micro-batch", type=int, default=64, help="transitions per backward; a global batch accumulates over them")
@@ -149,7 +155,7 @@ def main():
         for i in ids:
             prompts[i] = language
     print(f"{args.suite} tasks {which}: {args.envs} environments x {args.rollouts} episodes per iteration, up to {horizon_chunks} chunks each "
-          f"({slots} slots); {args.cameras} camera slots, {args.steps} denoising steps, noise level {args.noise_level}; GEMM algorithms: {args.gemm_algo}; "
+          f"({slots} slots); {args.cameras} camera slots, {args.steps} denoising steps, noise level {args.noise_level}{'' if args.sde_step == 'euler-maruyama' else ' (' + args.sde_step + ' step)'}; GEMM algorithms: {args.gemm_algo}; "
           f"{args.update_epochs} epochs x {global_batches} global batches of {args.global_batch} slots, micro-batch {args.micro_batch}, "
           f"lr {args.lr:g} / value {args.value_lr:g}, AdamW {args.adamw}", flush=True)
 
@@ -160,7 +166,8 @@ def main():
     phases = Phases(synchronize) if args.phases else Phases()
     draws = Draws(args.seed)
     collector = Collector(policy, pool, prompts, action_dim=ACTION_DIM, steps=args.steps, noise_level=args.noise_level,
-                          execute=args.execute, max_steps=args.max_steps, draws=draws, reward=args.reward, phases=phases)
+                          execute=args.execute, max_steps=args.max_steps, draws=draws, reward=args.reward, phases=phases,
+                          sde_step=args.sde_step, bootstrap=args.bootstrap)
 
     def report_phases(title, per, unit):
         seconds = phases.take()
@@ -333,7 +340,8 @@ def main():
         t1 = time.time()
         order = torch.randperm(n, generator=torch.Generator().manual_seed(args.seed * 1000 + iteration)).to(dev)
         check = readings.replay_check(transitions, order, micro_batch=args.micro_batch, limit=args.replay_check, clip=args.clip)
-        row.update({"transitions": n, "train_success": wins / episodes, "rollout_s": t_roll, "policy_s": clock["policy"], "sim_s": clock["sim"]})
+        row.update({"transitions": n, "train_success": wins / episodes, "rollout_s": t_roll, "policy_s": clock["policy"], "sim_s": clock["sim"],
+                    "sde_step": args.sde_step, "bootstrapped_episodes": len(buffer.after)})
         row.update(check)
         t_check = time.time() - t1
         phases.take()
@@ -369,6 +377,7 @@ def main():
                     "loss": float(np.mean(stats["loss"])), "clip_fraction": float(np.mean(stats["clipped"])),
                     "approx_kl": float(np.mean(stats["kl"])), "approx_kl_last": stats["kl"][-1], "value_loss": float(np.mean(stats["vloss"])),
                     "grad_norm": float(np.mean(stats["grad_norm"])), "clip_coefficient": float(np.mean(stats["clip_coefficient"])),
+                    "value_grad_norm": float(np.mean(stats["value_grad_norm"])),
                     "explained_variance": explained, "advantage_std": float(adv[:n].std())})
         if before is not None:  # what the first iteration's steps moved, among the stored values
             row["moved"] = readings.moved(trained, before, readings.stored_values(trainer, trained, dev))
@@ -380,7 +389,7 @@ def main():
                   f"[{check['ratio_min']:.4f}, {check['ratio_max']:.4f}]; ") if check else ""
         print(f"[{iteration:3d}] train success {wins}/{episodes} = {wins / episodes:.2f}; {n} transitions; {replay}"
               f"update: {len(stats['loss'])} steps, kl {row['approx_kl']:+.2e} (last {row['approx_kl_last']:+.2e}), clip fraction "
-              f"{row['clip_fraction']:.3f}, grad norm {row['grad_norm']:.3f}, value loss {row['value_loss']:.4f}, explained variance "
+              f"{row['clip_fraction']:.3f}, grad norm {row['grad_norm']:.3f} (critic {row['value_grad_norm']:.3f}), value loss {row['value_loss']:.4f}, explained variance "
               f"{explained:+.2f}; rollout {t_roll:.0f} s (policy {clock['policy']:.0f}, simulators {clock['sim']:.0f}), update {t_update:.0f} s",
               flush=True)
         if args.json:

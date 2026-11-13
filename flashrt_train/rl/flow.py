@@ -24,6 +24,15 @@ The Euler-Maruyama step keeps the marginal only to first order in d. In terms of
 from t to t' = t - d leaves (t' - sigma^2 d / (2 t)) on x_1 and adds sigma sqrt(d) of fresh noise, a variance of
 t'^2 + d^2 (sigma^2 / t + sigma^4 / (4 t^2)) where the path has t'^2: `excess_noise_variance` is that surplus. At five
 steps it is not small, and the last step's share lands on the action itself.
+
+The other step offered, "marginal", keeps the path's marginal exactly: with the same fresh noise s = sigma sqrt(d),
+
+    x' = (1 - t') x_0 + sqrt(t'^2 - s^2) x_1 + s eps
+
+so the noise at t' is t'^2 again, part of it kept from x_1 and part of it new. It needs s <= t', which the last step
+(t' = 0) meets only with s = 0: that step is deterministic and is not one a policy gradient can score
+(`stochastic_steps`), and what the rollout executes then carries no noise the path does not have. Which of the two
+explores better is a matter for a run, not for this file.
 """
 
 from __future__ import annotations
@@ -55,18 +64,37 @@ def _sde_sigma(t: np.ndarray, noise_level: float) -> np.ndarray:
     return (noise_level * np.sqrt(t / (1.0 - den))).astype(np.float32)
 
 
-def flow_schedule(steps: int, noise_level: float = 0.0) -> Schedule:
+SDE_STEPS = ("euler-maruyama", "marginal")
+
+
+def flow_schedule(steps: int, noise_level: float = 0.0, step: str = "euler-maruyama") -> Schedule:
     """`steps` uniform steps from t = 1 to 0. noise_level 0 is the Euler step (a = 1, b = -1/steps, no noise); otherwise
-    every step is the flow-SDE transition at that noise level (two steps at least)."""
+    every step is the flow-SDE transition at that noise level (two steps at least), discretized as `step` says: the
+    Euler-Maruyama step, or the one that keeps the path's marginal (whose last step has no noise)."""
+    if step not in SDE_STEPS:
+        raise ValueError(f"step {step!r}: one of {SDE_STEPS}")
     t, d = _times(steps)
     if noise_level == 0.0:
         return Schedule(t, np.ones(steps, dtype=np.float32), (-d).astype(np.float32), None)
     sigma = _sde_sigma(t, noise_level)
     w0 = 1.0 - (t - d)  # on x_0
-    w1 = (t - d) - sigma * sigma * d / (2.0 * t)  # on x_1
+    if step == "marginal":
+        s = np.sqrt(d) * sigma
+        s[-1] = 0.0  # t' = 0: the action has no noise on the path
+        if np.any(s > t - d):
+            raise ValueError(f"noise level {noise_level}: a step's noise exceeds the path's at the time it lands on")
+        w1 = np.sqrt((t - d) ** 2 - s * s)  # on x_1: with s of fresh noise, t' in all
+    else:
+        s = np.sqrt(d) * sigma
+        w1 = (t - d) - sigma * sigma * d / (2.0 * t)  # on x_1
     a = (w0 + w1).astype(np.float32)
     b = ((1.0 - t) * w1 - t * w0).astype(np.float32)
-    return Schedule(t, a, b, (np.sqrt(d) * sigma).astype(np.float32))
+    return Schedule(t, a, b, s.astype(np.float32))
+
+
+def stochastic_steps(schedule: Schedule) -> list[int]:
+    """The steps of a stochastic schedule that have noise: the ones a transition's log-probability exists for."""
+    return [k for k, s in enumerate(schedule.sigma) if s > 0.0]
 
 
 def one_stochastic_step(ode: Schedule, sde: Schedule, k: int) -> Schedule:

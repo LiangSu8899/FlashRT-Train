@@ -9,8 +9,9 @@ The collector does not know the simulator. It needs
     device), `prefix(inputs)` (the kept prefix), `env_actions(raw)` (the environment's actions from the model's), `horizon`, `device`, `trainer`.
 
 Every environment step is one prefix and one sampled chunk. In a stochastic rollout one denoising step, drawn for the
-round, is the flow-SDE transition and the others are deterministic; that transition, the prefix feature and the prefix
-record go to the buffer.
+round among the steps that have noise, is the flow-SDE transition and the others are deterministic; that transition,
+the prefix feature and the prefix record go to the buffer. With `bootstrap`, an episode the step limit cut also leaves
+the prefix feature of the observation after its last chunk (`buffer.after`), for the critic to value.
 
 Nothing is drawn from a stream (`draws.Draws`): an episode's noise is addressed by the episode's key and the
 decision's index, and the stochastic step by the round's key and the decision's index. An episode therefore does not
@@ -24,19 +25,22 @@ import time
 import torch
 
 from .draws import NOISE, STEP_NOISE, Draws
-from .flow import flow_schedule, one_stochastic_step
+from .flow import flow_schedule, one_stochastic_step, stochastic_steps
 from .phases import Phases
 
 
 class Collector:
     def __init__(self, policy, pool, prompts, *, action_dim: int, steps: int, noise_level: float, execute: int, max_steps: int,
-                 draws: Draws, reward: float = 1.0, phases: Phases | None = None):
+                 draws: Draws, reward: float = 1.0, phases: Phases | None = None, sde_step: str = "euler-maruyama",
+                 bootstrap: bool = False):
         self.policy, self.pool, self.prompts = policy, pool, prompts
         self.trainer, self.dev = policy.trainer, policy.device
         self.action_dim, self.steps, self.execute, self.max_steps, self.reward = action_dim, steps, execute, max_steps, reward
         self.draws = draws
+        self.bootstrap = bootstrap  # an episode the step limit cut leaves the feature of its last observation
         self.ode = flow_schedule(steps)
-        self.sde = flow_schedule(steps, noise_level) if noise_level else None
+        self.sde = flow_schedule(steps, noise_level, sde_step) if noise_level else None
+        self.stochastic = stochastic_steps(self.sde) if noise_level else []
         self.feature_dim = self.trainer.policy_feature_dim()
         self.clock = {"policy": 0.0, "sim": 0.0}
         self.phases = phases or Phases()
@@ -46,6 +50,27 @@ class Collector:
         block = self.draws.normals(stream, keys, [decision] * len(keys), (self.policy.horizon, self.action_dim))
         return torch.from_numpy(block).to(self.dev)
 
+    def _prefix(self, obs, active):
+        policy, phases = self.policy, self.phases
+        held = policy.observation([obs[i] for i in active], [self.prompts[i] for i in active])
+        phases.lap("observation to device")
+        policy.prefix(held)
+        phases.lap("prefix")
+        feat = torch.empty(len(active), self.feature_dim, device=self.dev)
+        self.trainer.policy_prefix_features(feat)
+        phases.lap("prefix feature")
+        return held, feat
+
+    def features(self, obs, active):
+        """The prefix features of the active environments' observations; no chunk is sampled."""
+        t0 = time.time()
+        self.phases.start()
+        held, feat = self._prefix(obs, active)
+        self.trainer.synchronize()
+        del held
+        self.clock["policy"] += time.time() - t0
+        return feat
+
     def act(self, obs, active, keys, decision, schedule, eps_step=None, trace=False):
         """Prefix and one sampled chunk for the active environments at their `decision`-th decision: (raw actions,
         (trace x, trace v), prefix feature). `keys` maps an environment to its episode's key."""
@@ -53,13 +78,7 @@ class Collector:
         policy, trainer, dev, phases = self.policy, self.trainer, self.dev, self.phases
         self.calls += 1
         phases.start()
-        held = policy.observation([obs[i] for i in active], [self.prompts[i] for i in active])  # alive until the sampler has run
-        phases.lap("observation to device")
-        policy.prefix(held)
-        phases.lap("prefix")
-        feat = torch.empty(len(active), self.feature_dim, device=dev)
-        trainer.policy_prefix_features(feat)
-        phases.lap("prefix feature")
+        held, feat = self._prefix(obs, active)  # the observation stays alive until the sampler has run
         t, a, b, s = schedule
         n = len(active)
         noise = self._normals(NOISE, [keys[i] for i in active], decision)
@@ -106,7 +125,7 @@ class Collector:
                     t0 = time.time()
                     replies = self.pool.receive(sent)
                     self.clock["sim"] += time.time() - t0
-                    still = []
+                    still, cut = [], []
                     for j, (i, (head, arrays)) in enumerate(zip(sent, replies)):
                         obs[i], steps[i], success[i] = arrays, steps[i] + head["steps"], head["success"]
                         if buffer is not None:
@@ -114,13 +133,19 @@ class Collector:
                             buffer.reward[row0 + j] = self.reward if head["success"] else 0.0
                         if not success[i] and steps[i] < self.max_steps:
                             still.append(i)
+                        elif not success[i] and buffer is not None and self.bootstrap:
+                            cut.append((i, row0 + j))
+                    if cut:  # the step limit cut these episodes: what the critic will value past their last decision
+                        feat = self.features(obs, [i for i, _ in cut])
+                        for (_, row), f in zip(cut, feat):
+                            buffer.after[row] = f.clone()
                     g["active"], g["sent"], g["decision"] = still, None, g["decision"] + 1
                 active, decision = g["active"], g["decision"]
                 if not active:
                     continue
                 row0 = None
                 if buffer is not None:
-                    k = self.draws.index(round_key, decision, self.steps)
+                    k = self.stochastic[self.draws.index(round_key, decision, len(self.stochastic))]
                     raw, (tx, tv), feat = self.act(obs, active, keys, decision, one_stochastic_step(self.ode, self.sde, k), eps_step=k, trace=True)
                     t0 = time.time()
                     self.phases.start()

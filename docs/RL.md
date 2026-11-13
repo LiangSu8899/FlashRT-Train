@@ -62,9 +62,9 @@ Each is an argument or a small function, not a property of the engine.
 | scored elements of a chunk | the executed actions × the environment's dimensions | the whole horizon |
 | which step is stochastic | one index for the whole batch, uniform | one per sample |
 | the first step's σ (singular at t = 1) | its denominator taken at the second time | exclude the first step |
-| discretization of the SDE step | Euler–Maruyama | a step that keeps the path's marginal exactly |
+| discretization of the SDE step | Euler–Maruyama | a step that keeps the path's marginal exactly (`flow_schedule(step="marginal")`; its last step has no noise and is never the scored one) |
 | advantage normalization | over the iteration, `std + 1e-5` | none; per task |
-| an episode cut by the step limit | an end (no bootstrap) | bootstrap from the critic (`returns.gae(bootstrap=)`) |
+| an episode cut by the step limit | an end (no bootstrap) | bootstrap from the critic's value of the observation after the last chunk (`Collector(bootstrap=True)`: one more prefix per cut episode) |
 | weighting of decisions | every episode weighs the same | every decision weighs the same |
 | value loss | Huber, clipped to the rollout's value | plain squared error |
 | critic head | MLP (1024, 512, 256) on the mean valid prefix token | distributional |
@@ -220,7 +220,11 @@ between two iterations: the trained parameters as stored, the optimizer's
 state of each (AdamW's two moments and, with fp32 master weights, the master
 copy the stored value is the rounding of; `Trainer.read_state`), the step
 count, the critic and its optimizer. The bytes go between the device and the
-file through host memory, so a checkpoint allocates nothing on the device. There is no generator state to keep,
+file through host memory, so a checkpoint allocates nothing on the device, and
+on the host they are one buffer: released, it goes back to the system, where a
+buffer per parameter and state would stay with the process's allocator (several
+times the checkpoint's size, in a process that otherwise holds under a
+gigabyte). There is no generator state to keep,
 because nothing in the loop draws from a stream: the noise, the stochastic
 step and the initial state of every episode are addressed. A run resumed at
 iteration k is the run that did not stop, field for field.

@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import torch
 
-from flashrt_train.rl.flow import excess_noise_variance, flow_schedule, joint_log_prob, log_prob_elements, one_stochastic_step
+from flashrt_train.rl.flow import excess_noise_variance, flow_schedule, joint_log_prob, log_prob_elements, one_stochastic_step, stochastic_steps
 
 
 @pytest.mark.parametrize("steps", [1, 3, 5, 10])
@@ -48,6 +48,30 @@ def test_one_step_from_the_path_carries_the_documented_excess_noise(steps, level
         assert mean == pytest.approx((1.0 - t_next) * m, abs=2e-6)
         assert var - t_next * t_next == pytest.approx(excess[k], rel=1e-4, abs=1e-7)
     assert excess[-1] > 0.0  # the last step lands on the action itself, where the path has no noise left
+
+
+@pytest.mark.parametrize("steps,level", [(5, 0.5), (5, 0.2), (4, 0.5), (10, 0.3)])
+def test_the_marginal_step_lands_on_the_paths_marginal(steps, level):
+    """The same point-mass action: one "marginal" step from N((1 - t) m, t^2) lands on N((1 - t') m, t'^2), with the
+    Euler-Maruyama step's fresh noise on every step but the last, which has none."""
+    s, em = flow_schedule(steps, level, "marginal"), flow_schedule(steps, level)
+    m = 0.7
+    for k in range(steps):
+        t, t_next = float(s.times[k]), float(s.times[k]) - 1.0 / steps
+        a, b, sd = float(s.a[k]), float(s.b[k]), float(s.sigma[k])
+        gain, offset = a + b / t, -b * m / t
+        assert gain * (1.0 - t) * m + offset == pytest.approx((1.0 - t_next) * m, abs=2e-6)
+        assert gain * gain * t * t + sd * sd == pytest.approx(t_next * t_next, abs=2e-6)
+    np.testing.assert_array_equal(s.sigma[:-1], em.sigma[:-1])
+    assert s.sigma[-1] == 0.0 and s.a[-1] + s.b[-1] / float(s.times[-1]) == pytest.approx(0.0, abs=2e-6)  # lands on x_0
+    assert stochastic_steps(s) == list(range(steps - 1)) and stochastic_steps(em) == list(range(steps))
+
+
+def test_the_marginal_step_refuses_noise_the_path_has_no_room_for():
+    with pytest.raises(ValueError, match="exceeds"):
+        flow_schedule(5, 1.5, "marginal")
+    with pytest.raises(ValueError, match="one of"):
+        flow_schedule(5, 0.5, "heun")
 
 
 def test_one_stochastic_step_replaces_one_step_only():
