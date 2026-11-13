@@ -287,7 +287,7 @@ def write_dump(cfg, out, grad_host, param_host, trainer, trainable):
     meta.update({
         "dp_world": cfg["world"],
         "dp_sharding": "on" if cfg["shard"] else "off",
-        "dp_per_rank_batch": cfg["per_rank_batch"],
+        "dp_per_rank_batch": cfg["per_rank_batch"], "dp_replicated_inputs": bool(cfg.get("replicate")),
         "dp_inputs_from": cfg["inputs_from"],
         "dp_source": "benchmarks/dp_step.py",
         "adam_step": 1.0,
@@ -321,7 +321,7 @@ def build_rank_inputs(args, out):
 
     src = load_file(pathlib.Path(args.inputs_from) / "inputs.safetensors")
     src_batch = batch_axis(src)
-    global_batch = args.world * args.per_rank
+    global_batch = args.per_rank if args.replicate else args.world * args.per_rank
     tiles = -(-global_batch // src_batch)  # ceil
     d2 = {}
     for k, v in src.items():
@@ -333,7 +333,10 @@ def build_rank_inputs(args, out):
     dir_ = out / "rank_inputs"
     dir_.mkdir(parents=True, exist_ok=True)
     for r in range(args.world):
-        sl = slice(r * args.per_rank, (r + 1) * args.per_rank)
+        # --replicate: every rank gets the *same* samples. That is the contract's control - it separates
+        # "the group is wired right and the launcher is neutral" from "reducing N partial sums of a batch
+        # changes the answer", which is the thing that must not be conflated with the first.
+        sl = slice(0, args.per_rank) if args.replicate else slice(r * args.per_rank, (r + 1) * args.per_rank)
         part = {k: (v[sl].contiguous() if v.dim() >= 1 and int(v.shape[0]) == global_batch else v)
                 for k, v in d2.items()}
         # lang_masks/time are host arrays in the binding: keep their batch axis aligned with the slice
@@ -352,7 +355,7 @@ def build_rank_inputs(args, out):
         sdir = out / "rank_inputs_step2"
         sdir.mkdir(parents=True, exist_ok=True)
         for r in range(args.world):
-            sl = slice(r * args.per_rank, (r + 1) * args.per_rank)
+            sl = slice(0, args.per_rank) if args.replicate else slice(r * args.per_rank, (r + 1) * args.per_rank)
             part = {f"step2_{k}": (v[sl].contiguous() if v.dim() >= 1 and int(v.shape[0]) == global_batch else v)
                     for k, v in full.items()}
             p = sdir / f"rank{r}.safetensors"
@@ -462,6 +465,9 @@ def main():
                          "accumulation order of the very GEMMs being compared)")
     ap.add_argument("--comm-wait-s", type=int, default=240)
     ap.add_argument("--engine-bin", default="", help="an engine binary to read its own build header from")
+    ap.add_argument("--replicate", action="store_true",
+                    help="every rank gets the same samples (the control that separates a correct group from a "
+                         "correct reduction); global batch is per-rank, not world times per-rank")
     ap.add_argument("--no-dump", action="store_true",
                     help="time the step without writing the reference-layout dump: a dump is 16 GB per setting, "
                          "and a scaling arm has nothing to gate - it is asked only how long the step takes")
@@ -499,6 +505,8 @@ def main():
         sdir = out / label
         sdir.mkdir(parents=True, exist_ok=True)
         rank_inputs, step2_files, global_batch = build_rank_inputs(args, sdir)
+        if args.replicate:
+            label += "_replicated"
         (sdir / "id_file").unlink(missing_ok=True)
         cfgs = []
         for r in range(args.world):
