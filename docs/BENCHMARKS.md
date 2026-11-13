@@ -751,10 +751,14 @@ smaller part of a step whose GEMMs sit closer to the machine's limit. Reading th
 ceiling **at the step's shapes**, not at a square matrix: summing the arithmetic from the engine's own GEMM
 range labels gives 108.4 TFLOP per batch-8 step through 1014.6 ms of kernel time, so **106.9 TFLOP/s** -
 which is above the 97.4 TFLOP/s sustained 8192³ ceiling, and that is not a contradiction but the point:
-measured alone at the shapes this step issues, the same capped card sustains 96.7 to 128.1 TFLOP/s depending
-on shape, because a power-limited device's rate is a property of the arithmetic intensity of the call, not a
-single number on a datasheet. Against the ceiling of its own shapes the step's GEMM time is at that rate. The
-door that claim leaves open is algorithm choice, so it was measured rather than assumed: with cuBLASLt's
+measured alone at the shapes this step issues, the same capped card sustains **90.0 to 120.9 TFLOP/s** (median
+102.1, every arm at the cap, two segments each), because a power-limited device's rate is a property of the
+arithmetic intensity of the call, not a single number on a datasheet. Against that shape-matched ceiling the
+step's GEMMs run at 104.7% of the median and below the fastest single shape - which is the honest way to say
+the GEMMs are at this machine's rate: there is no large gap to close there, and the claim is now backed by the
+arms rather than by an inference from a square matrix.
+
+The door that claim leaves open is algorithm choice, so it was measured rather than assumed: with cuBLASLt's
 autotune enabled the same batch-8 step runs **1242.5 ms against 1282.7 ms** on the heuristic's first choice -
 3.1% faster, with 32 of the step's GEMM families landing on a non-first-ranked algorithm. It is not free. The
 same run's *step digest changes*, forward loss included, which is what `gemm_algo` being documented as a Tier-2
@@ -899,6 +903,32 @@ The sharded optimizer costs a further 35% at one sample per rank because it exch
 (7.47 GB) on top of the gradients. And the diagnostic that tests the other hypothesis - turning clipping off,
 which is what enables the engine's early reduce-update-gather path - changes nothing measurable at one sample
 per rank (1255.6 against 1250.1 ms): where the reduction is issued is not the limit on this box; the bytes are.
+
+### 9.3 The host at eight devices, and why the margin narrows
+
+The same window, with the host's own trainer under `DistributedDataParallel` (its production form: TF32 as its
+constructor sets it, clip 1.0, foreach AdamW, the same synthetic batch sliced contiguously per rank), two
+rounds with the arms alternating position, 8 of 8 ranks reporting in every arm, `problems: []`.
+
+| global batch | host, checkpointing | host, no checkpointing | engine | engine vs host |
+|---|---|---|---|---|
+| 8 | 1668.0 ms | 1610.5 ms | **1252.0 ms** | 1.33× / 1.29× |
+| 16 | 1899.8 ms | 1778.4 ms | **1364.3 ms** | 1.39× / 1.30× |
+
+Against the single-device matrix the engine's margin **shrinks**: 1.88× at batch 8 on one GPU becomes 1.33× on
+eight. That is not a regression in the engine and it is not a coincidence; it is the toll. Both implementations
+now pay the same ~1027 ms of gradient exchange per step, which does not depend on how the batch is split:
+
+| | per-rank compute at one sample | + exchange (measured) | step measured |
+|---|---|---|---|
+| host, checkpointing | 547.7 ms | 1575 ms predicted | **1668 ms** |
+| engine | 228.8 ms | 1256 ms predicted | **1252 ms** |
+
+The prediction is within 6% of the measurement on the host and within 0.4% on the engine, and because the added
+term is the same for both, a ratio of 2466 to 1311 becomes a ratio of 1668 to 1252. A fixed cost shared by both
+arms shrinks any ratio it touches — which is the honest reading of what eight of these cards do to this
+comparison, and it is why the single-device matrix is the one that should be compared with the published A800
+and H100 rows.
 
 ## 10. Method notes
 

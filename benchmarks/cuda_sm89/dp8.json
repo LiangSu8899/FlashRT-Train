@@ -131,17 +131,43 @@
     "no_clipping_diagnostic": "turning clipping off, which is what enables the engine's early per-layer reduce-and-update path, changes nothing measurable at one sample per rank (1255.6 against 1250.1 ms). The reduction was already being issued during the backward; what limits this box is the bytes on the wire, not where in the step they are issued"
   },
   "host_cells": {
-    "note": "the same window with the host at eight devices: openpi PyTorch under DistributedDataParallel, the same global batches, arms alternating position per round",
+    "note": "the same window with the host at eight devices: openpi PyTorch under DistributedDataParallel, the same global batches, arms alternating position per round, 8 of 8 ranks reporting in every arm, no other processes on the devices",
     "world": 8,
-    "cells": "see section 9 of docs/BENCHMARKS.md",
-    "matrix_b_cells_required": [
-      "openpi_pytorch_gradient_checkpointing_dp8",
-      "openpi_pytorch_no_checkpointing_dp8",
-      "openpi_jax_train_step_dp8",
-      "lerobot_*_dp8"
+    "rounds": 2,
+    "steps_per_arm": 4,
+    "warmup": 1,
+    "engine_commit": "1e564bbacc57",
+    "problems": [],
+    "cells": [
+      {
+        "global_batch": 8,
+        "host_gradient_checkpointing_ms": 1668.0,
+        "host_no_checkpointing_ms": 1610.5,
+        "engine_ms": 1252.0,
+        "ratio_gc": 1.33,
+        "ratio_nockpt": 1.29
+      },
+      {
+        "global_batch": 16,
+        "host_gradient_checkpointing_ms": 1899.8,
+        "host_no_checkpointing_ms": 1778.4,
+        "engine_ms": 1364.3,
+        "ratio_gc": 1.39,
+        "ratio_nockpt": 1.3
+      }
     ],
-    "openpi_jax_dp8": "boundary, not a number: the JAX host does not fit one device of this box at batch 1 (XLA dies inside the jitted initialization at 37.48 GiB with the allocator 288 MiB short), and data parallelism replicates the fp32 parameters, gradients and two moments on every rank, so eight devices do not make it fit either",
-    "lerobot_dp8": "not run: LeRobot's eight-device form would need its accelerate-orchestrated trainer driven with the same synthetic batch and the same clipping, and this campaign ran out of device time before it. Recorded as not done rather than left implicit"
+    "margin_narrows_and_why": {
+      "single_device_ratio_at_batch_8": 1.88,
+      "eight_device_ratio_at_batch_8": 1.33,
+      "explanation": "both arms now pay the same ~1027 ms gradient exchange per step, which does not depend on how the batch is split. host: 547.7 ms per-rank compute at one sample + 1027 = 1575 predicted against 1668 measured (6%); engine: 228.8 + 1027 = 1256 predicted against 1252 measured (0.4%). A fixed cost that both sides pay shrinks any ratio it touches, which is why the single-device matrix is the one comparable with the published A800 and H100 rows",
+      "receipt_refs": [
+        "the eight-device host window log and its dp_window.json"
+      ]
+    },
+    "cells_not_measured": {
+      "openpi_jax_dp8": "boundary: the form replicates fp32 parameters, gradients and two moments on every rank, and it does not fit one device of this box (measured), so eight of them do not make it fit",
+      "lerobot_*_dp8": "not run in this campaign: LeRobot's eight-device path is its accelerate-orchestrated trainer, and driving it with this matrix's synthetic batch and its clipping form was not reached before the device time ran out. Recorded as not done; the single-device LeRobot rows above are unaffected"
+    }
   },
   "limits_of_this_reading": [
     "the C ABI returns a step's mean loss, not its per-element losses, so a dump written by ranks cannot carry the second step's per-sample losses and test_step_reference is unreachable for it; the step-level comparison is made directly on the reduced gradients and the updated parameters, in the campaign's comparison tool, beside the engine's own noise columns from the batch-8 gate rows",

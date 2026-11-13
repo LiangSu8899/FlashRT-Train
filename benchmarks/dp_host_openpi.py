@@ -273,19 +273,19 @@ def parent(args):
         for x in records:
             if x["arm"] != "host" or x["form"] != f:
                 continue
-            # the batch keys come back from the ranks as strings, so the membership test has to use the same
-            # spelling the arm wrote; comparing an int against a str-keyed dict matches nothing, which is how
-            # a complete, clean window printed no host_matrix lines at all
-            b = next((str(bb) for bb in args.batches if str(bb) in x["median_per_rank_ms"]), None)
-            if b is None:
-                continue
-            e = next((y for y in eng if b in y["median_per_rank_ms"]), None)
-            if e is None:
-                continue
-            h, em = x["median_per_rank_ms"][b], e["median_per_rank_ms"][b]
-            print(f"verifier host_matrix: host=openpi_pytorch form={f}_dp8 target={args.target} engine={engine_id} "
-                  f"host_ms={h:.1f} engine_ms={em:.1f} interleaved={'true' if args.rounds > 1 else 'false'} "
-                  f"batch={b} world={args.ranks}")
+            # one line per (form, batch): taking only the first batch present left a two-batch window with
+            # receipt lines for half of it, and the numbers for the other half lived only in the JSON
+            for bb in args.batches:
+                b = str(bb)
+                if b not in x["median_per_rank_ms"]:
+                    continue
+                e = next((y for y in eng if b in y["median_per_rank_ms"]), None)
+                if e is None:
+                    continue
+                h, em = x["median_per_rank_ms"][b], e["median_per_rank_ms"][b]
+                print(f"verifier host_matrix: host=openpi_pytorch form={f}_dp8 target={args.target} engine={engine_id} "
+                      f"host_ms={h:.1f} engine_ms={em:.1f} interleaved={'true' if args.rounds > 1 else 'false'} "
+                      f"batch={b} world={args.ranks}")
     others = max([x["others"] for x in records], default=0)
     print(f"verifier experiment: target={args.target} engine={engine_id} "
           f"path=host:ddp({'+'.join(args.forms)})|engine:Trainer(shard={'+'.join(args.engine_sharding)}) "
