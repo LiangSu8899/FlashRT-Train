@@ -378,15 +378,15 @@
    }
   },
   "margin_curve": {
-   "note": "the paired host/engine windows at global batch 8 for worlds 1/2/4/8 (the figure's numbers); worlds 2/4/8 measured 2026-11-14 at 21161258d5b3 (two rounds each, host median over the round lines), world 1 from the final-tip window at 8758fd2bb42e. The delivered \u00a7 9.3 pair at 1e564bb (1666.7 against 1252.3, 1.331\u00d7) repeats inside window drift: 1671.0 against 1253.7 here.",
+   "note": "the paired host/engine windows at global batch 8 for worlds 1/2/4/8 (the figure's numbers); worlds 2/4/8 measured 2026-11-14 at 21161258d5b3 (two rounds each, host median over the round lines), world 1 from the combined window at 19fbf07186e3. The delivered \u00a7 9.3 pair at 1e564bb (1666.7 against 1252.3, 1.331\u00d7) repeats inside window drift: 1671.0 against 1253.7 here.",
    "cells": [
     {
      "world": 1,
      "global_batch": 8,
-     "host_ms": 2465.7,
-     "engine_ms": 1304.3,
-     "ratio": 1.89,
-     "engine_build": "8758fd2bb42e"
+     "host_ms": 2453.8,
+     "engine_ms": 1303.5,
+     "ratio": 1.882,
+     "engine_build": "19fbf07186e3"
     },
     {
      "world": 2,
@@ -414,7 +414,7 @@
     }
    ],
    "receipt_refs": [
-    "receipts/final_tip/openpi_torch.log",
+    "receipts/hosts_window/window.json",
     "receipts/dp_margin/host_window_2.log",
     "receipts/dp_margin/host_window_4.log",
     "receipts/dp_margin/host_window_8.log"
@@ -498,19 +498,19 @@
    8
   ],
   "host_ms": [
-   2465.7,
+   2453.8,
    1890.6,
    1735.2,
    1671.0
   ],
   "engine_ms": [
-   1304.3,
+   1303.5,
    1212.6,
    1244.8,
    1253.7
   ],
   "ratio": [
-   "1.89\u00d7",
+   "1.88\u00d7",
    "1.56\u00d7",
    "1.39\u00d7",
    "1.33\u00d7"
@@ -520,7 +520,7 @@
    "engine": "FlashRT-Train, data parallel"
   },
   "title": "\u03c00.5 training step, RTX 6000 Ada: the host-vs-engine margin as devices are added, global batch 8",
-  "subtitle": "each pair is one interleaved window, host and engine alternating rounds, medians over the ranks and rounds; the same eight samples per step at every world; builds: 1 GPU at 8758fd2bb42e, 2/4/8 GPUs at 21161258d5b3",
-  "footnote": "the margin narrows from 1.89\u00d7 on one GPU to 1.33\u00d7 on eight, passing 1.56\u00d7 at two and 1.39\u00d7 at four. Both arms now include the same ring all-reduce of the 6.70 GB gradient set - ~590 ms across two ranks, ~880 across four, 1027.5 measured across eight (11.4 GB/s bus bandwidth, no NVLink). The engine's step flattens against that floor (1304 / 1213 / 1245 / 1254 ms), because its per-rank compute is already small; the host's keeps falling as ranks slice a much larger compute (2466 / 1891 / 1735 / 1671 ms). A ratio whose denominator stops falling narrows - it is the fabric, not a regression. Each pair is same-window; the four pairs were not run in one window, so the bars of different worlds are read as a curve of ratios, not compared against each other."
+  "subtitle": "each pair is one interleaved window, host and engine alternating rounds, medians over the ranks and rounds; the same eight samples per step at every world; builds: 1 GPU at 19fbf07186e3, 2/4/8 GPUs at 21161258d5b3",
+  "footnote": "the margin narrows from 1.88\u00d7 on one GPU to 1.33\u00d7 on eight, passing 1.56\u00d7 at two and 1.39\u00d7 at four. Both arms now include the same ring all-reduce of the 6.70 GB gradient set - ~590 ms across two ranks, ~880 across four, 1027.5 measured across eight (11.4 GB/s bus bandwidth, no NVLink). The engine's step flattens against that floor (1304 / 1213 / 1245 / 1254 ms), because its per-rank compute is already small; the host's keeps falling as ranks slice a much larger compute (2454 / 1891 / 1735 / 1671 ms). A ratio whose denominator stops falling narrows - it is the fabric, not a regression. Each pair is same-window; the four pairs were not run in one window, so the bars of different worlds are read as a curve of ratios, not compared against each other."
  }
 }

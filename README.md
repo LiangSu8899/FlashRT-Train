@@ -144,7 +144,7 @@ needs more than the 44.4 GiB this card reports at any batch, and the engine in
 the JAX host's own form stops there too. LeRobot's plain bf16 fits only
 through batch 2, which is why its checkpointed form is the one shown. As
 devices are added the margin narrows continuously - on the same global batch,
-1 GPU / 2 / 4 / 8 read **1.89× / 1.56× / 1.39× / 1.33×** - and the reason is
+1 GPU / 2 / 4 / 8 read **1.88× / 1.56× / 1.39× / 1.33×** - and the reason is
 the fabric: no NVLink, so the 6.7 GB gradient set all-reduces over PCIe at
 11.4 GB/s bus bandwidth, an exchange the engine's small per-rank compute
 cannot amortize away and the host's large one can

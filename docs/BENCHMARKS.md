@@ -1054,7 +1054,7 @@ The same paired window at two and four devices - the missing middle of that sent
 
 | world, global batch 8 | host, ms per step | engine, ms per step | host ÷ engine |
 |---|---|---|---|
-| 1 GPU (the final-tip window of § 8.1) | 2465.7 | 1304.3 | **1.89×** |
+| 1 GPU (the combined window of § 8.8, at `19fbf07`) | 2453.8 | 1303.5 | **1.88×** |
 | 2 GPUs | 1890.6 | 1212.6 | **1.56×** |
 | 4 GPUs | 1735.2 | 1244.8 | **1.39×** |
 | 8 GPUs | 1671.0 | 1253.7 | **1.33×** |
@@ -1064,7 +1064,7 @@ The same paired window at two and four devices - the missing middle of that sent
 Read the two columns separately: the engine's step **flattens** against the exchange floor (1304 / 1213 /
 1245 / 1254 ms - the ring all-reduce of the 6.70 GB gradient set costs ~590 ms across two ranks, ~880 across
 four, 1027.5 measured across eight), because its per-rank compute is already small; the host's step keeps
-**falling** as ranks slice a much larger compute (2466 / 1891 / 1735 / 1671 ms). A ratio whose denominator
+**falling** as ranks slice a much larger compute (2454 / 1891 / 1735 / 1671 ms). A ratio whose denominator
 stops falling narrows - it is the fabric, not a regression. The world-8 pair repeats the delivered
 `1e564bb` numbers (1666.7 against 1252.3, 1.331×) inside window drift, which is what four separate
 interleaved windows should produce. Each pair is same-window; the pairs share no window with each other, so
