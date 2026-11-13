@@ -40,7 +40,7 @@ Three things set it apart:
 
 ```bash
 git clone https://github.com/LiangSu8899/FlashRT-Train.git && cd FlashRT-Train
-cmake -S native -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=80   # 80: A100/A800, 90: H100/H800
+cmake -S native -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=80   # 80: A100/A800, 89: RTX 6000 Ada, 90: H100/H800
 cmake --build build -j 2 && pip install -e .
 export FRT_TRAIN_LIB=$PWD/build/libflashrt_train.so
 # the public π0.5 base checkpoint (lerobot/pi05_base, safetensors) as $CKPT; the openpi form of the engine:
@@ -119,6 +119,34 @@ PyTorch host in the same window: 7.85× / 2.80× / 2.27× at batch 1 / 8 / 32
 with gradient checkpointing, 5.80× / 2.15× / 1.79× without. On that card the
 engine trains up to batch 224; the host runs out of memory at 128 with
 checkpointing and at 48 without ([docs/BENCHMARKS.md](docs/BENCHMARKS.md) § 7).
+
+On one RTX 6000 Ada 48 GB (`cuda_sm89`) the card sits at its 300 W software
+cap in every window, so absolute milliseconds move with how warm the machine
+is and only same-window ratios travel. This figure is one window: both torch
+hosts interleave with the engine inside the same alternating rounds, and every
+bar divides by that one engine column.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ada6000/hosts_step_dark.svg">
+  <img alt="π0.5 training step time, openpi PyTorch and LeRobot hosts vs FlashRT-Train, batch 1/4/8 on one RTX 6000 Ada" src="docs/assets/ada6000/hosts_step_light.svg" width="860">
+</picture>
+
+Step-time multiples, host over engine, at batch 1 / 4 / 8:
+
+| host, in its training form | 1 | 4 | 8 |
+|---|---|---|---|
+| **openpi PyTorch**, gradient checkpointing | **2.3×** | **2.0×** | **1.9×** |
+| **LeRobot**, bf16 + gradient checkpointing | **2.5×** | **2.1×** | **2.1×** |
+| openpi JAX | — | — | — |
+
+The dash is a measured boundary, not a missing run: openpi JAX's first step
+needs more than the 44.4 GiB this card reports at any batch, and the engine in
+the JAX host's own form stops there too. LeRobot's plain bf16 fits only
+through batch 2, which is why its checkpointed form is the one shown. At
+eight devices the margin narrows to 1.33× (openpi PyTorch, global batch 8) and
+the reason is the fabric: no NVLink, so the 6.7 GB gradient set all-reduces
+over PCIe at 11.4 GB/s bus bandwidth, a toll both implementations pay
+([docs/BENCHMARKS.md](docs/BENCHMARKS.md) § 8.8, § 9).
 
 A step this fast can be fed slower than it runs: LeRobot datasets store the
 cameras as AV1 video and every training sample decodes one frame per camera

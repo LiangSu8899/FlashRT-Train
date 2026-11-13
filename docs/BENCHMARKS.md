@@ -841,6 +841,35 @@ device grants at most 101,376. Its own gate therefore reported a boundary rather
 reaching it, and the gate's own header records the prototype at 0.6× of the GEMM + softmax + GEMM path it would
 replace. The attention the step does use is covered by the kernel gates and by the forward reference above.
 
+### 8.8 The three hosts in one window
+
+[`benchmarks/ada6000/hosts.json`](../benchmarks/ada6000/hosts.json). The receipts above are three windows:
+every ratio in them is same-window, but the windows are adjacent rather than shared, and on this card that
+matters - the engine's batch-1 median read 235.25 ms in the LeRobot window and 238.1 ms in the openpi one,
+so a ratio built across two windows would be a number the machine never produced. This subsection is one
+window: both torch hosts and the engine interleave inside the same alternating rounds (the driver takes
+`--host` as a list for exactly this), and every bar divides by the same engine column.
+
+| arm | batch 1 | batch 4 | batch 8 | host ÷ engine |
+|---|---|---|---|---|
+| engine (`openpi_bf16`, foreach AdamW, auto activation budget) | **238.9** | **658.9** | **1303.5** | — |
+| openpi PyTorch, gradient checkpointing | 544.0 | 1305.1 | 2453.8 | 2.28× / 1.98× / 1.88× |
+| LeRobot, bf16 + gradient checkpointing | 585.5 | 1408.0 | 2677.9 | 2.45× / 2.14× / 2.05× |
+| openpi JAX | out of memory at batch 1 | — | — | — |
+
+![step time, three hosts](assets/ada6000/hosts_step_light.svg)
+
+Build `19fbf07` (`dirty=0`, `cc=sm_89 sass=sm_89 native=true`), two rounds with the arm order alternating,
+medians over 12 timed steps per arm and batch, the device at its 300 W cap in every arm (SM 1080 MHz median,
+`throttled=true`). The engine column agrees with the two published windows inside the 1.2% cross-window
+drift § 8 documents. The JAX row is the boundary of § 8.4 drawn into the figure as a labelled gap: its first
+step needs more than the 44.4 GiB this card reports, at any batch, and the engine in the JAX host's own form
+stops there too. LeRobot's plain bf16 is the other boundary behind the checkpointed form chosen here: it fits
+through batch 2 and stops at 4 (§ 8.3). The ratios sit a hair under the published ones (2.30/2.00/1.89 and
+2.47/2.10/1.98); the arms moved in both directions between the windows (this engine column is slower than the
+LeRobot window's and this openpi host is faster than its own window's), which is window drift, not a trend -
+and it is exactly the effect size § 8 documents as the reason to publish this figure as one window.
+
 ## 9. Eight devices (`cuda_sm89`, data parallel)
 
 Receipt B1 (2026-11-13, engine `1e564bbacc57`, ABI 9, `dirty=0`, `cc=sm_89 sass=sm_89 native=true`).
