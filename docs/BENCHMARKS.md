@@ -912,8 +912,12 @@ rounds with the arms alternating position, 8 of 8 ranks reporting in every arm, 
 
 | global batch | host, checkpointing | host, no checkpointing | engine | engine vs host |
 |---|---|---|---|---|
-| 8 | 1668.0 ms | 1610.5 ms | **1252.0 ms** | 1.33× / 1.29× |
-| 16 | 1899.8 ms | 1778.4 ms | **1364.3 ms** | 1.39× / 1.30× |
+| 8 | 1666.7 ms | 1609.5 ms | **1252.3 ms** | 1.33× / 1.29× |
+| 16 | 1878.5 ms | 1778.5 ms | **1393.3 ms** | 1.35× / 1.28× |
+
+Medians of two rounds; the engine's batch-16 arm is the one row with a spread worth naming (1363.8 to
+1422.8 ms across the rounds, 4%), which is why the batch-8 pair is the headline and the batch-16 ratios are
+given to two decimals rather than one.
 
 Against the single-device matrix the engine's margin **shrinks**: 1.88× at batch 8 on one GPU becomes 1.33× on
 eight. That is not a regression in the engine and it is not a coincidence; it is the toll. Both implementations
@@ -929,6 +933,30 @@ term is the same for both, a ratio of 2466 to 1311 becomes a ratio of 1668 to 12
 arms shrinks any ratio it touches — which is the honest reading of what eight of these cards do to this
 comparison, and it is why the single-device matrix is the one that should be compared with the published A800
 and H100 rows.
+
+### 9.4 The same-batch control, which separates two questions
+
+Whether **splitting a batch** across ranks changes the answer and whether **the group is wired correctly** are
+different questions, and the eight-sample experiment cannot answer the first if it cannot answer the second. So
+every rank was handed the *same* sample - the group's answer must then be the one-device answer, exactly - at
+two, four and eight ranks, against the same launcher's own one-rank run of that sample.
+
+| ranks, identical inputs | gradients bitwise equal to the one-device step | relative distance | in σ of the engine's own noise |
+|---|---|---|---|
+| 2 | **805 of 805** | 0 | 0 |
+| 4 | **805 of 805** | 0 | 0 |
+| 8 | 2 of 805 | median 3.8e-3 | median **0.035 σ**, max 0.32 σ, 0 beyond 2σ |
+
+The reduction is therefore **bitwise at two and four ranks and one bf16 code off at eight** — about thirty times
+*below* the engine's own accumulation noise, with all eight ranks agreeing with rank 0 on both the gradients and
+the updated parameters, in both optimizer shapes. That locates the eight-rank difference in the eight-way
+reduction's partial sums rather than in the launcher, the communicator, or the idea of reducing at all. In the
+real case (distinct samples per rank, § 9.1) the same effect sits at median 0.44 σ, which is the number the
+contract's M2 row expects when bitwise is not on offer.
+
+These control arms were deliberately run as one cold step each (`--steps 1 --warmup 0`) because the digest is
+what they measure: their per-rank milliseconds include cuBLASLt plan creation and the activation-budget
+measurement of a first step, so they are *not* step times and are not comparable with the scaling table above.
 
 ## 10. Method notes
 

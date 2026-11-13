@@ -501,12 +501,13 @@ def main():
     settings = ["on", "off"] if args.sharding == "both" else [args.sharding]
     problems, per_setting = [], {}
     for shard in settings:
-        label = f"world{args.world}_shard_{shard}"
+        # the suffix has to be in the name before the directory is made: adding it afterwards gave replicated
+        # runs the same directory as sharded-batch runs, which is how two different experiments end up
+        # reading each other's dumps
+        label = f"world{args.world}_shard_{shard}" + ("_replicated" if args.replicate else "")
         sdir = out / label
         sdir.mkdir(parents=True, exist_ok=True)
         rank_inputs, step2_files, global_batch = build_rank_inputs(args, sdir)
-        if args.replicate:
-            label += "_replicated"
         (sdir / "id_file").unlink(missing_ok=True)
         cfgs = []
         for r in range(args.world):
