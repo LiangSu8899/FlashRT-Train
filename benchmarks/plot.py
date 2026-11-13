@@ -126,12 +126,73 @@ def hosts_figure(d, out, name):
     print("wrote", sorted(p.name for p in out.iterdir() if p.name.startswith(name)))
 
 
+def dp8_figure(d, out, name):
+    """Data parallel on this box: throughput as devices and batch grow, and the eight-device envelope
+    with the sharding toll beside it. Two figures, one receipt: dp8.json's step and parts blocks."""
+    for theme, th in THEMES.items():
+        plt.rcParams.update({"font.family": "DejaVu Sans", "text.color": th["text"], "axes.labelcolor": th["muted"]})
+        # ---- throughput scaling
+        sc = d["step"]
+        fig, ax = plt.subplots(figsize=(8.6, 4.6), dpi=160)
+        fig.patch.set_facecolor(th["surface"])
+        style(ax, th)
+        xs = range(len(sc["arms"]))
+        bars = ax.bar(xs, sc["samples_per_s"], width=0.55, color=th["series"]["engine"], zorder=3)
+        ax.bar_label(bars, fmt="%.2f", fontsize=8.5, color=th["text"], padding=2)
+        ax.set_xticks(list(xs), sc["arms"])
+        ax.set_ylabel("samples per second", fontsize=9)
+        ax.set_ylim(0, max(sc["samples_per_s"]) * 1.32)
+        ax.set_title(sc["title"], loc="left", fontsize=11, color=th["text"], pad=30)
+        ax.text(0, 1.015, sc["subtitle"], transform=ax.transAxes, fontsize=7.0, color=th["muted"], va="bottom",
+                wrap=True)
+        trans = mtransforms.blended_transform_factory(ax.transData, ax.transAxes)
+        for i, r in enumerate(sc["ratio_vs_one_device"]):
+            ax.text(i, -0.17, r if r else "—", transform=trans, ha="center", va="top", fontsize=8.5,
+                    color=th["text"])
+        ax.text(0, -0.27, sc["footnote"], transform=ax.transAxes, fontsize=7.0, color=th["muted"], ha="left",
+                va="top", wrap=True)
+        fig.tight_layout()
+        fig.savefig(out / f"{name}_step_{theme}.svg", facecolor=th["surface"])
+        fig.savefig(out / f"{name}_step_{theme}.png", facecolor=th["surface"])
+        plt.close(fig)
+
+        # ---- the envelope at eight devices, replicated against sharded
+        en = d["parts"]
+        fig, ax = plt.subplots(figsize=(8.6, 4.6), dpi=160)
+        fig.patch.set_facecolor(th["surface"])
+        style(ax, th)
+        groups = [f"{b} per rank" for b in en["per_rank"]]
+        data = {"replicated": en["replicated_ms"], "sharded": en["sharded_ms"],
+                "labels": {"replicated": en["labels"]["replicated"], "sharded": en["labels"]["sharded"]}}
+        th_dp = dict(th, series={"replicated": th["series"]["engine"], "sharded": th["series"]["host_ckpt"]})
+        grouped(ax, th_dp, groups, ["replicated", "sharded"], data, width=0.3)
+        ax.set_ylabel("ms per rank per step", fontsize=9)
+        ax.set_ylim(0, max(en["sharded_ms"]) * 1.32)
+        ax.set_title(en["title"], loc="left", fontsize=11, color=th["text"], pad=30)
+        ax.text(0, 1.015, en["subtitle"], transform=ax.transAxes, fontsize=7.0, color=th["muted"], va="bottom",
+                wrap=True)
+        trans = mtransforms.blended_transform_factory(ax.transData, ax.transAxes)
+        for i, t in enumerate(en["toll"]):
+            ax.text(i, -0.17, t, transform=trans, ha="center", va="top", fontsize=8.5, color=th["text"])
+        ax.text(0, -0.27, en["footnote"], transform=ax.transAxes, fontsize=7.0, color=th["muted"], ha="left",
+                va="top", wrap=True)
+        ax.legend(frameon=False, fontsize=8, loc="upper left", ncol=1, labelcolor=th["text"])
+        fig.tight_layout()
+        fig.savefig(out / f"{name}_parts_{theme}.svg", facecolor=th["surface"])
+        fig.savefig(out / f"{name}_parts_{theme}.png", facecolor=th["surface"])
+        plt.close(fig)
+    print("wrote", sorted(p.name for p in out.iterdir() if p.name.startswith(name)))
+
+
 def main():
     src = pathlib.Path(sys.argv[1])
     out = pathlib.Path(sys.argv[2])
     out.mkdir(parents=True, exist_ok=True)
     d = json.loads(src.read_text())
     name = src.stem
+    if d.get("dp8"):
+        dp8_figure(d, out, name)
+        return
     if d.get("hosts"):
         hosts_figure(d, out, name)
         return

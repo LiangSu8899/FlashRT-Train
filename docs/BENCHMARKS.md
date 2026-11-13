@@ -962,6 +962,8 @@ target's platform fault requires, 6 timed steps after 2 warm-up.
 Every row is the median over the ranks of the rerun at `1e564bbacc57`. The first pass at these arms was built
 from an uncommitted tree; its numbers are gone from this document rather than kept because they were close.
 
+![DP throughput](assets/ada6000/dp8_step_light.svg)
+
 The batch envelope at eight devices, which that table probed only at one and four samples per rank, was then
 walked to per-rank 8 - global batch 64 - at build `23fa3b2`, two timed steps per arm, existence rather than
 timing, both optimizer shapes at every size. Everything fit; the sharded arm pays its known toll at every
@@ -973,6 +975,8 @@ size, and rank agreement stays 7 of 7 throughout:
 | 4 | 32 | 1616.6 | 2056.2 | +27% |
 | 6 | 48 | 1960.6 | 2403.4 | +23% |
 | 8 | 64 | 2322.5 | 2740.2 | +18% |
+
+![eight-device envelope, replicated against sharded](assets/ada6000/dp8_parts_light.svg)
 
 At global batch 64 the replicated arm runs 27.6 samples/s against the single device's 5.3 samples/s at batch
 32 (§ 8.2) - the exchange is a fixed ~1030 ms, so the toll per sample keeps shrinking as the batch grows, and

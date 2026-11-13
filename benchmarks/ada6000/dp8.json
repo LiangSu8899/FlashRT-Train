@@ -383,5 +383,68 @@
   "the optimizer-state bytes of a sharded rank are not readable through the ABI (parameters and gradients have reads, states do not), so the sharding is judged on what the step leaves visible: the reduced gradients, the updated parameters, and whether the ranks agree on them",
   "the eight-rank arms consume the host's doubled batch-4 dump as their sample set: four distinct samples, each present twice, one per rank. That is a real batch split across the ranks rather than eight copies of one sample - stated precisely because a claim about a reduction order should not rest on a loose phrase about the data",
   "the eight-rank data-parallel arm's sample set is the host's doubled batch-4 dump: four distinct samples, each held twice. That is a real batch split across ranks, not eight copies of one sample, and it is stated exactly because a claim about a reduction order should not rest on a loose phrase about the data"
- ]
+ ],
+ "dp8": true,
+ "step": {
+  "arms": [
+   "1 GPU b1",
+   "2 GPUs b2",
+   "4 GPUs b4",
+   "8 GPUs b8",
+   "8 GPUs b8 sharded",
+   "8 GPUs b32"
+  ],
+  "samples_per_s": [
+   4.35,
+   2.44,
+   3.58,
+   6.38,
+   4.71,
+   19.66
+  ],
+  "ratio_vs_one_device": [
+   null,
+   "0.56\u00d7",
+   "0.82\u00d7",
+   "1.05\u00d7",
+   null,
+   "3.73\u00d7"
+  ],
+  "title": "\u03c00.5 training step, RTX 6000 Ada: throughput as devices and batch grow",
+  "subtitle": "engine data-parallel step, one process per rank, NCCL over PCIe - no NVLink on this box; labels carry the global batch (one sample per rank except the batch-32 arm, which runs four); all rows of the delivered scaling table, one build (1e564bb reruns)",
+  "footnote": "\u00d7 = samples/s against one device on the same global batch, as published; \u2014 = baseline arm, and for the sharded arm the published comparison is +35% against the replicated arm at the same shape rather than against one device. Two and four GPUs are slower than one: the 6.70 GB gradient set costs ~1027 ms of exchange per step at 11.4 GB/s bus bandwidth, a toll independent of how the batch is split. Eight GPUs pay it too - and only win when the batch grows with the devices: 3.73\u00d7 at global batch 32."
+ },
+ "parts": {
+  "per_rank": [
+   "2",
+   "4",
+   "6",
+   "8"
+  ],
+  "replicated_ms": [
+   1364.0,
+   1616.6,
+   1960.6,
+   2322.5
+  ],
+  "sharded_ms": [
+   1810.2,
+   2056.2,
+   2403.4,
+   2740.2
+  ],
+  "toll": [
+   "+33%",
+   "+27%",
+   "+23%",
+   "+18%"
+  ],
+  "labels": {
+   "replicated": "replicated optimizer states",
+   "sharded": "sharded optimizer states"
+  },
+  "title": "\u03c00.5 training step on 8 RTX 6000 Ada: the batch envelope, replicated against sharded",
+  "subtitle": "median over the eight ranks, two timed steps per arm, both optimizer shapes at every size, build 23fa3b2, 8 of 8 ranks reporting and agreeing throughout; global batch is 8 times the per-rank batch; toll = sharded \u00f7 replicated at the same size",
+  "footnote": "everything fits through 8 samples per rank - global batch 64, 27.6 samples/s on the replicated arm - on a 44.42 GiB card. Sharding pays a second pass of the same bytes: gathering the updated states is another ~6.7 GB over the same PCIe fabric, a fixed cost a bigger batch dilutes, so the toll falls from +33% at global 16 to +18% at global 64. The one-sample-per-rank arm (published separately: 1253.3 against 1698.9 ms, +35%) sits on another build and is left out of this figure rather than mixed into it."
+ }
 }
