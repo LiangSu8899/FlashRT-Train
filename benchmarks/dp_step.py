@@ -116,8 +116,12 @@ def rank_main(cfg):
         text_tokens=cfg["text_tokens"],
         max_grad_norm=cfg["max_grad_norm"],
         device=cfg["device"],
-        # the arena wants the device; the reader below wants a few gigabytes of it, and the margin is the
-        # honest way to ask for both rather than hoping the largest parameter fits in what is left
+        # The arena is set explicitly rather than left to "what is free", and this is not cosmetic: cuBLASLt's
+        # heuristic is answered per available workspace, so a trainer that sized its arena from the idle device
+        # and a test that handed itself 12 GiB can be handed different algorithms for the same GEMM - the same
+        # arithmetic with a different accumulation order, which shows up as one-code differences all over the
+        # step and makes a control that should be bit-for-bit come out 805 parameters apart. Pin it and compare.
+        arena_bytes=int(cfg["arena_gib"] * 2**30) if cfg["arena_gib"] else 0,
         arena_margin_bytes=int(cfg["arena_margin_gib"] * 2**30),
         shard_optimizer=cfg["shard"],
     )
@@ -159,8 +163,31 @@ def rank_main(cfg):
     images, tokens, masks, actions, noise, times, extra, actions_dtype = tensors("")
 
     # ---- one step from a fresh state: the reading the gate compares
-    first = trainer.step(images, tokens, masks, actions, noise, lr=cfg["lr"], actions_dtype=actions_dtype,
-                         time=times, **extra)
+    #
+    # The gradients have to be captured *between* the backward and the optimizer, not after the step: the
+    # reference layout the gates read holds them before clipping (that is what dump_reference_openpi.py writes),
+    # and a step's buffers after the optimizer has run hold the clipped ones. At batch 8 the clip coefficient here
+    # is about 0.034, so the two differ by a factor of thirty and the gate reports every parameter as a lead - which
+    # is exactly what it did on the first run of this path. forward_backward leaves the gradients as the backward
+    # made them; optimizer_step clips and updates from them; the capture sits in between.
+    fb = trainer.forward_backward(images, tokens, masks, actions, noise, actions_dtype=actions_dtype,
+                                  time=times, **extra)
+    params = trainer.params()
+    trainable = [p for p in params if p.grad is not None]
+    out = pathlib.Path(cfg["out"])
+    rank_dir = out / f"rank{rank}"
+    rank_dir.mkdir(parents=True, exist_ok=True)
+    grad_rows, grad_host = {}, {}
+    for p in trainable:
+        g = torch.empty(p.shape, dtype=torch_dtype(p.dtype), device=dev)
+        trainer.read_grad(p.index, g)
+        dg, n_el = sample_digest(g)
+        grad_rows[p.name] = {"grad_digest": f"{dg:016x}", "elements": n_el, "dtype": p.dtype}
+        if rank == 0 and cfg["dump"]:
+            grad_host[p.name] = g.cpu()
+        del g
+
+    first = trainer.optimizer_step(cfg["lr"])
     step2 = None
     if cfg.get("step2_inputs"):
         images2, tokens2, masks2, actions2, noise2, times2, extra2, adt2 = tensors("step2_")
@@ -168,37 +195,21 @@ def rank_main(cfg):
                                          time=times2, **extra2)
         del images2, tokens2, actions2, noise2
 
-    params = trainer.params()
-    trainable = [p for p in params if p.grad is not None]
-    out = pathlib.Path(cfg["out"])
-    rank_dir = out / f"rank{rank}"
-    rank_dir.mkdir(parents=True, exist_ok=True)
-
-    def digest(dst, src_tensor):
-        return sample_digest(dst)
-
-    rows = []
-    grad_host, param_host = {}, {}
-    # One buffer at a time, and a margin on the engine's arena: the trainer sizes its arena to the device it
-    # was given, so a reader that wants a gigabyte of scratch for the largest parameter has to be told to ask
-    # for the room before the arena takes it - and the gradient's digest has to be finished, and its buffer
-    # freed, before the parameter's is allocated.
+    # the parameters after the step, in the same one-buffer-at-a-time order; the gradients were captured above,
+    # between the backward and the optimizer, which is the point of splitting the step in two
+    rows, param_host = [], {}
     for p in trainable:
-        g = torch.empty(p.shape, dtype=torch_dtype(p.dtype), device=dev)
-        trainer.read_grad(p.index, g)
-        dg, n_el = sample_digest(g)
-        rows.append({"index": p.index, "name": p.name, "dtype": p.dtype, "elements": n_el,
-                     "grad_digest": f"{dg:016x}"})
-        if rank == 0 and cfg["dump"]:
-            grad_host[p.name] = g.cpu()
-        del g
         v = torch.empty(p.shape, dtype=torch_dtype(p.dtype), device=dev)
         trainer.read_param(p.index, v)
         dp, _ = sample_digest(v)
-        rows[-1]["param_digest"] = f"{dp:016x}"
+        entry = grad_rows[p.name]
+        entry["param_digest"] = f"{dp:016x}"
+        entry["index"] = p.index
+        entry["name"] = p.name
         if rank == 0 and cfg["dump"]:
             param_host[p.name] = v.cpu()
         del v
+        rows.append(entry)
 
     # ---- the steady state: keep stepping the same weights, time it
     torch.cuda.synchronize()
@@ -217,7 +228,9 @@ def rank_main(cfg):
         "world": world,
         "device": cfg["device"],
         "sharding": "on" if cfg["shard"] else "off",
-        "step1_loss_mean": first.loss_mean,
+        # the loss of the first forward comes from the forward itself: optimizer_step does no forward, so its
+        # StepResult reports the arithmetic of the clip and the update, not a loss
+        "step1_loss_mean": fb.loss_mean,
         "step1_grad_total_norm": first.grad_total_norm,
         "step1_clip_coefficient": first.clip_coefficient,
         "step2_loss_mean": None if step2 is None else step2.loss_mean,
@@ -439,6 +452,10 @@ def main():
     ap.add_argument("--state-subset", type=int, default=64)
     ap.add_argument("--arena-margin-gib", type=float, default=6.0,
                     help="device memory left out of the engine's arena so the rank can read parameters back")
+    ap.add_argument("--arena-gib", type=float, default=12.0,
+                    help="the engine arena the ranks are given, pinned so it matches the native tests' 12 GiB "
+                         "(cuBLASLt answers its heuristic per workspace, so free-memory sizing changes the "
+                         "accumulation order of the very GEMMs being compared)")
     ap.add_argument("--comm-wait-s", type=int, default=240)
     ap.add_argument("--engine-bin", default="", help="an engine binary to read its own build header from")
     ap.add_argument("--no-nccl-sys", action="store_true",
@@ -487,7 +504,7 @@ def main():
                 "rank_inputs_step2": step2_files, "step2_inputs": bool(step2_files), "dump": True,
                 "id_file": str(sdir / "id_file"),
                 "comm_wait_s": args.comm_wait_s, "per_rank_batch": args.per_rank, "inputs_from": args.inputs_from,
-                "state_subset": args.state_subset, "arena_margin_gib": args.arena_margin_gib,
+                "state_subset": args.state_subset, "arena_margin_gib": args.arena_margin_gib, "arena_gib": args.arena_gib,
                 "one_minus_beta1": 1.0 - args.beta1, "one_minus_beta2": 1.0 - args.beta2,
             })
         env = dict(os.environ)
