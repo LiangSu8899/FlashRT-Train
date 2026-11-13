@@ -646,7 +646,7 @@ made in it are verdicts.
 
 `benchmarks/ab_openpi_torch.py`, three rounds with the arms alternating position, 6 timed steps after 2
 warm-up per arm and round, nothing else on the device before or after any arm
-([`benchmarks/cuda_sm89/openpi_torch.json`](../benchmarks/cuda_sm89/openpi_torch.json)).
+([`benchmarks/ada6000/openpi_torch.json`](../benchmarks/ada6000/openpi_torch.json)).
 
 | batch | openpi PyTorch, checkpointing | openpi PyTorch, no checkpointing | engine | engine vs checkpointing | vs no-checkpointing |
 |---|---|---|---|---|---|
@@ -662,7 +662,7 @@ overhead is what the engine's ratio is partly made of; per sample, the host fall
 the engine from 238.1 to 163 ms by batch 8. Engine and host in this table are the same arithmetic: `openpi_bf16`,
 `foreach` AdamW, clip 1.0, TF32 as the host's constructor sets it.
 
-![step time](assets/cuda_sm89/openpi_torch_step_light.svg)
+![step time](assets/ada6000/openpi_torch_step_light.svg)
 
 ### 8.2 The batch envelope, and where each arm stops fitting
 
@@ -681,7 +681,7 @@ still fitting at 32. On a 44.42 GiB device the envelope truncates well before th
 
 ### 8.3 The LeRobot host in its forms
 
-[`benchmarks/cuda_sm89/lerobot.json`](../benchmarks/cuda_sm89/lerobot.json). The envelope is one fresh
+[`benchmarks/ada6000/lerobot.json`](../benchmarks/ada6000/lerobot.json). The envelope is one fresh
 process per arm and batch (neither host bench catches an out-of-memory, so one process walking the envelope
 could not tell "does not fit" from "crashed"); the windows are two interleaved rounds at the batches the
 envelope showed to fit.
@@ -751,7 +751,7 @@ because that form replicates the optimizer state across ranks.
 ### 8.5 Where the time goes, and what the ceiling is at these shapes
 
 Engine only, `nsys` CUDA trace of `bench_step` at batch 8 with the automatic activation budget, 6 steps
-([`benchmarks/cuda_sm89/openpi_torch.json`](../benchmarks/cuda_sm89/openpi_torch.json)): 1276.6 ms of kernel
+([`benchmarks/ada6000/openpi_torch.json`](../benchmarks/ada6000/openpi_torch.json)): 1276.6 ms of kernel
 time against a 1305.9 ms step, so 29.3 ms is gaps and launch overhead.
 
 | kernels | ms per step | of kernel time |
@@ -844,7 +844,7 @@ replace. The attention the step does use is covered by the kernel gates and by t
 ## 9. Eight devices (`cuda_sm89`, data parallel)
 
 Receipt B1 (2026-11-13, engine `1e564bbacc57`, ABI 9, `dirty=0`, `cc=sm_89 sass=sm_89 native=true`).
-[`benchmarks/cuda_sm89/dp8.json`](../benchmarks/cuda_sm89/dp8.json).
+[`benchmarks/ada6000/dp8.json`](../benchmarks/ada6000/dp8.json).
 
 The multi-GPU code has been in this repository since its first data-parallel commit and has never been
 driven: there was no rank launcher anywhere in it, and no published number from a multi-rank run on any
