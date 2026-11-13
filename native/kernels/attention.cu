@@ -386,13 +386,37 @@ void launch(const uint16_t* q, const uint16_t* k, const uint16_t* v, const uint8
 // 128-row blocks halve the K/V streaming and give every scheduler two warps; 64-row blocks when 128-row ones would not
 // fill the device (one block per SM either way).
 template <bool kWriteStats>
+// The largest dynamic shared-memory block this device will grant on opt-in. It decides whether the 128-row
+// shape can run at all: that shape asks for 102400 bytes, and an Ada (sm_89) device caps an opt-in block at
+// 101376, so on it cudaFuncSetAttribute fails and the fused path would throw instead of computing. The block
+// rows are an occupancy choice, not a rounding point - every row's key tiles are walked in the same order at
+// either width - so a device that cannot host the wide shape runs the narrow one. Queried per process, which
+// is per device in every user of this kernel (a data-parallel rank is its own process).
+inline int shared_memory_optin_limit() {
+  static int limit = 0;
+  if (!limit) {
+    int device = 0;
+    cudaGetDevice(&device);
+    if (cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) != cudaSuccess || limit <= 0) {
+      limit = 49152;  // the static default: the narrow shape is the only one that is sure to fit
+    }
+  }
+  return limit;
+}
+
 void launch_shape(const uint16_t* q, const uint16_t* k, const uint16_t* v, const uint8_t* mask, uint16_t* out, float* row_max, float* row_sum,
                   float* row_count, float scale, int64_t batch, int64_t q_tokens, int64_t heads, int64_t k_len) {
   static int sms = 0;
-  if (!sms) cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0);
+  if (!sms) {
+    int device = 0;
+    cudaGetDevice(&device);  // the device this call runs on, not the first one the process could see
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
+  }
   const int64_t rows = q_tokens * heads, blocks128 = (rows + 127) / 128 * batch;
   static const int force = std::getenv("FRT_ATTN_ROWS") ? std::atoi(std::getenv("FRT_ATTN_ROWS")) : 0;
-  const bool wide = force ? force == 128 : (blocks128 >= sms && 128 % heads == 0 && 128 / heads <= kMaxTokens);
+  const bool wide = force ? force == 128
+                          : (blocks128 >= sms && static_cast<size_t>(shared_memory_optin_limit()) >= Shape<128>::kSmemBytes &&
+                             128 % heads == 0 && 128 / heads <= kMaxTokens);
   if (wide) {
     launch<128, kWriteStats>(q, k, v, mask, out, row_max, row_sum, row_count, scale, batch, q_tokens, heads, k_len);
   } else {
