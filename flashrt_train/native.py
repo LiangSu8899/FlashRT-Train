@@ -15,7 +15,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
-ABI_VERSION = 8
+ABI_VERSION = 9
 BF16, F32, I64 = 0, 1, 2
 _DTYPE_NAMES = {BF16: "bf16", F32: "f32", I64: "i64"}
 
@@ -123,6 +123,7 @@ def _load():
     lib.frt_trainer_step.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Inputs), ctypes.c_double, ctypes.POINTER(_Result)]
     lib.frt_trainer_forward_backward.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Inputs), ctypes.POINTER(_Result)]
     lib.frt_trainer_optimizer_step.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.POINTER(_Result)]
+    lib.frt_trainer_gather_updates.argtypes = [ctypes.c_void_p]
     lib.frt_trainer_unproduced_gradients.argtypes = [ctypes.c_void_p]
     lib.frt_trainer_unproduced_gradients.restype = ctypes.c_char_p
     lib.frt_trainer_param_count.argtypes = [ctypes.c_void_p]
@@ -364,6 +365,15 @@ class Trainer:
         r = _Result()
         self._check(self._lib.frt_trainer_optimizer_step(self._h, float(lr), ctypes.byref(r)))
         return StepResult(r.loss_mean, r.grad_total_norm, r.clip_coefficient, r.optimizer_steps)
+
+    def gather_updates(self) -> None:
+        """Finish a data-parallel step taken as forward_backward + optimizer_step.
+
+        With the optimizer sharded, a rank updates only the byte ranges it owns; frt_trainer_step does the gather
+        that gives every rank its peers' updated parameters, and the split path has to ask for it. Without this call
+        the parameters outside a rank's own range stay at their pre-step values, silently - the ABI's version 9
+        exists to make that completion reachable."""
+        self._check(self._lib.frt_trainer_gather_updates(self._h))
 
     def set_comm(self, world: int, rank: int, unique_id: bytes) -> None:
         """Join a data-parallel group: after every backward the ranks' gradients are averaged (DeepSpeed's order)."""

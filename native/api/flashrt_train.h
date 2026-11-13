@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define FRT_TRAIN_ABI_VERSION 8
+#define FRT_TRAIN_ABI_VERSION 9
 
 typedef struct frt_trainer frt_trainer;
 
@@ -125,6 +125,15 @@ int frt_trainer_forward_backward(frt_trainer* trainer, const frt_step_inputs* in
 
 /* Clip and AdamW on the gradients of the last forward_backward (requires the optimizer). */
 int frt_trainer_optimizer_step(frt_trainer* trainer, double lr, frt_step_result* result);
+
+/* Complete a data-parallel step that was taken through the two calls above rather than through frt_trainer_step.
+   With the optimizer sharded each rank holds and updates only its own byte ranges of the flat gradient layout, and
+   frt_trainer_step performs the gather that hands every rank the parameters its peers updated; frt_trainer_optimizer_step
+   alone does not. A host that splits the step - to read the gradients as the backward left them, before the clip
+   scales them, or to overlap work of its own - is otherwise left with stale parameters outside its own range, with
+   no error to say so. No-op without a communicator, or with the optimizer states replicated (shard_optimizer = 0),
+   where every rank already updates everything. */
+int frt_trainer_gather_updates(frt_trainer* trainer);
 
 /* In-graph parameters whose gradient the last backward found no producer for (zeroed), newline-separated; "" if none. */
 const char* frt_trainer_unproduced_gradients(frt_trainer* trainer);

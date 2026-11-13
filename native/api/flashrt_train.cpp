@@ -621,6 +621,18 @@ int frt_trainer_optimizer_step(frt_trainer* trainer, double lr, frt_step_result*
   }
 }
 
+int frt_trainer_gather_updates(frt_trainer* trainer) {
+  if (!trainer) return fail("trainer is required");
+  try {
+    trainer->make_current();
+    trainer->gather_all_units();  // returns by itself when there is no communicator or nothing is sharded
+    trainer->finish();
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
 const char* frt_trainer_unproduced_gradients(frt_trainer* trainer) { return trainer ? trainer->unproduced.c_str() : ""; }
 
 int64_t frt_trainer_param_count(const frt_trainer* trainer) { return trainer ? static_cast<int64_t>(trainer->weights->params().size()) : 0; }

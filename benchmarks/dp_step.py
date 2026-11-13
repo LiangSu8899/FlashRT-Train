@@ -188,6 +188,10 @@ def rank_main(cfg):
         del g
 
     first = trainer.optimizer_step(cfg["lr"])
+    # the completion the fused path does and the split path could not, until ABI 9: with the optimizer sharded,
+    # a rank's own byte ranges are the only ones it updated, and the rest of the parameters stay stale until the
+    # gather runs. Without this, rank agreement on the updated parameters is 0 of 7 and no error says why.
+    trainer.gather_updates()
     step2 = None
     if cfg.get("step2_inputs"):
         images2, tokens2, masks2, actions2, noise2, times2, extra2, adt2 = tensors("step2_")
