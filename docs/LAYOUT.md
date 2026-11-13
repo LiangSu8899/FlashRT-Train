@@ -40,7 +40,7 @@ toolchain under `native/targets/<target>/`, a model's bundle under
 | `tests/native/reference/` | m0 load, m1 forward, m2 backward, m3 step, reduction order, activation policy, C ABI | timing | public checkpoint and reference dump |
 | `tests/native/targets/<target>/` | platform voting, target-specialized kernel comparisons | shared tests | the target's hardware |
 | `tests/python/` | frontend, host adapter and probe tests | GPU-heavy runs | CPU or small GPU |
-| `benchmarks/` | step, GEMM, optimizer, softmax benchmarks and the interleaved A/B driver; every run prints the receipt lines below | correctness tests | same-window interleaved A/B only |
+| `benchmarks/` | step, GEMM, optimizer, softmax benchmarks; the interleaved A/B driver for the single-device hosts (`ab_openpi_torch.py`), the envelope-and-window driver for the hosts that report their own out-of-memory (`ab_host_forms.py`), the rank launcher for the engine's data-parallel step (`dp_step.py`) and the host's eight-device window (`dp_host_openpi.py`); every run prints the receipt lines below | correctness tests | same-window interleaved A/B only |
 | `tools/hosts/<host>/dump_reference.py` | the host's reference dump with the doubled-batch arm and one-code draws | private hosts | prints the determinism receipt line |
 | `tools/` | `sigma_assess.py`, `kernel_provenance.py`, `cross_device_gate.py`, `privacy_scan.sh` | experiment logs, measured numbers | CI |
 | `docs/` | ARCHITECTURE, EQUIVALENCE, LAYOUT, ROADMAP, TARGETS | measured numbers from private hosts | the PR that changes the code |

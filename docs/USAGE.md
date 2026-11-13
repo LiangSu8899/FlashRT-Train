@@ -173,6 +173,55 @@ FRT_TRAIN_ADAPTER=$REF_LORA/adapter build/tests/test_step_reference $CKPT $REF_L
 FRT_TRAIN_ADAPTER=$REF_LORA/adapter build/tests/bench_step $CKPT 8 6 2 --activation-budget-gib auto
 ```
 
+### 2.5 Data parallel: driving the ranks
+
+The engine's multi-GPU path is a communicator on the trainer plus an optimizer that can hold part of the
+state. Nothing in the repository launches ranks, so the launcher is `benchmarks/dp_step.py`: one process per
+device (a device in `Exclusive_Process` compute mode holds one context, and a rank holds one device), rank 0
+making the NCCL id and the others joining through it, and the whole group running one step whose gradients are
+reduced after every backward.
+
+```bash
+export FRT_TRAIN_LIB=$PWD/build/libflashrt_train.so
+# 1. the control: one rank, no group, the batch a later multi-rank run will be compared against
+python benchmarks/dp_step.py --checkpoint $CKPT/model.safetensors --inputs-from $REF --out $D \
+    --target <target_id> --world 1 --per-rank 8 --sharding off --engine-bin build/tests/bench_step
+# 2. the same step over eight ranks, both optimizer shapes; each writes a dump the gates read
+python benchmarks/dp_step.py --checkpoint ... --inputs-from $REF --out $D --world 8 --per-rank 1 \
+    --sharding both --engine-bin build/tests/bench_step
+# 3. the same samples on every rank - the control that separates a correct group from a correct reduction
+python benchmarks/dp_step.py ... --world 8 --per-rank 1 --replicate
+# 4. gate what came out: the engine on one device, against what the ranks agreed on
+build/tests/test_backward_reference $CKPT/model.safetensors $D/world8_shard_off/dump
+build/tests/test_backward_reference $CKPT/model.safetensors $D/world1_shard_off/dump   # the control
+```
+
+Three things about that interface are easy to get wrong, and each is a rule rather than a preference:
+
+- **A step split into `forward_backward` and `optimizer_step` must call `gather_updates()`** (ABI 9). With the
+  optimizer sharded a rank updates only the byte ranges it owns, and the gather that hands out the rest is
+  performed by `frt_trainer_step`; the split path used to leave every other parameter at its pre-step value,
+  with no error. Splitting is what you want when you need the gradients as the backward left them - before the
+  clip scales them by, at batch 8, about 0.034 - so the ABI now makes the completion reachable.
+- **Ask the fabric before interpreting a multi-rank step time.** The exchange is the whole gradient set per
+  step regardless of how many samples each rank was given (6,736,578,240 bytes of bf16 for π0.5), so a run on
+  a box without a fast inter-device path is measuring bytes, not arithmetic. `tools/fabric_probe.py` measures
+  the same all-reduce, with the same NCCL and no engine in the loop:
+
+  ```bash
+  python -m torch.distributed.run --nproc-per-node 8 tools/fabric_probe.py --world 8 \
+      --sizes 6.7e9 1.7e9 0.2e9 --iters 5 --out fabric.json
+  ```
+- **Some platforms need the transport named.** On the RTX 6000 Ada box these receipts come from, an eight-rank
+  job over the default transport aborts inside the first collective with a driver MMU fault, and
+  `NCCL_P2P_LEVEL=SYS` is what makes the job run at all. It is a transport fact and it never changes a digest;
+  the target's `device.h` records it as a platform fault so nobody reads an abort as an arithmetic result.
+
+The host side of the same window - the openpi PyTorch trainer under `DistributedDataParallel` against the
+engine over the same global batch, arms alternating, per-rank medians collected from every rank - is
+`benchmarks/dp_host_openpi.py`. It runs one `torchrun` job per arm per round; a rank's device ordinal is
+interpreted inside the job's `CUDA_VISIBLE_DEVICES`, which is the mistake that looks like a hung group.
+
 ## 3. Equivalence tests
 
 The engine's form is selected by environment variables read by every test

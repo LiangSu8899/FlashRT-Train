@@ -172,7 +172,7 @@
     "m1_forward": "M1 forward OK: 0 failures, 0 readings beyond 2 sigma (4 of 51,200 bf16 codes differ by one code in the action projection)",
     "m2_gradients": "M2 backward OK: 0 failures of 805 parameters, 0 listed beyond 2 sigma, host's doubled batch as the yardstick",
     "m3_step": "M3 step OK: median step-1 update distance within 4 sigma of the host's own, nothing beyond 8 sigma also off by more than half its own size",
-    "sigma_reading": "the engine's gradient distance has median 0.675 sigma against 1.075 sigma for a host one-code draw at batch 1 (the sigma assessment for batch 1): the engine is no further from the host than the host is from itself",
+    "sigma_reading": "batch 1: the gradient population sits at median 0.526 sigma where one one-code perturbation of the host's own forward puts the host 0.964 sigma from itself; the step-1 update population at 0.675 against 1.075. batch 4: 0.624 against 0.918, and 0.710 against 0.970. In every case the engine is no further from the host than the host is from itself. There is no threshold in this reading - the scale is the host's own move, measured twice",
     "exact_checks": [
       "attention mask exact (0 mismatches of 1,036,324)",
       "position ids exact",
@@ -180,6 +180,7 @@
       "in-graph parameters 805 on both sides, the 7 outside named in the campaign state",
       "C ABI bitwise against the engine's own interface (loss, gradient buffer, total norm, updated parameters)"
     ],
-    "platform_arithmetic": "narrow-row bf16 GEMMs exceed the analytic fp32-accumulation bound on this SKU in both implementations (engine 4.8x, torch 5.9-7.0x at the same shape; both within it at 2048 rows), which is recorded as a platform fault and is why nothing here claims bitwise parity with the other targets"
+    "platform_arithmetic": "narrow-row bf16 GEMMs exceed the analytic fp32-accumulation bound on this SKU in both implementations (engine 4.8x, torch 5.9-7.0x at the same shape; both within it at 2048 rows), which is recorded as a platform fault and is why nothing here claims bitwise parity with the other targets",
+    "gates_run_three_times": "the platform records faults, so each gate arm was run three times in separate processes and judged by bitwise majority: forward, gradients and step at batch 1, gradients and step at batch 4, the reduction order, the activation policy and both kernel suites (see the campaign's deliverables receipts)"
   }
 }

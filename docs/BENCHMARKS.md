@@ -753,12 +753,154 @@ range labels gives 108.4 TFLOP per batch-8 step through 1014.6 ms of kernel time
 which is above the 97.4 TFLOP/s sustained 8192³ ceiling, and that is not a contradiction but the point:
 measured alone at the shapes this step issues, the same capped card sustains 96.7 to 128.1 TFLOP/s depending
 on shape, because a power-limited device's rate is a property of the arithmetic intensity of the call, not a
-single number on a datasheet. Against the ceiling of its own shapes the step's GEMM time is at that rate, so
-the headroom in this step is not in the GEMMs. It is in the 20% that is not: the optimizer at 70.1 ms, GeGLU
-at 66.9, the two attention rows at 50.7, and the copies at 15.9 - each an obligation with a disposition in
-the campaign state, and none of them reachable by moving a precision point, which this campaign may not do.
+single number on a datasheet. Against the ceiling of its own shapes the step's GEMM time is at that rate. The
+door that claim leaves open is algorithm choice, so it was measured rather than assumed: with cuBLASLt's
+autotune enabled the same batch-8 step runs **1242.5 ms against 1282.7 ms** on the heuristic's first choice -
+3.1% faster, with 32 of the step's GEMM families landing on a non-first-ranked algorithm. It is not free. The
+same run's *step digest changes*, forward loss included, which is what `gemm_algo` being documented as a Tier-2
+choice means in practice: a different reduction tree is a different arithmetic order, and adopting it would
+re-open every parity reading in § 8.6 and require re-anchoring against the host's dumps. A measured price on an
+open obligation, then, and not a delivered change - this campaign's product is the two matrices, and under
+`host_precision_only` a schedule change still owes its own gated assessment before it can ship.
 
-## 9. Method notes
+The rest of the headroom is in the 20% that is not GEMM: the optimizer at 70.1 ms (33.1 GB of parameter,
+gradient and moment traffic, which is 76% of this card's measured copy bandwidth), GeGLU at 66.9, the two
+attention rows at 50.7, the clip's sum-of-squares at 24.8 - 44% of that bandwidth, the worst efficiency of any
+kernel above 1% here - and the copies at 15.9. Each is an obligation with a disposition and a price at this
+commit in the campaign state, and none of them is reachable by moving a precision point.
+
+### 8.6 Equivalence on this device, and what it is read against
+
+Every gate below was taken against dumps produced on **this** device - no anchor, digest, reference dump or
+ceiling was carried from the A800 or the H100, because a GEMM library chooses another reduction tree on another
+architecture and the host's own attention backend changes with it.
+
+| what | reading here |
+|---|---|
+| the host, twice, in two processes | bitwise equal at batch 1 and at batch 4; the checkpointing and no-checkpointing forms bitwise equal to each other |
+| exact checks | mask exact (0 of 1,036,324), position ids exact, step-0 learning rate exact, in-graph parameters 805 on both sides with the 7 outside named, C ABI bitwise (loss, the 6.74 GB gradient buffer, the total norm, the updated parameters) |
+| M1 forward | OK, 0 readings beyond 2σ (4 of 51,200 bf16 codes one code apart in the action projection) |
+| M2 gradients | OK, 0 failures of 805, 0 listed beyond 2σ, against the host's own doubled batch |
+| M3 step | OK; nothing beyond 8σ that is also off by more than half its own size |
+| the population, batch 1 | gradients median **0.526 σ** where a host one-code draw sits **0.964 σ** from the host; step-1 update 0.675 σ against 1.075 σ |
+| the population, batch 4 | gradients 0.624 σ against 0.918 σ; step-1 update 0.710 σ against 0.970 σ |
+| the partial forms | above, in § 8.3: bit-for-bit against the engine's own full step, and inside the same-form host draws |
+| the shared-kernel manifest | `kernels=0 verified=0`: this branch declares no kernels copied from the inference repository, so the provenance gate is genuinely empty rather than borrowed |
+
+Two things this table does not say. It does not say bitwise-equal-to-the-other-targets: the arithmetic floor of
+this SKU is different (§ 8.7), and a bitwise claim across targets would be false. And it does not rest on any
+threshold: the scale in every σ figure is the host's own measured move, taken twice.
+
+Because this target records platform faults, each gate arm was run **three times in separate processes** and
+judged by bitwise majority rather than once: forward, gradients and step at batch 1, gradients and step at batch
+4, the reduction order, the activation policy, and both kernel suites.
+
+### 8.7 Two properties of this card that change how its numbers must be read
+
+**Narrow-row bf16 matrix products are less accurate than the analytic bound, in both implementations.** The
+load gate compares a bf16 linear against the exactly-rounded sum with a bound of "fp32 accumulation plus one bf16
+half-ulp". On the action expert's q_proj (1024 terms, 37 rows) the engine lands at **4.815×** that bound with
+39% of the output codes differing. Asking the host the same question with its own library, at the same shape,
+gives **5.9-7.0×** - worse than ours - while at 2048 rows both fall inside it (0.902×), and the same test in fp32
+is clean (0.123×, so no TF32 is sneaking in). Restricting cuBLASLt's workspace lowers the exceedance to ~3× but
+not below 1: on this architecture the library splits the sum into partials for narrow shapes. The consequence is
+procedural, not rhetorical - on this device the analytic bound is not attainable by anybody for those shapes, so
+those readings are judged against the host's own distribution, and no cross-target bitwise claim is made.
+
+**The fused joint attention cannot launch here at all, and the training step never calls it.** The prototype
+asks 102,400 bytes of shared memory per block at its narrow (64-row) width and 136,192 at its wide one; an Ada
+device grants at most 101,376. Its own gate therefore reported a boundary rather than dying:
+`verifier gate_skipped: kernel=fused_attention_forward_bf16 reason="...needs 102400 bytes... grants at most
+101376"`. What that costs is answered by the call graph and not by the failure: the only caller of
+`fused_attention_forward_bf16` in the tree is that gate, the step completes at batches 1, 4 and 8 without
+reaching it, and the gate's own header records the prototype at 0.6× of the GEMM + softmax + GEMM path it would
+replace. The attention the step does use is covered by the kernel gates and by the forward reference above.
+
+## 9. Eight devices (`cuda_sm89`, data parallel)
+
+Receipt B1 (2026-11-13, engine `1e564bbacc57`, ABI 9, `dirty=0`, `cc=sm_89 sass=sm_89 native=true`).
+[`benchmarks/cuda_sm89/dp8.json`](../benchmarks/cuda_sm89/dp8.json).
+
+The multi-GPU code has been in this repository since its first data-parallel commit and has never been
+driven: there was no rank launcher anywhere in it, and no published number from a multi-rank run on any
+device. Driving it found two defects, both silent, both in paths that could not have been reached without
+launching ranks.
+
+1. **The sharded arm could not run at all.** Every rank died with NCCL's `ncclGroupEnd: not in a group
+   call`: `gather_all_units()` closed a group that nothing had ever opened (`Comm::group_begin` is declared,
+   defined, and called nowhere). This is not an exotic configuration - the path is taken whenever the
+   optimizer is sharded and early updates are off, and early updates are off whenever the step **clips**,
+   which is what both hosts do.
+2. **A step taken in two calls could not finish, and said nothing.** After the first fix, the eight ranks
+   agreed on the reduced gradients (7 of 7 identical to rank 0) and on **none** of the updated parameters
+   (0 of 7). With the optimizer sharded, a rank updates only the byte ranges it owns; the gather that hands
+   out the rest lived in `frt_trainer_step` and not in `frt_trainer_optimizer_step`, so a caller that splits
+   the step - which is exactly what a gate must do to read gradients before the clip scales them - got a
+   silently half-finished step. The completion is now an ABI entry (`frt_trainer_gather_updates`, version
+   8 → 9) and the launcher calls it; both arms then show 7 of 7 on gradients **and** on parameters.
+
+### 9.1 The gate: eight ranks against one device, same samples
+
+The reference is the same launcher, the same samples, one rank, no group - and that reference is bitwise
+reproducible between processes (805 of 805 gradients and 805 of 805 updated parameters identical when the
+control is run twice), so whatever the eight-rank run differs by belongs to the reduction. The yardstick is
+the engine's own accumulation noise measured at this batch on this device: the `self_rel_l2` (one-code
+perturbation of the forward) and `algo_rel_l2` (a different GEMM algorithm) columns of the M2 gate over the
+control dump. No fixed threshold appears anywhere in this.
+
+| global batch 8, 8 ranks | states replicated | states sharded |
+|---|---|---|
+| gradients bitwise equal to the one-device step | 1 of 805 | 1 of 805 |
+| median relative distance | 2.20e-2 | 2.20e-2 |
+| in sigma of the engine's own noise | median 0.44, p90 0.66, p99 1.01, max 1.42 | median 0.44, p99 1.00, max 1.39 |
+| well-conditioned parameters beyond 2σ + 1e-2 | 0 | 0 |
+| the engine's own backward gate over the dump | OK, 0 failures of 805, 0 beyond 2σ | OK, 0 failures of 805, 0 beyond 2σ |
+
+**Sigma, not bitwise, and inside the noise.** Each rank's bf16 gradient is divided by the world and the
+ranks' results are summed in bf16 (DeepSpeed's order): that is a different accumulation order from one device
+summing the batch, so one tensor in 805 agreeing bit for bit is the expected shape of this result rather than
+a failure to reproduce it. The M2 row in `docs/ROADMAP.md` asks for bitwise "where the contract allows"; on
+this path the contract does not allow it, and the reading above is the alternative it prescribes.
+
+Two limits of this reading, stated because they bound what was measured: the C ABI returns a step's **mean**
+loss and not its per-element losses, so a dump written by ranks cannot carry a second step's per-sample
+losses and `test_step_reference` is unreachable for it - the step-level comparison is made directly on the
+reduced gradients and updated parameters instead. And the ABI has no read for optimizer-state bytes, so the
+sharding is judged on what a step leaves visible, not on the state bytes themselves.
+
+### 9.2 What eight devices buy, and what they cost
+
+One process per rank, one device per rank (`Exclusive_Process` compute mode), `NCCL_P2P_LEVEL=SYS` as this
+target's platform fault requires, 6 timed steps after 2 warm-up.
+
+| ranks | samples per rank | global batch | ms per rank | samples/s | against one device |
+|---|---|---|---|---|---|
+| 1 | 1 | 1 | 228.8 | 4.37 | — |
+| 2 | 1 | 2 | 823.6 | 2.43 | **0.56× — slower than one** |
+| 4 | 1 | 4 | 1116.4 | 3.58 | 0.82× |
+| 8 | 1 | 8 | 1250.1 | 6.40 | 1.00× one device at batch 8 (1252.0 ms) |
+| 8 | 4 | 32 | 1622.8 | 19.72 | 3.73× one device at batch 32 (6058.5 ms) |
+| 8, sharded | 1 | 8 | 1698.9 | 4.71 | +35% against the replicated arm |
+
+The reason is on the wire, not in the step. The gradient set every step must exchange is 6,736,578,240 bytes
+of bf16 - the number the engine's own C ABI reports - and measuring that all-reduce across these eight cards
+with **no engine in the loop** gives 1027.5 ms, a bus bandwidth of 11.4 GB/s, the same 11.4 GB/s at 1.7 GB and
+at 0.2 GB: there is no NVLink on these cards, the transport is PCIe, and the size does not matter.
+
+So the step is compute **plus** exchange, and the exchange does not shrink when the per-rank batch does: at
+one sample per rank, 229 ms + 1027 ms = 1256 ms against 1250 ms measured (about 6 ms of the reduction hidden);
+at four samples per rank, 665 + 1027 = 1692 against 1623 measured (about 69 ms hidden). Roughly 4-6% of the
+reduction overlaps the backward here even though the engine issues it per layer on its own stream. Two ranks
+are therefore *slower* than one, eight ranks at one sample each reach parity with one device doing the whole
+batch, and it is only when each rank has real work to do - four samples, global batch 32 - that the devices
+pay for themselves, at 3.73× the single device.
+
+The sharded optimizer costs a further 35% at one sample per rank because it exchanges the updated parameters
+(7.47 GB) on top of the gradients. And the diagnostic that tests the other hypothesis - turning clipping off,
+which is what enables the engine's early reduce-update-gather path - changes nothing measurable at one sample
+per rank (1255.6 against 1250.1 ms): where the reduction is issued is not the limit on this box; the bytes are.
+
+## 10. Method notes
 
 - Interleaving order and timestamps are in the logs named by each receipt
   (`s29.log`, `s30.log`, `s31.log`, `s46.log`, `s47a.log`–`s47c.log`, `s48.log`, `s49.log`, `s49b.log`, `s50b.log`, `s50c.log`; the host JSON lines beside them). A run

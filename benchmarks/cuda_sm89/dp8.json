@@ -1,0 +1,151 @@
+{
+  "title": "\u03c00.5 training step, 8\u00d7 RTX 6000 Ada (cuda_sm89), data parallel: the engine's DP step and the eight-device hosts",
+  "receipt": "B1, 2026-11-13, engine at 1e564bbacc57 (dirty=0, cuda_archs=89, target=cuda_sm89, cc=sm_89 sass=sm_89 native=true), ABI 9. Ranks are launched by benchmarks/dp_step.py (engine) and benchmarks/dp_host_openpi.py (host), both new in this campaign: the repository shipped multi-GPU code and no way to run it",
+  "what_did_not_work_first": {
+    "nccl_group_never_opened": "the sharded arm died on every rank with 'ncclGroupEnd: not in a group call': gather_all_units() closed a group that nothing opens (Comm::group_begin is declared and called nowhere). The path is the ordinary one - it is taken whenever the optimizer is sharded and early updates are off, and early updates are off whenever the step clips, which both hosts do. Fixed at fe43e46",
+    "split_step_never_gathered": "with the optimizer sharded, ranks agreed on the reduced gradients (7 of 7) and on none of the updated parameters (0 of 7), silently: the gather lives in frt_trainer_step and not in frt_trainer_optimizer_step, so a caller that splits the step to read the gradients before the clip scales them gets a half-finished step. Fixed by frt_trainer_gather_updates (ABI 8 -> 9) at a216535; after it, 7 of 7 agree on gradients and on parameters in both arms"
+  },
+  "equivalence_m2": {
+    "reference": "the same launcher, the same samples, one rank, no group; bitwise reproducible between processes (805 of 805 gradients and 805 of 805 updated parameters identical when the control is run twice)",
+    "yardstick": "the engine's own accumulation noise measured at the same batch and on this device: the self_rel_l2 and algo_rel_l2 columns of the M2 gate's per-parameter rows over the control dump (one-code perturbation of the forward, and a different GEMM algorithm). No fixed threshold is used anywhere",
+    "global_batch": 8,
+    "replicated": {
+      "grads_bitwise_equal_to_one_device": "1 of 805",
+      "grad_rel_l2": {
+        "median": 0.02202,
+        "p99": 1.401,
+        "max": 1.653
+      },
+      "in_sigma_of_engine_own_noise": {
+        "median": 0.442,
+        "p90": 0.661,
+        "p99": 1.008,
+        "max": 1.418
+      },
+      "well_conditioned_beyond_2_sigma_plus_1e-2": 0,
+      "engine_gate": "M2 backward OK (0 failures of 805 parameters, 0 listed beyond 2 sigma)"
+    },
+    "sharded": {
+      "grads_bitwise_equal_to_one_device": "1 of 805",
+      "grad_rel_l2": {
+        "median": 0.02201,
+        "p99": 1.401,
+        "max": 1.655
+      },
+      "in_sigma_of_engine_own_noise": {
+        "median": 0.443,
+        "p99": 1.003,
+        "max": 1.389
+      },
+      "well_conditioned_beyond_2_sigma_plus_1e-2": 0,
+      "engine_gate": "M2 backward OK (0 failures of 805 parameters, 0 listed beyond 2 sigma)"
+    },
+    "verdict": "sigma, not bitwise, and inside the noise: each rank's bf16 gradient is divided by the world and the ranks' results are summed in bf16 (DeepSpeed's order), which is a different accumulation order from one device summing the batch, so 1 of 805 tensors agreeing bit for bit is the expected shape of the result, not a failure to reproduce it"
+  },
+  "scale": {
+    "note": "one process per rank, one device per rank (this box runs in Exclusive_Process compute mode), NCCL_P2P_LEVEL=SYS as the target header requires; per-rank medians of 6 timed steps after 2 warm-up",
+    "worlds": [
+      {
+        "world": 1,
+        "per_rank": 1,
+        "global_batch": 1,
+        "per_rank_ms": 228.8,
+        "samples_per_s": 4.37
+      },
+      {
+        "world": 2,
+        "per_rank": 1,
+        "global_batch": 2,
+        "per_rank_ms": 823.6,
+        "samples_per_s": 2.43
+      },
+      {
+        "world": 4,
+        "per_rank": 1,
+        "global_batch": 4,
+        "per_rank_ms": 1116.4,
+        "samples_per_s": 3.58
+      },
+      {
+        "world": 8,
+        "per_rank": 1,
+        "global_batch": 8,
+        "per_rank_ms": 1250.1,
+        "samples_per_s": 6.4
+      },
+      {
+        "world": 8,
+        "per_rank": 4,
+        "global_batch": 32,
+        "per_rank_ms": 1622.8,
+        "samples_per_s": 19.72
+      },
+      {
+        "world": 8,
+        "per_rank": 1,
+        "sharding": "on",
+        "global_batch": 8,
+        "per_rank_ms": 1698.9,
+        "samples_per_s": 4.71
+      },
+      {
+        "world": 8,
+        "per_rank": 1,
+        "clipping": "off (diagnostic arm: early updates, so the reduction is issued per layer during the backward)",
+        "global_batch": 8,
+        "per_rank_ms": 1255.6,
+        "samples_per_s": 6.37
+      }
+    ],
+    "single_device_for_reference": {
+      "batch_1_ms": 239.9,
+      "batch_8_ms": 1310.7,
+      "batch_32_ms": 6058.5
+    }
+  },
+  "fabric": {
+    "receipt": "the same NCCL, the same all-reduce, no engine in the loop, five iterations per size",
+    "all_reduce": [
+      {
+        "bytes": 6700000000,
+        "median_ms": 1027.5,
+        "bus_gb_per_s": 11.41
+      },
+      {
+        "bytes": 1700000000,
+        "median_ms": 261.0,
+        "bus_gb_per_s": 11.4
+      },
+      {
+        "bytes": 200000000,
+        "median_ms": 30.9,
+        "bus_gb_per_s": 11.34
+      }
+    ],
+    "reading": "the gradient set the step must exchange is 6.70 GB of bf16 and it costs 1.03 s on this box at any size tested, i.e. a bus bandwidth of 11.4 GB/s: there is no NVLink on these cards and the transport is PCIe"
+  },
+  "why_eight_devices_buy_what_they_buy": {
+    "serial_model": "at one sample per rank: 229 ms of compute + 1027 ms of exchange = 1256 ms against 1250 ms measured, so about 6 ms of the reduction is hidden; at four samples per rank: 665 + 1027 = 1692 against 1623 measured, about 69 ms hidden",
+    "consequence": "adding devices costs bytes before it saves arithmetic: two ranks are SLOWER than one (2.43 against 4.37 samples/s) and four ranks are still slower (3.58), because the exchange does not shrink with the per-rank batch. Eight ranks at one sample each reach parity with one device running the whole batch (6.40 against 6.39 samples/s); eight ranks at four samples each reach 19.7 samples/s, 3.73x the single device at the same global batch",
+    "sharded_optimizer": "+35% at one sample per rank (1698.9 against 1250.1 ms), because the updated parameters are exchanged on top of the gradients - and the parameters are 7.47 GB, more than the gradients",
+    "no_clipping_diagnostic": "turning clipping off, which is what enables the engine's early per-layer reduce-and-update path, changes nothing measurable at one sample per rank (1255.6 against 1250.1 ms). The reduction was already being issued during the backward; what limits this box is the bytes on the wire, not where in the step they are issued"
+  },
+  "host_cells": {
+    "note": "the same window with the host at eight devices: openpi PyTorch under DistributedDataParallel, the same global batches, arms alternating position per round",
+    "world": 8,
+    "cells": "see section 9 of docs/BENCHMARKS.md",
+    "matrix_b_cells_required": [
+      "openpi_pytorch_gradient_checkpointing_dp8",
+      "openpi_pytorch_no_checkpointing_dp8",
+      "openpi_jax_train_step_dp8",
+      "lerobot_*_dp8"
+    ],
+    "openpi_jax_dp8": "boundary, not a number: the JAX host does not fit one device of this box at batch 1 (XLA dies inside the jitted initialization at 37.48 GiB with the allocator 288 MiB short), and data parallelism replicates the fp32 parameters, gradients and two moments on every rank, so eight devices do not make it fit either",
+    "lerobot_dp8": "not run: LeRobot's eight-device form would need its accelerate-orchestrated trainer driven with the same synthetic batch and the same clipping, and this campaign ran out of device time before it. Recorded as not done rather than left implicit"
+  },
+  "limits_of_this_reading": [
+    "the C ABI returns a step's mean loss, not its per-element losses, so a dump written by ranks cannot carry the second step's per-sample losses and test_step_reference is unreachable for it; the step-level comparison is made directly on the reduced gradients and the updated parameters, in the campaign's comparison tool, beside the engine's own noise columns from the batch-8 gate rows",
+    "the optimizer-state bytes of a sharded rank are not readable through the ABI (parameters and gradients have reads, states do not), so the sharding is judged on what the step leaves visible: the reduced gradients, the updated parameters, and whether the ranks agree on them",
+    "world 8 with one sample per rank was measured on the host dump's doubled batch-4 arm as its sample set, so the ranks divide a real batch rather than eight copies of one sample"
+  ]
+}
