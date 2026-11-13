@@ -102,6 +102,9 @@ class Sampler:
             "sm_mhz_min": min(r["sm"] for r in busy),
             "power_w": statistics.median(r["power"] for r in busy),
             "temp_c": max(r["temp"] for r in busy),
+            # the device's own memory while the arm computed: the engine prints no framework peak counter,
+            # so this is the footprint reading for it (additive field, the A/B logic does not use it)
+            "mem_gib_max": max(r["mem"] for r in busy) / 1024.0,
             "reasons_or": f"0x{reasons:x}",
             "sw_power_cap": bool(reasons & SW_POWER_CAP),
             "other_throttle": bool(reasons & ~(SW_POWER_CAP | IDLE)),
