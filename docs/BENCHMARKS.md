@@ -705,8 +705,21 @@ The engine in the three partial forms, timed and gated on this device:
 | engine form | in-graph parameters | batch 1 | against the engine's own full step | against the host's dump of that form |
 |---|---|---|---|---|
 | `frozen=vision_tower` | 368 | 202.5 ms | identical loss, 0 of 2.83 B gradient elements differing | 0 failures of 368; population median 0.274 σ against 1.024 σ for a host draw |
-| `frozen=paligemma.` | 208 | 64.5 ms | identical loss, trainable gradients identical | 0 failures of 208; median 0.271 σ against 0.923 σ |
+| `frozen=paligemma.` | 208 | 64.5 ms | loss identical (2.968581278); **the expert's gradients are not** — 269,167,555 of 427,932,672 elements differ from the full step, max \|diff\| 1.01e-02 of max \|g\| | 0 failures of 208; median 0.271 σ against 0.923 σ |
 | PEFT adapter | 80 | 52.4 ms | — (judged against the host, as an adapter form is) | 0 failures of 80; median 0.136 σ against 0.324 σ |
+
+One row in that table contradicts the documentation it was measured under, and it is worth stating plainly
+because § 2.4 of USAGE claims it as a bit-for-bit property. With `frozen=vision_tower` it holds exactly: 0 of
+2.83 billion trainable gradient elements differ from the full step. With `frozen=paligemma.` it does not: the
+expert's gradients differ from the full step's on 63% of elements, with the largest gap about 1% of the largest
+gradient. The partial form's *backward* is a different graph - leaving out the VLM half of every joint layer
+changes which GEMMs run and at what extent, and on this SKU narrow-row bf16 products are the case where the
+library switches reduction (see the arithmetic floor in § 1 of this campaign's notes). The gate's own criteria
+still pass, and against the host's dump of the same form the reading is 0 failures of 208 parameters and 0.271 σ
+against the host's own 0.923 σ - so this is a difference from the engine's *own* full step, on this device, in a
+path whose shapes changed; it is not a failure to reproduce the host, which is what the parity claim rests on.
+What it does mean is that "the gradients of the trainable parameters are the full step's" is a property of the
+vision-tower freezing, verified bit for bit here, and not a property of freezing PaliGemma on this architecture.
 
 ### 8.4 The JAX host: a boundary, measured, and not carried over
 
@@ -877,14 +890,17 @@ sharding is judged on what a step leaves visible, not on the state bytes themsel
 One process per rank, one device per rank (`Exclusive_Process` compute mode), `NCCL_P2P_LEVEL=SYS` as this
 target's platform fault requires, 6 timed steps after 2 warm-up.
 
-| ranks | samples per rank | global batch | ms per rank | samples/s | against one device |
+| ranks | samples per rank | global batch | ms per rank | samples/s | against one device on the same global batch |
 |---|---|---|---|---|---|
-| 1 | 1 | 1 | 228.8 | 4.37 | — |
-| 2 | 1 | 2 | 823.6 | 2.43 | **0.56× — slower than one** |
-| 4 | 1 | 4 | 1116.4 | 3.58 | 0.82× |
-| 8 | 1 | 8 | 1250.1 | 6.40 | 1.00× one device at batch 8 (1252.0 ms) |
-| 8 | 4 | 32 | 1622.8 | 19.72 | 3.73× one device at batch 32 (6058.5 ms) |
-| 8, sharded | 1 | 8 | 1698.9 | 4.71 | +35% against the replicated arm |
+| 1 | 1 | 1 | 230.0 | 4.35 | — |
+| 2 | 1 | 2 | 821.0 | 2.44 | **0.56× — slower than one device** |
+| 4 | 1 | 4 | 1116.2 | 3.58 | 0.82× |
+| 8 | 1 | 8 | 1253.3 | 6.38 | 1.05× (one device on batch 8 measures 1310.7 ms in § 8.1) |
+| 8 | 4 | 32 | 1627.6 | 19.66 | 3.73× (one device on batch 32: 6058.5 ms) |
+| 8, sharded | 1 | 8 | 1698.9 | 4.71 | +35% against the replicated arm at the same shape |
+
+Every row is the median over the ranks of the rerun at `1e564bbacc57`. The first pass at these arms was built
+from an uncommitted tree; its numbers are gone from this document rather than kept because they were close.
 
 The reason is on the wire, not in the step. The gradient set every step must exchange is 6,736,578,240 bytes
 of bf16 - the number the engine's own C ABI reports - and measuring that all-reduce across these eight cards
@@ -902,7 +918,8 @@ pay for themselves, at 3.73× the single device.
 The sharded optimizer costs a further 35% at one sample per rank because it exchanges the updated parameters
 (7.47 GB) on top of the gradients. And the diagnostic that tests the other hypothesis - turning clipping off,
 which is what enables the engine's early reduce-update-gather path - changes nothing measurable at one sample
-per rank (1255.6 against 1250.1 ms): where the reduction is issued is not the limit on this box; the bytes are.
+per rank - 1249.9 ms with clipping off against 1253.3 ms with it, 0.3% apart: where in the step the reduction is
+issued is not the limit on this box; the bytes on the wire are.
 
 ### 9.3 The host at eight devices, and why the margin narrows
 
@@ -912,7 +929,7 @@ rounds with the arms alternating position, 8 of 8 ranks reporting in every arm, 
 
 | global batch | host, checkpointing | host, no checkpointing | engine | engine vs host |
 |---|---|---|---|---|
-| 8 | 1666.7 ms | 1609.5 ms | **1252.3 ms** | 1.33× / 1.29× |
+| 8 | 1666.7 ms | 1609.5 ms | **1253.3 ms** | 1.33× / 1.29× |
 | 16 | 1878.5 ms | 1778.5 ms | **1393.3 ms** | 1.35× / 1.28× |
 
 Medians of two rounds; the engine's batch-16 arm is the one row with a spread worth naming (1363.8 to
@@ -925,11 +942,11 @@ now pay the same ~1027 ms of gradient exchange per step, which does not depend o
 
 | | per-rank compute at one sample | + exchange (measured) | step measured |
 |---|---|---|---|
-| host, checkpointing | 547.7 ms | 1575 ms predicted | **1668 ms** |
-| engine | 228.8 ms | 1256 ms predicted | **1252 ms** |
+| host, checkpointing | 547.7 ms | 1575.2 ms predicted | **1666.7 ms** (5.8% off) |
+| engine | 230.0 ms | 1257.5 ms predicted | **1253.3 ms** (0.3% off) |
 
-The prediction is within 6% of the measurement on the host and within 0.4% on the engine, and because the added
-term is the same for both, a ratio of 2466 to 1311 becomes a ratio of 1668 to 1252. A fixed cost shared by both
+The added term is the same for both arms, so a ratio of 2466.2 to 1310.7 on one device becomes 1666.7 to 1253.3
+on eight. A fixed cost shared by both
 arms shrinks any ratio it touches — which is the honest reading of what eight of these cards do to this
 comparison, and it is why the single-device matrix is the one that should be compared with the published A800
 and H100 rows.

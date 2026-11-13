@@ -34,6 +34,12 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "benchmarks"))
 from ab_openpi_torch import Sampler, idle_listing, nvsmi  # noqa: E402  the shared window discipline
 
+# the engine form that matches each host form, so a cell compares one form implemented twice rather than two
+# forms side by side. The path is filled in by the parent from --adapter-dir before the arms are built.
+ENGINE_FORM = {"bf16": ("", ""), "bf16_gradient_checkpointing": ("", ""), "fp32": ("", ""),
+               "lora": ("", "<adapter>"), "train_expert_only": ("paligemma.", ""),
+               "freeze_vision_encoder": ("vision_tower", "")}
+
 FORMS = {  # the flags tools/bench_host_lerobot.py takes for each form the matrix owes
     "bf16": [],
     "bf16_gradient_checkpointing": ["--gradient-checkpointing"],
@@ -159,9 +165,14 @@ def rank_main(args):
         sys.path.insert(0, str(ROOT))
         from flashrt_train import native as n  # noqa: E402
 
+        # the engine's side of a partial-form cell has to be in that form: an earlier version of this driver
+        # timed LeRobot's LoRA step against the engine's full-parameter step and called it a cell, which
+        # measures the difference between two forms rather than between two implementations of one form
         trainer = n.Trainer(args.checkpoint, profile=args.profile, adamw=args.adamw, text_tokens=200,
                             max_grad_norm=1.0, device=local, shard_optimizer=(args.engine_sharding == "on"),
-                            arena_bytes=12 << 30)
+                            arena_bytes=12 << 30,
+                            frozen=args.engine_frozen.split(",") if args.engine_frozen else None,
+                            adapter=args.engine_adapter or None)
         if rank == 0:
             box = [n.comm_unique_id()]
         else:
@@ -216,21 +227,28 @@ def parent(args):
     print(f"engine identity: {engine_id} ({header})", flush=True)
     print(f"device listing before the window: {[json.dumps(idle_listing(i)) for i in devices[:1]]}")
 
-    arms = [("host", f, FORMS[f]) for f in args.forms] + [("engine", "off", [])]
+    for k in ENGINE_FORM:
+        if ENGINE_FORM[k][1] == "<adapter>":
+            ENGINE_FORM[k] = (ENGINE_FORM[k][0], args.adapter_dir)
+    # one engine arm per host form, each in the matching form: a LoRA cell must be LeRobot's LoRA step against
+    # the engine's LoRA step, not against its full-parameter step
+    arms = [("host", f, FORMS[f]) for f in args.forms] + [("engine", f, []) for f in args.forms]
     records = []
     for r in range(args.rounds):
         order = list(arms)
         if r % 2:
             order = order[::-1]
         for arm, name, extra in order:
-            label = f"{arm}_{name}"
+            label = f"{arm}_{name}" if arm == "host" else f"engine_{name}"
             cmd = [args.host_python, "-m", "torch.distributed.run", f"--nproc-per-node={args.ranks}",
                    "--master-port", str(args.master_port + r), str(pathlib.Path(__file__).resolve()),
                    "--checkpoint", args.checkpoint, "--host-checkpoint", args.host_checkpoint,
                    "--out", str(out), "--arm", arm, "--arm-label", f"r{r}_{label}", "--round", str(r),
                    "--batches", *map(str, args.batches), "--steps", str(args.steps), "--warmup", str(args.warmup),
                    "--seed", str(args.seed), "--engine-sharding", "off", "--profile", args.profile,
-                   "--adamw", args.adamw] + list(extra)
+                   "--adamw", args.adamw,
+                   "--engine-frozen", (ENGINE_FORM.get(name, ("", ""))[0] if arm == "engine" else ""),
+                   "--engine-adapter", (ENGINE_FORM.get(name, ("", ""))[1] if arm == "engine" else "")] + list(extra)
             log = out / f"r{r}_{label}.log"
             env = dict(os.environ, CUDA_VISIBLE_DEVICES=",".join(map(str, devices)),
                        NCCL_P2P_LEVEL=os.environ.get("NCCL_P2P_LEVEL", "SYS"))
@@ -265,7 +283,8 @@ def parent(args):
                 b = str(bb)
                 if b not in x["median_per_rank_ms"]:
                     continue
-                e = next((y for y in eng if b in y["median_per_rank_ms"]), None)
+                # the engine arm that matches this form, not whichever engine arm ran first
+                e = next((y for y in eng if y["form"] == f and b in y["median_per_rank_ms"]), None)
                 if e is None:
                     continue
                 print(f"verifier host_matrix: host=lerobot form={f}_dp8 target={args.target} engine={engine_id} "
@@ -307,12 +326,16 @@ def main():
     ap.add_argument("--arm-label", default="arm")
     ap.add_argument("--round", type=int, default=0)
     ap.add_argument("--engine-sharding", default="off")
+    ap.add_argument("--engine-frozen", default="", help="the engine arm's frozen fragments, matched to the host form")
+    ap.add_argument("--engine-adapter", default="", help="the engine arm's PEFT adapter directory, matched to the host form")
     ap.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float32"])
     ap.add_argument("--gradient-checkpointing", action="store_true")
     ap.add_argument("--freeze-vision-encoder", action="store_true")
     ap.add_argument("--train-expert-only", action="store_true")
     ap.add_argument("--lora", action="store_true")
     ap.add_argument("--amp", action="store_true")
+    ap.add_argument("--adapter-dir", default="", help="the host's PEFT adapter directory, used by both arms")
+    ap.add_argument("--form", default="bf16", help="(rank) the form this rank is running, for the host's flags")
     args = ap.parse_args()
     if "RANK" in os.environ and args.arm:
         rank_main(args)

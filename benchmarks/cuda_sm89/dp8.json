@@ -182,6 +182,7 @@
   "limits_of_this_reading": [
     "the C ABI returns a step's mean loss, not its per-element losses, so a dump written by ranks cannot carry the second step's per-sample losses and test_step_reference is unreachable for it; the step-level comparison is made directly on the reduced gradients and the updated parameters, in the campaign's comparison tool, beside the engine's own noise columns from the batch-8 gate rows",
     "the optimizer-state bytes of a sharded rank are not readable through the ABI (parameters and gradients have reads, states do not), so the sharding is judged on what the step leaves visible: the reduced gradients, the updated parameters, and whether the ranks agree on them",
-    "world 8 with one sample per rank was measured on the host dump's doubled batch-4 arm as its sample set, so the ranks divide a real batch rather than eight copies of one sample"
+    "the eight-rank arms consume the host's doubled batch-4 dump as their sample set: four distinct samples, each present twice, one per rank. That is a real batch split across the ranks rather than eight copies of one sample - stated precisely because a claim about a reduction order should not rest on a loose phrase about the data",
+    "the eight-rank data-parallel arm's sample set is the host's doubled batch-4 dump: four distinct samples, each held twice. That is a real batch split across ranks, not eight copies of one sample, and it is stated exactly because a claim about a reduction order should not rest on a loose phrase about the data"
   ]
 }

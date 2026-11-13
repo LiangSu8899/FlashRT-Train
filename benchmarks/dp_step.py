@@ -116,6 +116,11 @@ def rank_main(cfg):
         text_tokens=cfg["text_tokens"],
         max_grad_norm=cfg["max_grad_norm"],
         device=cfg["device"],
+        # the partial-parameter forms the LeRobot cells owe. They are configuration fields, not environment
+        # variables at this boundary - an earlier version of this stage set FRT_TRAIN_FROZEN in the environment,
+        # which the C++ never reads, and so re-measured the full step three times under partial labels.
+        frozen=cfg["frozen"].split(",") if cfg["frozen"] else None,
+        adapter=cfg["adapter"] or None,
         # The arena is set explicitly rather than left to "what is free", and this is not cosmetic: cuBLASLt's
         # heuristic is answered per available workspace, so a trainer that sized its arena from the idle device
         # and a test that handed itself 12 GiB can be handed different algorithms for the same GEMM - the same
@@ -285,7 +290,7 @@ def write_dump(cfg, out, grad_host, param_host, trainer, trainable):
     meta = json.loads((pathlib.Path(cfg["inputs_from"]) / "meta.json").read_text()) if (
         pathlib.Path(cfg["inputs_from"]) / "meta.json").exists() else {}
     meta.update({
-        "dp_world": cfg["world"],
+        "dp_world": cfg["world"], "dp_frozen": cfg.get("frozen", ""), "dp_adapter": cfg.get("adapter", ""),
         "dp_sharding": "on" if cfg["shard"] else "off",
         "dp_per_rank_batch": cfg["per_rank_batch"], "dp_replicated_inputs": bool(cfg.get("replicate")),
         "dp_inputs_from": cfg["inputs_from"],
@@ -465,6 +470,8 @@ def main():
                          "accumulation order of the very GEMMs being compared)")
     ap.add_argument("--comm-wait-s", type=int, default=240)
     ap.add_argument("--engine-bin", default="", help="an engine binary to read its own build header from")
+    ap.add_argument("--frozen", default="", help="comma-separated name fragments the host freezes (the LeRobot forms)")
+    ap.add_argument("--adapter", default="", help="a PEFT adapter directory: its pairs train, the base is frozen")
     ap.add_argument("--replicate", action="store_true",
                     help="every rank gets the same samples (the control that separates a correct group from a "
                          "correct reduction); global batch is per-rank, not world times per-rank")
@@ -515,6 +522,7 @@ def main():
                 "rank": r, "world": args.world, "device": devices[r], "shard": shard == "on",
                 "checkpoint": args.checkpoint, "root": str(root), "out": str(sdir),
                 "profile": args.profile, "objective": args.objective, "adamw": args.adamw,
+                "frozen": args.frozen, "adapter": args.adapter,
                 "text_tokens": args.text_tokens, "max_grad_norm": args.max_grad_norm, "lr": args.lr,
                 "steps": args.steps, "warmup": args.warmup, "rank_inputs": rank_inputs,
                 "rank_inputs_step2": step2_files, "step2_inputs": bool(step2_files), "dump": not args.no_dump,
