@@ -462,6 +462,9 @@ def main():
                          "accumulation order of the very GEMMs being compared)")
     ap.add_argument("--comm-wait-s", type=int, default=240)
     ap.add_argument("--engine-bin", default="", help="an engine binary to read its own build header from")
+    ap.add_argument("--no-dump", action="store_true",
+                    help="time the step without writing the reference-layout dump: a dump is 16 GB per setting, "
+                         "and a scaling arm has nothing to gate - it is asked only how long the step takes")
     ap.add_argument("--no-nccl-sys", action="store_true",
                     help="do not set NCCL_P2P_LEVEL=SYS (this box's 8-rank default transport aborts; see the target header)")
     args = ap.parse_args()
@@ -505,7 +508,7 @@ def main():
                 "profile": args.profile, "objective": args.objective, "adamw": args.adamw,
                 "text_tokens": args.text_tokens, "max_grad_norm": args.max_grad_norm, "lr": args.lr,
                 "steps": args.steps, "warmup": args.warmup, "rank_inputs": rank_inputs,
-                "rank_inputs_step2": step2_files, "step2_inputs": bool(step2_files), "dump": True,
+                "rank_inputs_step2": step2_files, "step2_inputs": bool(step2_files), "dump": not args.no_dump,
                 "id_file": str(sdir / "id_file"),
                 "comm_wait_s": args.comm_wait_s, "per_rank_batch": args.per_rank, "inputs_from": args.inputs_from,
                 "state_subset": args.state_subset, "arena_margin_gib": args.arena_margin_gib, "arena_gib": args.arena_gib,
@@ -585,7 +588,10 @@ def main():
             per_setting[label] = {"global_batch": global_batch, "engine_commit": engine_id, "ranks": 0}
             continue
         slowest = max(med) if med else float("nan")
-        gsp = (global_batch * args.world / slowest * 1e3) if med else float("nan")
+        # samples per second for the whole job: the global batch divided by the wall time of the step it took
+        # to produce it. The global batch already contains the world factor (world x per-rank), so multiplying
+        # by the world again would report 51 samples/s for a job that did 8 in 1.25 s.
+        gsp = (global_batch / slowest * 1e3) if med else float("nan")
         print(
             f"verifier dp: world={args.world} sharding={shard} engine={engine_id[:12]} batch={global_batch} "
             f"per_rank_ms={statistics.median(med):.1f} slowest_ms={slowest:.1f} "
