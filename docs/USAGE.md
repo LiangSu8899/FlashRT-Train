@@ -333,6 +333,23 @@ behind its Pi0.5 frontend surface (`Pi05TorchFrontendIsomorphic`, branch
 `feat/pi05-sm80-train-isomorphism`): prompts and frames in, actions and the
 trace out, the trainer attached.
 
+The on-policy loop over this schedule ([RL.md](RL.md)), on LIBERO:
+
+```bash
+# PPO over the flow policy's denoising chain; an evaluation before the first update and every --eval-every iterations
+PYTHONPATH=$PWD FRT_TRAIN_LIB=build/libflashrt_train.so python examples/ppo_libero.py \
+    --checkpoint-dir <dir> --libero <LIBERO> --sim-python <sim venv>/bin/python --libero-config <dir> \
+    --suite libero_10 --tasks 0,7 --iterations 100 --json run.jsonl
+#   --devices 0,1                 the loop as a data-parallel group, a process per device
+#   --checkpoint FILE --resume FILE   the run's state between iterations; a resumed run is the run that did not stop
+#   --eval-episodes N             every evaluation over each task's first N initial states
+#   --gemm-algo heuristic         the control arm: GEMM algorithms picked per call shape, as a framework does
+#   --phases                      the rollout and the update timed phase by phase
+PYTHONPATH=. python -m pytest tests/rl tests/test_train_state.py           # formulas and the state's round trip, CPU
+# a run stopped and resumed against the run that did not stop, on one device and in a group
+PYTHONPATH=$PWD FRT_TRAIN_LIB=build/libflashrt_train.so python tools/resume_check.py --checkpoint $CKPT --dir <scratch directory> --devices 0,1
+```
+
 ## 7. Driving the engine from a host
 
 [flashrt_train/native.py](../flashrt_train/native.py) wraps the C ABI for

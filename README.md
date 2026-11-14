@@ -23,7 +23,9 @@ Three things set it apart:
   for inference; FlashRT-Train trains them. The forward kernels are shared by
   construction, and the roadmap closes the loop — one kernel set for the
   training forward and the deployed pipeline, so that what is trained is what
-  runs ([docs/ROADMAP.md](docs/ROADMAP.md), M2.5 and M7).
+  runs ([docs/ROADMAP.md](docs/ROADMAP.md), M2.5 and M7). On-policy
+  improvement runs that way already: a policy's rollouts and its updates on
+  one arithmetic (below, and [docs/POLICY.md](docs/POLICY.md)).
 - **Framework-independent.** The engine does not know what a framework is: it
   takes device pointers and returns a loss. The same library sits under a
   PyTorch host, a JAX host or a native training loop, with the same numbers
@@ -136,6 +138,41 @@ hosts' feed delivers on your core budget; `tools/bench_data_path.py
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) § 6, usage in
 [docs/USAGE.md](docs/USAGE.md) § 5.
 
+## On-policy improvement
+
+A policy trained on its own rollouts is computed twice: when it acts, and when
+the trainer recomputes what it did. An on-policy update weighs every recorded
+transition by the ratio of the two, and before the first update that ratio is 1
+only if the trainer's forward is the rollout's arithmetic. The engine runs its
+one forward on the inference schedule as well (the prefix once per
+observation, its keys and values kept; the action expert per denoising step)
+with GEMM algorithms that do not depend on the batch, so the update's forward
+returns the rollout's velocity bit for bit, at any batch width and order
+([docs/POLICY.md](docs/POLICY.md)).
+
+`flashrt_train.rl` is the host side built on it ([docs/RL.md](docs/RL.md)):
+policy gradients for the π0.5 flow policy after πRL (the flow-SDE transition
+as the scored step, PPO over action chunks, a critic on the language model's
+output), written from the papers, with what the papers leave open stated
+choice by choice. Around the algorithm:
+
+- **A replay check every iteration.** Before the first step the update's
+  forward re-reads the fresh rollout: the velocity elements that differ and
+  the log-ratio as the update forms it. Both are zero; any other reading is a
+  defect.
+- **Steps that are not rounded away.** fp32 master weights under the update by
+  default; the first iteration reports the share of stored values that changed.
+- **Addressed randomness.** Every draw is addressed by seed, purpose, episode
+  and decision, so an episode does not depend on the batch that served it, and
+  a run resumed at an iteration is the run that did not stop, field for field.
+- **The prefix computed once.** A transition's prefix is kept as a record and
+  the update evaluates the action expert against it, on one device or as a
+  data-parallel group whose records never move.
+
+[examples/ppo_libero.py](examples/ppo_libero.py) is the loop on LIBERO;
+`tests/rl` holds the formula tests (CPU). Usage in
+[docs/USAGE.md](docs/USAGE.md) § 6.
+
 ## Status
 
 Pre-alpha. The native π0.5 training step (`native/`) runs on sm80 and is tested
@@ -147,7 +184,10 @@ Four precision profiles are implemented ([native/models/pi05/profiles.h](native/
 the openpi PyTorch profile (bf16 backbone with the host's fp32 parameters),
 the openpi JAX profile (the same points, the adaptive-norm dense layers in
 bf16, fp32 masters for every parameter), an all-bf16 profile, and an
-fp32-master profile trained under bf16 autocast. Nothing here is released
+fp32-master profile trained under bf16 autocast. The policy schedule and the
+on-policy loop over it (`flashrt_train.rl`) run on sm80, on one device or a
+data-parallel group; a run's state is saved and restored by parameter and byte
+range (`flashrt_train.train_state`). Nothing here is released
 yet; see [docs/ROADMAP.md](docs/ROADMAP.md) for the order of work and
 [CONTRIBUTING.md](CONTRIBUTING.md) for the rules every change follows.
 
@@ -256,11 +296,13 @@ device and in a group.
 
 ```
 native/        C++/CUDA engine: shared semantic contract, per-target bundles, C ABI
-flashrt_train/ Python package: frontends (torch, jax); data/ = frame cache, GPU augmentation, prefetch
-tests/         kernel-level and step-level tests against the host reference
-tools/         host reference dumps and the sigma-level assessment
+flashrt_train/ Python package: frontends (torch, jax); data/ = frame cache, GPU augmentation, prefetch;
+               rl/ = on-policy improvement; train_state = a run's state saved and restored
+examples/      loops over the packages (on-policy fine-tuning and evaluation on LIBERO)
+tests/         kernel-level and step-level tests against the host reference; formula tests of rl/
+tools/         host reference dumps, the sigma-level assessment, the policy schedule's gates
 benchmarks/    same-window A/B receipts (data) and the figure script
-docs/          architecture, equivalence, roadmap
+docs/          architecture, equivalence, the policy schedule, on-policy improvement, roadmap
 ```
 
 ## License
