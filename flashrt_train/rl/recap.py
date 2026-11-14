@@ -1,0 +1,152 @@
+"""Advantage-conditioned improvement from collected experience (after RECAP, pi*0.6, arXiv 2511.14759).
+
+The other family of improvement next to the likelihood-ratio update (`ppo`): no log-probability of what the rollout
+did, no importance weight, no trust region. Experience is labeled and the policy is trained on it by supervision:
+
+  * a value function is fitted to the Monte-Carlo return of the experience (eq. 1): distributional, a cross-entropy
+    over the return's bin;
+  * the reward counts time (eq. 5): -1 per environment step, 0 at a successful end, -`fail_cost` at a failed one, so a
+    state's value is minus the time left to success; returns are scaled into [-1, 0] by the longest and worst episode;
+  * a decision's advantage is the n-step one (app. of the paper): the rewards of its next n decisions, plus the value
+    there, minus the value here;
+  * a decision is marked improved where its advantage is above a per-task threshold set by the share of decisions to
+    mark (the paper marks about 30 to 40 %);
+  * the policy is trained by its own supervised objective (flow matching on the executed action) with the mark written
+    into the prompt, and with the mark left out of a share of the samples (30 % in the paper) so that the policy keeps
+    its unmarked form too (eq. 3);
+  * the improved policy is the one prompted with the positive mark, optionally sharpened by guidance between the
+    marked and the unmarked velocity (eq. 12-13; beta = 1 is the marked policy itself).
+
+What this module holds is the arithmetic, checked on a CPU (`tests/rl/test_recap.py`). What it leaves to the loop that
+uses it: the paper's value function is a separate small vision-language model and here it may be a head on the frozen
+prefix's features (`DistributionalValueHead`); the paper's pi0.6 also trains discrete actions and has no public
+weights, so a run on pi0.5 is a method of this kind, not a reproduction of its numbers.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+import torch
+
+BINS = 201
+POSITIVE, NEGATIVE = "Advantage: positive", "Advantage: negative"
+TIME, DROP, TARGET_NOISE = 3, 4, 5  # `draws` streams of the supervised update: the flow time, the mark's dropout, the noise
+
+
+def rewards(steps: Sequence[int], success: bool, *, max_steps: int, fail_cost: float) -> list[float]:
+    """One episode's reward per decision, scaled: minus the environment steps the decision took, and minus `fail_cost`
+    more on the last decision of an episode that did not succeed; divided by `max_steps + fail_cost`, so that a
+    return lies in [-1, 0]."""
+    scale = float(max_steps + fail_cost)
+    out = [-float(n) / scale for n in steps]
+    if not success and out:
+        out[-1] -= float(fail_cost) / scale
+    return out
+
+
+def returns_to_go(episode_rewards: Sequence[float]) -> list[float]:
+    """The undiscounted return from each decision on, itself included: the value function's target."""
+    out, running = [0.0] * len(episode_rewards), 0.0
+    for i in reversed(range(len(episode_rewards))):
+        running += float(episode_rewards[i])
+        out[i] = running
+    return out
+
+
+def bin_centers(bins: int = BINS, device=None) -> torch.Tensor:
+    return torch.linspace(-1.0, 0.0, bins, device=device)
+
+
+def bin_index(returns: torch.Tensor, bins: int = BINS) -> torch.Tensor:
+    """The bin of a return in [-1, 0]: the nearest center."""
+    return ((returns + 1.0) * (bins - 1)).round().clamp(0, bins - 1).long()
+
+
+def expected_value(logits: torch.Tensor) -> torch.Tensor:
+    """The mean of the predicted distribution over the bins' centers."""
+    return torch.softmax(logits.float(), dim=-1) @ bin_centers(logits.shape[-1], logits.device)
+
+
+def distributional_loss(logits: torch.Tensor, returns: torch.Tensor) -> torch.Tensor:
+    """Per sample: the cross-entropy between the predicted distribution and the return's bin (eq. 1)."""
+    return torch.nn.functional.cross_entropy(logits.float(), bin_index(returns, logits.shape[-1]), reduction="none")
+
+
+class DistributionalValueHead(torch.nn.Module):
+    """An MLP from a feature to the logits of the return's bins."""
+
+    def __init__(self, dim: int, hidden: tuple[int, ...] = (1024, 512, 256), bins: int = BINS):
+        super().__init__()
+        layers, last = [], dim
+        for width in hidden:
+            layers += [torch.nn.Linear(last, width), torch.nn.ReLU()]
+            last = width
+        layers.append(torch.nn.Linear(last, bins))
+        self.net = torch.nn.Sequential(*layers)
+
+    def forward(self, x):
+        return self.net(x)
+
+
+def n_step_advantages(episode_rewards: Sequence[float], values: Sequence[float], n: int) -> list[float]:
+    """Per decision of one episode: the rewards of the next `n` decisions (this one included), plus the value `n`
+    decisions on, minus the value here. Past the episode's end the value is 0: the rewards already say how it ended.
+    With n at least the episode's length this is the Monte-Carlo return minus the value; with n = 1, the TD error."""
+    length, out = len(episode_rewards), []
+    for i in range(length):
+        end = min(i + n, length)
+        ahead = float(values[end]) if end < length else 0.0
+        out.append(sum(float(r) for r in episode_rewards[i:end]) + ahead - float(values[i]))
+    return out
+
+
+def thresholds(advantages: Sequence[float], tasks: Sequence, positive_share: float) -> dict:
+    """Per task, the advantage above which a decision is marked improved: the (1 - positive_share) quantile of the
+    task's own advantages, so that about that share of every task's decisions is marked whatever the task's scale."""
+    by_task: dict = {}
+    for a, task in zip(advantages, tasks):
+        by_task.setdefault(task, []).append(float(a))
+    return {task: float(torch.quantile(torch.tensor(v, dtype=torch.float64), 1.0 - positive_share)) for task, v in by_task.items()}
+
+
+def indicators(advantages: Sequence[float], tasks: Sequence, threshold: dict) -> list[bool]:
+    """The improvement mark of every decision: its advantage above its task's threshold."""
+    return [float(a) > threshold[task] for a, task in zip(advantages, tasks)]
+
+
+def marked_prompt(text: str, indicator: bool | None) -> str:
+    """The task's text with the mark after it (the paper puts it after the text, before the actions); None leaves the
+    text as it is: the unmarked policy."""
+    if indicator is None:
+        return text
+    return f"{text.strip()}. {POSITIVE if indicator else NEGATIVE}"
+
+
+def keep_mark(uniform: float, drop_share: float) -> bool:
+    """Whether a training sample keeps its mark, from a uniform draw in [0, 1)."""
+    return uniform >= drop_share
+
+
+def flow_time(uniform: float) -> float:
+    """The flow time of a supervised sample from a uniform draw: Beta(1.5, 1) scaled into (0.001, 1], as the
+    checkpoints were trained (pi0, app. B; time 1 is noise, so the noisy end is sampled more)."""
+    return float(uniform) ** (2.0 / 3.0) * 0.999 + 0.001
+
+
+def flow_matching_point(action: torch.Tensor, noise: torch.Tensor, time: torch.Tensor):
+    """The supervised sample of an action at a time (per sample): the point `(1 - t) a + t eps` and the velocity the
+    policy should return there, `eps - a` (the conventions of `flow`)."""
+    t = time.reshape(-1, *([1] * (action.dim() - 1))).to(action.dtype)
+    return (1.0 - t) * action + t * noise, noise - action
+
+
+def flow_matching_loss(velocity: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """Per sample: the mean squared error over the chunk's elements."""
+    return ((velocity.float() - target.float()) ** 2).flatten(1).mean(dim=1)
+
+
+def guided(v_plain: torch.Tensor, v_marked: torch.Tensor, beta: float) -> torch.Tensor:
+    """The velocity of the policy sharpened towards the mark (eq. 12-13): the density `p(a|o) (p(a|I,o) / p(a|o))^beta`
+    has the score, and so the velocity, `v + beta (v_I - v)`. beta = 1 is the marked policy, 0 the unmarked one."""
+    return v_plain + beta * (v_marked - v_plain)

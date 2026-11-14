@@ -33,6 +33,10 @@ class Draws:
         """One block per episode, stacked: what a batch of decisions needs, whatever the batch is."""
         return np.stack([self.normal(stream, e, d, shape) for e, d in zip(episodes, decisions)])
 
+    def uniform(self, stream: int, key: tuple[int, int], index: int) -> float:
+        """A uniform draw in [0, 1) for one use of one item (`key`, counted by `index`: a training sample at an epoch)."""
+        return float(self._generator(stream, key[0], key[1], index).random())
+
     def index(self, round_key: tuple[int, int], decision: int, n: int) -> int:
         """An integer in [0, n) shared by every episode of a collection round at the same decision index (the
         sampler takes one schedule per batch)."""

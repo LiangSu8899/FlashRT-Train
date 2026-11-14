@@ -11,6 +11,7 @@ of the engine but that class:
     returns    GAE, advantage normalization
     value      the critic head on the prefix features
     ppo        the likelihood-ratio update
+    recap      advantage-conditioned improvement from collected experience: the labels and the supervised sample
     readings   what an iteration checks about itself: replay, the first step's gradient, what moved
     checkpoint the run's state between two iterations, resumed on the same bits
     phases     wall time by phase
