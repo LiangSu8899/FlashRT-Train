@@ -345,6 +345,11 @@ PYTHONPATH=$PWD FRT_TRAIN_LIB=build/libflashrt_train.so python examples/ppo_libe
 #   --eval-episodes N             every evaluation over each task's first N initial states
 #   --gemm-algo heuristic         the control arm: GEMM algorithms picked per call shape, as a framework does
 #   --phases                      the rollout and the update timed phase by phase
+# advantage-conditioned improvement (RECAP's algorithm 1), stage by stage; RL.md lists the stages
+python tools/libero_demonstrations.py --dataset <LeRobot LIBERO dataset> --libero <LIBERO> --suite libero_10 --out <demos>
+BASE=<pi05 base model.safetensors> CKPT_DIR=<pi05 LIBERO checkpoint dir> DEMOS=<demos> LIBERO=<LIBERO> SIM_PYTHON=<sim venv>/bin/python \
+LIBERO_CONFIG=<dir> OPENPI=<openpi>/src FRT_TRAIN_LIB=build/libflashrt_train.so \
+V_PRE_STEPS=... PI_PRE_STEPS=... PI_0_STEPS=... V_K_STEPS=... PI_K_STEPS=... examples/recap_algorithm1.sh <output directory>
 PYTHONPATH=. python -m pytest tests/rl tests/test_train_state.py           # formulas and the state's round trip, CPU
 # a run stopped and resumed against the run that did not stop, on one device and in a group
 PYTHONPATH=$PWD FRT_TRAIN_LIB=build/libflashrt_train.so python tools/resume_check.py --checkpoint $CKPT --dir <scratch directory> --devices 0,1

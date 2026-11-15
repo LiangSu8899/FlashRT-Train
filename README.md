@@ -173,6 +173,12 @@ choice by choice. Around the algorithm:
 `tests/rl` holds the formula tests (CPU). Usage in
 [docs/USAGE.md](docs/USAGE.md) § 6.
 
+The other family of improvement is there as well: advantage-conditioned
+supervision from collected experience, RECAP's algorithm 1 (π\*0.6) with π0.5,
+stage by stage ([examples/recap_algorithm1.sh](examples/recap_algorithm1.sh)):
+a distributional value function, an improvement mark in the prompt, the whole
+policy trained by the engine's supervised step in a data-parallel group.
+
 ## Status
 
 Pre-alpha. The native π0.5 training step (`native/`) runs on sm80 and is tested

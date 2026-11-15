@@ -17,10 +17,12 @@ did, no importance weight, no trust region. Experience is labeled and the policy
   * the improved policy is the one prompted with the positive mark, optionally sharpened by guidance between the
     marked and the unmarked velocity (eq. 12-13; beta = 1 is the marked policy itself).
 
-What this module holds is the arithmetic, checked on a CPU (`tests/rl/test_recap.py`). What it leaves to the loop that
-uses it: the paper's value function is a separate small vision-language model and here it may be a head on the frozen
-prefix's features (`DistributionalValueHead`); the paper's pi0.6 also trains discrete actions and has no public
-weights, so a run on pi0.5 is a method of this kind, not a reproduction of its numbers.
+What this module holds is the arithmetic, checked on a CPU (`tests/rl/test_recap.py`). The stages of the paper's
+algorithm 1 that use it are programs of their own (`examples/recap_value.py`, `recap_policy.py`, `recap_collect.py`;
+docs/RL.md, "Advantage-conditioned improvement"): the value function there is the policy's own vision-language
+backbone trained whole, and the policy is trained whole by the engine's supervised step. `DistributionalValueHead` is
+the smaller form, a head on features someone else computed. The paper's pi0.6 has no public weights and also trains
+discrete actions; on pi0.5 the algorithm is reproduced, its numbers are not.
 """
 
 from __future__ import annotations

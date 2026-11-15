@@ -14,7 +14,7 @@ silent or disagree with themselves, and what this package does there.
 |---|---|
 | π0 (arXiv 2410.24164), π0.5 (arXiv 2504.16054) | the flow policy itself: the path, the velocity, the Euler sampler, a prefix whose keys and values are computed once per observation, a missing camera as masked tokens |
 | πRL (arXiv 2510.25889) | policy gradients for a flow policy: the flow-SDE transition as the stochastic step, one scored step per environment step, PPO over action chunks, a critic on the language model's output |
-| π\*0.6 (arXiv 2511.14759) | the other family, not implemented yet: advantage-conditioned supervised improvement from collected experience (a distributional value function, an improvement indicator in the prompt) |
+| π\*0.6 (arXiv 2511.14759) | the other family: advantage-conditioned supervised improvement from collected experience (RECAP: a distributional value function, an improvement indicator in the prompt, the policy and the value function refitted from their pre-trained forms at every iteration) |
 
 The two families answer different settings. Likelihood-ratio updates need
 fresh on-policy data and an exact log-probability of what the rollout did;
@@ -178,6 +178,9 @@ flashrt_train/rl/
   returns.py    GAE, advantage normalization
   value.py      critic head, value loss
   ppo.py        the likelihood-ratio update
+  recap.py      advantage-conditioned improvement: reward, return bins, n-step advantage, marks
+  experience.py episodes kept frame by frame: demonstrations and rollouts as one kind of data
+  weights.py    a policy's parameters between a training stage and a rollout
   readings.py   replay check, first-step gradients, what moved
   checkpoint.py the run's state between two iterations
   group.py      the loop on several devices: what the ranks tell each other
@@ -187,6 +190,12 @@ examples/
   ppo_libero.py           arguments and wiring
   eval_libero.py          success rate of a checkpoint, episode by episode
   camera_slots_libero.py  two camera slots against three with the third masked
+  recap_value.py          the value function's fit and the marks
+  recap_policy.py         the policy's supervised stage on marked experience
+  recap_collect.py        a policy's rollouts as experience, and its evaluation
+  recap_algorithm1.sh     the stages in the order of the paper's algorithm 1
+tools/
+  libero_demonstrations.py  a LIBERO dataset's episodes as experience sets
 tests/rl/         closed-form tests of the pieces above (CPU)
 ```
 
@@ -261,6 +270,95 @@ gradient norm agree to rounding; from the second step on the two runs drift
 apart as two runs of one device do when the same global batch is accumulated
 over another micro-batch size (`--micro-batch`), which is the reading to put
 beside it.
+
+## Advantage-conditioned improvement
+
+RECAP (π\*0.6, algorithm 1) improves a policy without a likelihood ratio.
+Experience is labeled by a value function and the policy is trained on all of
+it by its own supervised objective, each frame's label in the prompt.
+`recap.py` holds the arithmetic (`tests/rl/test_recap.py`); the stages are
+programs that hand files to each other, and `examples/recap_algorithm1.sh`
+runs them in the algorithm's order.
+
+| algorithm 1 | stage |
+|---|---|
+| 1: V_pre on the demonstrations D_demo (eq. 1) | `recap_value.py`, from the π0.5 backbone |
+| 2: π_pre on D_demo with eq. 3 and V_pre | `recap_policy.py --marks <V_pre's labels>`, from the π0.5 base |
+| 3–5: per task, π⁰ from π_pre on the task's demonstrations | `recap_policy.py --marks positive` (sec. V-D: supervised, every frame marked improved; the algorithm's line 5 says "with eq. 3 and V⁰", the text is followed) |
+| 7: rollouts of π^(k−1), added to the task's data | `recap_collect.py --mark positive --out <set>` |
+| 8: V^k from V_pre on the task's data | `recap_value.py --value-in <V_pre>`; the marks from it |
+| 9: π^k from π_pre on the task's data with eq. 3 and V^k | `recap_policy.py --weights-in <π_pre> --marks <V^k's labels>` |
+
+What the paper states, and where it is in the code:
+
+- **Reward** (eq. 5): −1 per step, 0 at a successful end, −C_fail at a failed
+  one, so a state's value is minus the time left to success; returns are
+  normalized per task into (−1, 0) (`recap.rewards`, `returns_to_go`).
+- **Value function** (eq. 1): distributional, 201 bins, the cross-entropy
+  against the bin of the Monte-Carlo return, read out as the expectation
+  (`bin_index`, `distributional_loss`, `expected_value`). It sees the
+  observation and the instruction, and is refitted from V_pre at every
+  iteration. Advantages are computed on the data it was fitted to.
+- **Advantage**: over the whole episode in the pre-training (the return minus
+  the value), a 50-step lookahead afterwards (`n_step_advantages`).
+- **Mark** (eq. 3): a frame is marked improved where its advantage is above a
+  per-task threshold, set so that about 30 % of a task's frames are marked in
+  the pre-training and about 40 % of the rollouts' afterwards (`thresholds`,
+  `indicators`).
+- **Conditioning**: the text `Advantage: positive` or `Advantage: negative`
+  after the task's text; left out of 30 % of the training samples
+  (`marked_prompt`, `keep_mark`). The improved policy is the one prompted with
+  the positive mark (β = 1; `guided` is the sharpened form of eq. 12–13).
+- **From the pre-trained forms**: the value function and the policy of every
+  iteration start from V_pre and π_pre, not from the iteration before.
+
+What the paper leaves open, and the choice here:
+
+| | here |
+|---|---|
+| C_fail | the task's longest episode; returns are divided by the longest episode plus C_fail |
+| the bins | 201 equidistant centers on [−1, 0], the nearest one |
+| the lookahead's unit | environment steps |
+| demonstrations after the pre-training | marked improved, as in the supervised stage |
+| which parameters train | all of the policy; all of the value function |
+| the policy's recipe | the public π0.5 LIBERO fine-tuning's: AdamW, peak learning rate 5e-5, clipping at 1, flow times from Beta(1.5, 1), a global batch of 256 |
+| the value function's recipe | the same optimizer and learning rate; its length judged by the explained variance of the return on held-out episodes (`--holdout-share`, a reading and not part of the method) |
+
+What differs from the paper, and cannot be otherwise with public weights:
+
+| the paper | here |
+|---|---|
+| π0.6, pre-trained with the mark on its whole demonstration corpus | π0.5; lines 1–2 are run on the suite's demonstrations, from the public base |
+| the discrete-action term next to flow matching | flow matching alone, as π0.5's public training has it |
+| a subtask text before the mark | none; the mark follows the task's text |
+| a smaller vision-language model as the value function, co-trained on web data | the policy's own backbone (image tower and language model, from the base's weights) with a linear head over the mean of its output tokens |
+| human corrections, marked improved | none: autonomous rollouts only, success judged by the simulator |
+
+So the algorithm is reproduced; the paper's numbers are not comparable.
+
+**Experience** (`experience.py`). A set is a directory: every frame of every
+episode with the action taken at it, and the episodes' task, outcome and
+source. A demonstration (`tools/libero_demonstrations.py`) and a rollout
+(`recap_collect.py`, which asks the simulator for the views after every step
+of a chunk) are the same kind of data, and the stages take any number of sets.
+
+**The policy's stage** is the engine's supervised step over every parameter
+(`Trainer(objective="flow_matching")`, fp32 master weights), on one device or
+as a data-parallel group. A global batch is accumulated over micro-batches:
+the engine sums each backward's gradient of its own mean loss, a group reduces
+the sums at the optimizer step, so the accumulated gradient is the global
+batch's times the number of backwards per device, and clipping is set to that
+number. The frames' order follows from the epoch, a sample's time, noise and
+dropped mark from the frame and the epoch; the stage keeps its state
+(`train_state`) and continues from it after an interruption. Its result is a
+parameter file (`weights.py`) that a rollout on the policy schedule loads over
+a checkpoint of the same architecture.
+
+**The value function's stage** runs on the host's model (openpi's PyTorch
+π0.5): the engine has no value objective. fp32 parameters under a bf16
+forward, since at this learning rate an in-place bf16 update rounds most
+steps away; gradient checkpointing per layer, since the backbone's activations
+at a useful batch do not fit otherwise.
 
 ## Reading an evaluation
 
