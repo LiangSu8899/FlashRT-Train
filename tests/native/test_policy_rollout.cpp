@@ -53,7 +53,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   bool heuristic = false, time_only = false;
-  int64_t reference_rows = Blas::kReferenceRows, reference_batch = Blas::kReferenceBatch;
+  int64_t reference_rows = 0, reference_batch = 0;
   int64_t reference_width = -1;  // -1: the library's (FRT_TRAIN_GEMM_REFERENCE_WIDTH, else the fixed reference)
   int steps = 10;
   std::vector<int64_t> widths = {1, 8, 32};
@@ -82,7 +82,11 @@ int main(int argc, char** argv) {
   for (int64_t id = 0; id < count; ++id) samples.push_back(make_sample(id, T, S, A));
 
   Blas blas;
-  blas.set_invariant(!heuristic, reference_rows, reference_batch);
+  if (reference_rows > 0 || reference_batch > 0) {  // a fixed reference of the caller's for every pinned call
+    blas.set_invariant(!heuristic, reference_rows > 0 ? reference_rows : Blas::kReferenceRows, reference_batch > 0 ? reference_batch : Blas::kReferenceBatch);
+  } else {
+    blas.set_invariant(!heuristic);
+  }
   if (reference_width >= 0) blas.set_reference_width(reference_width);
   Arena arena(cuda_free_bytes() - (static_cast<size_t>(8) << 30));  // room for the test's own gradient buffers and records
   Step step(weights, blas, arena, config, objective);

@@ -83,9 +83,19 @@ class Blas {
   // gradients); the backward's sums over rows (weight gradients) belong to a batch and keep the per-shape choice.
   // A call the reference algorithm cannot run is an error, never a fallback. Off by default (the training
   // step's digests are those of the heuristic); FRT_TRAIN_GEMM_ALGO=invariant turns it on at construction.
-  void set_invariant(bool on, int64_t reference_rows = kReferenceRows, int64_t reference_batch = kReferenceBatch);
+  void set_invariant(bool on);
+  // The same with the fixed reference given: `reference_rows` for every call pinned at it (a batched product's rows,
+  // and a linear's when it has no unit) and `reference_batch` for the batched products.
+  void set_invariant(bool on, int64_t reference_rows, int64_t reference_batch);
   bool invariant() const { return invariant_; }
   static constexpr int64_t kReferenceRows = 2048, kReferenceBatch = 8;
+  // A batched product's reference rows. Its operators (an attention's Q K^T and P V) run at very different row counts
+  // under one algorithm: a training batch's joint rows, a rollout's prefix rows, and the action tokens' few rows of
+  // every velocity evaluation, which is where most of the calls are. The algorithm picked for a few hundred rows runs
+  // those at about the speed of their own choice and costs the long shapes some; the one picked for thousands of
+  // rows does the opposite (tests/native/bench_policy_attention times both by shape).
+  // FRT_TRAIN_GEMM_PRODUCT_REFERENCE_ROWS sets it at construction.
+  static constexpr int64_t kProductReferenceRows = 256;
   static constexpr int64_t kReferenceWidth = 8;    // samples
   static constexpr int64_t kMinReferenceRows = 32;  // under a reference width: algorithms picked for fewer rows are
                                                    // special cases that do not run other row counts
@@ -142,7 +152,7 @@ class Blas {
   int algo_rank_ = 0;
   bool autotune_ = false, autotune_log_ = false;
   bool invariant_ = false;
-  int64_t reference_rows_ = kReferenceRows, reference_batch_ = kReferenceBatch;
+  int64_t reference_rows_ = kReferenceRows, reference_batch_ = kReferenceBatch, product_reference_rows_ = kProductReferenceRows;
   int64_t reference_width_ = kReferenceWidth, samples_ = 0;
   int64_t min_reference_rows_ = kMinReferenceRows;
   struct Family;

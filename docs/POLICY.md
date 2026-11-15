@@ -150,6 +150,18 @@ it for the widths it collects at, and a deployment that only serves single
 observations picks 1. `tools/policy_fused_check.py --no-gates` under
 `FRT_TRAIN_GEMM_REFERENCE_WIDTH` times the sampler by width for a candidate.
 
+The batched products of an attention (Q Kᵀ and P V) are pinned apart from the
+linears, at a row count of their own
+(`FRT_TRAIN_GEMM_PRODUCT_REFERENCE_ROWS`, 256 unless set), because one
+algorithm serves shapes that have nothing in common: a training batch's joint
+rows, a rollout's prefix rows, and the action tokens' few rows, which every
+velocity evaluation of every layer runs. Pinned for thousands of rows, the
+two products were about half of a narrow rollout's sampler; pinned for a few
+hundred they run the action tokens' rows near the speed of an unpinned call
+and cost the long shapes a little. `tests/native/bench_policy_attention`
+times the two products at each of those shapes for any list of references,
+and reports a reference whose algorithm cannot run a shape.
+
 ## 4. The API
 
 C ABI 19 (`native/api/flashrt_train.h`), wrapped by `flashrt_train.native.Trainer`:

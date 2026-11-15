@@ -97,6 +97,10 @@ Blas::Blas(size_t workspace_bytes) : workspace_(workspace_bytes) {
     reference_width_ = std::atoll(width);
     if (reference_width_ < 0) throw std::runtime_error("FRT_TRAIN_GEMM_REFERENCE_WIDTH must not be negative");
   }
+  if (const char* rows = std::getenv("FRT_TRAIN_GEMM_PRODUCT_REFERENCE_ROWS")) {
+    product_reference_rows_ = std::atoll(rows);
+    if (product_reference_rows_ <= 0) throw std::runtime_error("FRT_TRAIN_GEMM_PRODUCT_REFERENCE_ROWS must be positive");
+  }
   if (const char* rows = std::getenv("FRT_TRAIN_GEMM_MIN_REFERENCE_ROWS")) {
     min_reference_rows_ = std::atoll(rows);
     if (min_reference_rows_ <= 0) throw std::runtime_error("FRT_TRAIN_GEMM_MIN_REFERENCE_ROWS must be positive");
@@ -109,11 +113,18 @@ Blas::~Blas() {
   if (handle_) cublasLtDestroy(handle_);
 }
 
+void Blas::set_invariant(bool on) {
+  if (on == invariant_) return;
+  invariant_ = on;
+  plans_.clear();
+  families_.clear();
+}
+
 void Blas::set_invariant(bool on, int64_t reference_rows, int64_t reference_batch) {
   if (reference_rows <= 0 || reference_batch <= 0) throw std::runtime_error("Blas::set_invariant: the reference width must be positive");
-  if (on == invariant_ && reference_rows == reference_rows_ && reference_batch == reference_batch_) return;
+  if (on == invariant_ && reference_rows == reference_rows_ && reference_rows == product_reference_rows_ && reference_batch == reference_batch_) return;
   invariant_ = on;
-  reference_rows_ = reference_rows;
+  reference_rows_ = product_reference_rows_ = reference_rows;
   reference_batch_ = reference_batch;
   plans_.clear();
   families_.clear();
@@ -155,7 +166,7 @@ void Blas::pin_reference(Plan& p, const PlanKey& key, int64_t unit) {
     // a linear under the unit rule: its own layout at the reference width; else the fixed reference rows (and, for a
     // batched product, the fixed reference batch: its row count is not one number per operator, a joint attention
     // and its two halves are the same operator)
-    const int64_t ref_rows = unit > 0 ? std::max(unit * reference_width_, min_reference_rows_) : reference_rows_;
+    const int64_t ref_rows = unit > 0 ? std::max(unit * reference_width_, min_reference_rows_) : kind == kProduct ? product_reference_rows_ : reference_rows_;
     const int64_t ref_batch = kind == kProduct ? reference_batch_ : 1;
     cublasLtMatrixLayoutOpaque_t* first = make_layout(dtype, first_rows, first_cols, first_ld, first_ld * first_cols, ref_batch);
     cublasLtMatrixLayoutOpaque_t* second = make_layout(dtype, second_rows, ref_rows, second_ld, second_ld * ref_rows, ref_batch);
