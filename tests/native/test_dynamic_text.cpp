@@ -1,15 +1,17 @@
 // Cutting the batch's unused text columns (Step::set_dynamic_text) must leave the step's math unchanged: every
-// difference to the 384-column layout has to be bf16/fp32 rounding noise. The noise scale is calibrated like the M1/M2
+// difference to the full text layout has to be bf16/fp32 rounding noise. The noise scale is calibrated like the M1/M2
 // gates: the full layout with every valid prefix element moved by one bf16 code (sign at random). Compared on the valid
 // rows: per-element loss, each joint layer's suffix output and valid prefix output, and every parameter gradient.
-// Usage: test_dynamic_text model.safetensors [batch=2] [text_valid=0 (synthetic 240 - 17 * b)]
+// Usage: test_dynamic_text model.safetensors [batch=2] [text_valid=0 (synthetic: five eighths of the text layout, 17 fewer per sample)]
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -25,6 +27,23 @@ using namespace flashrt_train;
 using namespace flashrt_train::pi05;
 
 namespace {
+
+// A device tensor's elements on the host, bf16 or fp32.
+std::vector<double> values(const DTensor& t) {
+  std::vector<double> out(static_cast<size_t>(t.numel()));
+  if (t.dtype == DType::F32) {
+    std::vector<float> h(out.size());
+    copy_device_to_host(h.data(), t.data, t.nbytes());
+    out.assign(h.begin(), h.end());
+  } else if (t.dtype == DType::BF16) {
+    std::vector<uint16_t> h(out.size());
+    copy_device_to_host(h.data(), t.data, t.nbytes());
+    for (size_t i = 0; i < h.size(); ++i) out[i] = bf16_to_f32(h[i]);
+  } else {
+    throw std::runtime_error("test_dynamic_text: a captured tensor is neither bf16 nor fp32");
+  }
+  return out;
+}
 
 double rel_l2(const std::vector<double>& ref, const std::vector<double>& other) {
   double num = 0, den = 0;
@@ -54,7 +73,11 @@ int main(int argc, char** argv) {
 
   // synthetic inputs, same distribution as bench_step
   const int64_t S = config.suffix_len, A = weights.get("model.action_out_proj.weight").shape[0], T = config.text_tokens;
-  const int64_t IMG = arch::kCameras * arch::kVisionTokens, DV = arch::kVlmDim, DE = arch::kExpertDim;
+  const int64_t IMG = config.cameras * arch::kVisionTokens, DV = arch::kVlmDim, DE = arch::kExpertDim;
+  if (text_valid > T) {
+    std::fprintf(stderr, "text_valid %lld is more than the layout's %lld text tokens\n", static_cast<long long>(text_valid), static_cast<long long>(T));
+    return 2;
+  }
   std::mt19937 rng(1234);
   StepInputs in;
   in.batch = batch;
@@ -65,7 +88,7 @@ int main(int argc, char** argv) {
   }
   std::vector<DeviceBuffer> keep;
   std::vector<int64_t> valid_len(batch);
-  for (int cam = 0; cam < 3; ++cam) {
+  for (int cam = 0; cam < config.cameras; ++cam) {
     std::uniform_int_distribution<int> pixel(0, 255);
     const int64_t frames = 1;  // image history: frames per camera
     std::vector<uint16_t> host(batch * frames * 3 * arch::kImage * arch::kImage);
@@ -79,7 +102,8 @@ int main(int argc, char** argv) {
     std::vector<int64_t> tokens(batch * T);
     in.lang_masks.assign(batch * T, 0);
     for (int64_t b = 0; b < batch; ++b) {
-      valid_len[b] = text_valid > 0 ? text_valid : std::max<int64_t>(16, 240 - 17 * b);
+      // within the layout: the captures and the perturbation below walk a sample's IMG + valid_len prefix rows
+      valid_len[b] = text_valid > 0 ? text_valid : std::min<int64_t>(T, std::max<int64_t>(std::min<int64_t>(16, T), T * 5 / 8 - 17 * b));
       for (int64_t t = 0; t < T; ++t) {
         in.lang_masks[b * T + t] = t < valid_len[b];
         tokens[b * T + t] = t < valid_len[b] ? token(rng) : 0;
@@ -121,7 +145,7 @@ int main(int argc, char** argv) {
     double ms = 0;
     int64_t prefix = 0;
     std::map<std::string, std::vector<double>> acts;
-    std::vector<uint16_t> grads;
+    std::vector<uint8_t> grads;  // the gradient buffer's bytes: each parameter's gradient in its own dtype
   };
   auto run = [&](bool dynamic, bool perturb) {
     trainer.set_dynamic_text(dynamic);
@@ -137,21 +161,18 @@ int main(int argc, char** argv) {
         if (name.rfind("grad.", 0) == 0) return;
         std::vector<double>& out = r.acts[name];
         if (loss) {
-          std::vector<float> h(t.numel());
-          copy_device_to_host(h.data(), t.data, t.nbytes());
-          out.assign(h.begin(), h.end());
+          out = values(t);
           return;
         }
-        std::vector<uint16_t> h(t.numel());
-        copy_device_to_host(h.data(), t.data, t.nbytes());
+        const std::vector<double> h = values(t);  // a stream is bf16, or fp32 under the fp32-stream profile
         if (suffix_out) {
-          for (uint16_t v : h) out.push_back(bf16_to_f32(v));
+          out = h;
           return;
         }
         const int64_t P = t.shape[1];
         for (int64_t b = 0; b < batch; ++b) {
           for (int64_t row = 0; row < IMG + valid_len[b]; ++row) {
-            for (int64_t d = 0; d < DV; ++d) out.push_back(bf16_to_f32(h[(b * P + row) * DV + d]));
+            for (int64_t d = 0; d < DV; ++d) out.push_back(h[(b * P + row) * DV + d]);
           }
         }
       };
@@ -160,17 +181,27 @@ int main(int argc, char** argv) {
       if (perturb) {
         hooks.after_prefix = [&](DTensor& prefix) {
           const int64_t P = prefix.shape[1];
-          std::vector<uint16_t> h(prefix.numel());
-          copy_device_to_host(h.data(), prefix.data, prefix.nbytes());
+          const bool f32 = prefix.dtype == DType::F32;  // an fp32 stream moves by one bf16 code of its value too
+          std::vector<uint16_t> h16(f32 ? 0 : prefix.numel());
+          std::vector<float> h32(f32 ? prefix.numel() : 0);
+          void* host = f32 ? static_cast<void*>(h32.data()) : static_cast<void*>(h16.data());
+          copy_device_to_host(host, prefix.data, prefix.nbytes());
           for (int64_t b = 0; b < batch; ++b) {
             for (int64_t row = 0; row < IMG + valid_len[b]; ++row) {
               for (int64_t d = 0; d < DV; ++d) {
-                uint16_t& v = h[(b * P + row) * DV + d];
-                if ((v & 0x7fff) != 0 && (v & 0x7fff) < 0x7f00) v = static_cast<uint16_t>(v + ((flip() & 1) ? 1 : -1));
+                const size_t i = static_cast<size_t>((b * P + row) * DV + d);
+                uint16_t v = f32 ? f32_to_bf16(h32[i]) : h16[i];
+                if ((v & 0x7fff) == 0 || (v & 0x7fff) >= 0x7f00) continue;
+                v = static_cast<uint16_t>(v + ((flip() & 1) ? 1 : -1));
+                if (f32) {
+                  h32[i] = bf16_to_f32(v);
+                } else {
+                  h16[i] = v;
+                }
               }
             }
           }
-          copy_host_to_device(prefix.data, h.data(), prefix.nbytes());
+          copy_host_to_device(prefix.data, host, prefix.nbytes());
         };
       }
       zero_device(grads.data(), grads.nbytes());
@@ -186,7 +217,7 @@ int main(int argc, char** argv) {
       r.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
     r.prefix = trainer.prefix_len();
-    r.grads.resize(grads.nbytes() / 2);
+    r.grads.resize(grads.nbytes());
     copy_device_to_host(r.grads.data(), grads.data(), grads.nbytes());
     return r;
   };
@@ -223,10 +254,22 @@ int main(int argc, char** argv) {
   for (const ParamView& p : weights.params()) {
     if (!p.in_graph) continue;
     ++params;
-    const size_t first = p.grad_offset / 2, n = p.nbytes / 2;
+    // a gradient is stored in its parameter's dtype (bf16, or fp32 where the host keeps the layer in fp32)
+    const bool f32 = p.dtype == DType::F32;
+    const size_t n = p.nbytes / (f32 ? sizeof(float) : sizeof(uint16_t));
+    const auto element = [&](const std::vector<uint8_t>& g, size_t i) {
+      if (f32) {
+        float v;
+        std::memcpy(&v, g.data() + p.grad_offset + i * sizeof(float), sizeof(float));
+        return static_cast<double>(v);
+      }
+      uint16_t v;
+      std::memcpy(&v, g.data() + p.grad_offset + i * sizeof(uint16_t), sizeof(uint16_t));
+      return static_cast<double>(bf16_to_f32(v));
+    };
     double ref = 0, dd = 0, ss = 0, dot = 0, dyn_norm = 0;
-    for (size_t i = first; i < first + n; ++i) {
-      const double a = bf16_to_f32(full.grads[i]), b = bf16_to_f32(dyn.grads[i]), c = bf16_to_f32(self.grads[i]);
+    for (size_t i = 0; i < n; ++i) {
+      const double a = element(full.grads, i), b = element(dyn.grads, i), c = element(self.grads, i);
       ref += a * a;
       dyn_norm += b * b;
       dot += a * b;
