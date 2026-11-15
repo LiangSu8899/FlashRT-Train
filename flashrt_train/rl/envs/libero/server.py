@@ -9,7 +9,9 @@ position, axis-angle orientation, gripper joints).
                                                                                  `settle` steps of a no-op with the gripper open;
                                                                                  with `scene_seed` the scene's own draws are
                                                                                  that seed's: the same reset, the same scene)
-    step   + actions f32 [k, 7]                       -> observation, {steps, success}   (stops at success)
+    step   {record?} + actions f32 [k, 7]             -> observation, {steps, success}   (stops at success; with `record`
+                                                                                 also the two views after every step,
+                                                                                 `steps.image` and `steps.wrist_image`)
     close
 """
 
@@ -85,14 +87,20 @@ def main():
                 obs, _, _, _ = env.step(NOOP)
             wire.send(out, {"success": bool(env.check_success())}, observe(obs))
         elif cmd == "step":
-            steps, success, obs = 0, False, None
+            steps, success, obs, each = 0, False, None, []
+            record = bool(head.get("record"))
             for action in arrays["actions"]:
                 obs, _, done, _ = env.step(action.tolist())
                 steps += 1
+                if record:
+                    each.append(observe(obs))
                 if done:
                     success = True
                     break
-            wire.send(out, {"steps": steps, "success": success}, observe(obs))
+            reply = dict(each[-1]) if record else observe(obs)
+            if record:  # the views after every step of the chunk, the last of them the observation itself
+                reply.update({"steps." + key: np.stack([o[key] for o in each]) for key in ("image", "wrist_image")})
+            wire.send(out, {"steps": steps, "success": success}, reply)
         else:
             raise ValueError(f"unknown command {cmd!r}")
 

@@ -26,6 +26,13 @@ class Tasks:
         self.suite = suite
         self.names = runpy.run_path(str(root / "benchmark" / "libero_suite_task_map.py"))["libero_task_map"][suite]
         self._init_dir = root / "init_files" / suite
+        self._bddl_dir = root / "bddl_files" / suite
+
+    def language(self, task):
+        """The task's instruction, as its problem file states it (what a made environment returns as `language`)."""
+        text = (self._bddl_dir / (self.names[task] + ".bddl")).read_text()
+        start = text.index("(:language") + len("(:language")
+        return " ".join(text[start:text.index(")", start)].split())
 
     def init_states(self, task):
         states = torch.load(self._init_dir / (self.names[task] + ".pruned_init"), weights_only=False)
@@ -64,13 +71,15 @@ class EnvPool:
         heads = [{"cmd": "reset"} if scene_seeds is None else {"cmd": "reset", "scene_seed": int(seed)} for seed in (scene_seeds or ids)]
         return self._call(ids, heads, [{"init_state": s} for s in init_states])
 
-    def step(self, ids, actions):
-        return self._call(ids, [{"cmd": "step"}] * len(ids), [{"actions": np.asarray(a, dtype=np.float32)} for a in actions])
+    def step(self, ids, actions, record=False):
+        """Each environment runs its chunk. With `record` a reply also carries the views after every step of the chunk
+        (`steps.image`, `steps.wrist_image`: uint8 [steps, H, W, 3]), for experience that keeps every frame."""
+        return self._call(ids, [{"cmd": "step", "record": bool(record)}] * len(ids), [{"actions": np.asarray(a, dtype=np.float32)} for a in actions])
 
-    def send_step(self, ids, actions) -> None:
+    def send_step(self, ids, actions, record=False) -> None:
         """The first half of `step`: the environments start on their chunks and the call returns."""
         for i, a in zip(ids, actions):
-            wire.send(self.procs[i].stdin, {"cmd": "step"}, {"actions": np.asarray(a, dtype=np.float32)})
+            wire.send(self.procs[i].stdin, {"cmd": "step", "record": bool(record)}, {"actions": np.asarray(a, dtype=np.float32)})
 
     def receive(self, ids):
         """The second half: the replies of environments a `send_step` went to, in the order asked (blocks until each is in)."""
