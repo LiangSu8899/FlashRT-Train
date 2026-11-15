@@ -136,6 +136,20 @@ path, neither changing a bit:
 call-by-call evaluation; the replay gate of the loop compares the fused
 rollout with the taped forward in every iteration.
 
+**The reference width is a choice of speed.** Width invariance pins every
+operator to the algorithm cuBLASLt picks for it at a reference width (8
+samples unless `gemm_reference_width` says otherwise), and any reference keeps
+the contract: a sample's bits do not depend on its batch. What the reference
+decides is which widths run algorithms picked for them. A rollout far
+narrower than the reference runs, in the prefix and in the sampler alike,
+algorithms picked for several times its rows, and a single-sample decision
+pays for it; a reference of 1 gives those widths the algorithms of their own
+size and costs the wide ones a little. Rollouts and the updates that replay
+them must share one reference (it is part of the arithmetic), so a loop picks
+it for the widths it collects at, and a deployment that only serves single
+observations picks 1. `tools/policy_fused_check.py --no-gates` under
+`FRT_TRAIN_GEMM_REFERENCE_WIDTH` times the sampler by width for a candidate.
+
 ## 4. The API
 
 C ABI 19 (`native/api/flashrt_train.h`), wrapped by `flashrt_train.native.Trainer`:
