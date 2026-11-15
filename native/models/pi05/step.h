@@ -79,6 +79,15 @@ struct PolicyState {
   bool has_feature = false;
 };
 
+// What the times of a rollout's evaluations leave for the action expert: the modulation of every adaptive norm (a
+// layer's input norm, its post-attention norm; the final norm), for every (evaluation, sample) at once. It depends on
+// the times and the weights alone, so a sampler computes it once for its whole schedule. In the step's arena.
+struct PolicyConditions {
+  int64_t batch = 0;
+  int steps = 0;
+  std::vector<DTensor> modulation;  // [2 * layers + 1] -> [steps * batch, 3 * expert dim] in the adaptive norms' dtype
+};
+
 // The native π0.5 training step: forward, backward and the host part of a step, on weights held in a ModelWeights
 // buffer, with activations in an Arena. One instance per (config, objective); the objective decides the suffix blocks
 // and the loss, the step owns the backbone.
@@ -165,6 +174,7 @@ class Step {
   bool padded_key_extent() const { return padded_key_extent_; }
   static bool default_aligned_key_pitch();
   static bool default_fused_gate_up();
+  static bool default_policy_fused();
   static bool default_fp32_attention_logits();
   static bool default_fused_temporal_attention();
   static bool default_fused_vision_attention();
@@ -208,6 +218,16 @@ class Step {
   DType policy_time_dtype() const;
   void policy_time_embedding(const std::vector<float>& times, void* dst) const;
   void policy_velocity(PolicyState& policy, const DTensor& x, const DTensor& time_embedding, const DTensor& v, StepState* tape = nullptr);
+  // The rollout's form of the evaluation (policy_fused): the conditioning of the whole schedule computed once
+  // (policy_conditions, from the time embeddings of every (evaluation, sample), [steps * B, expert dim]), then each
+  // evaluation with the elementwise work between the action expert's products fused into one launch each. The
+  // products are the calls above's and the fused kernels are bit-exact, so v is the same bits; there is no tape.
+  // Under a GEMM choice that depends on the row count (not Blas::invariant) the conditions of several evaluations in
+  // one call would not be the per-evaluation call's bits: policy_hoists says whether a schedule may share one call.
+  bool policy_fused() const;
+  bool policy_hoists() const;
+  PolicyConditions policy_conditions(const DTensor& time_embedding, int steps, int64_t batch);
+  void policy_velocity(PolicyState& policy, const DTensor& x, const PolicyConditions& conditions, int step, const DTensor& v);
   // Whether nothing in the prefix trains (vision tower, projector, embeddings, every language-model layer): the forms
   // whose kept keys and values stay the model's across updates (the action expert alone, or adapters over it).
   bool policy_tape_ready() const;
@@ -290,6 +310,7 @@ class Step {
   void policy_expert_layer(const DTensor& suffix_in, DTensor& suffix_out, int64_t layer, const DTensor& dense_condition, PolicyState& policy,
                            JointCache* keep = nullptr);
   void policy_allocate(int64_t batch, PolicyState& policy);  // the state's tensors (keys and values zeroed)
+  bool policy_fused_ = default_policy_fused();  // rollouts through the fused boundaries (FRT_TRAIN_POLICY_FUSED=0: the unfused calls)
   std::vector<uint16_t> policy_rope_cos_, policy_rope_sin_;  // host: the rotary table row of every position [positions, 256]
   void* param(const std::string& name) const;
   uint16_t* grad(const std::string& name) const;

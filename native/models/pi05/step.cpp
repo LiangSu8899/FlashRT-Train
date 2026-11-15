@@ -57,6 +57,16 @@ bool fused_gate_up_setting() {
   return fused;
 }
 
+// A rollout's velocity evaluations through the fused boundaries and the schedule's conditioning computed once
+// (Step::policy_conditions), or call by call as the taped evaluation runs them (FRT_TRAIN_POLICY_FUSED=0). The same bits.
+// Read when a step is built, so one process can hold a step of each form (tools/policy_fused_check.py).
+bool policy_fused_setting() {
+  const char* env = std::getenv("FRT_TRAIN_POLICY_FUSED");
+  if (!env || std::strcmp(env, "1") == 0) return true;
+  if (std::strcmp(env, "0") == 0) return false;
+  throw std::runtime_error("FRT_TRAIN_POLICY_FUSED must be 0 or 1");
+}
+
 // Image history: the causal attention over frames as one fused kernel on the frame-major rows (temporal.cu), or as
 // the time-major permutes + batched GEMM + masked softmax + GEMM path it replaces (FRT_TRAIN_TEMPORAL_ATTENTION=split).
 bool fused_temporal_attention_setting() {
@@ -374,6 +384,7 @@ Step::ActivationPlan Step::plan_activations(int64_t B) const {
 // ---- helpers ---------------------------------------------------------------------------------------------
 bool Step::default_aligned_key_pitch() { return aligned_key_pitch_setting(); }
 bool Step::default_fused_gate_up() { return fused_gate_up_setting(); }
+bool Step::default_policy_fused() { return policy_fused_setting(); }
 bool Step::default_fp32_attention_logits() { return fp32_attention_logits_setting(); }
 bool Step::default_fused_temporal_attention() { return fused_temporal_attention_setting(); }
 bool Step::default_fused_vision_attention() { return fused_vision_attention_setting(); }
@@ -2599,6 +2610,117 @@ void Step::policy_velocity(PolicyState& ps, const DTensor& x, const DTensor& tim
     tape->final_normed = {normed};
     tape->pi = {pi};
     return;  // the caller's mark frees the tape
+  }
+  arena_.release(mark);
+}
+
+bool Step::policy_fused() const {
+  return policy_fused_ && kernels::policy_fused_fits(1, kExpertDim, kHeadDim) && compute_dtype(layer_name(kExpert, 0, "input_layernorm.dense")) ==
+                                                                                      compute_dtype(kExpertNorm);
+}
+
+bool Step::policy_hoists() const { return blas_.invariant(); }
+
+PolicyConditions Step::policy_conditions(const DTensor& time_embedding, int steps, int64_t batch) {
+  const int64_t DE = kExpertDim, rows = static_cast<int64_t>(steps) * batch;
+  if (steps <= 0 || batch <= 0 || time_embedding.dtype != policy_time_dtype() || time_embedding.numel() != rows * DE) {
+    throw std::runtime_error("policy schedule: the time embeddings must be [steps * batch, expert dim] in the time MLP's dtype");
+  }
+  NvtxRange range("policy.conditions");
+  // one row per sample whatever the number of evaluations: every linear here runs the algorithm of its per-evaluation call
+  Blas::SampleScope scope(blas_, rows);
+  const DTensor te{time_embedding.data, {rows, DE}, time_embedding.dtype};
+  DTensor h1 = linear(te, "model.time_mlp_in", true, DE);
+  silu(h1, h1);
+  DTensor condition = linear(h1, "model.time_mlp_out", true, DE);
+  silu(condition, condition);
+  const DTensor dense_condition = as_dtype(condition, compute_dtype(kExpertNorm));
+  PolicyConditions c;
+  c.batch = batch;
+  c.steps = steps;
+  c.modulation.reserve(2 * kLayers + 1);
+  for (int64_t layer = 0; layer < kLayers; ++layer) {
+    c.modulation.push_back(linear(dense_condition, layer_name(kExpert, layer, "input_layernorm.dense"), true, 3 * DE));
+    c.modulation.push_back(linear(dense_condition, layer_name(kExpert, layer, "post_attention_layernorm.dense"), true, 3 * DE));
+  }
+  c.modulation.push_back(linear(dense_condition, kExpertNorm, true, 3 * DE));
+  return c;
+}
+
+void Step::policy_velocity(PolicyState& ps, const DTensor& x, const PolicyConditions& conditions, int step, const DTensor& v) {
+  const int64_t B = ps.batch, S = config_.suffix_len, DE = kExpertDim, H = kHeads, HD = kHeadDim, DV = kVlmDim;
+  if (B <= 0 || ps.k.size() != static_cast<size_t>(kLayers)) throw std::runtime_error("policy schedule: no prefix (policy_prefix first)");
+  if (conditions.batch != B || step < 0 || step >= conditions.steps || conditions.modulation.size() != static_cast<size_t>(2 * kLayers + 1)) {
+    throw std::runtime_error("policy schedule: the conditions are not this rollout's");
+  }
+  if (x.shape.size() != 3 || x.shape[0] != B || x.shape[1] != S) throw std::runtime_error("policy schedule: x must be [batch, suffix_len, action_dim]");
+  const int64_t A = x.shape[2];
+  if (v.dtype != DType::F32 || v.numel() != B * S * A) throw std::runtime_error("policy schedule: v must be f32 [batch, suffix_len, action_dim]");
+  if (!kernels::policy_fused_fits(B * S, DE, HD)) throw std::runtime_error("policy schedule: the fused evaluation does not take this layout");
+  text_len_ = ps.text_len;
+  const int64_t P = prefix_len(), K_A = P + S, K_P = key_pitch(), K_P32 = probs_pitch(K_P);
+  NvtxRange range("policy.velocity");
+  blas_.set_samples(B);
+  const size_t mark = arena_.mark();
+  // this evaluation's rows of a modulation
+  const auto modulation = [&](size_t i) {
+    const DTensor& all = conditions.modulation[i];
+    return DTensor{static_cast<char*>(all.data) + static_cast<size_t>(step) * static_cast<size_t>(B * 3 * DE) * dtype_size(all.dtype), {B, 3 * DE},
+                   all.dtype};
+  };
+  const DTensor x_in = as_dtype(x, compute_dtype("model.action_in_proj"));
+  const DTensor embedded = as_dtype(linear(x_in, "model.action_in_proj", true, DE), DType::BF16);
+  // the residual stream between two sublayers is never materialized by a launch of its own: a sublayer's output `y`
+  // waits with the stream it adds to (`base`) and its gate for the next norm's launch, which writes the sum
+  DTensor stream = alloc(DType::BF16, {B, S, DE}), r1 = alloc(DType::BF16, {B, S, DE}), down = alloc(DType::BF16, {B, S, DE});
+  DTensor hn = alloc(DType::BF16, {B, S, DE}), att_s = alloc(DType::BF16, {B, S, DV});
+  const DType logits_dtype = fp32_attention_logits_ ? DType::F32 : DType::BF16;
+  const float att_scale = 1.0f / std::sqrt(static_cast<float>(HD));
+  for (int64_t layer = 0; layer < kLayers; ++layer) {
+    const size_t layer_mark = arena_.mark();
+    const DTensor mod_in = modulation(static_cast<size_t>(2 * layer)), mod_post = modulation(static_cast<size_t>(2 * layer + 1));
+    const uint16_t* in = u16(embedded);
+    if (layer > 0) {  // the layer's input = the previous layer's r1 + its MLP output, gated by its post-attention modulation
+      const DTensor gate_mod = modulation(static_cast<size_t>(2 * layer - 1));
+      kernels::policy_ada_norm_bf16(u16(r1), u16(down), &gate_mod, u16(stream), mod_in, u16(hn), kEps, B, S, DE);
+      in = u16(stream);
+    } else {
+      kernels::policy_ada_norm_bf16(in, nullptr, nullptr, nullptr, mod_in, u16(hn), kEps, B, S, DE);
+    }
+    {
+      DTensor q = linear(hn, layer_name(kExpert, layer, "self_attn.q_proj"), false, H * HD);
+      DTensor k = linear(hn, layer_name(kExpert, layer, "self_attn.k_proj"), false, HD);
+      DTensor val = linear(hn, layer_name(kExpert, layer, "self_attn.v_proj"), false, HD);
+      DTensor q_rot = alloc(DType::BF16, {B, S, H, HD});
+      kernels::policy_rope_keys_bf16(u16(q), u16(k), u16(val), u16(ps.rope_cos_s), u16(ps.rope_sin_s), u16(q_rot), u16(ps.k[layer]), u16(ps.v[layer]), B,
+                                     S, H, HD, K_A, P);
+      DTensor logits = alloc(logits_dtype, {B, S * H, K_P}), probs = alloc(DType::BF16, {B, S * H, K_P});
+      blas_.matmul(DType::BF16, logits_dtype, false, q_rot.data, S * H, HD, HD, S * H * HD, true, ps.k[layer].data, K_A, HD, HD, K_A * HD, logits.data,
+                   K_P, S * H * K_P, B);
+      joint_softmax(logits, ps.mask_s.as<uint8_t>(), probs, DTensor{}, att_scale, B, S, H, K_A, K_P, K_P32);
+      blas_.matmul(DType::BF16, false, probs.data, S * H, K_A, K_P, S * H * K_P, false, ps.v[layer].data, K_A, HD, HD, K_A * HD, att_s.data, HD,
+                   S * H * HD, B);
+    }
+    DTensor o = linear(att_s, layer_name(kExpert, layer, "self_attn.o_proj"), false, DE);
+    DTensor hn2 = alloc(DType::BF16, {B, S, DE});
+    kernels::policy_ada_norm_bf16(in, u16(o), &mod_in, u16(r1), mod_post, u16(hn2), kEps, B, S, DE);
+    DTensor g_pre = linear(hn2, layer_name(kExpert, layer, "mlp.gate_proj"), false, kExpertMlp);
+    DTensor up = linear(hn2, layer_name(kExpert, layer, "mlp.up_proj"), false, kExpertMlp);
+    DTensor prod = alloc(DType::BF16, g_pre.shape);
+    kernels::geglu_bf16(u16(g_pre), u16(up), u16(prod), prod.numel());
+    linear_into(prod, layer_name(kExpert, layer, "mlp.down_proj"), false, down);
+    arena_.release(layer_mark);
+  }
+  // the last layer's output and the final adaptive norm in one launch; the action head (in its weights' dtype), v in fp32
+  const DTensor gate_mod = modulation(static_cast<size_t>(2 * kLayers - 1));
+  kernels::policy_ada_norm_bf16(u16(r1), u16(down), &gate_mod, u16(stream), modulation(static_cast<size_t>(2 * kLayers)), u16(hn), kEps, B, S, DE);
+  const DType head_dtype = compute_dtype("model.action_out_proj");
+  DTensor pi = alloc(head_dtype, {B, S, A});
+  linear_into(as_dtype(hn, head_dtype), "model.action_out_proj", true, pi);
+  if (head_dtype == DType::F32) {
+    kernels::copy_rows(v.data, static_cast<int64_t>(pi.nbytes()), pi.data, static_cast<int64_t>(pi.nbytes()), static_cast<int64_t>(pi.nbytes()), 1);
+  } else {
+    kernels::cast_bf16_to_f32(u16(pi), f32(v), pi.numel());
   }
   arena_.release(mark);
 }

@@ -289,6 +289,8 @@ FRT_TRAIN_SYNC_PROFILE=1 build/tests/test_policy_rollout $CKPT --time-only --wid
 
 # the sampler as a device graph: replayed rollouts against eager ones bit for bit, and the time by width
 PYTHONPATH=$PWD FRT_TRAIN_LIB=build/libflashrt_train.so python tools/policy_sampler_graph.py --checkpoint $CKPT --widths 1 2 8 32
+# a rollout's fused evaluation against the call-by-call one bit for bit, and the time of each by width
+PYTHONPATH=$PWD FRT_TRAIN_LIB=build/libflashrt_train.so python tools/policy_fused_check.py --checkpoint $CKPT --widths 1 2 8 32
 # gradient accumulation: backwards summed as the host's `.grad +=`, bit for bit, under each AdamW form
 PYTHONPATH=$PWD FRT_TRAIN_LIB=build/libflashrt_train.so python tools/policy_accumulation.py --checkpoint $CKPT --adamw fused_fp32_master
 # the host's own rollout against its own recomputation (and, with --engine, the engine next to it)

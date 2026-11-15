@@ -110,9 +110,31 @@ training forward itself); every row is "0 elements differ" on the A800:
 | loop, through the C ABI | `tools/policy_loop.py`: rollout at width W, every stochastic transition recomputed in minibatches of another size, prefix kept and recomputed | 115 200 (W 8) to 921 600 (W 64) |
 | chunks | the schedule, width, replay and update gates and the training forward's width gate again with the language model's MLP run two samples at a time (`FRT_TRAIN_MLP_CHUNK_SAMPLES=2`): a chunk of a batch must read as its own samples, not as the batch | the same counts |
 | accumulation | `tools/policy_accumulation.py`: a sum of one backward is that backward; two backwards accumulated are torch's `gA + gB` in each gradient's dtype, in either order; `zero_gradients()` starts over; under the in-place and the fp32-master AdamW | 430 098 464 (action expert) each |
+| fused evaluation | `tools/policy_fused_check.py`: a rollout through the fused boundaries and the shared conditioning (below) vs the call-by-call evaluation, a trainer of each form in one process: the ODE and the stochastic sampler with its trace, eager and as a graph, the scheduled sampler, one evaluation at per-sample times, a rollout after an optimizer step; two layouts, widths 1 to 32 | every action and trace element of each case |
 
 The training step's own digests are unchanged by the refactor that shares
 the prefix embedding and the rotary tables between the two schedules.
+
+A rollout's evaluations do not run the action expert launch by launch as the
+taped evaluation of an update does. Two things are taken out of the per-step
+path, neither changing a bit:
+
+- **The conditioning, once per schedule.** The time MLP and the modulation of
+  every adaptive norm depend on the times and the weights alone.
+  `Step::policy_conditions` computes them for every (step, sample) in one pass
+  before the first step, each linear declared as one row per sample
+  (`Blas::SampleScope`), so it runs the algorithm of its per-step call and a
+  row is that call's row. Under a GEMM choice that depends on the row count
+  (the heuristic) the steps keep their own calls.
+- **The work between two products, one launch each.** The gated residual, the
+  row statistic and the adaptive norm are one kernel (a block per token row,
+  the statistic's partial sums in the order `row_inv_rms` forms them); the
+  rotation of the queries and the key with the placement of the key and the
+  value behind the prefix's are another. A layer is 14 launches instead of 26.
+
+`FRT_TRAIN_POLICY_FUSED=0` (read when a trainer is built) keeps the
+call-by-call evaluation; the replay gate of the loop compares the fused
+rollout with the taped forward in every iteration.
 
 ## 4. The API
 

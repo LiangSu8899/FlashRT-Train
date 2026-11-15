@@ -104,6 +104,21 @@ void ada_rms_norm_from_inv_bf16(const uint16_t* x, const float* inv, const DTens
 void layer_norm_from_stats_bf16(const uint16_t* x, const float* mean, const float* inv, const uint16_t* weight, const uint16_t* bias,
                                 uint16_t* out, int64_t rows, int64_t dim);
 
+// The policy schedule's fused boundaries: one launch for what gated_residual_bf16, row_inv_rms and
+// ada_rms_norm_from_inv_bf16 compute between two products of an action expert layer, and one for rope_bf16 on the
+// queries and the key with the copies of the key and the value behind the prefix's. The same bits as those kernels.
+// policy_fused_fits: the shapes they take (the pointers 16-byte aligned besides); they throw on any other.
+bool policy_fused_fits(int64_t rows, int64_t dim, int64_t head_dim);
+// res = x + bf16(y * gate) with gate the third part of gate_modulation's rows (y null: no residual, the row is x);
+// out = the adaptive norm of that row by `modulation` [batch, 3 * dim]. x/y/res/out [batch, len, dim].
+void policy_ada_norm_bf16(const uint16_t* x, const uint16_t* y, const DTensor* gate_modulation, uint16_t* res, const DTensor& modulation,
+                          uint16_t* out, float eps, int64_t batch, int64_t len, int64_t dim);
+// q [batch, len, heads, head_dim] rotated into q_rot; k and v [batch, len, head_dim] into rows key_pos.. of k_all and
+// v_all [batch, key_rows, head_dim], the key rotated; cos/sin [batch, len, head_dim].
+void policy_rope_keys_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v, const uint16_t* cos, const uint16_t* sin, uint16_t* q_rot,
+                           uint16_t* k_all, uint16_t* v_all, int64_t batch, int64_t len, int64_t heads, int64_t head_dim, int64_t key_rows,
+                           int64_t key_pos);
+
 // ---- attention helpers ---------------------------------------------------------------------------
 // RoPE on x [batch, len, heads, head_dim] with cos/sin [batch, len, head_dim]; out must not alias x.
 void rope_bf16(const uint16_t* x, const uint16_t* cos, const uint16_t* sin, uint16_t* out, int64_t batch, int64_t len,
