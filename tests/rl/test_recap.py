@@ -8,18 +8,23 @@ from flashrt_train.rl.draws import Draws
 
 
 def test_rewards_count_time_and_a_failed_end():
-    r = recap.rewards([10, 10, 7], True, max_steps=480, fail_cost=480)
-    assert r == pytest.approx([-10 / 960, -10 / 960, -7 / 960])
-    f = recap.rewards([10, 10, 7], False, max_steps=480, fail_cost=480)
-    assert f[:2] == r[:2] and f[2] == pytest.approx(-(7 + 480) / 960)
+    r = recap.rewards([1, 1, 1, 1], True, max_steps=480, fail_cost=480)  # eq. 5, a step per decision
+    assert r == pytest.approx([-1 / 960, -1 / 960, -1 / 960, 0.0])
+    f = recap.rewards([1, 1, 1, 1], False, max_steps=480, fail_cost=480)
+    assert f == pytest.approx([-1 / 960, -1 / 960, -1 / 960, -480 / 960])
+    chunks = recap.rewards([10, 10, 7], True, max_steps=480, fail_cost=480)  # a chunk carries its steps' sum
+    assert chunks == pytest.approx([-10 / 960, -10 / 960, -6 / 960])
+    assert sum(chunks) == pytest.approx(sum(recap.rewards([1] * 27, True, max_steps=480, fail_cost=480)))
+    assert recap.rewards([10, 10, 7], False, max_steps=480, fail_cost=480)[2] == pytest.approx(-(6 + 480) / 960)
 
 
 def test_returns_lie_in_the_bins_range_and_end_on_the_last_reward():
-    longest = recap.rewards([10] * 48, False, max_steps=480, fail_cost=480)  # the longest and worst episode
-    assert recap.returns_to_go(longest)[0] == pytest.approx(-1.0)
-    r = recap.rewards([10, 10, 3], True, max_steps=480, fail_cost=480)
+    longest = recap.rewards([1] * 480, False, max_steps=480, fail_cost=480)  # the longest and worst episode
+    assert -1.0 <= recap.returns_to_go(longest)[0] == pytest.approx(-959 / 960)
+    r = recap.rewards([1] * 23, True, max_steps=480, fail_cost=480)
     g = recap.returns_to_go(r)
-    assert g == pytest.approx([-23 / 960, -13 / 960, -3 / 960]) and all(-1.0 <= x <= 0.0 for x in g)
+    assert g[0] == pytest.approx(-22 / 960) and g[-2] == pytest.approx(-1 / 960) and g[-1] == 0.0  # minus the steps left
+    assert all(-1.0 <= x <= 0.0 for x in g)
 
 
 def test_a_return_goes_to_its_nearest_bin_and_back():

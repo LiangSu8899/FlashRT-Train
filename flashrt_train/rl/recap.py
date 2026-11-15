@@ -35,14 +35,15 @@ TIME, DROP, TARGET_NOISE = 3, 4, 5  # `draws` streams of the supervised update: 
 
 
 def rewards(steps: Sequence[int], success: bool, *, max_steps: int, fail_cost: float) -> list[float]:
-    """One episode's reward per decision, scaled: minus the environment steps the decision took, and minus `fail_cost`
-    more on the last decision of an episode that did not succeed; divided by `max_steps + fail_cost`, so that a
-    return lies in [-1, 0]."""
+    """One episode's reward per decision (eq. 5), scaled. A step costs 1, except the episode's last: 0 where the
+    episode succeeded, `fail_cost` where it did not. A decision that took several environment steps (an action chunk)
+    carries their sum; with one step per decision this is the paper's reward itself. Divided by `max_steps + fail_cost`,
+    so that a return lies in [-1, 0]."""
     scale = float(max_steps + fail_cost)
-    out = [-float(n) / scale for n in steps]
-    if not success and out:
-        out[-1] -= float(fail_cost) / scale
-    return out
+    out = [-float(n) for n in steps]
+    if out:
+        out[-1] += 1.0 - (0.0 if success else float(fail_cost))
+    return [r / scale for r in out]
 
 
 def returns_to_go(episode_rewards: Sequence[float]) -> list[float]:

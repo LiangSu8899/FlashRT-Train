@@ -15,12 +15,44 @@ import torch
 ACTION_DIM, ENV_ACTION_DIM = 32, 7
 
 
+class Prompts:
+    """Prompts as the model's text columns: openpi's prompt without a state (bos, the cleaned text, a newline)."""
+
+    def __init__(self, tokenizer=None, text_tokens=64):
+        import sentencepiece
+
+        # PaliGemma's SentencePiece model (openpi caches it under ~/.cache/openpi/big_vision)
+        tokenizer = tokenizer or os.path.expanduser("~/.cache/openpi/big_vision/paligemma_tokenizer.model")
+        self.tokenizer = sentencepiece.SentencePieceProcessor(model_file=str(tokenizer))
+        self.text_tokens, self._tokens = text_tokens, {}
+
+    def __call__(self, prompts):
+        """(token ids int64 [B, text_tokens], masks uint8 [B, text_tokens]), on the host."""
+        rows, masks = [], []
+        for p in prompts:
+            if p not in self._tokens:
+                ids = self.tokenizer.encode(p.strip().replace("_", " ").replace("\n", " "), add_bos=True) + self.tokenizer.encode("\n")
+                if len(ids) > self.text_tokens:
+                    raise ValueError(f"prompt of {len(ids)} tokens does not fit {self.text_tokens} text columns")
+                tok, mask = np.zeros(self.text_tokens, dtype=np.int64), np.zeros(self.text_tokens, dtype=np.uint8)
+                tok[: len(ids)], mask[: len(ids)] = ids, 1
+                self._tokens[p] = (tok, mask)
+            rows.append(self._tokens[p][0])
+            masks.append(self._tokens[p][1])
+        return np.stack(rows), np.stack(masks)
+
+
+def device_images(views, device):
+    """bf16 [B, 3, 224, 224] in [-1, 1] on the device from a view's uint8 [B, 224, 224, 3]."""
+    x = torch.from_numpy(np.ascontiguousarray(views)).to(device)
+    return (x.permute(0, 3, 1, 2).float() / 255.0 * 2.0 - 1.0).to(torch.bfloat16).contiguous()
+
+
 class Policy:
     """The checkpoint behind the trainer's policy schedule, with the LIBERO observation and action conventions."""
 
     def __init__(self, checkpoint_dir, *, tokenizer=None, text_tokens=64, horizon=10, trainable=False, arena_gib=24.0, device=0,
                  graph=False, trainer_kwargs=None, cameras=2):
-        import sentencepiece
         from flashrt_train.native import Trainer
 
         checkpoint_dir = pathlib.Path(checkpoint_dir)
@@ -33,10 +65,7 @@ class Policy:
         # prefix (examples/camera_slots_libero.py reads the difference between the two).
         self.cameras = cameras
         self.device = torch.device("cuda", device)
-        # PaliGemma's SentencePiece model (openpi caches it under ~/.cache/openpi/big_vision)
-        tokenizer = tokenizer or os.path.expanduser("~/.cache/openpi/big_vision/paligemma_tokenizer.model")
-        self.tokenizer = sentencepiece.SentencePieceProcessor(model_file=str(tokenizer))
-        self._tokens = {}
+        self.prompts = Prompts(tokenizer, text_tokens)
         kwargs = dict(objective="policy", gemm_algo="invariant", text_tokens=text_tokens, suffix_len=horizon, frozen=["paligemma."],
                       cameras=cameras, optimizer=trainable, max_grad_norm=1.0, device=device, arena_bytes=int(arena_gib * (1 << 30)))
         kwargs.update(trainer_kwargs or {})
@@ -45,25 +74,14 @@ class Policy:
             self.trainer.set_policy_graph(True)
 
     def tokens(self, prompts):
-        rows, masks = [], []
-        for p in prompts:
-            if p not in self._tokens:  # openpi's prompt without a state: bos, the cleaned text, a newline
-                ids = self.tokenizer.encode(p.strip().replace("_", " ").replace("\n", " "), add_bos=True) + self.tokenizer.encode("\n")
-                if len(ids) > self.text_tokens:
-                    raise ValueError(f"prompt of {len(ids)} tokens does not fit {self.text_tokens} text columns")
-                tok, mask = np.zeros(self.text_tokens, dtype=np.int64), np.zeros(self.text_tokens, dtype=np.uint8)
-                tok[: len(ids)], mask[: len(ids)] = ids, 1
-                self._tokens[p] = (tok, mask)
-            rows.append(self._tokens[p][0])
-            masks.append(self._tokens[p][1])
-        return torch.from_numpy(np.stack(rows)).to(self.device), np.stack(masks)
+        rows, masks = self.prompts(prompts)
+        return torch.from_numpy(rows).to(self.device), masks
 
     def images(self, observations):
         """bf16 [B, 3, 224, 224] in [-1, 1] per camera slot (agent view, wrist view and, with three slots, a blank third)
         and the slots' masks."""
         def cam(key):
-            x = torch.from_numpy(np.stack([o[key] for o in observations])).to(self.device)
-            return (x.permute(0, 3, 1, 2).float() / 255.0 * 2.0 - 1.0).to(torch.bfloat16).contiguous()
+            return device_images(np.stack([o[key] for o in observations]), self.device)
 
         base, wrist = cam("image"), cam("wrist_image")
         if self.cameras == 2:
