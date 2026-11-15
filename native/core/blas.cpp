@@ -141,7 +141,7 @@ void Blas::set_reference_width(int64_t samples) {
 // A linear's rows per sample under a reference width; 0: the fixed reference (not invariant, no reference width, a
 // batched product, the sample count unknown or not dividing the rows).
 int64_t Blas::width_unit(const PlanKey& key) const {
-  if (!invariant_ || reference_width_ <= 0 || samples_ <= 0 || std::get<0>(key) == kProduct) return 0;
+  if (!invariant_ || reference_width_ <= 0 || samples_ <= 0 || std::get<0>(key) == kProduct || std::get<0>(key) == kPackedProduct) return 0;
   const int64_t rows = std::get<9>(key);
   return rows % samples_ == 0 ? rows / samples_ : 0;
 }
@@ -167,7 +167,7 @@ void Blas::pin_reference(Plan& p, const PlanKey& key, int64_t unit) {
     // batched product, the fixed reference batch: its row count is not one number per operator, a joint attention
     // and its two halves are the same operator)
     const int64_t ref_rows = unit > 0 ? std::max(unit * reference_width_, min_reference_rows_) : kind == kProduct ? product_reference_rows_ : reference_rows_;
-    const int64_t ref_batch = kind == kProduct ? reference_batch_ : 1;
+    const int64_t ref_batch = kind == kProduct || kind == kPackedProduct ? reference_batch_ : 1;
     cublasLtMatrixLayoutOpaque_t* first = make_layout(dtype, first_rows, first_cols, first_ld, first_ld * first_cols, ref_batch);
     cublasLtMatrixLayoutOpaque_t* second = make_layout(dtype, second_rows, ref_rows, second_ld, second_ld * ref_rows, ref_batch);
     cublasLtMatrixLayoutOpaque_t* out = make_layout(out_dtype, out_rows, ref_rows, out_ld, out_ld * ref_rows, ref_batch);
@@ -242,7 +242,7 @@ Blas::Plan& Blas::plan(const PlanKey& key) {
   // Row families: a linear, or a product whose first operand is not transposed, computes every row of its output from
   // one row of that operand. A product with the first operand transposed (the backward's sums over rows: weight and
   // key/value gradients) contracts the rows instead; its result is a batch's by nature and it keeps its own choice.
-  if (invariant_ && !(kind == kProduct && transpose_second)) {
+  if (invariant_ && !((kind == kProduct || kind == kPackedProduct) && transpose_second)) {
     if (autotune_) throw std::runtime_error("Blas: invariant and autotune are exclusive (autotune picks per shape and per process)");
     pin_reference(*plan, key, unit);
     auto& pinned = *plan;
@@ -363,8 +363,8 @@ void Blas::linear(DType dtype, const void* x, const void* weight, const void* bi
 void Blas::matmul(DType dtype, bool transpose_a, const void* a, int64_t a_rows, int64_t a_cols, bool transpose_b, const void* b,
                   int64_t b_rows, int64_t b_cols, void* c, int64_t batch, float alpha, float beta) {
   const int64_t n = transpose_b ? b_rows : b_cols, m = transpose_a ? a_cols : a_rows;
-  matmul(dtype, transpose_a, a, a_rows, a_cols, a_cols, a_rows * a_cols, transpose_b, b, b_rows, b_cols, b_cols, b_rows * b_cols, c, n, m * n,
-         batch, alpha, beta);
+  product(kPackedProduct, dtype, dtype, transpose_a, a, a_rows, a_cols, a_cols, a_rows * a_cols, transpose_b, b, b_rows, b_cols, b_cols, b_rows * b_cols,
+          c, n, m * n, batch, alpha, beta);
 }
 
 void Blas::matmul(DType dtype, DType out_dtype, bool transpose_a, const void* a, int64_t a_rows, int64_t a_cols, int64_t a_pitch, int64_t a_stride,

@@ -89,7 +89,8 @@ class Blas {
   void set_invariant(bool on, int64_t reference_rows, int64_t reference_batch);
   bool invariant() const { return invariant_; }
   static constexpr int64_t kReferenceRows = 2048, kReferenceBatch = 8;
-  // A batched product's reference rows. Its operators (an attention's Q K^T and P V) run at very different row counts
+  // The reference rows of the strided-batch products (the matmuls with pitches: the language model's and the action
+  // expert's attention). Their operators (Q K^T, P V and their gradients) run at very different row counts
   // under one algorithm: a training batch's joint rows, a rollout's prefix rows, and the action tokens' few rows of
   // every velocity evaluation, which is where most of the calls are. The algorithm picked for a few hundred rows runs
   // those at about the speed of their own choice and costs the long shapes some; the one picked for thousands of
@@ -135,7 +136,9 @@ class Blas {
                              int64_t, int64_t, int64_t>;
 
   // kinds of a plan: a linear, a (batched) product, a linear's input gradient (a product pinned as a linear)
-  static constexpr int kLinear = 0, kProduct = 1, kLinearInputGrad = 2;
+  // and a packed product (the first matmul above: products that are not the strided-batch attention's, pinned at the
+  // fixed reference rows like a linear without a unit; the pitched matmuls are pinned at the products' own)
+  static constexpr int kLinear = 0, kProduct = 1, kLinearInputGrad = 2, kPackedProduct = 3;
   void product(int kind, DType dtype, DType out_dtype, bool transpose_a, const void* a, int64_t a_rows, int64_t a_cols, int64_t a_pitch,
                int64_t a_stride, bool transpose_b, const void* b, int64_t b_rows, int64_t b_cols, int64_t b_pitch, int64_t b_stride, void* c,
                int64_t c_pitch, int64_t c_stride, int64_t batch, float alpha, float beta);

@@ -158,9 +158,14 @@ rows, a rollout's prefix rows, and the action tokens' few rows, which every
 velocity evaluation of every layer runs. Pinned for thousands of rows, the
 two products were about half of a narrow rollout's sampler; pinned for a few
 hundred they run the action tokens' rows near the speed of an unpinned call
-and cost the long shapes a little. `tests/native/bench_policy_attention`
-times the two products at each of those shapes for any list of references,
-and reports a reference whose algorithm cannot run a shape.
+and cost the long shapes a little: a training step under invariant GEMMs,
+whose backward runs the same operators over a batch's joint rows, pays for it
+(set the variable to 2048 for a run that is all such steps). Only the
+strided-batch products of the language model's and the action expert's
+attention are pinned there; every other product keeps the fixed reference.
+`tests/native/bench_policy_attention` times the two products at each of
+those shapes for any list of references, and reports a reference whose
+algorithm cannot run a shape.
 
 ## 4. The API
 
