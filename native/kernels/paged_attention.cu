@@ -1,0 +1,456 @@
+// Attention of a few query tokens per sequence over a paged bf16 key/value cache: the decode step of a rollout (one
+// token per sequence) and the verify step of speculative decoding (the last sampled token and the draft tokens), a
+// whole batch per launch.
+//
+// Why a kernel of its own: the keys and values of a long context are read from DRAM once per launch whatever the
+// number of query rows that share them. The rows of a block are the query heads of one key/value head (the GQA group)
+// times the sequence's query tokens, so a verify step of k draft tokens costs the cache traffic of a decode step.
+//
+// What the result of a query token depends on (and nothing else): its own query rows, the keys and values below its
+// limit, the chunk size and the scale. Not on the batch it runs in, not on the other query tokens of its sequence, not
+// on the physical blocks the cache uses:
+//   - the key axis is cut at absolute positions (chunks of `chunk` keys, tiles of 32 keys inside a chunk), so a key
+//     always sits in the same tile and lane;
+//   - a block computes a chunk's partial result (m, l, O) per row; a second kernel combines a row's partials in chunk
+//     order;
+//   - keys at or above a row's limit enter with probability exactly 0 and never touch the row's m and l.
+// So the token decoded alone at a step and the same token verified among draft tokens later get the same bits.
+//
+// Arithmetic per row, per chunk: s = fp32 dot(q, k) over head_dim (tensor cores, fp32 accumulation); z = s * (scale *
+// log2 e) in fp32; over the tiles in key order m = running maximum of z over the allowed keys, with l and O rescaled by
+// 2^(m_old - m_new) when it rises; p = 2^(z - m) in fp32; l += the tile's sum of p (the four lanes' sums over their 8
+// keys in key order, combined pairwise); O += bf16(p) v with fp32 accumulation (tensor cores). Combination over
+// chunks in order: m = max, l and O rescaled by 2^(m - m_new) on both sides and added; out = bf16(O / l).
+//
+// Layouts: q and out [query tokens of all sequences, q_heads, 256] bf16 (q head h * group + g belongs to key/value
+// head h); the key of (physical block b, key/value head h, slot s) starts at k + b * block_stride + h * head_stride +
+// s * slot_stride (bf16 elements), the value likewise from v; block_table [sequences, table_width] maps a sequence's
+// logical block (position / block_size) to the physical block; q_begin [sequences + 1] is the running count of query
+// tokens; seq_len [sequences] is the number of keys the sequence's last query token sees (the cache already holds the
+// query tokens' own keys: query token i of n sees the first seq_len - (n - 1 - i)).
+//
+// Structure: one block per (chunk of a sequence, key/value head); 16 rows per warp, 16 or 64 rows per block by the
+// most query tokens of a sequence; 32-key K and V tiles double-buffered with cp.async. The chunks of the batch are
+// numbered in sequence order by a small kernel first (from the lengths, on the device), so the grid depends only on
+// the bounds the caller passes (a captured graph can replay it with other lengths); blocks past the batch's last
+// chunk return after one load.
+#include "kernels/kernels.h"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime_api.h>
+
+#include <cstdint>
+#include <cstdlib>
+#include <stdexcept>
+#include <string>
+
+namespace flashrt_train {
+namespace kernels {
+namespace {
+
+constexpr int kHeadDim = 256;
+constexpr int kKeysPerTile = 32;
+constexpr int kStages = 2;                 // cp.async double buffering of the K / V tiles
+constexpr int kSmemStride = kHeadDim + 8;  // bf16 elements per smem row: 528 bytes, rows start in distinct bank groups
+constexpr int kTileElems = kKeysPerTile * kSmemStride;
+constexpr int kNTiles = kKeysPerTile / 8;   // n8-tiles of S per warp per tile
+constexpr int kKSteps = kKeysPerTile / 16;  // k-steps of P V per tile
+constexpr int kPieces = kHeadDim / 8;       // 16-byte pieces of a row
+constexpr float kLog2e = 1.4426950408889634f;
+constexpr int kMergeThreads = kHeadDim / 2;
+
+struct Args {
+  const uint16_t* q;
+  const uint16_t* k;
+  const uint16_t* v;
+  const int32_t* block_table;
+  const int32_t* q_begin;
+  const int32_t* seq_len;
+  int32_t* first_chunk;  // [sequences + 1]: a sequence's first chunk among the batch's
+  float* part_o;   // [chunk of the batch, kv head, row, 256]
+  float* part_ml;  // [chunk of the batch, kv head, row, 2]
+  int64_t block_stride, head_stride, slot_stride;
+  int32_t sequences, table_width, block_size, chunk, chunk_shift, max_work, q_heads, kv_heads, group, max_rows;
+  float scale2;  // scale * log2 e
+};
+
+__device__ __forceinline__ float neg_inf() { return __int_as_float(0xff800000); }
+__device__ __forceinline__ uint32_t smem_addr(const void* p) { return static_cast<uint32_t>(__cvta_generic_to_shared(p)); }
+
+__device__ __forceinline__ void cp_async_16(void* smem, const void* gmem, bool valid) {
+  const int src_size = valid ? 16 : 0;  // src_size 0 fills the 16 bytes with zeros without reading
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr(smem)), "l"(gmem), "r"(src_size));
+}
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+__device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
+
+__device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void* p) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(smem_addr(p)));
+}
+__device__ __forceinline__ void ldmatrix_x4_trans(uint32_t (&r)[4], const void* p) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(smem_addr(p)));
+}
+
+// D = A (16x16 bf16, row) * B (16x8 bf16, col) + D, fp32.
+__device__ __forceinline__ void mma_bf16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
+  const uint16_t a = __bfloat16_as_ushort(__float2bfloat16_rn(lo)), b = __bfloat16_as_ushort(__float2bfloat16_rn(hi));
+  return static_cast<uint32_t>(a) | (static_cast<uint32_t>(b) << 16);
+}
+
+// S[16 rows of this warp, 32 keys of the tile] = Q K^T: kNTiles n8-tiles of fp32 accumulators.
+__device__ __forceinline__ void qk_tile(float (&s)[kNTiles][4], const uint16_t* q_smem, const uint16_t* k_smem, int warp, int lane) {
+#pragma unroll
+  for (int n = 0; n < kNTiles; ++n)
+#pragma unroll
+    for (int i = 0; i < 4; ++i) s[n][i] = 0.0f;
+  const int a_row = warp * 16 + (lane & 15), a_col0 = (lane >> 4) * 8;
+  const int b_row0 = (lane & 7) + ((lane >> 4) << 3), b_col0 = ((lane >> 3) & 1) * 8;
+  const uint16_t* a_base = q_smem + a_row * kSmemStride + a_col0;
+  const uint16_t* b_base = k_smem + b_row0 * kSmemStride + b_col0;
+  // fragments of k-step kk + 1 are loaded while k-step kk's products issue
+  uint32_t a[2][4], bfr[2][kNTiles / 2][4];
+  const auto load_step = [&](int kk, int buf) {
+    ldmatrix_x4(a[buf], a_base + kk * 16);
+#pragma unroll
+    for (int n2 = 0; n2 < kNTiles / 2; ++n2) ldmatrix_x4(bfr[buf][n2], b_base + n2 * 16 * kSmemStride + kk * 16);
+  };
+  load_step(0, 0);
+#pragma unroll
+  for (int kk = 0; kk < kHeadDim / 16; ++kk) {
+    const int buf = kk & 1;
+    if (kk + 1 < kHeadDim / 16) load_step(kk + 1, buf ^ 1);
+#pragma unroll
+    for (int n2 = 0; n2 < kNTiles / 2; ++n2) {  // one ldmatrix.x4 of K feeds two n8-tiles
+      mma_bf16(s[2 * n2], a[buf], bfr[buf][n2][0], bfr[buf][n2][1]);
+      mma_bf16(s[2 * n2 + 1], a[buf], bfr[buf][n2][2], bfr[buf][n2][3]);
+    }
+  }
+}
+
+// first_chunk[i] = the chunks of the sequences before i (a sequence without query tokens has none).
+__global__ void k_paged_attention_plan(const Args a) {
+  for (int i = threadIdx.x; i <= a.sequences; i += blockDim.x) {
+    int first = 0;
+    for (int j = 0; j < i; ++j) first += a.q_begin[j + 1] > a.q_begin[j] ? (a.seq_len[j] + a.chunk - 1) >> a.chunk_shift : 0;
+    a.first_chunk[i] = first;
+  }
+}
+
+template <int kRows>
+struct Shape {
+  static constexpr int kWarps = kRows / 16, kThreads = kWarps * 32, kQElems = kRows * kSmemStride;
+  static constexpr size_t kSmemBytes = static_cast<size_t>(kQElems + 2 * kStages * kTileElems) * 2;
+};
+
+template <int kRows>
+__global__ void __launch_bounds__(Shape<kRows>::kThreads, 1) k_paged_attention(const Args a) {
+  constexpr int kThreads = Shape<kRows>::kThreads, kQElems = Shape<kRows>::kQElems;
+  extern __shared__ __align__(128) uint8_t smem_raw[];
+  uint16_t* q_smem = reinterpret_cast<uint16_t*>(smem_raw);
+  uint16_t* k_stage = q_smem + kQElems;                // [kStages][kTileElems]
+  uint16_t* v_stage = k_stage + kStages * kTileElems;  // [kStages][kTileElems]
+
+  // the block's chunk among the batch's: the last sequence that starts at or before it
+  const int head = blockIdx.y, work = blockIdx.x;
+  if (work >= a.first_chunk[a.sequences]) return;
+  int seq = 0;
+  for (int hi = a.sequences; hi - seq > 1;) {
+    const int mid = (seq + hi) >> 1;
+    if (a.first_chunk[mid] <= work) {
+      seq = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  while (a.first_chunk[seq + 1] <= work) ++seq;  // sequences without chunks share their start with the next one
+  const int chunk_index = work - a.first_chunk[seq];
+  const int q0 = a.q_begin[seq], n_q = a.q_begin[seq + 1] - q0;
+  const int len = a.seq_len[seq];
+  const int key_begin = chunk_index << a.chunk_shift;
+  const int key_end = min(key_begin + a.chunk, len);
+  const int rows = min(n_q * a.group, kRows);
+  const int tiles = (key_end - key_begin + kKeysPerTile - 1) / kKeysPerTile;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, t = lane & 3;
+  // the lane's two rows and their limits (0 for rows the sequence does not have: every key masked)
+  const int r_lo = warp * 16 + (lane >> 2), r_hi = r_lo + 8;
+  const int lim[2] = {r_lo < rows ? len - (n_q - 1 - r_lo / a.group) : 0, r_hi < rows ? len - (n_q - 1 - r_hi / a.group) : 0};
+
+  {  // the query rows: token-major, the group's heads of this key/value head
+    const int piece = tid % kPieces;
+    for (int r = tid / kPieces; r < kRows; r += kThreads / kPieces) {
+      const bool valid = r < rows;
+      const int64_t row = valid ? static_cast<int64_t>(q0 + r / a.group) * a.q_heads + head * a.group + r % a.group : 0;
+      cp_async_16(q_smem + r * kSmemStride + piece * 8, a.q + row * kHeadDim + piece * 8, valid);
+    }
+  }
+  const int32_t* table = a.block_table + static_cast<int64_t>(seq) * a.table_width;
+  const int64_t head_offset = static_cast<int64_t>(head) * a.head_stride;
+  // the 32 keys from key0 (a multiple of 32) and their values into a stage; keys from key_end on are zeros
+  const auto load_tile = [&](int key0, int stage) {
+    const int block0 = key0 / a.block_size, slot0 = key0 - block0 * a.block_size;
+    const int keys = min(kKeysPerTile, key_end - key0);
+    const int64_t base0 = static_cast<int64_t>(table[block0]) * a.block_stride + head_offset;
+    const int64_t base1 = slot0 + keys > a.block_size ? static_cast<int64_t>(table[block0 + 1]) * a.block_stride + head_offset : 0;
+    uint16_t* k_dst = k_stage + stage * kTileElems;
+    uint16_t* v_dst = v_stage + stage * kTileElems;
+    const int piece = tid % kPieces;
+    for (int r = tid / kPieces; r < kKeysPerTile; r += kThreads / kPieces) {
+      const bool valid = r < keys;
+      int slot = slot0 + r;
+      int64_t base = base0;
+      if (slot >= a.block_size) {
+        slot -= a.block_size;
+        base = base1;
+      }
+      const int64_t offset = valid ? base + static_cast<int64_t>(slot) * a.slot_stride + piece * 8 : 0;
+      cp_async_16(k_dst + r * kSmemStride + piece * 8, a.k + offset, valid);
+      cp_async_16(v_dst + r * kSmemStride + piece * 8, a.v + offset, valid);
+    }
+  };
+  load_tile(key_begin, 0);
+  cp_async_commit();
+
+  float m[2] = {neg_inf(), neg_inf()}, l[2] = {0.0f, 0.0f};
+  float o[32][4];
+#pragma unroll
+  for (int n = 0; n < 32; ++n)
+#pragma unroll
+    for (int i = 0; i < 4; ++i) o[n][i] = 0.0f;
+  float s[kNTiles][4];
+  const int v_row0 = (lane & 7) + ((lane >> 3) & 1) * 8, v_col0 = (lane >> 4) * 8;
+
+  for (int j = 0; j < tiles; ++j) {
+    const int stage = j & 1, key0 = key_begin + j * kKeysPerTile;
+    cp_async_wait_all();
+    __syncthreads();  // tile j visible to every warp; every warp is done with tile j - 1 (the other stage)
+    if (j + 1 < tiles) {
+      load_tile(key0 + kKeysPerTile, stage ^ 1);
+      cp_async_commit();
+    }
+    if (warp * 16 >= rows) continue;  // a warp without rows only loads
+    qk_tile(s, q_smem, k_stage + stage * kTileElems, warp, lane);
+
+    // base-2 logits and the rows' maxima over the allowed keys of the tile
+    float tile_max[2] = {neg_inf(), neg_inf()};
+#pragma unroll
+    for (int n = 0; n < kNTiles; ++n)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int h = i >> 1;
+        const float z = s[n][i] * a.scale2;
+        s[n][i] = z;
+        if (key0 + n * 8 + 2 * t + (i & 1) < lim[h]) tile_max[h] = fmaxf(tile_max[h], z);
+      }
+    float rescale[2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      tile_max[h] = fmaxf(tile_max[h], __shfl_xor_sync(0xffffffffu, tile_max[h], 1));
+      tile_max[h] = fmaxf(tile_max[h], __shfl_xor_sync(0xffffffffu, tile_max[h], 2));
+      if (tile_max[h] > m[h]) {  // false when the row has no allowed key in the tile
+        rescale[h] = m[h] == neg_inf() ? 0.0f : exp2f(m[h] - tile_max[h]);
+        m[h] = tile_max[h];
+      } else {
+        rescale[h] = 1.0f;
+      }
+    }
+    if (rescale[0] != 1.0f || rescale[1] != 1.0f) {
+#pragma unroll
+      for (int n = 0; n < 32; ++n) {
+        o[n][0] *= rescale[0];
+        o[n][1] *= rescale[0];
+        o[n][2] *= rescale[1];
+        o[n][3] *= rescale[1];
+      }
+    }
+    // probabilities relative to the running maximum; P fragments: the C layout of n8-tiles 2kk, 2kk+1 is the A layout
+    // of k-step kk (keys kk*16 .. +15)
+    float part[2] = {0.0f, 0.0f};
+    uint32_t p[kKSteps][4];
+#pragma unroll
+    for (int kk = 0; kk < kKSteps; ++kk) {
+      float pv[2][4];
+#pragma unroll
+      for (int x = 0; x < 2; ++x) {
+        const int n = 2 * kk + x;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const int h = i >> 1;
+          const bool on = key0 + n * 8 + 2 * t + (i & 1) < lim[h];
+          pv[x][i] = on ? exp2f(s[n][i] - m[h]) : 0.0f;
+        }
+        part[0] += pv[x][0];
+        part[0] += pv[x][1];
+        part[1] += pv[x][2];
+        part[1] += pv[x][3];
+      }
+      p[kk][0] = pack_bf16x2(pv[0][0], pv[0][1]);
+      p[kk][1] = pack_bf16x2(pv[0][2], pv[0][3]);
+      p[kk][2] = pack_bf16x2(pv[1][0], pv[1][1]);
+      p[kk][3] = pack_bf16x2(pv[1][2], pv[1][3]);
+    }
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      part[h] += __shfl_xor_sync(0xffffffffu, part[h], 1);
+      part[h] += __shfl_xor_sync(0xffffffffu, part[h], 2);
+      l[h] = l[h] * rescale[h] + part[h];
+    }
+    // O += P V: B = V[keys kk*16.., d n2*16..] via ldmatrix.trans; one x4 covers two n8-tiles of d
+    const uint16_t* v_smem = v_stage + stage * kTileElems + v_row0 * kSmemStride + v_col0;
+    uint32_t vf[2][4];
+    ldmatrix_x4_trans(vf[0], v_smem);
+#pragma unroll
+    for (int step = 0; step < kKSteps * 16; ++step) {  // (kk, n2) pairs; the next pair's V fragments load during this pair's products
+      const int kk = step / 16, n2 = step % 16, buf = step & 1;
+      if (step + 1 < kKSteps * 16) {
+        const int kk1 = (step + 1) / 16, n21 = (step + 1) % 16;
+        ldmatrix_x4_trans(vf[buf ^ 1], v_smem + kk1 * 16 * kSmemStride + n21 * 16);
+      }
+      mma_bf16(o[2 * n2], p[kk], vf[buf][0], vf[buf][1]);
+      mma_bf16(o[2 * n2 + 1], p[kk], vf[buf][2], vf[buf][3]);
+    }
+  }
+
+  // the chunk's partial result of the block's rows
+  const int64_t row0 = (static_cast<int64_t>(blockIdx.x) * a.kv_heads + head) * a.max_rows;
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    const int r = h == 0 ? r_lo : r_hi;
+    if (r >= rows) continue;
+    float* dst = a.part_o + (row0 + r) * kHeadDim + 2 * t;
+#pragma unroll
+    for (int n = 0; n < 32; ++n) *reinterpret_cast<float2*>(dst + n * 8) = make_float2(o[n][2 * h], o[n][2 * h + 1]);
+    if (t == 0) *reinterpret_cast<float2*>(a.part_ml + (row0 + r) * 2) = make_float2(m[h], l[h]);
+  }
+}
+
+// A row's partials combined in chunk order, normalized and rounded: one block per (row, key/value head, sequence), two
+// output elements per thread.
+__global__ void __launch_bounds__(kMergeThreads) k_paged_attention_merge(const Args a, uint16_t* __restrict__ out) {
+  const int r = blockIdx.x, head = blockIdx.y % a.kv_heads, seq = blockIdx.y / a.kv_heads;
+  const int q0 = a.q_begin[seq], n_q = a.q_begin[seq + 1] - q0;
+  if (r >= n_q * a.group) return;
+  const int token = r / a.group;
+  const int limit = a.seq_len[seq] - (n_q - 1 - token);
+  const int chunks = limit > 0 ? (limit + a.chunk - 1) >> a.chunk_shift : 0;
+  const int64_t stride = static_cast<int64_t>(a.kv_heads) * a.max_rows;
+  const int64_t row0 = a.first_chunk[seq] * stride + static_cast<int64_t>(head) * a.max_rows + r;
+  const int d = 2 * threadIdx.x;
+  float m = neg_inf(), l = 0.0f, o0 = 0.0f, o1 = 0.0f;
+  for (int c = 0; c < chunks; ++c) {
+    const int64_t row = row0 + c * stride;
+    const float2 ml = *reinterpret_cast<const float2*>(a.part_ml + row * 2);
+    const float2 oc = *reinterpret_cast<const float2*>(a.part_o + row * kHeadDim + d);
+    const float m_new = fmaxf(m, ml.x);
+    const float wa = m == neg_inf() ? 0.0f : (m == m_new ? 1.0f : exp2f(m - m_new));
+    const float wb = ml.x == m_new ? 1.0f : exp2f(ml.x - m_new);
+    l = __fmaf_rn(l, wa, ml.y * wb);
+    o0 = __fmaf_rn(o0, wa, oc.x * wb);
+    o1 = __fmaf_rn(o1, wa, oc.y * wb);
+    m = m_new;
+  }
+  const int64_t out_row = static_cast<int64_t>(q0 + token) * a.q_heads + head * a.group + r % a.group;
+  *reinterpret_cast<uint32_t*>(out + out_row * kHeadDim + d) = chunks > 0 ? pack_bf16x2(o0 / l, o1 / l) : 0u;
+}
+
+template <int kRows>
+void launch(const Args& args, int64_t sequences, cudaStream_t stream) {
+  constexpr size_t kSmemBytes = Shape<kRows>::kSmemBytes;
+  static bool attribute_set = false;
+  if (!attribute_set) {
+    if (cudaFuncSetAttribute(k_paged_attention<kRows>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmemBytes)) != cudaSuccess) {
+      throw std::runtime_error("paged attention: cannot reserve " + std::to_string(kSmemBytes) + " bytes of shared memory");
+    }
+    attribute_set = true;
+  }
+  const dim3 grid(static_cast<unsigned>(args.max_work), static_cast<unsigned>(args.kv_heads));
+  k_paged_attention<kRows><<<grid, Shape<kRows>::kThreads, kSmemBytes, stream>>>(args);
+}
+
+// A bound of the batch's chunks: every sequence ends with at most one partial chunk.
+int64_t work_bound(int64_t sequences, int64_t max_total_keys, int64_t chunk) { return max_total_keys / chunk + sequences; }
+int64_t partial_rows(int64_t sequences, int64_t kv_heads, int64_t group, int64_t max_q, int64_t max_total_keys, int64_t chunk) {
+  return work_bound(sequences, max_total_keys, chunk) * kv_heads * (max_q * group);
+}
+int64_t plan_bytes(int64_t sequences) { return ((sequences + 1) * static_cast<int64_t>(sizeof(int32_t)) + 63) / 64 * 64; }
+
+}  // namespace
+
+int64_t paged_attention_scratch_bytes(int64_t sequences, int64_t kv_heads, int64_t group, int64_t max_q, int64_t max_total_keys, int64_t chunk) {
+  return plan_bytes(sequences) +
+         partial_rows(sequences, kv_heads, group, max_q, max_total_keys, chunk) * (kHeadDim + 2) * static_cast<int64_t>(sizeof(float));
+}
+
+void paged_attention_bf16(const PagedAttention& p) {
+  if (p.sequences <= 0) return;
+  if (p.head_dim != kHeadDim) throw std::runtime_error("paged attention: head_dim must be 256");
+  if (p.kv_heads <= 0 || p.q_heads % p.kv_heads != 0) throw std::runtime_error("paged attention: q_heads must be a multiple of kv_heads");
+  const int64_t group = p.q_heads / p.kv_heads, max_rows = p.max_q * group;
+  if (p.max_q <= 0 || max_rows > 64) throw std::runtime_error("paged attention: at most 64 query rows per key/value head (query tokens x group)");
+  if (p.chunk < kKeysPerTile || (p.chunk & (p.chunk - 1)) != 0) throw std::runtime_error("paged attention: chunk must be a power of two, at least 32");
+  if (p.block_size < kKeysPerTile) throw std::runtime_error("paged attention: block_size must be at least 32");
+  if (p.max_total_keys <= 0 || work_bound(p.sequences, p.max_total_keys, p.chunk) > (1ll << 30)) {
+    throw std::runtime_error("paged attention: max_total_keys out of range");
+  }
+  const auto misaligned = [](const void* ptr) { return (reinterpret_cast<uintptr_t>(ptr) & 15u) != 0; };
+  if (misaligned(p.q) || misaligned(p.k) || misaligned(p.v) || ((p.block_stride | p.head_stride | p.slot_stride) & 7) != 0) {
+    throw std::runtime_error("paged attention: q, k, v and the cache strides must be 16-byte aligned");
+  }
+  if (p.scratch_bytes < paged_attention_scratch_bytes(p.sequences, p.kv_heads, group, p.max_q, p.max_total_keys, p.chunk)) {
+    throw std::runtime_error("paged attention: scratch too small");
+  }
+  Args a;
+  a.q = p.q;
+  a.k = p.k;
+  a.v = p.v;
+  a.block_table = p.block_table;
+  a.q_begin = p.q_begin;
+  a.seq_len = p.seq_len;
+  a.first_chunk = static_cast<int32_t*>(p.scratch);
+  a.part_o = reinterpret_cast<float*>(static_cast<char*>(p.scratch) + plan_bytes(p.sequences));
+  a.part_ml = a.part_o + partial_rows(p.sequences, p.kv_heads, group, p.max_q, p.max_total_keys, p.chunk) * kHeadDim;
+  a.block_stride = p.block_stride;
+  a.head_stride = p.head_stride;
+  a.slot_stride = p.slot_stride;
+  a.sequences = static_cast<int32_t>(p.sequences);
+  a.table_width = static_cast<int32_t>(p.table_width);
+  a.block_size = static_cast<int32_t>(p.block_size);
+  a.chunk = static_cast<int32_t>(p.chunk);
+  a.chunk_shift = 0;
+  while ((int64_t{1} << a.chunk_shift) < p.chunk) ++a.chunk_shift;
+  a.max_work = static_cast<int32_t>(work_bound(p.sequences, p.max_total_keys, p.chunk));
+  a.q_heads = static_cast<int32_t>(p.q_heads);
+  a.kv_heads = static_cast<int32_t>(p.kv_heads);
+  a.group = static_cast<int32_t>(group);
+  a.max_rows = static_cast<int32_t>(max_rows);
+  a.scale2 = p.scale * kLog2e;
+  const cudaStream_t stream = static_cast<cudaStream_t>(p.stream);
+  k_paged_attention_plan<<<1, 256, 0, stream>>>(a);
+  // FRT_PAGED_ROWS (experiments): the block shape, when it holds the rows
+  static const int64_t forced = std::getenv("FRT_PAGED_ROWS") ? std::atoll(std::getenv("FRT_PAGED_ROWS")) : 0;
+  const int64_t shape = forced >= max_rows ? forced : (max_rows <= 16 ? 16 : 64);
+  if (shape == 16) {
+    launch<16>(a, p.sequences, stream);
+  } else if (shape == 32) {
+    launch<32>(a, p.sequences, stream);
+  } else {
+    launch<64>(a, p.sequences, stream);
+  }
+  const dim3 grid(static_cast<unsigned>(max_rows), static_cast<unsigned>(p.sequences * p.kv_heads));
+  k_paged_attention_merge<<<grid, kMergeThreads, 0, stream>>>(a, p.out);
+  const cudaError err = cudaGetLastError();
+  if (err != cudaSuccess) throw std::runtime_error(std::string("paged attention launch failed: ") + cudaGetErrorString(err));
+}
+
+}  // namespace kernels
+}  // namespace flashrt_train

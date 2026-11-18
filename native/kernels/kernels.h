@@ -150,6 +150,33 @@ void masked_softmax_with_probs_f32_logits(const float* logits, const uint8_t* al
 void fused_attention_forward_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v, const uint8_t* allowed, uint16_t* out, float* row_max,
                                   float* row_sum, float* row_count, float scale, int64_t batch, int64_t q_tokens, int64_t heads, int64_t k_len,
                                   int64_t head_dim);
+// Attention of a few query tokens per sequence over a paged bf16 key/value cache (paged_attention.cu): a decode step
+// (one token per sequence) or the verify step of speculative decoding (the last sampled token and the draft tokens),
+// the query heads of a key/value head and the sequence's query tokens sharing one pass over the keys and values. A
+// query token's output depends on its own rows, the keys below its limit, `chunk` and `scale` only: not on the batch,
+// the sequence's other query tokens or the physical blocks.
+struct PagedAttention {
+  const uint16_t* q = nullptr;  // [query tokens of all sequences, q_heads, head_dim]; q head h * group + g uses key/value head h
+  uint16_t* out = nullptr;      // same shape
+  // the key of (physical block b, key/value head h, slot s): k + b * block_stride + h * head_stride + s * slot_stride
+  // (bf16 elements), its value likewise from v
+  const uint16_t* k = nullptr;
+  const uint16_t* v = nullptr;
+  int64_t block_stride = 0, head_stride = 0, slot_stride = 0;
+  const int32_t* block_table = nullptr;  // [sequences, table_width]: physical block of a sequence's position / block_size
+  const int32_t* q_begin = nullptr;      // [sequences + 1]: running count of query tokens
+  const int32_t* seq_len = nullptr;      // [sequences]: keys the sequence's last query token sees (its own included)
+  int64_t sequences = 0, table_width = 0, block_size = 0, q_heads = 0, kv_heads = 0, head_dim = 0;
+  int64_t max_q = 0;    // a bound of the query tokens of a sequence; max_q * q_heads / kv_heads <= 64
+  int64_t max_total_keys = 0;  // a bound of the sum of seq_len over the sequences with query tokens
+  int64_t chunk = 0;           // keys per partial result, a power of two >= 32: part of the arithmetic, keep it fixed
+  float scale = 0.0f;
+  void* scratch = nullptr;  // paged_attention_scratch_bytes(...) bytes
+  int64_t scratch_bytes = 0;
+  void* stream = nullptr;   // cudaStream_t
+};
+int64_t paged_attention_scratch_bytes(int64_t sequences, int64_t kv_heads, int64_t group, int64_t max_q, int64_t max_total_keys, int64_t chunk);
+void paged_attention_bf16(const PagedAttention& p);
 // [b, l, h, d] <-> [b, h, l, d]
 void permute_blhd_to_bhld_bf16(const uint16_t* in, uint16_t* out, int64_t batch, int64_t len, int64_t heads,
                                int64_t head_dim);
