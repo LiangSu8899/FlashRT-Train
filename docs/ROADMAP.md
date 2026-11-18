@@ -20,3 +20,5 @@ Order of work. Each milestone is accepted by its gate, not by a demo.
 | M8 | Second model family (GR00T N1.x, Qwen-VL based VLAs), then world-action models | per-model contract and bundles; same gates |
 
 Out of scope: a trainer, a data framework (the frame cache serves the host's own dataset format; it does not define one), a sharding framework, TPU.
+
+Which layer the project owns as the stack around it changes, and why: [DIRECTION.md](DIRECTION.md).
