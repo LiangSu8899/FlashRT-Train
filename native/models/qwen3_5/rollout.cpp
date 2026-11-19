@@ -7,6 +7,8 @@
 #include <filesystem>
 #include <stdexcept>
 
+#include <cuda_runtime_api.h>
+
 #include "core/safetensors.h"
 #include "kernels/kernels.h"
 
@@ -34,8 +36,8 @@ bool kept_f32(const std::string& name) { return name.ends_with(".A_log") || name
 
 }  // namespace
 
-Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, int64_t layers, Profile profile)
-    : config_(Config::load(dir)), profile_(profile), max_sessions_(max_sessions), max_len_(max_len), arena_(1 << 20), draft_arena_(1 << 20) {
+Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, int64_t layers, Profile profile, const std::vector<int>& devices)
+    : config_(Config::load(dir)), profile_(profile), max_sessions_(max_sessions), max_len_(max_len) {
   if (layers > 0) {
     if (layers > config_.layers) throw std::runtime_error("rollout: the checkpoint has fewer layers than asked for");
     config_.layers = layers;
@@ -43,6 +45,23 @@ Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, 
   }
   if (max_len_ % block_size_ != 0) throw std::runtime_error("rollout: max_len must be a multiple of the cache block (256)");
   table_width_ = max_len_ / block_size_;
+  const Config& c = config_;
+  std::vector<int> where = devices;
+  if (where.empty()) {
+    if (const char* list = std::getenv("FRT_TRAIN_LM_DEVICES")) {  // "0,1": a share per device; "0,0": two shares on one
+      for (const char* at = list; *at != 0;) {
+        char* end = nullptr;
+        where.push_back(static_cast<int>(std::strtol(at, &end, 10)));
+        if (end == at) throw std::runtime_error("FRT_TRAIN_LM_DEVICES is a comma-separated list of device indices");
+        at = *end == ',' ? end + 1 : end;
+      }
+    }
+    if (where.empty()) where.push_back(current_device());
+  }
+  const int64_t P = static_cast<int64_t>(where.size());
+  if (P > 2) throw std::runtime_error("rollout: one or two shares");
+  if (P == 2 && (c.heads % 2 || c.kv_heads % 2 || c.key_heads % 2 || c.value_heads % 2 || c.intermediate % 2 || c.vocab % 2))
+    throw std::runtime_error("rollout: the model's heads, intermediate size and vocabulary do not cut in two");
   // a row's result must not depend on the rows it is computed with: every linear runs the algorithm of one reference
   // row count. A rollout's calls are a few rows (decode, verify, a few sessions) and a few hundred (a turn's
   // observation), not a training batch's thousands; the algorithms cuBLASLt ranks first at kReferenceRows run those at
@@ -50,38 +69,112 @@ Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, 
   // Whatever replays a rollout bit for bit must use the same reference. FRT_TRAIN_LM_REFERENCE_ROWS overrides it.
   int64_t reference_rows = kReferenceRows;
   if (const char* rows = std::getenv("FRT_TRAIN_LM_REFERENCE_ROWS")) reference_rows = std::atoll(rows);
-  blas_.set_invariant(true, reference_rows, Blas::kReferenceBatch);
-  blas_.set_reference_width(0);
-  load(dir);
-  lengths_.assign(static_cast<size_t>(max_sessions_), 0);
-  const Config& c = config_;
-  keys_.resize(static_cast<size_t>(c.layers));
-  values_.resize(keys_.size());
-  carried_.resize(keys_.size());
-  state_.resize(keys_.size());
-  for (int64_t i = 0; i < c.layers; ++i) {
-    if (c.full_attention[static_cast<size_t>(i)]) {
-      const size_t nbytes = static_cast<size_t>(max_sessions_ * max_len_ * c.kv_heads * c.head_dim) * 2;
-      keys_[static_cast<size_t>(i)] = DeviceBuffer(nbytes);
-      values_[static_cast<size_t>(i)] = DeviceBuffer(nbytes);
-    } else {
-      carried_[static_cast<size_t>(i)] = DeviceBuffer(static_cast<size_t>(max_sessions_ * c.conv_channels() * (c.conv_width - 1)) * 2);
-      state_[static_cast<size_t>(i)] = DeviceBuffer(static_cast<size_t>(max_sessions_ * c.value_heads * 128 * 128) * 4);
+  for (int64_t p = 0; p < P; ++p) {
+    DeviceScope scope(where[static_cast<size_t>(p)]);
+    auto part = std::make_unique<Part>();
+    part->index = static_cast<int>(p);
+    part->device = where[static_cast<size_t>(p)];
+    part->heads = c.heads / P;
+    part->kv_heads = c.kv_heads / P;
+    part->key_heads = c.key_heads / P;
+    part->value_heads = c.value_heads / P;
+    part->intermediate = c.intermediate / P;
+    part->vocab = c.vocab / P;
+    part->vocab_first = p * (c.vocab / P);
+    part->blas = std::make_unique<Blas>();
+    part->blas->set_invariant(true, reference_rows, Blas::kReferenceBatch);
+    part->blas->set_reference_width(0);
+    part->arena = std::make_unique<Arena>(1 << 20);
+    part->done = event_create();
+    part->copied = event_create();
+    parts_.push_back(std::move(part));
+  }
+  if (P == 2 && where[0] != where[1]) {
+    const bool peers = enable_peer_access(where[0], where[1]);  // without it the driver stages the copies
+    const char* how = std::getenv("FRT_TRAIN_LM_EXCHANGE");
+    direct_ = peers && !(how != nullptr && std::string(how) == "events");
+    for (auto& part : parts_) {
+      DeviceScope scope(part->device);
+      part->marks = DeviceBuffer(64);
+      zero_device(part->marks.data(), 64);
     }
   }
-  has_draft_ = params_.count("mtp.fc.weight") != 0;
-  if (has_draft_) {
-    const size_t nbytes = static_cast<size_t>(max_sessions_ * max_len_ * c.kv_heads * c.head_dim) * 2;
-    draft_keys_ = DeviceBuffer(nbytes);
-    draft_values_ = DeviceBuffer(nbytes);
-    last_final_ = DeviceBuffer(static_cast<size_t>(max_sessions_ * c.hidden) * 2);
-    zero_device(last_final_.data(), last_final_.nbytes());
+  load(dir);
+  lengths_.assign(static_cast<size_t>(max_sessions_), 0);
+  for (auto& owned : parts_) {
+    Part& part = *owned;
+    DeviceScope scope(part.device);
+    part.keys.resize(static_cast<size_t>(c.layers));
+    part.values.resize(part.keys.size());
+    part.carried.resize(part.keys.size());
+    part.state.resize(part.keys.size());
+    for (int64_t i = 0; i < c.layers; ++i) {
+      if (c.full_attention[static_cast<size_t>(i)]) {
+        const size_t nbytes = static_cast<size_t>(max_sessions_ * max_len_ * part.kv_heads * c.head_dim) * 2;
+        part.keys[static_cast<size_t>(i)] = DeviceBuffer(nbytes);
+        part.values[static_cast<size_t>(i)] = DeviceBuffer(nbytes);
+      } else {
+        part.carried[static_cast<size_t>(i)] = DeviceBuffer(static_cast<size_t>(max_sessions_ * part.conv_channels() * (c.conv_width - 1)) * 2);
+        part.state[static_cast<size_t>(i)] = DeviceBuffer(static_cast<size_t>(max_sessions_ * part.value_heads * 128 * 128) * 4);
+      }
+    }
+  }
+  has_draft_ = lead_part().params.count("mtp.fc.weight") != 0;
+  {
+    DeviceScope scope(lead_part().device);
+    draft_arena_ = std::make_unique<Arena>(1 << 20);
+    if (has_draft_) {
+      const size_t nbytes = static_cast<size_t>(max_sessions_ * max_len_ * c.kv_heads * c.head_dim) * 2;
+      draft_keys_ = DeviceBuffer(nbytes);
+      draft_values_ = DeviceBuffer(nbytes);
+      last_final_ = DeviceBuffer(static_cast<size_t>(max_sessions_ * c.hidden) * 2);
+      zero_device(last_final_.data(), last_final_.nbytes());
+    }
   }
   last_pos_.assign(static_cast<size_t>(max_sessions_), Pos{0, 0, 0});
   for (int32_t s = 0; s < max_sessions_; ++s) reset(s);
 }
 
+Rollout::~Rollout() {
+  for (auto& part : parts_) {
+    int now = 0;
+    try {
+      now = current_device();
+      set_device(part->device);
+    } catch (const std::exception&) {
+      continue;
+    }
+    cudaDeviceSynchronize();
+    event_destroy(part->done);
+    event_destroy(part->copied);
+    part->blas.reset();
+    try {
+      set_device(now);
+    } catch (const std::exception&) {
+    }
+  }
+}
+
+const Param& Rollout::Part::param(const std::string& name) const {
+  const auto it = params.find(name);
+  if (it == params.end()) throw std::runtime_error("rollout: the checkpoint has no " + name);
+  return it->second;
+}
+
+void Rollout::rms_norm(Arena& arena, const uint16_t* x, const uint16_t* weight, uint16_t* out, float eps, int64_t rows, int64_t dim) {
+  float* inv = static_cast<float*>(arena.alloc(static_cast<size_t>(rows) * 4));
+  kernels::row_inv_rms(x, inv, eps, rows, dim);
+  kernels::rms_norm_from_inv_bf16(x, inv, weight, out, rows, dim);
+}
+
+void Rollout::sync() {
+  for (size_t p = 0; p < parts_.size(); ++p)
+    if (p == 0 || parts_[p]->device != parts_[0]->device) synchronize_device(parts_[p]->device);
+}
+
 void Rollout::load(const std::string& dir) {
+  const Config& c = config_;
+  const int64_t P = shares();
   std::vector<std::string> files;
   for (const auto& entry : std::filesystem::directory_iterator(dir)) {
     const std::string name = entry.path().filename().string();
@@ -89,6 +182,88 @@ void Rollout::load(const std::string& dir) {
   }
   std::sort(files.begin(), files.end());
   if (files.empty()) throw std::runtime_error("rollout: no model*.safetensors in " + dir);
+  auto put = [&](Part& part, const std::string& name, const uint8_t* data, size_t nbytes, const std::vector<int64_t>& shape, DType dtype) {
+    DeviceScope scope(part.device);
+    part.params[name] = Param{upload(data, nbytes), shape, dtype};
+  };
+  // A parameter to the shares that read it. One share: all of it. Two: the draft head and the embedding table whole
+  // on the first; a projection's rows (its outputs) or columns (an output projection's inner dimension) by the heads
+  // or channels of each share; what every head reads, to both.
+  auto place = [&](const std::string& name, const std::vector<uint8_t>& host, const std::vector<int64_t>& shape, DType dtype) {
+    if (P == 1 || name.starts_with("mtp.") || name == "embed_tokens.weight") {
+      put(lead_part(), name, host.data(), host.size(), shape, dtype);
+      return;
+    }
+    const size_t elem = dtype_size(dtype);
+    const int64_t n0 = shape[0], row = numel(shape) / n0;  // elements per row of the first dimension
+    const int64_t hd = c.head_dim, kd = c.key_dim(), vd = c.value_dim();
+    for (auto& owned : parts_) {
+      Part& part = *owned;
+      const int64_t p = part.index;
+      std::vector<std::pair<int64_t, int64_t>> rows;  // (first, count) runs of the first dimension
+      int64_t col_first = -1, col_count = 0;         // or a run of the second
+      auto expect = [&](int64_t dim, int64_t want) {
+        if (shape.at(static_cast<size_t>(dim)) != want) throw std::runtime_error("rollout: unexpected shape of " + name);
+      };
+      if (name == "lm_head.weight") {
+        expect(0, c.vocab);
+        rows = {{part.vocab_first, part.vocab}};
+      } else if (name.ends_with("mlp.gate_proj.weight") || name.ends_with("mlp.up_proj.weight")) {
+        expect(0, c.intermediate);
+        rows = {{p * part.intermediate, part.intermediate}};
+      } else if (name.ends_with("mlp.down_proj.weight")) {
+        expect(1, c.intermediate);
+        col_first = p * part.intermediate, col_count = part.intermediate;
+      } else if (name.ends_with("linear_attn.in_proj_qkv.weight") || name.ends_with("linear_attn.conv1d.weight")) {
+        expect(0, 2 * kd + vd);
+        rows = {{p * (kd / P), kd / P}, {kd + p * (kd / P), kd / P}, {2 * kd + p * (vd / P), vd / P}};
+      } else if (name.ends_with("linear_attn.in_proj_z.weight")) {
+        expect(0, vd);
+        rows = {{p * (vd / P), vd / P}};
+      } else if (name.ends_with("linear_attn.in_proj_a.weight") || name.ends_with("linear_attn.in_proj_b.weight") || name.ends_with("linear_attn.A_log") ||
+                 name.ends_with("linear_attn.dt_bias")) {
+        expect(0, c.value_heads);
+        rows = {{p * part.value_heads, part.value_heads}};
+      } else if (name.ends_with("linear_attn.out_proj.weight")) {
+        expect(1, vd);
+        col_first = p * (vd / P), col_count = vd / P;
+      } else if (name.ends_with("self_attn.q_proj.query") || name.ends_with("self_attn.q_proj.gate")) {
+        expect(0, c.heads * hd);
+        rows = {{p * part.heads * hd, part.heads * hd}};
+      } else if (name.ends_with("self_attn.k_proj.weight") || name.ends_with("self_attn.v_proj.weight")) {
+        expect(0, c.kv_heads * hd);
+        rows = {{p * part.kv_heads * hd, part.kv_heads * hd}};
+      } else if (name.ends_with("self_attn.o_proj.weight")) {
+        expect(1, c.heads * hd);
+        col_first = p * part.heads * hd, col_count = part.heads * hd;
+      } else if (name.ends_with("norm.weight") || name.ends_with("norm.weight.f32")) {
+        put(part, name, host.data(), host.size(), shape, dtype);  // the layer norms, the head norms, the final norm
+        continue;
+      } else {
+        throw std::runtime_error("rollout: no rule to cut " + name + " over the shares");
+      }
+      std::vector<uint8_t> cut;
+      std::vector<int64_t> cut_shape = shape;
+      if (col_first >= 0) {
+        const int64_t cols = shape.at(1);
+        if (shape.size() != 2) throw std::runtime_error("rollout: unexpected shape of " + name);
+        cut.resize(static_cast<size_t>(n0 * col_count) * elem);
+        for (int64_t r = 0; r < n0; ++r)
+          std::memcpy(cut.data() + static_cast<size_t>(r * col_count) * elem, host.data() + static_cast<size_t>(r * cols + col_first) * elem,
+                      static_cast<size_t>(col_count) * elem);
+        cut_shape[1] = col_count;
+      } else {
+        int64_t count = 0;
+        for (const auto& [from, n] : rows) {
+          cut.insert(cut.end(), host.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(from * row) * elem),
+                     host.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>((from + n) * row) * elem));
+          count += n;
+        }
+        cut_shape[0] = count;
+      }
+      put(part, name, cut.data(), cut.size(), cut_shape, dtype);
+    }
+  };
   for (const std::string& path : files) {
     SafetensorsFile file(path);
     for (const SafetensorsEntry& e : file.entries()) {
@@ -136,45 +311,46 @@ void Rollout::load(const std::string& dir) {
           std::memcpy(gate.data() + static_cast<size_t>(h * hd * in) * 2, host.data() + static_cast<size_t>((h * 2 + 1) * hd * in) * 2, static_cast<size_t>(hd * in) * 2);
         }
         const std::string base = name.substr(0, name.size() - std::strlen("weight"));
-        params_[base + "query"] = Param{upload(query), {config_.heads * hd, in}, DType::BF16};
-        params_[base + "gate"] = Param{upload(gate), {config_.heads * hd, in}, DType::BF16};
+        place(base + "query", query, {config_.heads * hd, in}, DType::BF16);
+        place(base + "gate", gate, {config_.heads * hd, in}, DType::BF16);
         continue;
       }
       if (profile_ == Profile::fp32_stream && (name.ends_with("layernorm.weight") || name == "norm.weight")) {
         // the norms over the fp32 stream take their weights widened
-        std::vector<float> wide(static_cast<size_t>(n));
+        std::vector<uint8_t> wide(static_cast<size_t>(n) * 4);
         const uint16_t* src = reinterpret_cast<const uint16_t*>(host.data());
-        for (int64_t i = 0; i < n; ++i) wide[static_cast<size_t>(i)] = bf16_to_f32(src[i]);
-        params_[name + ".f32"] = Param{upload(wide), e.shape, DType::F32};
+        float* dst = reinterpret_cast<float*>(wide.data());
+        for (int64_t i = 0; i < n; ++i) dst[i] = bf16_to_f32(src[i]);
+        place(name + ".f32", wide, e.shape, DType::F32);
       }
-      params_[name] = Param{upload(host), e.shape, want};
+      place(name, host, e.shape, want);
     }
   }
-  param("embed_tokens.weight");
-  param("lm_head.weight");
-  param("norm.weight");
-}
-
-const Param& Rollout::param(const std::string& name) const {
-  const auto it = params_.find(name);
-  if (it == params_.end()) throw std::runtime_error("rollout: the checkpoint has no " + name);
-  return it->second;
+  lead_part().param("embed_tokens.weight");
+  for (auto& part : parts_) {
+    part->param("lm_head.weight");
+    part->param("norm.weight");
+  }
 }
 
 void Rollout::reset(int32_t session) {
   const Config& c = config_;
   lengths_.at(static_cast<size_t>(session)) = 0;
-  for (int64_t i = 0; i < c.layers; ++i) {
-    if (c.full_attention[static_cast<size_t>(i)]) continue;
-    const size_t carry = static_cast<size_t>(c.conv_channels() * (c.conv_width - 1)) * 2, state = static_cast<size_t>(c.value_heads * 128 * 128) * 4;
-    zero_device(static_cast<char*>(carried_[static_cast<size_t>(i)].data()) + static_cast<size_t>(session) * carry, carry);
-    zero_device(static_cast<char*>(state_[static_cast<size_t>(i)].data()) + static_cast<size_t>(session) * state, state);
+  for (auto& owned : parts_) {
+    Part& part = *owned;
+    DeviceScope scope(part.device);
+    for (int64_t i = 0; i < c.layers; ++i) {
+      if (c.full_attention[static_cast<size_t>(i)]) continue;
+      const size_t carry = static_cast<size_t>(part.conv_channels() * (c.conv_width - 1)) * 2, state = static_cast<size_t>(part.value_heads * 128 * 128) * 4;
+      zero_device(static_cast<char*>(part.carried[static_cast<size_t>(i)].data()) + static_cast<size_t>(session) * carry, carry);
+      zero_device(static_cast<char*>(part.state[static_cast<size_t>(i)].data()) + static_cast<size_t>(session) * state, state);
+    }
   }
 }
 
 void Rollout::lap(const char* name) {
   if (!time_phases) return;
-  cuda_synchronize();
+  sync();
   const auto now = std::chrono::steady_clock::now();
   if (name != nullptr) profile_seconds[name] += std::chrono::duration<double>(now - lap_start_).count();
   lap_start_ = now;
@@ -183,63 +359,196 @@ void Rollout::lap(const char* name) {
 void Rollout::fork(int32_t from, int32_t to) {
   const Config& c = config_;
   if (from == to) return;
-  const int64_t length = lengths_.at(static_cast<size_t>(from)), kv_row = c.kv_heads * c.head_dim;
+  const int64_t length = lengths_.at(static_cast<size_t>(from));
   auto copy = [&](const DeviceBuffer& buffer, int64_t per_session, int64_t count) {  // bf16 elements
     if (count <= 0) return;
     uint16_t* base = static_cast<uint16_t*>(buffer.data());
     kernels::copy_rows(base + static_cast<int64_t>(to) * per_session, count * 2, base + static_cast<int64_t>(from) * per_session, count * 2, count * 2, 1);
   };
-  for (int64_t i = 0; i < c.layers; ++i) {
-    if (c.full_attention[static_cast<size_t>(i)]) {
-      copy(keys_[static_cast<size_t>(i)], max_len_ * kv_row, length * kv_row);
-      copy(values_[static_cast<size_t>(i)], max_len_ * kv_row, length * kv_row);
-    } else {
-      copy(carried_[static_cast<size_t>(i)], c.conv_channels() * (c.conv_width - 1), c.conv_channels() * (c.conv_width - 1));
-      copy(state_[static_cast<size_t>(i)], c.value_heads * 128 * 128 * 2, c.value_heads * 128 * 128 * 2);  // fp32 words as pairs of bf16 elements
+  for (auto& owned : parts_) {
+    Part& part = *owned;
+    DeviceScope scope(part.device);
+    const int64_t kv_row = part.kv_heads * c.head_dim;
+    for (int64_t i = 0; i < c.layers; ++i) {
+      if (c.full_attention[static_cast<size_t>(i)]) {
+        copy(part.keys[static_cast<size_t>(i)], max_len_ * kv_row, length * kv_row);
+        copy(part.values[static_cast<size_t>(i)], max_len_ * kv_row, length * kv_row);
+      } else {
+        copy(part.carried[static_cast<size_t>(i)], part.conv_channels() * (c.conv_width - 1), part.conv_channels() * (c.conv_width - 1));
+        copy(part.state[static_cast<size_t>(i)], part.value_heads * 128 * 128 * 2, part.value_heads * 128 * 128 * 2);  // fp32 words as pairs of bf16 elements
+      }
     }
   }
   if (has_draft_) {
+    DeviceScope scope(lead_part().device);
+    const int64_t kv_row = c.kv_heads * c.head_dim;
     copy(draft_keys_, max_len_ * kv_row, length * kv_row);
     copy(draft_values_, max_len_ * kv_row, length * kv_row);
     copy(last_final_, c.hidden, c.hidden);
   }
-  cuda_synchronize();
+  sync();
   lengths_.at(static_cast<size_t>(to)) = length;
   last_pos_.at(static_cast<size_t>(to)) = last_pos_.at(static_cast<size_t>(from));
 }
 
-uint16_t* Rollout::linear(const uint16_t* x, const std::string& weight, int64_t rows) {
-  const Param& p = param(weight);
-  uint16_t* y = alloc(rows, p.shape[0]);
-  blas_.linear_bf16(x, p.data.data(), nullptr, y, rows, p.shape[1], p.shape[0]);
+uint16_t* Rollout::linear(Part& part, const uint16_t* x, const std::string& weight, int64_t rows) {
+  const Param& p = part.param(weight);
+  uint16_t* y = part.alloc(rows, p.shape[0]);
+  part.blas->linear_bf16(x, p.data.data(), nullptr, y, rows, p.shape[1], p.shape[0]);
   return y;
 }
 
-void Rollout::attention_layer(int64_t layer, const uint16_t* h, uint16_t* out) {
-  const Config& c = config_;
-  const int64_t R = rows_, hd = c.head_dim, kv_row = c.kv_heads * hd;
-  uint16_t* q = linear(h, layer_name(layer, "self_attn.q_proj.query"), R);
-  const uint16_t* gate = linear(h, layer_name(layer, "self_attn.q_proj.gate"), R);
-  uint16_t* k = linear(h, layer_name(layer, "self_attn.k_proj.weight"), R);
-  const uint16_t* v = linear(h, layer_name(layer, "self_attn.v_proj.weight"), R);
-  lap("attention: projections");
-  kernels::rms_norm_bf16(q, w(layer_name(layer, "self_attn.q_norm.weight")), q, c.norm_eps, R * c.heads, hd);
-  kernels::rms_norm_bf16(k, w(layer_name(layer, "self_attn.k_norm.weight")), k, c.norm_eps, R * c.kv_heads, hd);
-  if (profile_ == Profile::fp32_stream) {
-    const float* cos = static_cast<const float*>(cos_.data());
-    const float* sin = static_cast<const float*>(sin_.data());
-    kernels::partial_rotary_f32_bf16(q, cos, sin, R, c.heads, hd, c.rotary_dim());
-    kernels::partial_rotary_f32_bf16(k, cos, sin, R, c.kv_heads, hd, c.rotary_dim());
+// A sublayer's output projection. One share: the product, bf16, into part.mix. Two: the share's slice of the inner
+// dimension, the fp32 accumulator kept, into part.own; join() makes part.mix of the two.
+void Rollout::output_projection(Part& part, const uint16_t* x, const std::string& weight) {
+  const Param& p = part.param(weight);
+  const int64_t out = p.shape[0], in = p.shape[1];
+  if (shares() == 1) {
+    part.blas->linear_bf16(x, p.data.data(), nullptr, part.mix, rows_, in, out);
   } else {
-    const uint16_t* cos = static_cast<const uint16_t*>(cos_.data());
-    const uint16_t* sin = static_cast<const uint16_t*>(sin_.data());
-    kernels::partial_rotary_bf16(q, cos, sin, R, c.heads, hd, c.rotary_dim());
-    kernels::partial_rotary_bf16(k, cos, sin, R, c.kv_heads, hd, c.rotary_dim());
+    part.blas->matmul(DType::BF16, DType::F32, false, x, rows_, in, in, rows_ * in, true, p.data.data(), out, in, in, out * in, part.own, out, rows_ * out, 1);
+  }
+}
+
+void Rollout::check_marks() {
+  if (!direct_) return;
+  for (auto& part : parts_) {
+    DeviceScope scope(part->device);
+    int marks[2] = {0, 0};
+    copy_device_to_host(marks, part->marks.data(), 8);
+    if (marks[1] != 0) throw std::runtime_error("rollout: a share waited for the other past its bound (sequence " + std::to_string(marks[1]) + ")");
+  }
+}
+
+void Rollout::transfer(Part& from, const void* src, Part& to, void* dst, size_t nbytes) {
+  if (from.device == to.device) {
+    DeviceScope scope(to.device);
+    copy_device_to_device(dst, src, nbytes);
+    return;
+  }
+  if (direct_) {
+    // the source stays as it is until the destination's queue has passed this copy: the source's next write to it
+    // follows a join, which waits for a mark the destination makes after the copy
+    const int sequence = ++sequence_;
+    {
+      DeviceScope scope(from.device);
+      kernels::mark_sequence(static_cast<int*>(from.marks.data()), sequence);
+    }
+    DeviceScope scope(to.device);
+    kernels::wait_sequence(static_cast<const int*>(from.marks.data()), sequence, static_cast<int*>(to.marks.data()) + 1);
+    kernels::copy_rows(dst, static_cast<int64_t>(nbytes), src, static_cast<int64_t>(nbytes), static_cast<int64_t>(nbytes), 1);
+    return;
+  }
+  {
+    DeviceScope scope(from.device);
+    event_record(from.done);
+  }
+  {
+    DeviceScope scope(to.device);
+    stream_wait_event(from.done);
+    copy_peer_async(dst, to.device, src, from.device, nbytes);
+    event_record(to.copied);
+  }
+  DeviceScope scope(from.device);
+  stream_wait_event(to.copied);  // the source is not touched before the copy is over
+}
+
+// mix = bf16(own of share 0 + own of share 1) on both shares: each takes the other's partial result, and neither
+// goes on before its own has been read.
+void Rollout::join() {
+  if (shares() == 1) return;
+  Part& a = *parts_[0];
+  Part& b = *parts_[1];
+  const int64_t n = rows_ * config_.hidden;
+  const size_t nbytes = static_cast<size_t>(n) * 4;
+  const float* from_b = b.own;
+  const float* from_a = a.own;
+  if (direct_) {
+    // each share marks the sequence behind its partial result, waits on its device for the other's mark, and adds
+    // the other's result where it lies. A share's result is read by the other before the other marks the next
+    // sequence, and the share writes that buffer again only two sublayers on (own alternates), after it has seen that
+    // mark: no copy, no event, nothing the host waits for.
+    const int sequence = ++sequence_;
+    for (Part* part : {&a, &b}) {
+      DeviceScope scope(part->device);
+      kernels::mark_sequence(static_cast<int*>(part->marks.data()), sequence);
+    }
+    {
+      DeviceScope scope(a.device);
+      kernels::wait_sequence(static_cast<const int*>(b.marks.data()), sequence, static_cast<int*>(a.marks.data()) + 1);
+      kernels::sum_f32_to_bf16(a.own, b.own, a.mix, n);
+    }
+    {
+      DeviceScope scope(b.device);
+      kernels::wait_sequence(static_cast<const int*>(a.marks.data()), sequence, static_cast<int*>(b.marks.data()) + 1);
+      kernels::sum_f32_to_bf16(a.own, b.own, b.mix, n);
+    }
+    std::swap(a.own, a.spare);
+    std::swap(b.own, b.spare);
+    return;
+  }
+  if (a.device != b.device) {
+    {
+      DeviceScope scope(a.device);
+      event_record(a.done);
+    }
+    {
+      DeviceScope scope(b.device);
+      event_record(b.done);
+      stream_wait_event(a.done);
+      copy_peer_async(b.peer, b.device, a.own, a.device, nbytes);
+      event_record(b.copied);
+    }
+    {
+      DeviceScope scope(a.device);
+      stream_wait_event(b.done);
+      copy_peer_async(a.peer, a.device, b.own, b.device, nbytes);
+      event_record(a.copied);
+      stream_wait_event(b.copied);
+    }
+    {
+      DeviceScope scope(b.device);
+      stream_wait_event(a.copied);
+    }
+    from_b = a.peer;
+    from_a = b.peer;
+  }
+  {
+    DeviceScope scope(a.device);
+    kernels::sum_f32_to_bf16(a.own, from_b, a.mix, n);
+  }
+  {
+    DeviceScope scope(b.device);
+    kernels::sum_f32_to_bf16(from_a, b.own, b.mix, n);
+  }
+}
+
+void Rollout::attention_layer(Part& part, int64_t layer) {
+  const Config& c = config_;
+  const int64_t R = rows_, hd = c.head_dim, kv_row = part.kv_heads * hd;
+  const uint16_t* h = part.h;
+  uint16_t* q = linear(part, h, layer_name(layer, "self_attn.q_proj.query"), R);
+  const uint16_t* gate = linear(part, h, layer_name(layer, "self_attn.q_proj.gate"), R);
+  uint16_t* k = linear(part, h, layer_name(layer, "self_attn.k_proj.weight"), R);
+  const uint16_t* v = linear(part, h, layer_name(layer, "self_attn.v_proj.weight"), R);
+  lap("attention: projections");
+  rms_norm(*part.arena, q, part.w(layer_name(layer, "self_attn.q_norm.weight")), q, c.norm_eps, R * part.heads, hd);
+  rms_norm(*part.arena, k, part.w(layer_name(layer, "self_attn.k_norm.weight")), k, c.norm_eps, R * part.kv_heads, hd);
+  if (profile_ == Profile::fp32_stream) {
+    const float* cos = static_cast<const float*>(part.cos.data());
+    const float* sin = static_cast<const float*>(part.sin.data());
+    kernels::partial_rotary_f32_bf16(q, cos, sin, R, part.heads, hd, c.rotary_dim());
+    kernels::partial_rotary_f32_bf16(k, cos, sin, R, part.kv_heads, hd, c.rotary_dim());
+  } else {
+    const uint16_t* cos = static_cast<const uint16_t*>(part.cos.data());
+    const uint16_t* sin = static_cast<const uint16_t*>(part.sin.data());
+    kernels::partial_rotary_bf16(q, cos, sin, R, part.heads, hd, c.rotary_dim());
+    kernels::partial_rotary_bf16(k, cos, sin, R, part.kv_heads, hd, c.rotary_dim());
   }
 
   // the rows' keys and values into their sessions' caches, then every row attends below its own limit
-  uint16_t* keys = static_cast<uint16_t*>(keys_[static_cast<size_t>(layer)].data());
-  uint16_t* values = static_cast<uint16_t*>(values_[static_cast<size_t>(layer)].data());
+  uint16_t* keys = static_cast<uint16_t*>(part.keys[static_cast<size_t>(layer)].data());
+  uint16_t* values = static_cast<uint16_t*>(part.values[static_cast<size_t>(layer)].data());
   for (int64_t s = 0; s < sessions_; ++s) {
     const int64_t first = row_begin_host_[static_cast<size_t>(s)], count = row_begin_host_[static_cast<size_t>(s) + 1] - first;
     const int64_t at = (static_cast<int64_t>(slot_host_[static_cast<size_t>(s)]) * max_len_ + lengths_[static_cast<size_t>(slot_host_[static_cast<size_t>(s)])]) * kv_row;
@@ -247,24 +556,23 @@ void Rollout::attention_layer(int64_t layer, const uint16_t* h, uint16_t* out) {
     kernels::copy_rows(values + at, kv_row * 2, v + first * kv_row, kv_row * 2, kv_row * 2, count);
   }
   lap("attention: norms, rotary, cache write");
-  uint16_t* attended = alloc(R, c.heads * hd);
-  attend(q, keys, values, static_cast<const int32_t*>(block_table_.data()), static_cast<const int32_t*>(q_begin_.data()),
-         static_cast<const int32_t*>(seq_len_.data()), pieces_, piece_tokens_, total_keys_, attended);
+  uint16_t* attended = part.alloc(R, part.heads * hd);
+  attend(part, part.heads, part.kv_heads, q, keys, values, static_cast<const int32_t*>(part.block_table.data()), static_cast<const int32_t*>(part.q_begin.data()),
+         static_cast<const int32_t*>(part.seq_len.data()), pieces_, piece_tokens_, total_keys_, attended);
   lap("attention: kernel");
-  kernels::mul_sigmoid_bf16(attended, gate, attended, R * c.heads * hd);
-  const Param& o = param(layer_name(layer, "self_attn.o_proj.weight"));
-  blas_.linear_bf16(attended, o.data.data(), nullptr, out, R, o.shape[1], o.shape[0]);
+  kernels::mul_sigmoid_bf16(attended, gate, attended, R * part.heads * hd);
+  output_projection(part, attended, layer_name(layer, "self_attn.o_proj.weight"));
   lap("attention: gate and output projection");
 }
 
-void Rollout::attend(const uint16_t* q, const uint16_t* keys, const uint16_t* values, const int32_t* block_table, const int32_t* q_begin,
-                     const int32_t* seq_len, int64_t sequences, int64_t max_q, int64_t total_keys, uint16_t* out) {
+void Rollout::attend(Part& part, int64_t heads, int64_t kv_heads, const uint16_t* q, const uint16_t* keys, const uint16_t* values, const int32_t* block_table,
+                     const int32_t* q_begin, const int32_t* seq_len, int64_t sequences, int64_t max_q, int64_t total_keys, uint16_t* out) {
   const Config& c = config_;
-  const int64_t hd = c.head_dim, kv_row = c.kv_heads * hd, group = c.heads / c.kv_heads;
-  const int64_t need = kernels::paged_attention_scratch_bytes(sequences, c.kv_heads, group, max_q, total_keys, kChunk);
-  if (static_cast<int64_t>(scratch_.nbytes()) < need) {
+  const int64_t hd = c.head_dim, kv_row = kv_heads * hd, group = heads / kv_heads;
+  const int64_t need = kernels::paged_attention_scratch_bytes(sequences, kv_heads, group, max_q, total_keys, kChunk);
+  if (static_cast<int64_t>(part.scratch.nbytes()) < need) {
     cuda_synchronize();  // nothing queued may still use the old scratch
-    scratch_ = DeviceBuffer(static_cast<size_t>(need));
+    part.scratch = DeviceBuffer(static_cast<size_t>(need));
   }
   kernels::PagedAttention p;
   p.q = q;
@@ -280,15 +588,15 @@ void Rollout::attend(const uint16_t* q, const uint16_t* keys, const uint16_t* va
   p.sequences = sequences;
   p.table_width = table_width_;
   p.block_size = block_size_;
-  p.q_heads = c.heads;
-  p.kv_heads = c.kv_heads;
+  p.q_heads = heads;
+  p.kv_heads = kv_heads;
   p.head_dim = hd;
   p.max_q = max_q;
   p.max_total_keys = total_keys;
   p.chunk = kChunk;
   p.scale = 1.0f / std::sqrt(static_cast<float>(hd));
-  p.scratch = scratch_.data();
-  p.scratch_bytes = static_cast<int64_t>(scratch_.nbytes());
+  p.scratch = part.scratch.data();
+  p.scratch_bytes = static_cast<int64_t>(part.scratch.nbytes());
   p.stream = compute_stream();
   kernels::paged_attention_bf16(p);
 }
@@ -320,49 +628,63 @@ void Rollout::rotary_tables(const std::vector<Pos>& pos, std::vector<uint16_t>* 
   }
 }
 
-void Rollout::delta_layer(int64_t layer, const uint16_t* h, uint16_t* out) {
+void Rollout::delta_layer(Part& part, int64_t layer) {
   const Config& c = config_;
   const int64_t R = rows_;
-  const uint16_t* qkv = linear(h, layer_name(layer, "linear_attn.in_proj_qkv.weight"), R);
-  const uint16_t* z = linear(h, layer_name(layer, "linear_attn.in_proj_z.weight"), R);
-  const uint16_t* b = linear(h, layer_name(layer, "linear_attn.in_proj_b.weight"), R);
-  const uint16_t* a = linear(h, layer_name(layer, "linear_attn.in_proj_a.weight"), R);
-  const int32_t* slot = static_cast<const int32_t*>(slot_.data());
-  const int32_t* row_begin = static_cast<const int32_t*>(row_begin_.data());
-  const int32_t* commit = static_cast<const int32_t*>(commit_.data());
+  const uint16_t* h = part.h;
+  const uint16_t* qkv = linear(part, h, layer_name(layer, "linear_attn.in_proj_qkv.weight"), R);
+  const uint16_t* z = linear(part, h, layer_name(layer, "linear_attn.in_proj_z.weight"), R);
+  const uint16_t* b = linear(part, h, layer_name(layer, "linear_attn.in_proj_b.weight"), R);
+  const uint16_t* a = linear(part, h, layer_name(layer, "linear_attn.in_proj_a.weight"), R);
+  const int32_t* slot = static_cast<const int32_t*>(part.slot.data());
+  const int32_t* row_begin = static_cast<const int32_t*>(part.row_begin.data());
+  const int32_t* commit = static_cast<const int32_t*>(part.commit.data());
   lap("delta: projections");
-  uint16_t* mixed = alloc(R, c.conv_channels());
-  kernels::causal_conv_silu_bf16(qkv, w(layer_name(layer, "linear_attn.conv1d.weight")), static_cast<uint16_t*>(carried_[static_cast<size_t>(layer)].data()),
-                                 slot, static_cast<const int32_t*>(row_session_.data()), row_begin, commit, mixed, sessions_, R,
-                                 c.conv_channels(), c.conv_width);
+  uint16_t* mixed = part.alloc(R, part.conv_channels());
+  kernels::causal_conv_silu_bf16(qkv, part.w(layer_name(layer, "linear_attn.conv1d.weight")), static_cast<uint16_t*>(part.carried[static_cast<size_t>(layer)].data()),
+                                 slot, static_cast<const int32_t*>(part.row_session.data()), row_begin, commit, mixed, sessions_, R,
+                                 part.conv_channels(), c.conv_width);
   lap("delta: convolution");
-  uint16_t* core = alloc(R, c.value_dim());
+  uint16_t* core = part.alloc(R, part.value_dim());
   kernels::GatedDeltaScan g;
   g.qkv = mixed;
   g.a = a;
   g.b = b;
   g.z = z;
-  g.a_log = static_cast<const float*>(param(layer_name(layer, "linear_attn.A_log")).data.data());
-  g.dt_bias = static_cast<const float*>(param(layer_name(layer, "linear_attn.dt_bias")).data.data());
-  g.norm_weight = w(layer_name(layer, "linear_attn.norm.weight"));
-  g.state = static_cast<float*>(state_[static_cast<size_t>(layer)].data());
+  g.a_log = static_cast<const float*>(part.param(layer_name(layer, "linear_attn.A_log")).data.data());
+  g.dt_bias = static_cast<const float*>(part.param(layer_name(layer, "linear_attn.dt_bias")).data.data());
+  g.norm_weight = part.w(layer_name(layer, "linear_attn.norm.weight"));
+  g.state = static_cast<float*>(part.state[static_cast<size_t>(layer)].data());
   g.slot = slot;
   g.row_begin = row_begin;
   g.commit = commit;
   g.out = core;
   g.sessions = sessions_;
-  g.key_heads = c.key_heads;
-  g.value_heads = c.value_heads;
+  g.key_heads = part.key_heads;
+  g.value_heads = part.value_heads;
   g.norm_eps = c.norm_eps;
   kernels::gated_delta_scan_bf16(g);
   lap("delta: rule");
-  const Param& o = param(layer_name(layer, "linear_attn.out_proj.weight"));
-  blas_.linear_bf16(core, o.data.data(), nullptr, out, R, o.shape[1], o.shape[0]);
+  output_projection(part, core, layer_name(layer, "linear_attn.out_proj.weight"));
   lap("delta: output projection");
+}
+
+// The two input projections stay two products: joined in one matrix they read the same bytes in one launch, and
+// cuBLASLt's choice for the joined shape is the slower one for the uncut model (measured; equal for a share).
+void Rollout::mlp(Part& part, int64_t layer) {
+  const int64_t R = rows_;
+  uint16_t* gate = linear(part, part.h, layer_name(layer, "mlp.gate_proj.weight"), R);
+  const uint16_t* up = linear(part, part.h, layer_name(layer, "mlp.up_proj.weight"), R);
+  lap("mlp: gate and up projections");
+  kernels::silu_mul_bf16(gate, up, gate, R * part.intermediate);
+  lap("mlp: activation");
+  output_projection(part, gate, layer_name(layer, "mlp.down_proj.weight"));
+  lap("mlp: down projection");
 }
 
 void Rollout::append(const std::vector<SessionRows>& rows) {
   const Config& c = config_;
+  const auto queue_start = std::chrono::steady_clock::now();
   lap(nullptr);
   sessions_ = static_cast<int64_t>(rows.size());
   rows_ = 0;
@@ -425,165 +747,325 @@ void Rollout::append(const std::vector<SessionRows>& rows) {
   } else {
     rotary_tables(row_pos_host_, &cos_host, &sin_host, nullptr, nullptr);
   }
-  slot_ = upload(slot_host_);
-  row_session_ = upload(row_session);
-  row_begin_ = upload(row_begin_host_);
-  commit_ = upload(commit);
-  q_begin_ = upload(q_begin);
-  seq_len_ = upload(seq_len);
-  block_table_ = upload(block_table);
-  cos_ = stream ? upload(cos_wide) : upload(cos_host);
-  sin_ = stream ? upload(sin_wide) : upload(sin_host);
-  ids_ = upload(ids);
-
-  // activations of the call: a bump arena sized for it (a layer's buffers are released when the layer is done)
-  const int64_t widest = std::max({c.hidden, c.intermediate, c.conv_channels(), c.heads * c.head_dim, c.vocab});
-  const size_t need = static_cast<size_t>(R) * static_cast<size_t>(8 * c.hidden + 12 * widest + 2 * c.vocab + 8) * 2 + (1u << 20);
-  arena_.release(0);
-  if (arena_.capacity() < need) arena_.resize(need);
-
-  lap("call: host arrays and uploads");
-  // the residual stream x: bf16, or fp32 with the embedding widened
-  uint16_t* x = alloc(R, c.hidden);
-  kernels::embedding_gather_bf16(w("embed_tokens.weight"), static_cast<const int64_t*>(ids_.data()), x, R, c.hidden);
-  float* xf = nullptr;
-  float* inv = nullptr;
-  if (stream) {
-    xf = static_cast<float*>(arena_.alloc(static_cast<size_t>(R * c.hidden) * 4));
-    inv = static_cast<float*>(arena_.alloc(static_cast<size_t>(R) * 4));
-    kernels::cast_bf16_to_f32(x, xf, R * c.hidden);
-  }
-  if (!given_rows.empty()) {
-    const DeviceBuffer index = upload(given_rows), rows_given = upload(given);
-    if (stream) {
-      kernels::scatter_rows_f32(xf, static_cast<const int32_t*>(index.data()), static_cast<const float*>(rows_given.data()),
-                                static_cast<int64_t>(given_rows.size()), c.hidden);
-      if (has_draft_) {  // the draft head reads the rows' embeddings in bf16
-        std::vector<uint16_t> rounded(given.size() / 4);
-        const float* wide = reinterpret_cast<const float*>(given.data());
-        for (size_t i = 0; i < rounded.size(); ++i) rounded[i] = f32_to_bf16(wide[i]);
-        const DeviceBuffer rows_rounded = upload(rounded);
-        kernels::scatter_rows_bf16(x, static_cast<const int32_t*>(index.data()), static_cast<const uint16_t*>(rows_rounded.data()),
-                                   static_cast<int64_t>(given_rows.size()), c.hidden);
-        cuda_synchronize();
-      }
-    } else {
-      kernels::scatter_rows_bf16(x, static_cast<const int32_t*>(index.data()), static_cast<const uint16_t*>(rows_given.data()),
-                                 static_cast<int64_t>(given_rows.size()), c.hidden);
+  const bool cut = shares() > 1;
+  auto each = [&](auto&& work) {
+    for (auto& owned : parts_) {
+      DeviceScope scope(owned->device);
+      work(*owned);
     }
-    cuda_synchronize();  // the uploads are freed on leaving the scope
+  };
+  each([&](Part& part) {
+    part.slot = upload(slot_host_);
+    part.row_session = upload(row_session);
+    part.row_begin = upload(row_begin_host_);
+    part.commit = upload(commit);
+    part.q_begin = upload(q_begin);
+    part.seq_len = upload(seq_len);
+    part.block_table = upload(block_table);
+    part.cos = stream ? upload(cos_wide) : upload(cos_host);
+    part.sin = stream ? upload(sin_wide) : upload(sin_host);
+    // activations of the call: a bump arena sized for it (a layer's buffers are released when the layer is done)
+    const int64_t widest = std::max({c.hidden, part.intermediate, part.conv_channels(), part.heads * c.head_dim, part.vocab});
+    const size_t need = static_cast<size_t>(R) * static_cast<size_t>((cut ? 16 : 8) * c.hidden + 12 * widest + 2 * part.vocab + 8) * 2 + (1u << 20);
+    part.arena->release(0);
+    if (part.arena->capacity() < need) part.arena->resize(need);
+  });
+  Part& lead = lead_part();
+  {
+    DeviceScope scope(lead.device);
+    ids_ = upload(ids);
+  }
+  lap("call: host arrays and uploads");
+
+  // the residual stream x: bf16, or fp32 with the embedding widened. The first share looks the rows up; the other
+  // takes its copy of the stream from it.
+  {
+    DeviceScope scope(lead.device);
+    lead.x = lead.alloc(R, c.hidden);
+    kernels::embedding_gather_bf16(lead.w("embed_tokens.weight"), static_cast<const int64_t*>(ids_.data()), lead.x, R, c.hidden);
+    lead.xf = nullptr;
+    lead.inv = static_cast<float*>(lead.arena->alloc(static_cast<size_t>(R) * 4));  // the rows' scales of a norm of the stream
+    if (stream) {
+      lead.xf = lead.alloc_f32(R, c.hidden);
+      kernels::cast_bf16_to_f32(lead.x, lead.xf, R * c.hidden);
+    }
+    if (!given_rows.empty()) {
+      const DeviceBuffer index = upload(given_rows), rows_given = upload(given);
+      if (stream) {
+        kernels::scatter_rows_f32(lead.xf, static_cast<const int32_t*>(index.data()), static_cast<const float*>(rows_given.data()),
+                                  static_cast<int64_t>(given_rows.size()), c.hidden);
+        if (has_draft_) {  // the draft head reads the rows' embeddings in bf16
+          std::vector<uint16_t> rounded(given.size() / 4);
+          const float* wide = reinterpret_cast<const float*>(given.data());
+          for (size_t i = 0; i < rounded.size(); ++i) rounded[i] = f32_to_bf16(wide[i]);
+          const DeviceBuffer rows_rounded = upload(rounded);
+          kernels::scatter_rows_bf16(lead.x, static_cast<const int32_t*>(index.data()), static_cast<const uint16_t*>(rows_rounded.data()),
+                                     static_cast<int64_t>(given_rows.size()), c.hidden);
+          cuda_synchronize();
+        }
+      } else {
+        kernels::scatter_rows_bf16(lead.x, static_cast<const int32_t*>(index.data()), static_cast<const uint16_t*>(rows_given.data()),
+                                   static_cast<int64_t>(given_rows.size()), c.hidden);
+      }
+      cuda_synchronize();  // the uploads are freed on leaving the scope
+    }
+    if (has_draft_) {
+      embed_ = stream ? lead.x : lead.alloc(R, c.hidden);  // the bf16 stream is overwritten by the layers: a copy of its start
+      if (!stream) kernels::copy_rows(embed_, c.hidden * 2, lead.x, c.hidden * 2, c.hidden * 2, R);
+    }
+  }
+  if (cut) {
+    Part& other = *parts_[1];
+    {
+      DeviceScope scope(other.device);
+      other.x = nullptr;
+      other.xf = nullptr;
+      other.inv = static_cast<float*>(other.arena->alloc(static_cast<size_t>(R) * 4));
+      if (stream) {
+        other.xf = other.alloc_f32(R, c.hidden);
+      } else {
+        other.x = other.alloc(R, c.hidden);
+      }
+    }
+    if (stream) {
+      transfer(lead, lead.xf, other, other.xf, static_cast<size_t>(R * c.hidden) * 4);
+    } else {
+      transfer(lead, lead.x, other, other.x, static_cast<size_t>(R * c.hidden) * 2);
+    }
   }
   const DType stream_dtype = stream ? DType::F32 : DType::BF16;
-  const void* stream_ptr = stream ? static_cast<const void*>(xf) : static_cast<const void*>(x);
+  const void* stream_ptr = stream ? static_cast<const void*>(lead.xf) : static_cast<const void*>(lead.x);
   // a norm of the stream into bf16; a bf16 layer output added to the stream
-  auto norm = [&](const std::string& weight, uint16_t* out) {
+  auto norm = [&](Part& part, const std::string& weight, uint16_t* out) {
     if (stream) {
-      kernels::row_inv_rms_f32(xf, inv, c.norm_eps, R, c.hidden);
-      kernels::rms_norm_from_inv_f32_to_bf16(xf, inv, static_cast<const float*>(param(weight + ".f32").data.data()), out, R, c.hidden);
+      kernels::row_inv_rms_f32(part.xf, part.inv, c.norm_eps, R, c.hidden);
+      kernels::rms_norm_from_inv_f32_to_bf16(part.xf, part.inv, static_cast<const float*>(part.param(weight + ".f32").data.data()), out, R, c.hidden);
     } else {
-      kernels::rms_norm_bf16(x, w(weight), out, c.norm_eps, R, c.hidden);
+      kernels::row_inv_rms(part.x, part.inv, c.norm_eps, R, c.hidden);
+      kernels::rms_norm_from_inv_bf16(part.x, part.inv, part.w(weight), out, R, c.hidden);
     }
   };
-  auto add = [&](const uint16_t* y) {
+  auto add = [&](Part& part, const uint16_t* y) {
     if (stream) {
-      kernels::add_f32_bf16(xf, y, xf, R * c.hidden);
+      kernels::add_f32_bf16(part.xf, y, part.xf, R * c.hidden);
     } else {
-      kernels::add_bf16(x, y, x, R * c.hidden);
+      kernels::add_bf16(part.x, y, part.x, R * c.hidden);
     }
   };
-  if (has_draft_) {
-    embed_ = stream ? x : alloc(R, c.hidden);  // the bf16 stream is overwritten by the layers: a copy of its start
-    if (!stream) kernels::copy_rows(embed_, c.hidden * 2, x, c.hidden * 2, c.hidden * 2, R);
-  }
   if (tap) tap("embed", stream_ptr, stream_dtype, R, c.hidden);
-  uint16_t* h = alloc(R, c.hidden);
-  uint16_t* mix = alloc(R, c.hidden);
+  each([&](Part& part) {
+    part.h = part.alloc(R, c.hidden);
+    part.mix = part.alloc(R, c.hidden);
+    part.own = cut ? part.alloc_f32(R, c.hidden) : nullptr;
+    part.peer = cut ? part.alloc_f32(R, c.hidden) : nullptr;  // direct exchange: the second of the alternating buffers
+    part.spare = part.peer;
+  });
   lap("call: embedding");
+  std::vector<size_t> marks(parts_.size());
   for (int64_t i = 0; i < c.layers; ++i) {
-    const size_t mark = arena_.mark();
-    norm(layer_name(i, "input_layernorm.weight"), h);
-    lap("layer: norms and residual adds");
-    if (c.full_attention[static_cast<size_t>(i)]) {
-      attention_layer(i, h, mix);
+    each([&](Part& part) {
+      marks[static_cast<size_t>(part.index)] = part.arena->mark();
+      norm(part, layer_name(i, "input_layernorm.weight"), part.h);
+      lap("layer: norms and residual adds");
+      if (c.full_attention[static_cast<size_t>(i)]) {
+        attention_layer(part, i);
+      } else {
+        delta_layer(part, i);
+      }
+    });
+    join();
+    each([&](Part& part) {
+      if (tap && part.index == 0) tap("mix_" + std::to_string(i), part.mix, DType::BF16, R, c.hidden);
+      add(part, part.mix);
+      norm(part, layer_name(i, "post_attention_layernorm.weight"), part.h);
+      lap("layer: norms and residual adds");
+      mlp(part, i);
+    });
+    join();
+    each([&](Part& part) {
+      add(part, part.mix);
+      if (tap && part.index == 0) tap("layer_" + std::to_string(i), stream_ptr, stream_dtype, R, c.hidden);
+      part.arena->release(marks[static_cast<size_t>(part.index)]);  // the next layer's launches queue behind this layer's: no wait
+      lap("layer: norms and residual adds");
+    });
+  }
+  each([&](Part& part) {
+    part.final = part.alloc(R, c.hidden);
+    norm(part, "norm.weight", part.final);
+    if (tap && part.index == 0) tap("final", part.final, DType::BF16, R, c.hidden);
+    if (stream) {
+      // bf16 operands, the fp32 accumulator kept
+      part.logits = part.arena->alloc(static_cast<size_t>(R * part.vocab) * 4);
+      part.blas->matmul(DType::BF16, DType::F32, false, part.final, R, c.hidden, c.hidden, R * c.hidden, true, part.w("lm_head.weight"), part.vocab, c.hidden,
+                        c.hidden, part.vocab * c.hidden, part.logits, part.vocab, R * part.vocab, 1);
     } else {
-      delta_layer(i, h, mix);
+      part.logits = linear(part, part.final, "lm_head.weight", R);
     }
-    if (tap) tap("mix_" + std::to_string(i), mix, DType::BF16, R, c.hidden);
-    add(mix);
-    norm(layer_name(i, "post_attention_layernorm.weight"), h);
-    lap("layer: norms and residual adds");
-    uint16_t* gate = linear(h, layer_name(i, "mlp.gate_proj.weight"), R);
-    const uint16_t* up = linear(h, layer_name(i, "mlp.up_proj.weight"), R);
-    lap("mlp: gate and up projections");
-    kernels::silu_bf16(gate, gate, R * c.intermediate);
-    kernels::mul_bf16(gate, up, gate, R * c.intermediate);
-    lap("mlp: activation");
-    const Param& down = param(layer_name(i, "mlp.down_proj.weight"));
-    blas_.linear_bf16(gate, down.data.data(), nullptr, mix, R, down.shape[1], down.shape[0]);
-    lap("mlp: down projection");
-    add(mix);
-    if (tap) tap("layer_" + std::to_string(i), stream_ptr, stream_dtype, R, c.hidden);
-    arena_.release(mark);  // the next layer's launches queue behind this layer's on the one stream: no wait
-    lap("layer: norms and residual adds");
-  }
-  final_ = alloc(R, c.hidden);
-  norm("norm.weight", final_);
-  if (tap) tap("final", final_, DType::BF16, R, c.hidden);
-  if (stream) {
-    // bf16 operands, the fp32 accumulator kept
-    logits_ = arena_.alloc(static_cast<size_t>(R * c.vocab) * 4);
-    blas_.matmul(DType::BF16, DType::F32, false, final_, R, c.hidden, c.hidden, R * c.hidden, true, w("lm_head.weight"), c.vocab, c.hidden, c.hidden,
-                 c.vocab * c.hidden, logits_, c.vocab, R * c.vocab, 1);
-  } else {
-    logits_ = linear(final_, "lm_head.weight", R);
-  }
-  if (tap) tap("logits", logits_, logits_dtype(), R, c.vocab);
+    if (tap && !cut) tap("logits", part.logits, logits_dtype(), R, c.vocab);
+  });
   lap("call: final norm and head");
+  queue_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - queue_start).count();  // the draft head's fill waits
   if (has_draft_) {
+    DeviceScope scope(lead.device);
     draft_fill_call(rows, before);
     for (size_t s = 0; s < rows.size(); ++s) {
       const int64_t kept = rows[s].commit < 0 ? rows[s].count : rows[s].commit;
       if (kept <= 0) continue;
       const int64_t last = row_begin_host_[s] + kept - 1;
-      kernels::copy_rows(static_cast<uint16_t*>(last_final_.data()) + static_cast<int64_t>(rows[s].session) * c.hidden, c.hidden * 2, final_ + last * c.hidden,
+      kernels::copy_rows(static_cast<uint16_t*>(last_final_.data()) + static_cast<int64_t>(rows[s].session) * c.hidden, c.hidden * 2, lead.final + last * c.hidden,
                          c.hidden * 2, c.hidden * 2, 1);
       last_pos_[static_cast<size_t>(rows[s].session)] = row_pos_host_[static_cast<size_t>(last)];
     }
   }
-  cuda_synchronize();
+  sync();
+  check_marks();
   lap("call: the draft head's keys and values of the committed rows");
   for (size_t s = 0; s < rows.size(); ++s) lengths_[static_cast<size_t>(rows[s].session)] += rows[s].commit < 0 ? rows[s].count : rows[s].commit;
 }
 
+const void* Rollout::logits() const {
+  if (parts_.size() != 1) throw std::runtime_error("rollout: logits() is the uncut model's; logits_bytes() gathers the shares'");
+  return parts_[0]->logits;
+}
+
+std::vector<uint8_t> Rollout::logits_bytes() {
+  const size_t elem = dtype_size(logits_dtype());
+  const int64_t V = config_.vocab;
+  std::vector<uint8_t> all(static_cast<size_t>(rows_ * V) * elem);
+  sync();
+  for (auto& owned : parts_) {
+    Part& part = *owned;
+    DeviceScope scope(part.device);
+    std::vector<uint8_t> share(static_cast<size_t>(rows_ * part.vocab) * elem);
+    copy_device_to_host(share.data(), part.logits, share.size());
+    for (int64_t r = 0; r < rows_; ++r)
+      std::memcpy(all.data() + static_cast<size_t>(r * V + part.vocab_first) * elem, share.data() + static_cast<size_t>(r * part.vocab) * elem,
+                  static_cast<size_t>(part.vocab) * elem);
+  }
+  return all;
+}
+
 std::vector<int64_t> Rollout::sample(const std::vector<uint64_t>& seeds, const std::vector<int64_t>& positions, float temperature) {
   if (static_cast<int64_t>(seeds.size()) != rows_ || static_cast<int64_t>(positions.size()) != rows_) throw std::runtime_error("rollout: one seed and one position per row of the last call");
-  const DeviceBuffer seed = upload(seeds), position = upload(positions), temp = upload(std::vector<float>(static_cast<size_t>(rows_), temperature));
-  DeviceBuffer out(static_cast<size_t>(rows_) * 8);
-  if (logits_dtype() == DType::F32) {
-    kernels::sample_gumbel_rows_f32(static_cast<const float*>(logits_), static_cast<const uint64_t*>(seed.data()), static_cast<const int64_t*>(position.data()),
-                                    static_cast<const float*>(temp.data()), static_cast<int64_t*>(out.data()), rows_, config_.vocab);
-  } else {
-    kernels::sample_gumbel_rows_bf16(static_cast<const uint16_t*>(logits_), static_cast<const uint64_t*>(seed.data()), static_cast<const int64_t*>(position.data()),
-                                     static_cast<const float*>(temp.data()), static_cast<int64_t*>(out.data()), rows_, config_.vocab);
-  }
+  const std::vector<float> temps(static_cast<size_t>(rows_), temperature);
   std::vector<int64_t> host(static_cast<size_t>(rows_));
-  copy_device_to_host(host.data(), out.data(), host.size() * 8);
+  if (shares() == 1) {
+    Part& part = lead_part();
+    const DeviceBuffer seed = upload(seeds), position = upload(positions), temp = upload(temps);
+    DeviceBuffer out(static_cast<size_t>(rows_) * 8);
+    if (logits_dtype() == DType::F32) {
+      kernels::sample_gumbel_rows_f32(static_cast<const float*>(part.logits), static_cast<const uint64_t*>(seed.data()), static_cast<const int64_t*>(position.data()),
+                                      static_cast<const float*>(temp.data()), static_cast<int64_t*>(out.data()), rows_, config_.vocab);
+    } else {
+      kernels::sample_gumbel_rows_bf16(static_cast<const uint16_t*>(part.logits), static_cast<const uint64_t*>(seed.data()), static_cast<const int64_t*>(position.data()),
+                                       static_cast<const float*>(temp.data()), static_cast<int64_t*>(out.data()), rows_, config_.vocab);
+    }
+    copy_device_to_host(host.data(), out.data(), host.size() * 8);
+    lap("sampling: draws");
+    return host;
+  }
+  // every share's winner under the same rule and noise, then the larger sum (the lower token on a tie): the draw over
+  // the whole row
+  struct Work {
+    DeviceBuffer seed, position, temp, token, score;
+  };
+  std::vector<Work> work(parts_.size());
+  for (auto& owned : parts_) {
+    Part& part = *owned;
+    DeviceScope scope(part.device);
+    Work& k = work[static_cast<size_t>(part.index)];
+    k.seed = upload(seeds);
+    k.position = upload(positions);
+    k.temp = upload(temps);
+    k.token = DeviceBuffer(static_cast<size_t>(rows_) * 8);
+    k.score = DeviceBuffer(static_cast<size_t>(rows_) * 4);
+    if (logits_dtype() == DType::F32) {
+      kernels::sample_gumbel_share_f32(static_cast<const float*>(part.logits), part.vocab_first, static_cast<const uint64_t*>(k.seed.data()),
+                                       static_cast<const int64_t*>(k.position.data()), static_cast<const float*>(k.temp.data()),
+                                       static_cast<int64_t*>(k.token.data()), static_cast<float*>(k.score.data()), rows_, part.vocab);
+    } else {
+      kernels::sample_gumbel_share_bf16(static_cast<const uint16_t*>(part.logits), part.vocab_first, static_cast<const uint64_t*>(k.seed.data()),
+                                        static_cast<const int64_t*>(k.position.data()), static_cast<const float*>(k.temp.data()),
+                                        static_cast<int64_t*>(k.token.data()), static_cast<float*>(k.score.data()), rows_, part.vocab);
+    }
+  }
+  std::vector<float> best(static_cast<size_t>(rows_));
+  for (auto& owned : parts_) {
+    Part& part = *owned;
+    DeviceScope scope(part.device);
+    std::vector<int64_t> token(static_cast<size_t>(rows_));
+    std::vector<float> score(static_cast<size_t>(rows_));
+    copy_device_to_host(token.data(), work[static_cast<size_t>(part.index)].token.data(), token.size() * 8);
+    copy_device_to_host(score.data(), work[static_cast<size_t>(part.index)].score.data(), score.size() * 4);
+    for (size_t r = 0; r < host.size(); ++r) {
+      if (part.index == 0 || score[r] > best[r]) {  // shares in token order: a tie keeps the lower token
+        best[r] = score[r];
+        host[r] = token[r];
+      }
+    }
+  }
   lap("sampling: draws");
   return host;
 }
 
 std::vector<float> Rollout::log_probs(const std::vector<int64_t>& targets) {
   if (static_cast<int64_t>(targets.size()) != rows_) throw std::runtime_error("rollout: one target per row of the last call");
-  const DeviceBuffer ids = upload(targets);
-  DeviceBuffer out(static_cast<size_t>(rows_) * 8);
-  float* lp = static_cast<float*>(out.data());
-  if (logits_dtype() == DType::F32) {
-    kernels::log_prob_rows_f32(static_cast<const float*>(logits_), static_cast<const int64_t*>(ids.data()), lp, lp + rows_, rows_, config_.vocab);
-  } else {
-    kernels::log_prob_rows_bf16(static_cast<const uint16_t*>(logits_), static_cast<const int64_t*>(ids.data()), lp, lp + rows_, rows_, config_.vocab);
-  }
   std::vector<float> host(static_cast<size_t>(rows_));
-  copy_device_to_host(host.data(), lp, host.size() * 4);
+  if (shares() == 1) {
+    Part& part = lead_part();
+    const DeviceBuffer ids = upload(targets);
+    DeviceBuffer out(static_cast<size_t>(rows_) * 8);
+    float* lp = static_cast<float*>(out.data());
+    if (logits_dtype() == DType::F32) {
+      kernels::log_prob_rows_f32(static_cast<const float*>(part.logits), static_cast<const int64_t*>(ids.data()), lp, lp + rows_, rows_, config_.vocab);
+    } else {
+      kernels::log_prob_rows_bf16(static_cast<const uint16_t*>(part.logits), static_cast<const int64_t*>(ids.data()), lp, lp + rows_, rows_, config_.vocab);
+    }
+    copy_device_to_host(host.data(), lp, host.size() * 4);
+    lap("sampling: log-probabilities");
+    return host;
+  }
+  // every share's (max, sum exp) and the target's logit from the share that holds it; the row's log sum exp from the
+  // shares' in share order, on the host in fp64
+  struct Work {
+    DeviceBuffer index, out;  // out: max [rows], sum [rows], picked [rows]
+  };
+  std::vector<Work> work(parts_.size());
+  for (auto& owned : parts_) {
+    Part& part = *owned;
+    DeviceScope scope(part.device);
+    Work& k = work[static_cast<size_t>(part.index)];
+    std::vector<int64_t> local(targets.size());
+    for (size_t r = 0; r < targets.size(); ++r) {
+      const int64_t t = targets[r] - part.vocab_first;
+      local[r] = t >= 0 && t < part.vocab ? t : -1;
+    }
+    k.index = upload(local);
+    k.out = DeviceBuffer(static_cast<size_t>(rows_) * 12);
+    float* out = static_cast<float*>(k.out.data());
+    if (logits_dtype() == DType::F32) {
+      kernels::max_sum_exp_rows_f32(static_cast<const float*>(part.logits), out, out + rows_, rows_, part.vocab);
+      kernels::pick_rows_f32(static_cast<const float*>(part.logits), static_cast<const int64_t*>(k.index.data()), out + 2 * rows_, rows_, part.vocab);
+    } else {
+      kernels::max_sum_exp_rows_bf16(static_cast<const uint16_t*>(part.logits), out, out + rows_, rows_, part.vocab);
+      kernels::pick_rows_bf16(static_cast<const uint16_t*>(part.logits), static_cast<const int64_t*>(k.index.data()), out + 2 * rows_, rows_, part.vocab);
+    }
+  }
+  std::vector<std::vector<float>> got(parts_.size(), std::vector<float>(static_cast<size_t>(rows_) * 3));
+  for (auto& owned : parts_) {
+    DeviceScope scope(owned->device);
+    copy_device_to_host(got[static_cast<size_t>(owned->index)].data(), work[static_cast<size_t>(owned->index)].out.data(), static_cast<size_t>(rows_) * 12);
+  }
+  for (int64_t r = 0; r < rows_; ++r) {
+    double top = -INFINITY, sum = 0.0, target = 0.0;
+    for (const auto& g : got) top = std::max(top, static_cast<double>(g[static_cast<size_t>(r)]));
+    for (size_t p = 0; p < got.size(); ++p) {
+      sum += static_cast<double>(got[p][static_cast<size_t>(rows_ + r)]) * std::exp(static_cast<double>(got[p][static_cast<size_t>(r)]) - top);
+      const int64_t t = targets[static_cast<size_t>(r)] - parts_[p]->vocab_first;
+      if (t >= 0 && t < parts_[p]->vocab) target = static_cast<double>(got[p][static_cast<size_t>(2 * rows_ + r)]);
+    }
+    host[static_cast<size_t>(r)] = static_cast<float>(target - (top + std::log(sum)));
+  }
   lap("sampling: log-probabilities");
   return host;
 }

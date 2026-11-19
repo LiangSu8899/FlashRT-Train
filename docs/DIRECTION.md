@@ -133,10 +133,17 @@ reported as that, and the plan is read again before the next stage starts.
 
 ## Open
 
-- **One replica per device or tensor parallelism.** A model that fits one
-  device rolls out without collectives in the decode step and reads all of
-  its weights every step; how many sessions a device then carries decides
-  the trade. L1 and L2 start from one replica per device.
+- **How a model is laid over a target's devices.** A decode step reads every
+  weight once for a few rows: its time is the weights' bytes over a device's
+  read rate, almost whatever the row count. A replica per device therefore
+  serves many sessions at the cost of one, and leaves the other devices' read
+  rate unused when the sessions are few. The language-model pipeline can be
+  cut in shares, one per device, that read their slices at once and cross
+  devices once per sublayer; the cut is part of the arithmetic and the devices
+  are not, so one device running the shares in turn is the reference for
+  several. Shares per replica and sessions per device are a target's choice,
+  made by measurement. More than two shares, and a host thread per share, are
+  not built.
 - **How much of FlashRT's pipeline for the family carries over** to the
   training precision and hardware classes: the recurrent-layer kernels do;
   the projections, the sampler and the vision tower are to be written.

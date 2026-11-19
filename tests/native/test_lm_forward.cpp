@@ -112,7 +112,10 @@ struct Out {
 
 Out append(qwen3_5::Rollout& r, const std::vector<qwen3_5::SessionRows>& rows) {
   r.append(rows);
-  return {download(r.logits(), r.logits_dtype(), r.rows() * r.config().vocab), download(r.final(), DType::BF16, r.rows() * r.config().hidden)};
+  Bits logits;
+  logits.width = dtype_size(r.logits_dtype());
+  logits.bytes = r.logits_bytes();
+  return {logits, download(r.final(), DType::BF16, r.rows() * r.config().hidden)};
 }
 
 }  // namespace
@@ -154,6 +157,11 @@ int main(int argc, char** argv) {
     };
     const Out whole = append(rollout, {{0, n, ids.data(), pos.data()}});
     rollout.tap = nullptr;
+    if (!got.count("logits")) {  // a model cut in shares has its logits in shares
+      got["logits"] = values(whole.logits);
+      order.push_back("logits");
+    }
+    std::printf("shares: %lld\n", static_cast<long long>(rollout.shares()));
     std::printf("%-10s %14s %14s %14s\n", "boundary", "engine - A", "B - A", "engine - B");
     double worst = 0.0;
     for (const std::string& name : order) {

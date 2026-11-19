@@ -366,12 +366,14 @@ __global__ void __launch_bounds__(kMergeThreads) k_paged_attention_merge(const A
 template <int kRows>
 void launch(const Args& args, int64_t sequences, cudaStream_t stream) {
   constexpr size_t kSmemBytes = Shape<kRows>::kSmemBytes;
-  static bool attribute_set = false;
-  if (!attribute_set) {
+  static bool attribute_set[64] = {};  // the attribute belongs to a device's context: once per device
+  int device = 0;
+  cudaGetDevice(&device);
+  if (device < 0 || device >= 64 || !attribute_set[device]) {
     if (cudaFuncSetAttribute(k_paged_attention<kRows>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmemBytes)) != cudaSuccess) {
       throw std::runtime_error("paged attention: cannot reserve " + std::to_string(kSmemBytes) + " bytes of shared memory");
     }
-    attribute_set = true;
+    if (device >= 0 && device < 64) attribute_set[device] = true;
   }
   const dim3 grid(static_cast<unsigned>(args.max_work), static_cast<unsigned>(args.kv_heads));
   k_paged_attention<kRows><<<grid, Shape<kRows>::kThreads, kSmemBytes, stream>>>(args);

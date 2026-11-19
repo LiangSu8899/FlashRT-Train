@@ -33,6 +33,8 @@ void mul_bf16(const uint16_t* a, const uint16_t* b, uint16_t* out, int64_t n);  
 void scale_bf16(const uint16_t* in, uint16_t* out, float scale, int64_t n);               // out may alias in
 void gelu_tanh_bf16(const uint16_t* in, uint16_t* out, int64_t n);                        // out may alias in
 void silu_bf16(const uint16_t* in, uint16_t* out, int64_t n);                             // out may alias in
+// out = bf16(bf16(silu(gate)) * up): silu_bf16 then mul_bf16 with their rounding points, in one pass (out may alias gate).
+void silu_mul_bf16(const uint16_t* gate, const uint16_t* up, uint16_t* out, int64_t n);
 void silu_f32(const float* in, float* out, int64_t n);
 // out = exp(in) with the device's expf (the order tests evaluate the softmax exponentials with it).
 void exp_f32(const float* in, float* out, int64_t n);
@@ -246,6 +248,29 @@ void argmax_rows_bf16(const uint16_t* logits, int64_t* token, int64_t rows, int6
 void sample_gumbel_listed_bf16(const uint16_t* logits, const int64_t* ids, const uint64_t* seed, const int64_t* position, const float* temperature,
                                int64_t* token, int64_t rows, int64_t count);
 void argmax_listed_bf16(const uint16_t* logits, const int64_t* ids, int64_t* token, int64_t rows, int64_t count);
+// The pieces of a draw and of a log-probability when a row's logits are held in shares of the vocabulary (a model cut
+// over devices): logits [rows, count] of the tokens first .. first + count - 1.
+//   sample_gumbel_share  the share's winner under the full draw's rule and noise, and its winning sum in `score`: the
+//                        draw is the share winner with the largest score, the lowest token on ties.
+//   max_sum_exp_rows     m = max z and s = sum exp(z - m) over the share (log_prob_rows' order within it):
+//                        log sum exp over the row = M + log(sum over shares of s exp(m - M)), M the largest m.
+//   pick_rows            out[row] = logits[row, index[row]] in fp32, for the rows whose index is not negative.
+void sample_gumbel_share_f32(const float* logits, int64_t first, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token,
+                             float* score, int64_t rows, int64_t count);
+void sample_gumbel_share_bf16(const uint16_t* logits, int64_t first, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token,
+                              float* score, int64_t rows, int64_t count);
+void max_sum_exp_rows_f32(const float* logits, float* max_out, float* sum_out, int64_t rows, int64_t count);
+void max_sum_exp_rows_bf16(const uint16_t* logits, float* max_out, float* sum_out, int64_t rows, int64_t count);
+void pick_rows_f32(const float* logits, const int64_t* index, float* out, int64_t rows, int64_t count);
+void pick_rows_bf16(const uint16_t* logits, const int64_t* index, float* out, int64_t rows, int64_t count);
+// Two devices with peer access ordering their queues without the host: mark_sequence writes `sequence` to this
+// device's flag behind whatever its queue holds; wait_sequence, queued on the other device, returns once the peer's
+// flag has reached `sequence` (numbers only grow), so the kernels queued after it may read what the peer wrote before
+// the mark, where it lies. A wait that runs to its bound writes the sequence to *late (this device's memory).
+void mark_sequence(int* flag, int sequence);
+void wait_sequence(const int* peer_flag, int sequence, int* late);
+// out = bf16(a + b): two fp32 partial results of one product (its inner dimension cut in two) summed and rounded once.
+void sum_f32_to_bf16(const float* a, const float* b, uint16_t* out, int64_t n);
 // The Philox words behind the noise of indices 0 .. count - 1 at (seed, position), on the device and on the host.
 void sample_noise_words(uint64_t seed, int64_t position, uint32_t* out, int64_t count);
 uint32_t sample_noise_word_host(uint64_t seed, int64_t position, int64_t index);

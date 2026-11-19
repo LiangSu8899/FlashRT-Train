@@ -93,7 +93,7 @@ int main(int argc, char** argv) {
       std::vector<int64_t> tokens;
       std::vector<float> log_probs;
       int64_t steps = 0, all_tokens = 0;  // all_tokens: over every stream (tokens and log_probs are stream 0's)
-      double seconds = 0.0;
+      double seconds = 0.0, queue_seconds = 0.0;  // queue_seconds: the host queueing the decoder's calls
       std::vector<int64_t> tried, right;  // per draft index
     };
     auto run = [&](int64_t start, const std::string& how, int64_t limit) {
@@ -109,6 +109,7 @@ int main(int argc, char** argv) {
       r.tried.assign(static_cast<size_t>(k), 0);
       r.right.assign(static_cast<size_t>(k), 0);
       rollout.time_phases = phases;
+      const double queued = rollout.queue_seconds;
       const auto t0 = std::chrono::steady_clock::now();
       // every stream steps until stream 0 has its tokens (a stream makes at most 1 + k a step: the room below)
       while (made[0] < limit) {
@@ -128,11 +129,12 @@ int main(int argc, char** argv) {
         if (how != "none") drafts = decoder.propose(streams, k, how == "sampled");
       }
       r.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      r.queue_seconds = rollout.queue_seconds - queued;
       rollout.time_phases = false;
       return r;
     };
     int64_t given_to = 0, tokens = 0, steps = 0;
-    double seconds = 0.0;
+    double seconds = 0.0, queue_all = 0.0;
     std::vector<int64_t> tried(static_cast<size_t>(k), 0), right(static_cast<size_t>(k), 0);
     for (size_t turn = 0; turn < starts.size() && static_cast<int64_t>(turn) < max_turns; ++turn) {
       const int64_t start = starts[turn];
@@ -153,6 +155,7 @@ int main(int argc, char** argv) {
       std::printf("turn %zu at %lld: %lld tokens in %lld steps, %.3f per step and stream, %.1f ms per step, %.1f tokens per second\n", turn,
                   static_cast<long long>(start), static_cast<long long>(r.all_tokens), static_cast<long long>(r.steps),
                   static_cast<double>(r.all_tokens) / r.steps / S, 1e3 * r.seconds / r.steps, static_cast<double>(r.all_tokens) / r.seconds);
+      queue_all += r.queue_seconds;
       if (check && turn == 0 && mode != "none") {
         const Run plain = run(start, "none", per_turn);
         size_t d = 0;
@@ -171,6 +174,7 @@ int main(int argc, char** argv) {
       std::printf(" draft %lld right %.3f (%lld)", static_cast<long long>(j + 1),
                   static_cast<double>(right[static_cast<size_t>(j)]) / std::max<int64_t>(tried[static_cast<size_t>(j)], 1), static_cast<long long>(tried[static_cast<size_t>(j)]));
     std::printf("\n");
+    std::printf("the host queueing the decoder's calls: %.1f ms per step of %.1f\n", 1e3 * queue_all / std::max<int64_t>(steps, 1), 1e3 * seconds / std::max<int64_t>(steps, 1));
     if (phases) {
       double all = 0.0;
       for (const auto& [name, t] : rollout.profile_seconds) all += t;

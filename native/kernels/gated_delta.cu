@@ -212,11 +212,13 @@ void gated_delta_scan_bf16(const GatedDeltaScan& p) {
   if (p.key_heads <= 0 || p.value_heads % p.key_heads != 0) throw std::runtime_error("gated_delta_scan_bf16: value heads must be a multiple of key heads");
   if (p.head_dim != kDim) throw std::runtime_error("gated_delta_scan_bf16: head_dim must be 128");
   const size_t smem = (static_cast<size_t>(kDim) * kDim + 2 * kDim + 4) * sizeof(float);
-  static bool configured = false;
-  if (!configured) {
+  static bool configured[64] = {};  // the attribute belongs to a device's context: once per device
+  int device = 0;
+  cudaGetDevice(&device);
+  if (device < 0 || device >= 64 || !configured[device]) {
     const cudaError err = cudaFuncSetAttribute(scan_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
     if (err != cudaSuccess) throw std::runtime_error(std::string("gated_delta_scan_bf16: shared memory: ") + cudaGetErrorName(err));
-    configured = true;
+    if (device >= 0 && device < 64) configured[device] = true;
   }
   const dim3 grid(static_cast<unsigned>(p.value_heads), static_cast<unsigned>(p.sessions));
   scan_kernel<<<grid, kDim, smem, static_cast<cudaStream_t>(compute_stream())>>>(

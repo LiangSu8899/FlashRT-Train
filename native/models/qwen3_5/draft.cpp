@@ -37,22 +37,22 @@ void Rollout::draft_fuse(const uint16_t* embedding, const uint16_t* state, const
   auto lin = [&](const uint16_t* x, const std::string& name) {
     const Param& p = param(name);
     uint16_t* y = draft_alloc(m, p.shape[0]);
-    blas_.linear_bf16(x, p.data.data(), nullptr, y, m, p.shape[1], p.shape[0]);
+    lead_part().blas->linear_bf16(x, p.data.data(), nullptr, y, m, p.shape[1], p.shape[0]);
     return y;
   };
   uint16_t* cat = draft_alloc(m, 2 * H);
   uint16_t* part = draft_alloc(m, H);
-  kernels::rms_norm_bf16(embedding, w("mtp.pre_fc_norm_embedding.weight"), part, c.norm_eps, m, H);
+  rms_norm(*draft_arena_, embedding, w("mtp.pre_fc_norm_embedding.weight"), part, c.norm_eps, m, H);
   kernels::copy_rows(cat, 2 * H * 2, part, H * 2, H * 2, m);
   uint16_t* part2 = draft_alloc(m, H);
-  kernels::rms_norm_bf16(state, w("mtp.pre_fc_norm_hidden.weight"), part2, c.norm_eps, m, H);
+  rms_norm(*draft_arena_, state, w("mtp.pre_fc_norm_hidden.weight"), part2, c.norm_eps, m, H);
   kernels::copy_rows(cat + H, 2 * H * 2, part2, H * 2, H * 2, m);
   uint16_t* f = lin(cat, "mtp.fc.weight");
   uint16_t* hl = draft_alloc(m, H);
-  kernels::rms_norm_bf16(f, w(std::string(kLayer) + "input_layernorm.weight"), hl, c.norm_eps, m, H);
+  rms_norm(*draft_arena_, f, w(std::string(kLayer) + "input_layernorm.weight"), hl, c.norm_eps, m, H);
   uint16_t* k = lin(hl, std::string(kLayer) + "self_attn.k_proj.weight");
   const uint16_t* v = lin(hl, std::string(kLayer) + "self_attn.v_proj.weight");
-  kernels::rms_norm_bf16(k, w(std::string(kLayer) + "self_attn.k_norm.weight"), k, c.norm_eps, m * c.kv_heads, hd);
+  rms_norm(*draft_arena_, k, w(std::string(kLayer) + "self_attn.k_norm.weight"), k, c.norm_eps, m * c.kv_heads, hd);
   std::vector<Pos> pos;
   std::vector<int32_t> index;
   for (const DraftItem& item : items) {
@@ -93,11 +93,11 @@ void Rollout::draft_fill_call(const std::vector<SessionRows>& rows, const std::v
   if (items.empty()) return;
   const int64_t m = static_cast<int64_t>(items.size());
   const size_t need = static_cast<size_t>(m * (12 * H + 4 * c.kv_heads * c.head_dim) + (R + S) * H) * 2 + (1u << 20);
-  draft_arena_.release(0);
-  if (draft_arena_.capacity() < need) draft_arena_.resize(need);
+  draft_arena_->release(0);
+  if (draft_arena_->capacity() < need) draft_arena_->resize(need);
   // the states the items read: this call's final states, then the calling sessions' last committed rows before it
   uint16_t* states = draft_alloc(R + S, H);
-  kernels::copy_rows(states, H * 2, final_, H * 2, H * 2, R);
+  kernels::copy_rows(states, H * 2, lead_part().final, H * 2, H * 2, R);
   for (int64_t s = 0; s < S; ++s)
     kernels::copy_rows(states + (R + s) * H, H * 2, static_cast<const uint16_t*>(last_final_.data()) + static_cast<int64_t>(rows[static_cast<size_t>(s)].session) * H, H * 2,
                        H * 2, 1);
@@ -115,7 +115,8 @@ void Rollout::set_draft_list(const std::vector<int64_t>& ids) {
   const Config& c = config_;
   for (size_t i = 0; i < ids.size(); ++i)
     if (ids[i] < 0 || ids[i] >= c.vocab || (i > 0 && ids[i] <= ids[i - 1])) throw std::runtime_error("rollout: a draft list is ascending token ids");
-  cuda_synchronize();
+  sync();
+  DeviceScope scope(lead_part().device);
   draft_list_count_ = static_cast<int64_t>(ids.size());
   if (ids.empty()) {
     draft_list_ids_ = DeviceBuffer();
@@ -124,14 +125,36 @@ void Rollout::set_draft_list(const std::vector<int64_t>& ids) {
   }
   draft_list_ids_ = upload(ids);
   draft_list_head_ = DeviceBuffer(ids.size() * static_cast<size_t>(c.hidden) * 2);
-  kernels::embedding_gather_bf16(w("lm_head.weight"), static_cast<const int64_t*>(draft_list_ids_.data()), static_cast<uint16_t*>(draft_list_head_.data()),
-                                 draft_list_count_, c.hidden);
-  cuda_synchronize();
+  // the list's rows of lm_head, from the share that holds each (the list ascends: a run per share)
+  int64_t at = 0;
+  for (auto& owned : parts_) {
+    Part& part = *owned;
+    std::vector<int64_t> local;
+    while (at + static_cast<int64_t>(local.size()) < draft_list_count_ && ids[static_cast<size_t>(at) + local.size()] < part.vocab_first + part.vocab)
+      local.push_back(ids[static_cast<size_t>(at) + local.size()] - part.vocab_first);
+    if (local.empty()) continue;
+    const int64_t n = static_cast<int64_t>(local.size());
+    uint16_t* dst = static_cast<uint16_t*>(draft_list_head_.data()) + at * c.hidden;
+    DeviceScope there(part.device);
+    const DeviceBuffer index = upload(local);
+    if (part.device == lead_part().device) {
+      kernels::embedding_gather_bf16(part.w("lm_head.weight"), static_cast<const int64_t*>(index.data()), dst, n, c.hidden);
+      cuda_synchronize();
+    } else {
+      DeviceBuffer rows(static_cast<size_t>(n * c.hidden) * 2);
+      kernels::embedding_gather_bf16(part.w("lm_head.weight"), static_cast<const int64_t*>(index.data()), static_cast<uint16_t*>(rows.data()), n, c.hidden);
+      cuda_synchronize();
+      copy_peer(dst, lead_part().device, rows.data(), part.device, rows.nbytes());
+    }
+    at += n;
+  }
 }
 
 std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& context, const std::vector<DraftRow>& queries, int64_t count, bool sampled,
                                                  float temperature) {
   if (!has_draft_) throw std::runtime_error("rollout: the checkpoint has no draft head (mtp*.safetensors)");
+  if (shares() > 1 && draft_list_count_ == 0) throw std::runtime_error("rollout: a model cut in shares drafts from a list (set_draft_list)");
+  DeviceScope scope(lead_part().device);
   const Config& c = config_;
   const int64_t m = static_cast<int64_t>(queries.size()), mc = static_cast<int64_t>(context.size()), H = c.hidden, hd = c.head_dim;
   draft_states.clear();
@@ -142,8 +165,8 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
       if (r.row < 0 || r.row >= rows_) throw std::runtime_error("rollout: a draft row is not a row of the last call");
   const int64_t widest = std::max(mc, m);
   const size_t need = static_cast<size_t>(widest) * static_cast<size_t>(16 * H + 4 * c.intermediate + 6 * c.heads * hd + 4 * c.kv_heads * hd + 2 * c.vocab) * 2 + (1u << 20);
-  draft_arena_.release(0);
-  if (draft_arena_.capacity() < need) draft_arena_.resize(need);
+  draft_arena_->release(0);
+  if (draft_arena_->capacity() < need) draft_arena_->resize(need);
   const uint16_t* table = w("embed_tokens.weight");
   auto gather = [&](const uint16_t* from, const std::vector<int64_t>& at, int64_t n) {
     const DeviceBuffer index = upload(at);
@@ -155,7 +178,7 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
   uint16_t* fused = nullptr;
   uint16_t* normed = nullptr;
   if (mc > 0) {
-    const size_t mark = draft_arena_.mark();
+    const size_t mark = draft_arena_->mark();
     std::vector<DraftItem> items;
     std::vector<int64_t> tokens, at;
     for (const DraftRow& r : context) {
@@ -163,13 +186,13 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
       tokens.push_back(r.token);
       at.push_back(r.row);
     }
-    draft_fuse(gather(table, tokens, mc), gather(final_, at, mc), items, &fused, &normed);
-    draft_arena_.release(mark);
+    draft_fuse(gather(table, tokens, mc), gather(lead_part().final, at, mc), items, &fused, &normed);
+    draft_arena_->release(mark);
   }
   auto lin = [&](const uint16_t* x, const std::string& name) {
     const Param& p = param(name);
     uint16_t* y = draft_alloc(m, p.shape[0]);
-    blas_.linear_bf16(x, p.data.data(), nullptr, y, m, p.shape[1], p.shape[0]);
+    lead_part().blas->linear_bf16(x, p.data.data(), nullptr, y, m, p.shape[1], p.shape[0]);
     return y;
   };
   uint16_t* prev = draft_alloc(m, H);  // the head's output of the last step
@@ -186,7 +209,7 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
   const DeviceBuffer first = upload(first_tokens);
   const std::string layer = kLayer;
   for (int64_t j = 0; j < count; ++j) {
-    const size_t mark = draft_arena_.mark();
+    const size_t mark = draft_arena_->mark();
     std::vector<DraftItem> items;
     std::vector<Pos> pos;
     std::vector<int32_t> q_begin(1, 0), seq_len, block_table;
@@ -206,36 +229,35 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
     }
     uint16_t* embedding = draft_alloc(m, H);
     kernels::embedding_gather_bf16(table, static_cast<const int64_t*>(j == 0 ? first.data() : drafted[static_cast<size_t>(j - 1)].data()), embedding, m, H);
-    const uint16_t* state = j == 0 ? gather(final_, at, m) : prev;
+    const uint16_t* state = j == 0 ? gather(lead_part().final, at, m) : prev;
     draft_fuse(embedding, state, items, &fused, &normed);
     uint16_t* q = lin(normed, layer + "self_attn.q_proj.query");
     const uint16_t* gate = lin(normed, layer + "self_attn.q_proj.gate");
-    kernels::rms_norm_bf16(q, w(layer + "self_attn.q_norm.weight"), q, c.norm_eps, m * c.heads, hd);
+    rms_norm(*draft_arena_, q, w(layer + "self_attn.q_norm.weight"), q, c.norm_eps, m * c.heads, hd);
     std::vector<uint16_t> cos16, sin16;
     rotary_tables(pos, &cos16, &sin16, nullptr, nullptr);
     const DeviceBuffer cos = upload(cos16), sin = upload(sin16), qb = upload(q_begin), sl = upload(seq_len), bt = upload(block_table), where = upload(address);
     kernels::partial_rotary_bf16(q, static_cast<const uint16_t*>(cos.data()), static_cast<const uint16_t*>(sin.data()), m, c.heads, hd, c.rotary_dim());
     uint16_t* attended = draft_alloc(m, c.heads * hd);
-    attend(q, static_cast<const uint16_t*>(draft_keys_.data()), static_cast<const uint16_t*>(draft_values_.data()), static_cast<const int32_t*>(bt.data()),
+    attend(lead_part(), c.heads, c.kv_heads, q, static_cast<const uint16_t*>(draft_keys_.data()), static_cast<const uint16_t*>(draft_values_.data()), static_cast<const int32_t*>(bt.data()),
            static_cast<const int32_t*>(qb.data()), static_cast<const int32_t*>(sl.data()), m, 1, total, attended);
     kernels::mul_sigmoid_bf16(attended, gate, attended, m * c.heads * hd);
     const uint16_t* mixed = lin(attended, layer + "self_attn.o_proj.weight");
     uint16_t* y = draft_alloc(m, H);
     kernels::add_bf16(fused, mixed, y, m * H);
     uint16_t* h = draft_alloc(m, H);
-    kernels::rms_norm_bf16(y, w(layer + "post_attention_layernorm.weight"), h, c.norm_eps, m, H);
+    rms_norm(*draft_arena_, y, w(layer + "post_attention_layernorm.weight"), h, c.norm_eps, m, H);
     uint16_t* g = lin(h, layer + "mlp.gate_proj.weight");
     const uint16_t* up = lin(h, layer + "mlp.up_proj.weight");
-    kernels::silu_bf16(g, g, m * c.intermediate);
-    kernels::mul_bf16(g, up, g, m * c.intermediate);
+    kernels::silu_mul_bf16(g, up, g, m * c.intermediate);
     const uint16_t* down = lin(g, layer + "mlp.down_proj.weight");
     kernels::add_bf16(y, down, y, m * H);
-    kernels::rms_norm_bf16(y, w("mtp.norm.weight"), prev, c.norm_eps, m, H);
+    rms_norm(*draft_arena_, y, w("mtp.norm.weight"), prev, c.norm_eps, m, H);
     int64_t* out = static_cast<int64_t*>(drafted[static_cast<size_t>(j)].data());
     if (draft_list_count_ > 0) {
       const int64_t* list = static_cast<const int64_t*>(draft_list_ids_.data());
       uint16_t* logits = draft_alloc(m, draft_list_count_);
-      blas_.linear_bf16(prev, draft_list_head_.data(), nullptr, logits, m, H, draft_list_count_);
+      lead_part().blas->linear_bf16(prev, draft_list_head_.data(), nullptr, logits, m, H, draft_list_count_);
       if (sampled) {
         kernels::sample_gumbel_listed_bf16(logits, list, static_cast<const uint64_t*>(seed.data()), static_cast<const int64_t*>(where.data()),
                                            static_cast<const float*>(temp.data()), out, m, draft_list_count_);
@@ -259,7 +281,7 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
       for (size_t i = 0; i < codes.size(); ++i) values[i] = bf16_to_f32(codes[i]);
       draft_states.push_back(std::move(values));
     }
-    draft_arena_.release(mark);
+    draft_arena_->release(mark);
   }
   std::vector<std::vector<int64_t>> result(static_cast<size_t>(m), std::vector<int64_t>(static_cast<size_t>(count)));
   std::vector<int64_t> column(static_cast<size_t>(m));

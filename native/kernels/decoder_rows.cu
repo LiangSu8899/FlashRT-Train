@@ -150,14 +150,20 @@ __device__ __forceinline__ float gumbel(uint64_t seed, int64_t position, int i) 
   return -logf(-logf(u));
 }
 
+// The draws and the argmax take the widest block: a maximum does not depend on how the threads share the row, and
+// one block per row is all the parallelism a few rows have.
+constexpr int kDrawThreads = 1024;
+
 // One block per row: token = argmax_i (z_i / T + G_i(seed, position)), the lowest index on ties: a draw from
 // softmax(z / T) whose randomness is addressed by (seed, position, i) and by nothing else.
 // With `ids` (ascending), column i is the token ids[i]: its noise is that token's, and the token is what is written.
+// With `first`, column i is the token first + i (a share of the vocabulary): the noise is that token's. `score` (may be
+// null) takes the winning sum, so the shares' winners can be compared.
 template <typename T>
 __global__ void sample_kernel(const T* logits, const int64_t* ids, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token,
-                              int vocab) {
-  __shared__ float best[kThreads];
-  __shared__ int at[kThreads];
+                              float* score, int first, int vocab) {
+  __shared__ float best[kDrawThreads];
+  __shared__ int at[kDrawThreads];
   const int64_t row = blockIdx.x;
   const T* z = logits + row * vocab;
   const int t = threadIdx.x;
@@ -166,8 +172,8 @@ __global__ void sample_kernel(const T* logits, const int64_t* ids, const uint64_
   const float temp = temperature[row];
   float top = -INFINITY;
   int arg = 0x7fffffff;
-  for (int i = t; i < vocab; i += kThreads) {
-    const float s = __fadd_rn(__fdiv_rn(logit(z, i), temp), gumbel(key, pos, ids != nullptr ? static_cast<int>(ids[i]) : i));
+  for (int i = t; i < vocab; i += kDrawThreads) {
+    const float s = __fadd_rn(__fdiv_rn(logit(z, i), temp), gumbel(key, pos, ids != nullptr ? static_cast<int>(ids[i]) : first + i));
     if (s > top) {
       top = s;
       arg = i;
@@ -177,27 +183,28 @@ __global__ void sample_kernel(const T* logits, const int64_t* ids, const uint64_
   at[t] = arg;
   __syncthreads();
   if (t == 0) {
-    for (int i = 1; i < kThreads; ++i) {
+    for (int i = 1; i < kDrawThreads; ++i) {
       if (best[i] > top || (best[i] == top && at[i] < arg)) {
         top = best[i];
         arg = at[i];
       }
     }
-    token[row] = ids != nullptr ? ids[arg] : arg;
+    token[row] = ids != nullptr ? ids[arg] : first + arg;
+    if (score != nullptr) score[row] = top;
   }
 }
 
 // One block per row: the largest logit's index, the lowest index on ties.
 template <typename T>
 __global__ void argmax_kernel(const T* logits, const int64_t* ids, int64_t* token, int vocab) {
-  __shared__ float best[kThreads];
-  __shared__ int at[kThreads];
+  __shared__ float best[kDrawThreads];
+  __shared__ int at[kDrawThreads];
   const int64_t row = blockIdx.x;
   const T* z = logits + row * vocab;
   const int t = threadIdx.x;
   float top = -INFINITY;
   int arg = 0x7fffffff;
-  for (int i = t; i < vocab; i += kThreads) {
+  for (int i = t; i < vocab; i += kDrawThreads) {
     const float s = logit(z, i);
     if (s > top) {
       top = s;
@@ -208,7 +215,7 @@ __global__ void argmax_kernel(const T* logits, const int64_t* ids, int64_t* toke
   at[t] = arg;
   __syncthreads();
   if (t == 0) {
-    for (int i = 1; i < kThreads; ++i) {
+    for (int i = 1; i < kDrawThreads; ++i) {
       if (best[i] > top || (best[i] == top && at[i] < arg)) {
         top = best[i];
         arg = at[i];
@@ -225,12 +232,68 @@ __global__ void philox_kernel(uint64_t seed, int64_t position, uint32_t* out, in
                        static_cast<uint32_t>(seed), static_cast<uint32_t>(seed >> 32));
 }
 
+// One block per row of a share of the logits: m = max z and s = sum exp(z - m), in the order of log_prob_kernel.
+template <typename T>
+__global__ void max_sum_exp_kernel(const T* logits, float* max_out, float* sum_out, int vocab) {
+  __shared__ float part[kThreads];
+  const int64_t row = blockIdx.x;
+  const T* z = logits + row * vocab;
+  const int t = threadIdx.x;
+  float m = -INFINITY;
+  for (int i = t; i < vocab; i += kThreads) m = fmaxf(m, logit(z, i));
+  part[t] = m;
+  __syncthreads();
+  if (t == 0) {
+    float all = -INFINITY;
+    for (int i = 0; i < kThreads; ++i) all = fmaxf(all, part[i]);
+    part[0] = all;
+  }
+  __syncthreads();
+  m = part[0];
+  __syncthreads();
+  float s = 0.0f;
+  for (int i = t; i < vocab; i += kThreads) s += expf(logit(z, i) - m);
+  part[t] = s;
+  __syncthreads();
+  if (t == 0) {
+    float all = 0.0f;
+    for (int i = 0; i < kThreads; ++i) all += part[i];
+    max_out[row] = m;
+    sum_out[row] = all;
+  }
+}
+
+// out[row] = logits[row, index[row]] as fp32; rows with a negative index are left alone.
+template <typename T>
+__global__ void pick_kernel(const T* logits, const int64_t* index, float* out, int vocab, int rows) {
+  const int row = blockIdx.x * blockDim.x + threadIdx.x;
+  if (row >= rows || index[row] < 0) return;
+  out[row] = logit(logits + static_cast<int64_t>(row) * vocab, static_cast<int>(index[row]));
+}
+
+__global__ void sum_round_kernel(const float* a, const float* b, uint16_t* out, int64_t count) {
+  const int64_t i = (static_cast<int64_t>(blockIdx.y) * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  out[i] = store_bf16(__fadd_rn(a[i], b[i]));
+}
+
+// Two devices ordering themselves without the host (peer access: a kernel reads the other device's memory). A share
+// marks a sequence number behind a result; the other waits for it, on the device, before the kernels that read the
+// result where it lies. Sequence numbers only grow; the difference is taken modulo 2^32.
+__global__ void mark_kernel(int* flag, int sequence) { *flag = sequence; }
+
+__global__ void wait_kernel(const volatile int* flag, int sequence, int* late) {
+  int spins = 0;
+  while (static_cast<int>(static_cast<unsigned>(*flag) - static_cast<unsigned>(sequence)) < 0 && spins < (1 << 26)) ++spins;
+  if (static_cast<int>(static_cast<unsigned>(*flag) - static_cast<unsigned>(sequence)) < 0) *late = sequence;
+}
+
 template <typename T>
 void sample_rows(const T* logits, const int64_t* ids, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token, int64_t rows,
-                 int64_t vocab, const char* name) {
+                 int64_t vocab, const char* name, float* score = nullptr, int64_t first = 0) {
   if (rows <= 0) return;
-  sample_kernel<T><<<static_cast<unsigned>(rows), kThreads, 0, static_cast<cudaStream_t>(compute_stream())>>>(
-      logits, ids, seed, position, temperature, token, static_cast<int>(vocab));
+  sample_kernel<T><<<static_cast<unsigned>(rows), kDrawThreads, 0, static_cast<cudaStream_t>(compute_stream())>>>(
+      logits, ids, seed, position, temperature, token, score, static_cast<int>(first), static_cast<int>(vocab));
   check_launch(name);
 }
 
@@ -283,16 +346,70 @@ void sample_gumbel_listed_bf16(const uint16_t* logits, const int64_t* ids, const
 
 void argmax_rows_bf16(const uint16_t* logits, int64_t* token, int64_t rows, int64_t vocab) {
   if (rows <= 0) return;
-  argmax_kernel<uint16_t><<<static_cast<unsigned>(rows), kThreads, 0, static_cast<cudaStream_t>(compute_stream())>>>(logits, nullptr, token,
+  argmax_kernel<uint16_t><<<static_cast<unsigned>(rows), kDrawThreads, 0, static_cast<cudaStream_t>(compute_stream())>>>(logits, nullptr, token,
                                                                                                                  static_cast<int>(vocab));
   check_launch("argmax_rows_bf16");
 }
 
 void argmax_listed_bf16(const uint16_t* logits, const int64_t* ids, int64_t* token, int64_t rows, int64_t count) {
   if (rows <= 0) return;
-  argmax_kernel<uint16_t><<<static_cast<unsigned>(rows), kThreads, 0, static_cast<cudaStream_t>(compute_stream())>>>(logits, ids, token,
+  argmax_kernel<uint16_t><<<static_cast<unsigned>(rows), kDrawThreads, 0, static_cast<cudaStream_t>(compute_stream())>>>(logits, ids, token,
                                                                                                                  static_cast<int>(count));
   check_launch("argmax_listed_bf16");
+}
+
+void sample_gumbel_share_f32(const float* logits, int64_t first, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token,
+                             float* score, int64_t rows, int64_t count) {
+  sample_rows(logits, static_cast<const int64_t*>(nullptr), seed, position, temperature, token, rows, count, "sample_gumbel_share_f32", score, first);
+}
+
+void sample_gumbel_share_bf16(const uint16_t* logits, int64_t first, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token,
+                              float* score, int64_t rows, int64_t count) {
+  sample_rows(logits, static_cast<const int64_t*>(nullptr), seed, position, temperature, token, rows, count, "sample_gumbel_share_bf16", score, first);
+}
+
+void max_sum_exp_rows_f32(const float* logits, float* max_out, float* sum_out, int64_t rows, int64_t count) {
+  if (rows <= 0) return;
+  max_sum_exp_kernel<float><<<static_cast<unsigned>(rows), kThreads, 0, static_cast<cudaStream_t>(compute_stream())>>>(logits, max_out, sum_out,
+                                                                                                                  static_cast<int>(count));
+  check_launch("max_sum_exp_rows_f32");
+}
+
+void max_sum_exp_rows_bf16(const uint16_t* logits, float* max_out, float* sum_out, int64_t rows, int64_t count) {
+  if (rows <= 0) return;
+  max_sum_exp_kernel<uint16_t><<<static_cast<unsigned>(rows), kThreads, 0, static_cast<cudaStream_t>(compute_stream())>>>(logits, max_out, sum_out,
+                                                                                                                     static_cast<int>(count));
+  check_launch("max_sum_exp_rows_bf16");
+}
+
+void pick_rows_f32(const float* logits, const int64_t* index, float* out, int64_t rows, int64_t count) {
+  if (rows <= 0) return;
+  pick_kernel<float><<<grid_for(rows), kThreads, 0, static_cast<cudaStream_t>(compute_stream())>>>(logits, index, out, static_cast<int>(count),
+                                                                                             static_cast<int>(rows));
+  check_launch("pick_rows_f32");
+}
+
+void pick_rows_bf16(const uint16_t* logits, const int64_t* index, float* out, int64_t rows, int64_t count) {
+  if (rows <= 0) return;
+  pick_kernel<uint16_t><<<grid_for(rows), kThreads, 0, static_cast<cudaStream_t>(compute_stream())>>>(logits, index, out, static_cast<int>(count),
+                                                                                                static_cast<int>(rows));
+  check_launch("pick_rows_bf16");
+}
+
+void sum_f32_to_bf16(const float* a, const float* b, uint16_t* out, int64_t n) {
+  if (n <= 0) return;
+  sum_round_kernel<<<grid_for(n), kThreads, 0, static_cast<cudaStream_t>(compute_stream())>>>(a, b, out, n);
+  check_launch("sum_f32_to_bf16");
+}
+
+void mark_sequence(int* flag, int sequence) {
+  mark_kernel<<<1, 1, 0, static_cast<cudaStream_t>(compute_stream())>>>(flag, sequence);
+  check_launch("mark_sequence");
+}
+
+void wait_sequence(const int* peer_flag, int sequence, int* late) {
+  wait_kernel<<<1, 1, 0, static_cast<cudaStream_t>(compute_stream())>>>(peer_flag, sequence, late);
+  check_launch("wait_sequence");
 }
 
 void sample_noise_words(uint64_t seed, int64_t position, uint32_t* out, int64_t count) {

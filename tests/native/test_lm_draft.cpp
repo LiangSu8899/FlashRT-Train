@@ -78,6 +78,12 @@ int main(int argc, char** argv) {
     const int64_t H = rollout.config().hidden, V = rollout.config().vocab;
     std::printf("profile %s, %lld rows\n", profile_name.c_str(), static_cast<long long>(n));
     rollout.keep_draft_states = true;
+    // a model cut in shares drafts from a list: the list of every token, which drafts what no list does
+    std::vector<int64_t> every;
+    for (int64_t t = 0; t < V; ++t) every.push_back(t);
+    const bool cut = rollout.shares() > 1;
+    if (cut) rollout.set_draft_list(every);
+    std::printf("shares: %lld\n", static_cast<long long>(rollout.shares()));
 
     // ---- first: every row but the last, fused with the token after it ----
     rollout.append({{0, n, ids.data(), pos.data()}});
@@ -191,7 +197,7 @@ int main(int argc, char** argv) {
       const int64_t vocab = rollout.config().vocab;
       for (int64_t t = 0; t < vocab && round >= 3; ++t)
         if (round == 3 || t % 3 != 0) list.push_back(t);
-      rollout.set_draft_list(list);
+      rollout.set_draft_list(list.empty() && cut ? every : list);
       const std::vector<Generated> got = generate(mode);
       size_t d = 0;
       double per_step = 0.0;
@@ -210,7 +216,7 @@ int main(int argc, char** argv) {
       if (round == 3)
         report(got[0].steps == steps_sampled[0] && got[1].steps == steps_sampled[1], "a list of every token drafts what no list does (the same steps)");
     }
-    rollout.set_draft_list({});
+    rollout.set_draft_list(cut ? every : std::vector<int64_t>{});
   } catch (const std::exception& e) {
     std::fprintf(stderr, "error: %s\n", e.what());
     return 2;

@@ -90,28 +90,108 @@ size_t cuda_free_bytes() {
   return free_bytes;
 }
 
+int device_count() {
+  int n = 0;
+  check_cuda(cudaGetDeviceCount(&n), "cudaGetDeviceCount");
+  return n;
+}
+
+int current_device() {
+  int d = 0;
+  check_cuda(cudaGetDevice(&d), "cudaGetDevice");
+  return d;
+}
+
+void set_device(int device) { check_cuda(cudaSetDevice(device), "cudaSetDevice"); }
+
+DeviceScope::DeviceScope(int device) : previous_(current_device()) {
+  if (device != previous_) set_device(device);
+}
+
+DeviceScope::~DeviceScope() {
+  int now = previous_;
+  if (cudaGetDevice(&now) == cudaSuccess && now != previous_) cudaSetDevice(previous_);
+}
+
+void synchronize_device(int device) {
+  DeviceScope scope(device);
+  cuda_synchronize();
+}
+
+void* event_create() {
+  cudaEvent_t e = nullptr;
+  check_cuda(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "cudaEventCreate");
+  return e;
+}
+
+void event_destroy(void* event) {
+  if (event) cudaEventDestroy(static_cast<cudaEvent_t>(event));
+}
+
+void event_record(void* event) { check_cuda(cudaEventRecord(static_cast<cudaEvent_t>(event), g_compute_stream), "cudaEventRecord"); }
+
+void stream_wait_event(void* event) { check_cuda(cudaStreamWaitEvent(g_compute_stream, static_cast<cudaEvent_t>(event), 0), "cudaStreamWaitEvent"); }
+
+void copy_peer_async(void* dst, int dst_device, const void* src, int src_device, size_t nbytes) {
+  if (nbytes) check_cuda(cudaMemcpyPeerAsync(dst, dst_device, src, src_device, nbytes, g_compute_stream), "cudaMemcpyPeerAsync");
+}
+
+void copy_peer(void* dst, int dst_device, const void* src, int src_device, size_t nbytes) {
+  if (nbytes) check_cuda(cudaMemcpyPeer(dst, dst_device, src, src_device, nbytes), "cudaMemcpyPeer");
+}
+
+bool enable_peer_access(int a, int b) {
+  if (a == b) return true;
+  int ab = 0, ba = 0;
+  check_cuda(cudaDeviceCanAccessPeer(&ab, a, b), "cudaDeviceCanAccessPeer");
+  check_cuda(cudaDeviceCanAccessPeer(&ba, b, a), "cudaDeviceCanAccessPeer");
+  if (!ab || !ba) return false;
+  for (const auto& [from, to] : {std::pair<int, int>{a, b}, std::pair<int, int>{b, a}}) {
+    DeviceScope scope(from);
+    const cudaError status = cudaDeviceEnablePeerAccess(to, 0);
+    if (status != cudaSuccess && status != cudaErrorPeerAccessAlreadyEnabled) check_cuda(status, "cudaDeviceEnablePeerAccess");
+    cudaGetLastError();  // "already enabled" is left as the thread's last error otherwise
+  }
+  return true;
+}
+
 DeviceBuffer::DeviceBuffer(size_t nbytes) : nbytes_(nbytes) {
-  if (nbytes_ > 0) check_cuda(cudaMalloc(&ptr_, nbytes_), "cudaMalloc");
+  if (nbytes_ > 0) {
+    check_cuda(cudaMalloc(&ptr_, nbytes_), "cudaMalloc");
+    cudaGetDevice(&device_);
+  }
 }
 
 DeviceBuffer::~DeviceBuffer() { reset(); }
 
 DeviceBuffer::DeviceBuffer(DeviceBuffer&& other) noexcept
-    : ptr_(std::exchange(other.ptr_, nullptr)), nbytes_(std::exchange(other.nbytes_, 0)) {}
+    : ptr_(std::exchange(other.ptr_, nullptr)), nbytes_(std::exchange(other.nbytes_, 0)), device_(std::exchange(other.device_, -1)) {}
 
 DeviceBuffer& DeviceBuffer::operator=(DeviceBuffer&& other) noexcept {
   if (this != &other) {
     reset();
     ptr_ = std::exchange(other.ptr_, nullptr);
     nbytes_ = std::exchange(other.nbytes_, 0);
+    device_ = std::exchange(other.device_, -1);
   }
   return *this;
 }
 
 void DeviceBuffer::reset() {
-  if (ptr_) cudaFree(ptr_);
+  if (ptr_) {
+    int now = device_;
+    cudaGetDevice(&now);
+    if (now != device_ && device_ >= 0) {
+      cudaSetDevice(device_);
+      cudaFree(ptr_);
+      cudaSetDevice(now);
+    } else {
+      cudaFree(ptr_);
+    }
+  }
   ptr_ = nullptr;
   nbytes_ = 0;
+  device_ = -1;
 }
 
 }  // namespace flashrt_train

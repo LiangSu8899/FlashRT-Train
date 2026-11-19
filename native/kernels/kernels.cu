@@ -251,6 +251,15 @@ __global__ void k_silu(const T* in, T* out, int64_t n) {
   }
 }
 
+// k_silu then k_mul in one pass: the activation rounded, then the product rounded.
+__global__ void k_silu_mul(const uint16_t* gate, const uint16_t* up, uint16_t* out, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i < n) {
+    const float x = bf16_load(gate[i]);
+    out[i] = bf16_store(bf16_load(bf16_store(x / (1.0f + std::exp(-x)))) * bf16_load(up[i]));
+  }
+}
+
 template <typename T>
 __global__ void k_add_broadcast_rows(const T* x, const T* table, T* out, int64_t row_elems, int64_t n) {
   const int64_t i = FRT_INDEX();
@@ -2519,6 +2528,7 @@ void gelu_tanh_bf16(const uint16_t* in, uint16_t* out, int64_t n) {
   FRT_LAUNCH(k_gelu_tanh, n, in, out);
 }
 void silu_bf16(const uint16_t* in, uint16_t* out, int64_t n) { FRT_LAUNCH(k_silu<uint16_t>, n, in, out); }
+void silu_mul_bf16(const uint16_t* gate, const uint16_t* up, uint16_t* out, int64_t n) { FRT_LAUNCH(k_silu_mul, n, gate, up, out); }
 void silu_f32(const float* in, float* out, int64_t n) { FRT_LAUNCH(k_silu<float>, n, in, out); }
 
 void add_broadcast_rows_bf16(const uint16_t* x, const uint16_t* table, uint16_t* out, int64_t rows, int64_t row_len,

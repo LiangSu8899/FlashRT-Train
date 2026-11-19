@@ -23,6 +23,17 @@
 // projections run under width-invariant GEMM algorithms, the row-wise kernels see one row, the Gated DeltaNet runs
 // token by token from the session's state (kernels/gated_delta.cu), and the attention reads the session's keys and
 // values below each row's own limit (kernels/paged_attention.cu).
+//
+// Over more than one device. A decode step reads every weight once for a few rows: its time is the weights' bytes
+// over the device's read rate, whatever the row count. A model given `devices` is cut in that many shares, one per
+// device, so that a step reads each device's share at once: a Gated DeltaNet layer and an attention layer by heads
+// (a head's projections, state and cache live on its device), the MLP by its intermediate channels, lm_head by tokens.
+// A share computes everything of its heads or channels from the layer's input, which every share holds, up to its
+// part of the layer's output projection: the product over its own slice of the inner dimension, kept in fp32. The
+// shares exchange those partial results, and each adds them in share order and rounds once. That is the only
+// crossing per sublayer, and the only change of arithmetic: an output projection's accumulation is cut in two.
+// The cut is the arithmetic, the devices are not: the same device named twice runs the two shares one after the
+// other and gives the bits two devices give (tests/native/test_lm_shares). One device named once is the uncut model.
 namespace flashrt_train::qwen3_5 {
 
 // A session's rows of one call: `count` tokens after what the session holds, with their rotary positions along the
@@ -74,7 +85,12 @@ class Rollout {
   static constexpr int64_t kReferenceRows = 64;  // the row count whose GEMM algorithms every call runs
   // dir: config.json and model*.safetensors in the family's layout (model.language_model.*, lm_head.weight).
   // layers > 0 keeps the first `layers` decoder layers (a reference dump of a truncated model).
-  Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, int64_t layers = 0, Profile profile = Profile::bf16);
+  // devices: one share of the model per entry (empty: FRT_TRAIN_LM_DEVICES when set, else the whole model on the
+  // current device). One or two shares.
+  Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, int64_t layers = 0, Profile profile = Profile::bf16,
+          const std::vector<int>& devices = {});
+  ~Rollout();
+  int64_t shares() const { return static_cast<int64_t>(parts_.size()); }
 
   Profile profile() const { return profile_; }
 
@@ -86,12 +102,14 @@ class Rollout {
   void fork(int32_t from, int32_t to);
 
   // Appends the rows. logits() [rows, vocab] (bf16, or fp32 under fp32_stream: logits_dtype()) and final()
-  // [rows, hidden] bf16, in the order given, stay valid until the next call.
+  // [rows, hidden] bf16, in the order given, stay valid until the next call. logits() is the uncut model's (one
+  // share); logits_bytes() copies them to the host whatever the shares, [rows, vocab] in logits_dtype().
   void append(const std::vector<SessionRows>& rows);
   int64_t rows() const { return rows_; }
-  const void* logits() const { return logits_; }
+  const void* logits() const;
+  std::vector<uint8_t> logits_bytes();
   DType logits_dtype() const { return profile_ == Profile::fp32_stream ? DType::F32 : DType::BF16; }
-  const uint16_t* final() const { return final_; }
+  const uint16_t* final() const { return parts_[0]->final; }
   // log p(targets[row] | the row's context) of the last call's rows, from its logits: fp32, on the host.
   std::vector<float> log_probs(const std::vector<int64_t>& targets);
   // A draw per row of the last call from softmax(logits / temperature), the noise addressed by (seeds[row],
@@ -122,24 +140,75 @@ class Rollout {
   // boundary is bf16 or fp32 as the profile holds it.
   std::function<void(const std::string& name, const void* data, DType dtype, int64_t rows, int64_t dim)> tap;
 
-  Blas& blas() { return blas_; }
+  Blas& blas() { return *parts_[0]->blas; }
 
   // Where a call's time goes, when time_phases is set: every phase is followed by a synchronization and its wall time
   // added under its name (the synchronizations cost time of their own: the shares are the reading, not the total).
   bool time_phases = false;
   std::map<std::string, double> profile_seconds;
+  // The time append() has spent queueing its work, before it waits for the devices (cumulative, seconds): a step
+  // whose queueing takes as long as the step is bound by the host.
+  double queue_seconds = 0.0;
   void lap(const char* name);
 
  private:
-  const Param& param(const std::string& name) const;
-  const uint16_t* w(const std::string& name) const { return static_cast<const uint16_t*>(param(name).data.data()); }
-  void load(const std::string& dir);
-  uint16_t* alloc(int64_t rows, int64_t dim) { return static_cast<uint16_t*>(arena_.alloc(static_cast<size_t>(rows * dim) * 2)); }
-  uint16_t* linear(const uint16_t* x, const std::string& weight, int64_t rows);
-  void attention_layer(int64_t layer, const uint16_t* h, uint16_t* out);
-  void attend(const uint16_t* q, const uint16_t* keys, const uint16_t* values, const int32_t* block_table, const int32_t* q_begin, const int32_t* seq_len,
-              int64_t sequences, int64_t max_q, int64_t total_keys, uint16_t* out);
   using Pos = std::array<int64_t, 3>;
+  // A share of the model: its slice of every weight, its heads' caches and states, and its copy of the call's
+  // arrays and of the residual stream, on one device.
+  struct Part {
+    int index = 0, device = 0;
+    // the share's dimensions (the model's, for one share)
+    int64_t heads = 0, kv_heads = 0, key_heads = 0, value_heads = 0, intermediate = 0, vocab = 0, vocab_first = 0;
+    int64_t conv_channels() const { return (2 * key_heads + value_heads) * 128; }
+    int64_t value_dim() const { return value_heads * 128; }
+    std::unique_ptr<Blas> blas;
+    std::unique_ptr<Arena> arena;
+    std::unordered_map<std::string, Param> params;
+    // per layer: keys and values [max_sessions * max_len, kv_heads, head_dim] bf16 (full attention), or the carried
+    // convolution inputs [max_sessions, channels, width - 1] bf16 and the state [max_sessions, value_heads, 128, 128]
+    // fp32 (Gated DeltaNet)
+    std::vector<DeviceBuffer> keys, values, carried, state;
+    DeviceBuffer scratch;
+    // the call in progress
+    DeviceBuffer slot, row_session, row_begin, commit, block_table, q_begin, seq_len, cos, sin;
+    uint16_t* x = nullptr;   // the residual stream, bf16 (under fp32_stream: the rows' input embeddings rounded)
+    float* xf = nullptr;     // the residual stream in fp32 (fp32_stream)
+    float* inv = nullptr;
+    uint16_t* h = nullptr;   // a norm of the stream: a sublayer's input
+    uint16_t* mix = nullptr; // a sublayer's output
+    float* own = nullptr;    // two shares: this share's partial result of the sublayer's output projection, and the
+    float* peer = nullptr;   // other share's
+    float* spare = nullptr;  // direct exchange: own alternates between two buffers (the peer reads the last one in place)
+    DeviceBuffer marks;      // direct exchange: [0] the sequence this share has reached, [1] a wait that ran out
+    void* logits = nullptr;
+    uint16_t* final = nullptr;
+    void* done = nullptr;    // events: the share's queue has reached the point marked; its copy from the peer is over
+    void* copied = nullptr;
+    const Param& param(const std::string& name) const;
+    const uint16_t* w(const std::string& name) const { return static_cast<const uint16_t*>(param(name).data.data()); }
+    uint16_t* alloc(int64_t rows, int64_t dim) { return static_cast<uint16_t*>(arena->alloc(static_cast<size_t>(rows * dim) * 2)); }
+    float* alloc_f32(int64_t rows, int64_t dim) { return static_cast<float*>(arena->alloc(static_cast<size_t>(rows * dim) * 4)); }
+  };
+  Part& lead_part() { return *parts_[0]; }
+  const Param& param(const std::string& name) const { return parts_[0]->param(name); }
+  const uint16_t* w(const std::string& name) const { return parts_[0]->w(name); }
+  void load(const std::string& dir);
+  void sync();  // every share's device
+  // kernels::rms_norm_bf16 with the rows' scales in the caller's arena: the library's own scratch is one buffer for
+  // the process, which two devices with peer access would both write
+  static void rms_norm(Arena& arena, const uint16_t* x, const uint16_t* weight, uint16_t* out, float eps, int64_t rows, int64_t dim);
+  uint16_t* linear(Part& part, const uint16_t* x, const std::string& weight, int64_t rows);
+  // The sublayer's output in part.mix: the layer's own bf16 product (one share), or the shares' partial results in
+  // part.own, exchanged and summed by join().
+  void attention_layer(Part& part, int64_t layer);
+  void delta_layer(Part& part, int64_t layer);
+  void mlp(Part& part, int64_t layer);
+  void output_projection(Part& part, const uint16_t* x, const std::string& weight);
+  void join();
+  // `nbytes` of `from`'s memory, as its queue leaves them, into `to`'s
+  void transfer(Part& from, const void* src, Part& to, void* dst, size_t nbytes);
+  void attend(Part& part, int64_t heads, int64_t kv_heads, const uint16_t* q, const uint16_t* keys, const uint16_t* values, const int32_t* block_table,
+              const int32_t* q_begin, const int32_t* seq_len, int64_t sequences, int64_t max_q, int64_t total_keys, uint16_t* out);
   struct DraftItem {
     int32_t session;
     int64_t slot;  // the sequence index whose keys and values the item is
@@ -147,29 +216,27 @@ class Rollout {
   };
   void rotary_tables(const std::vector<Pos>& pos, std::vector<uint16_t>* cos16, std::vector<uint16_t>* sin16, std::vector<float>* cos32,
                      std::vector<float>* sin32) const;
+  // the draft head lives whole on the first share's device
   void draft_fuse(const uint16_t* embedding, const uint16_t* state, const std::vector<DraftItem>& items, uint16_t** fused, uint16_t** normed);
   void draft_fill_call(const std::vector<SessionRows>& rows, const std::vector<int64_t>& before);
-  uint16_t* draft_alloc(int64_t rows, int64_t dim) { return static_cast<uint16_t*>(draft_arena_.alloc(static_cast<size_t>(rows * dim) * 2)); }
-  void delta_layer(int64_t layer, const uint16_t* h, uint16_t* out);
+  uint16_t* draft_alloc(int64_t rows, int64_t dim) { return static_cast<uint16_t*>(draft_arena_->alloc(static_cast<size_t>(rows * dim) * 2)); }
 
   Config config_;
   Profile profile_;
   int64_t max_sessions_, max_len_, block_size_ = 256, table_width_;
-  Blas blas_;
-  Arena arena_;
-  std::unordered_map<std::string, Param> params_;
+  std::vector<std::unique_ptr<Part>> parts_;
+  // Two devices with peer access exchange without the host: each marks a sequence number behind its partial result
+  // and the other waits for it on the device, then reads the result where it lies (kernels::mark_sequence). Otherwise
+  // events and peer copies order the two queues. FRT_TRAIN_LM_EXCHANGE=events forces the latter.
+  bool direct_ = false;
+  int sequence_ = 0;
+  void check_marks();
   std::vector<int64_t> lengths_;
-
-  // per layer: keys and values [max_sessions * max_len, kv_heads, head_dim] bf16 (full attention), or the carried
-  // convolution inputs [max_sessions, channels, width - 1] bf16 and the state [max_sessions, value_heads, 128, 128]
-  // fp32 (Gated DeltaNet)
-  std::vector<DeviceBuffer> keys_, values_, carried_, state_;
-  DeviceBuffer scratch_;
 
   // the draft head: its keys and values per session, laid out as an attention layer's; the final state and the
   // rotary position of every session's last committed row (what the next row's token is fused with)
   bool has_draft_ = false;
-  Arena draft_arena_;
+  std::unique_ptr<Arena> draft_arena_;
   DeviceBuffer draft_keys_, draft_values_, last_final_;
   DeviceBuffer draft_list_ids_, draft_list_head_;  // the list's token ids [count] and its rows of lm_head [count, hidden]
   int64_t draft_list_count_ = 0;
@@ -178,14 +245,12 @@ class Rollout {
   // the call in progress
   int64_t rows_ = 0, sessions_ = 0, pieces_ = 0, piece_tokens_ = 0, total_keys_ = 0;
   std::vector<int32_t> row_begin_host_, slot_host_;
-  DeviceBuffer slot_, row_session_, row_begin_, commit_, block_table_, q_begin_, seq_len_, cos_, sin_, ids_;
+  DeviceBuffer ids_;
   std::chrono::steady_clock::time_point lap_start_ = std::chrono::steady_clock::now();
-  void* logits_ = nullptr;
-  uint16_t* embed_ = nullptr;             // the rows' input embeddings, bf16 (given rows rounded)
+  uint16_t* embed_ = nullptr;             // the rows' input embeddings, bf16 (given rows rounded), on the first share
   std::vector<int64_t> row_seq_host_;     // a row's index in its session
   std::vector<Pos> row_pos_host_;
   std::vector<int32_t> row_slot_host_;    // a row's session
-  uint16_t* final_ = nullptr;
 };
 
 }  // namespace flashrt_train::qwen3_5

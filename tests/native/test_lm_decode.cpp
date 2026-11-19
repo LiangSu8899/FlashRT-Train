@@ -50,6 +50,30 @@ std::vector<int64_t> ints(const SafetensorsFile& f, const std::string& name) {
 }
 
 void sampler_checks() {
+  // the fused activation: silu then the product, each rounded, in one pass
+  {
+    const int64_t count = 200000;
+    std::vector<uint16_t> a(static_cast<size_t>(count)), b(a.size());
+    uint32_t state = 12345u;
+    for (size_t i = 0; i < a.size(); ++i) {
+      state = state * 1664525u + 1013904223u;
+      a[i] = f32_to_bf16((static_cast<float>(state >> 8) / 16777216.0f - 0.5f) * (i % 7 == 0 ? 60.0f : 6.0f));
+      state = state * 1664525u + 1013904223u;
+      b[i] = f32_to_bf16((static_cast<float>(state >> 8) / 16777216.0f - 0.5f) * 8.0f);
+    }
+    DeviceBuffer da(a.size() * 2), db(a.size() * 2), two(a.size() * 2), one(a.size() * 2);
+    copy_host_to_device(da.data(), a.data(), a.size() * 2);
+    copy_host_to_device(db.data(), b.data(), a.size() * 2);
+    kernels::silu_bf16(static_cast<const uint16_t*>(da.data()), static_cast<uint16_t*>(two.data()), count);
+    kernels::mul_bf16(static_cast<const uint16_t*>(two.data()), static_cast<const uint16_t*>(db.data()), static_cast<uint16_t*>(two.data()), count);
+    kernels::silu_mul_bf16(static_cast<const uint16_t*>(da.data()), static_cast<const uint16_t*>(db.data()), static_cast<uint16_t*>(one.data()), count);
+    std::vector<uint16_t> x(a.size()), y(a.size());
+    copy_device_to_host(x.data(), two.data(), x.size() * 2);
+    copy_device_to_host(y.data(), one.data(), y.size() * 2);
+    size_t d = 0;
+    for (size_t i = 0; i < x.size(); ++i) d += x[i] != y[i];
+    report(d == 0, "activation: silu and the product in one pass == the two kernels (" + std::to_string(d) + " of 200000 codes differ)");
+  }
   // noise
   {
     const int64_t count = 5000;

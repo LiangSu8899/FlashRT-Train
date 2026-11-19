@@ -24,6 +24,37 @@ void copy_host_to_device_async(void* dst, const void* src, size_t nbytes);
 void zero_device(void* dst, size_t nbytes);
 size_t cuda_free_bytes();
 
+// More than one device. A thread has a current device: allocations, launches on the legacy default stream and
+// cuBLASLt handles belong to it. A pipeline that spans devices keeps one share of its state on each and switches
+// around the work of a share; every device runs its own default stream, and the two are ordered by events.
+int device_count();
+int current_device();
+void set_device(int device);
+class DeviceScope {  // the calling thread's current device for the scope
+ public:
+  explicit DeviceScope(int device);
+  ~DeviceScope();
+  DeviceScope(const DeviceScope&) = delete;
+  DeviceScope& operator=(const DeviceScope&) = delete;
+
+ private:
+  int previous_;
+};
+void synchronize_device(int device);
+// An event of the current device (a cudaEvent_t). event_record marks the point the current device's compute stream has
+// reached; stream_wait_event makes the current device's compute stream wait for the event's last mark, whichever
+// device recorded it. Neither blocks the host.
+void* event_create();
+void event_destroy(void* event);
+void event_record(void* event);
+void stream_wait_event(void* event);
+// Device memory to device memory across devices, queued on the current device's compute stream (the destination's,
+// by convention); copy_peer is complete on return. enable_peer_access lets the two devices copy directly when the
+// machine allows it (otherwise the driver stages the copy).
+void copy_peer_async(void* dst, int dst_device, const void* src, int src_device, size_t nbytes);
+void copy_peer(void* dst, int dst_device, const void* src, int src_device, size_t nbytes);
+bool enable_peer_access(int a, int b);
+
 // Owning, move-only page-locked host allocation (the source of queued uploads).
 class PinnedBuffer {
  public:
@@ -63,6 +94,7 @@ class DeviceBuffer {
  private:
   void* ptr_ = nullptr;
   size_t nbytes_ = 0;
+  int device_ = -1;  // the device current at allocation: the buffer is freed there
 };
 
 }  // namespace flashrt_train
