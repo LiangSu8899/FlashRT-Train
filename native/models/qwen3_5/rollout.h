@@ -229,6 +229,8 @@ class Rollout {
                      std::vector<float>* sin32) const;
   // the draft head lives whole on the first share's device
   void draft_fuse(const uint16_t* embedding, const uint16_t* state, const std::vector<DraftItem>& items, uint16_t** fused, uint16_t** normed);
+  void draft_fuse_at(const uint16_t* embedding, const uint16_t* state, int64_t m, const uint16_t* cos, const uint16_t* sin, const int32_t* at,
+                     uint16_t** fused, uint16_t** normed);
   void draft_fill_call(const std::vector<SessionRows>& rows, const std::vector<int64_t>& before);
   uint16_t* draft_alloc(int64_t rows, int64_t dim) { return static_cast<uint16_t*>(draft_arena_->alloc(static_cast<size_t>(rows * dim) * 2)); }
 
