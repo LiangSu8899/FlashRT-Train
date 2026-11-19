@@ -1,0 +1,450 @@
+// The Gated DeltaNet token mixer (kernels/gated_delta.cu): the causal convolution with carried inputs and the gated
+// delta rule with its gated norm, against an fp64 reference, and the properties the kernels claim.
+//   test_gated_delta            the checks
+// Accuracy: outputs (bf16) and the state (fp32) against the rule in fp64 with the same rounding points.
+// Bit-level checks (outputs as bf16 codes, the state and the carried inputs as their bits):
+//   cut      a session's rows in one call == the same rows cut into several calls
+//   batch    a session alone == the session among others
+//   commit   a call that commits its first c rows leaves the state of a call on those c rows alone, gives the outputs
+//            of the full call, and the remaining rows given again from that state get the same outputs; commit 0
+//            leaves the state's bits as they were
+// Controls: the reference without the state's decay, and the reference with the keys' norm left out, must miss the
+// accuracy bound; state entries of slots no session uses hold NaN before and after.
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+#include <cuda_runtime_api.h>
+
+#include "kernels/kernels.h"
+
+namespace {
+
+constexpr int kD = 128, kKeyHeads = 16, kValueHeads = 48, kWidth = 4;
+constexpr int kKeyDim = kKeyHeads * kD, kValueDim = kValueHeads * kD, kChannels = 2 * kKeyDim + kValueDim;
+constexpr int kSlots = 6;
+constexpr float kEps = 1e-6f;
+int failures = 0;
+
+uint16_t to_bf16(float f) {
+  uint32_t u;
+  std::memcpy(&u, &f, 4);
+  if ((u & 0x7fffffffu) > 0x7f800000u) return 0x7fc0;
+  u += 0x7fffu + ((u >> 16) & 1u);
+  return static_cast<uint16_t>(u >> 16);
+}
+float from_bf16(uint16_t b) {
+  const uint32_t u = static_cast<uint32_t>(b) << 16;
+  float f;
+  std::memcpy(&f, &u, 4);
+  return f;
+}
+double rounded(double x) { return from_bf16(to_bf16(static_cast<float>(x))); }
+
+void check(cudaError_t e, const char* what) {
+  if (e != cudaSuccess) {
+    std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e));
+    std::exit(2);
+  }
+}
+
+template <typename T>
+struct Device {
+  T* p = nullptr;
+  size_t n = 0;
+  explicit Device(const std::vector<T>& host) : n(host.size()) {
+    void* raw = nullptr;
+    check(cudaMalloc(&raw, std::max<size_t>(n, 1) * sizeof(T)), "cudaMalloc");
+    p = static_cast<T*>(raw);
+    check(cudaMemcpy(p, host.data(), n * sizeof(T), cudaMemcpyHostToDevice), "upload");
+  }
+  Device(const Device&) = delete;
+  Device& operator=(const Device&) = delete;
+  ~Device() { cudaFree(p); }
+  std::vector<T> download() const {
+    std::vector<T> host(n);
+    check(cudaMemcpy(host.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost), "download");
+    return host;
+  }
+};
+
+std::string fmt(double x) {
+  char buf[32];
+  std::snprintf(buf, sizeof buf, "%.3g", x);
+  return buf;
+}
+
+void report(bool ok, const std::string& text) {
+  std::printf("%s  %s\n", ok ? "ok  " : "FAIL", text.c_str());
+  if (!ok) ++failures;
+}
+
+struct Params {
+  std::vector<uint16_t> conv_weight;  // [channels, width]
+  std::vector<float> a_log, dt_bias;  // [value heads]
+  std::vector<uint16_t> norm_weight;  // [128]
+};
+
+// A session's rows of one call.
+struct Rows {
+  int slot = 0, rows = 0, commit = 0;
+  std::vector<uint16_t> x;            // [rows, channels]: the convolution's input, or the rule's q, k, v
+  std::vector<uint16_t> a, b, z;      // [rows, value heads], [rows, value heads], [rows, value dim]
+};
+
+Rows slice(const Rows& r, int from, int to, int commit) {
+  Rows s;
+  s.slot = r.slot;
+  s.rows = to - from;
+  s.commit = commit;
+  s.x.assign(r.x.begin() + static_cast<size_t>(from) * kChannels, r.x.begin() + static_cast<size_t>(to) * kChannels);
+  s.a.assign(r.a.begin() + static_cast<size_t>(from) * kValueHeads, r.a.begin() + static_cast<size_t>(to) * kValueHeads);
+  s.b.assign(r.b.begin() + static_cast<size_t>(from) * kValueHeads, r.b.begin() + static_cast<size_t>(to) * kValueHeads);
+  s.z.assign(r.z.begin() + static_cast<size_t>(from) * kValueDim, r.z.begin() + static_cast<size_t>(to) * kValueDim);
+  return s;
+}
+
+struct Packed {
+  std::vector<uint16_t> x, a, b, z;
+  std::vector<int32_t> slot, row_session, row_begin, commit;
+  int rows = 0;
+};
+
+Packed pack(const std::vector<Rows>& sessions) {
+  Packed p;
+  p.row_begin.push_back(0);
+  for (size_t s = 0; s < sessions.size(); ++s) {
+    const Rows& r = sessions[s];
+    p.x.insert(p.x.end(), r.x.begin(), r.x.end());
+    p.a.insert(p.a.end(), r.a.begin(), r.a.end());
+    p.b.insert(p.b.end(), r.b.begin(), r.b.end());
+    p.z.insert(p.z.end(), r.z.begin(), r.z.end());
+    p.slot.push_back(r.slot);
+    p.commit.push_back(r.commit);
+    for (int t = 0; t < r.rows; ++t) p.row_session.push_back(static_cast<int32_t>(s));
+    p.rows += r.rows;
+    p.row_begin.push_back(p.rows);
+  }
+  return p;
+}
+
+// The convolution on the device: outputs per session, `carried` updated in place.
+std::vector<std::vector<uint16_t>> run_conv(const Params& pm, const std::vector<Rows>& sessions, std::vector<uint16_t>& carried) {
+  const Packed p = pack(sessions);
+  Device<uint16_t> x(p.x), weight(pm.conv_weight), carry(carried), out(std::vector<uint16_t>(p.x.size(), 0x7fc0));
+  Device<int32_t> slot(p.slot), row_session(p.row_session), row_begin(p.row_begin), commit(p.commit);
+  flashrt_train::kernels::causal_conv_silu_bf16(x.p, weight.p, carry.p, slot.p, row_session.p, row_begin.p, commit.p, out.p,
+                                                static_cast<int64_t>(sessions.size()), p.rows, kChannels, kWidth);
+  check(cudaDeviceSynchronize(), "conv");
+  carried = carry.download();
+  const std::vector<uint16_t> all = out.download();
+  std::vector<std::vector<uint16_t>> result;
+  for (size_t s = 0; s < sessions.size(); ++s)
+    result.emplace_back(all.begin() + static_cast<size_t>(p.row_begin[s]) * kChannels, all.begin() + static_cast<size_t>(p.row_begin[s + 1]) * kChannels);
+  return result;
+}
+
+std::vector<std::vector<uint16_t>> run_scan(const Params& pm, const std::vector<Rows>& sessions, std::vector<float>& state) {
+  const Packed p = pack(sessions);
+  Device<uint16_t> qkv(p.x), a(p.a), b(p.b), z(p.z), norm(pm.norm_weight), out(std::vector<uint16_t>(p.z.size(), 0x7fc0));
+  Device<float> a_log(pm.a_log), dt_bias(pm.dt_bias), st(state);
+  Device<int32_t> slot(p.slot), row_begin(p.row_begin), commit(p.commit);
+  flashrt_train::kernels::GatedDeltaScan g;
+  g.qkv = qkv.p; g.a = a.p; g.b = b.p; g.z = z.p; g.a_log = a_log.p; g.dt_bias = dt_bias.p; g.norm_weight = norm.p;
+  g.state = st.p; g.slot = slot.p; g.row_begin = row_begin.p; g.commit = commit.p; g.out = out.p;
+  g.sessions = static_cast<int64_t>(sessions.size()); g.key_heads = kKeyHeads; g.value_heads = kValueHeads; g.norm_eps = kEps;
+  flashrt_train::kernels::gated_delta_scan_bf16(g);
+  check(cudaDeviceSynchronize(), "scan");
+  state = st.download();
+  const std::vector<uint16_t> all = out.download();
+  std::vector<std::vector<uint16_t>> result;
+  for (size_t s = 0; s < sessions.size(); ++s)
+    result.emplace_back(all.begin() + static_cast<size_t>(p.row_begin[s]) * kValueDim, all.begin() + static_cast<size_t>(p.row_begin[s + 1]) * kValueDim);
+  return result;
+}
+
+// ---- references in fp64 ----
+double silu(double x) { return x / (1.0 + std::exp(-x)); }
+
+// carried: the session's [channels, width - 1] entry, updated to the state after `commit` rows.
+std::vector<uint16_t> conv_reference(const Params& pm, const Rows& r, uint16_t* carried) {
+  std::vector<uint16_t> out(r.x.size());
+  for (int c = 0; c < kChannels; ++c) {
+    for (int t = 0; t < r.rows; ++t) {
+      double acc = 0.0;
+      for (int j = 0; j < kWidth; ++j) {
+        const int at = t - (kWidth - 1) + j;
+        const double v = at >= 0 ? from_bf16(r.x[static_cast<size_t>(at) * kChannels + c]) : from_bf16(carried[c * (kWidth - 1) + kWidth - 1 + at]);
+        acc += static_cast<double>(from_bf16(pm.conv_weight[static_cast<size_t>(c) * kWidth + j])) * v;
+      }
+      out[static_cast<size_t>(t) * kChannels + c] = to_bf16(static_cast<float>(silu(rounded(acc))));
+    }
+    uint16_t next[kWidth - 1];
+    for (int j = 0; j < kWidth - 1; ++j) {
+      const int at = r.commit - (kWidth - 1) + j;
+      next[j] = at >= 0 ? r.x[static_cast<size_t>(at) * kChannels + c] : carried[c * (kWidth - 1) + kWidth - 1 + at];
+    }
+    if (r.commit > 0) std::copy(next, next + kWidth - 1, carried + c * (kWidth - 1));
+  }
+  return out;
+}
+
+// state: the session's [value heads, 128, 128] entry in fp64, updated to the state after `commit` rows.
+// decay / key_norm: the two controls switch a term off.
+std::vector<uint16_t> scan_reference(const Params& pm, const Rows& r, std::vector<double>& state, bool decay = true, bool key_norm = true) {
+  std::vector<uint16_t> out(r.z.size());
+  const int ratio = kValueHeads / kKeyHeads;
+  for (int h = 0; h < kValueHeads; ++h) {
+    std::vector<double> S(state.begin() + static_cast<size_t>(h) * kD * kD, state.begin() + static_cast<size_t>(h + 1) * kD * kD);
+    const int kh = h / ratio;
+    for (int t = 0; t < r.rows; ++t) {
+      const uint16_t* x = r.x.data() + static_cast<size_t>(t) * kChannels;
+      double q[kD], k[kD], nq = 0.0, nk = 0.0;
+      for (int i = 0; i < kD; ++i) {
+        q[i] = from_bf16(x[kh * kD + i]);
+        k[i] = from_bf16(x[kKeyDim + kh * kD + i]);
+        nq += rounded(q[i] * q[i]);
+        nk += rounded(k[i] * k[i]);
+      }
+      const double inv_q = rounded(1.0 / std::sqrt(rounded(rounded(nq) + 1e-6))), inv_k = rounded(1.0 / std::sqrt(rounded(rounded(nk) + 1e-6)));
+      for (int i = 0; i < kD; ++i) {
+        q[i] = rounded(q[i] * inv_q) / std::sqrt(static_cast<double>(kD));
+        if (key_norm) k[i] = rounded(k[i] * inv_k);
+      }
+      const double beta = rounded(1.0 / (1.0 + std::exp(-static_cast<double>(from_bf16(r.b[static_cast<size_t>(t) * kValueHeads + h])))));
+      const double pre = static_cast<double>(from_bf16(r.a[static_cast<size_t>(t) * kValueHeads + h])) + pm.dt_bias[h];
+      const double e = decay ? std::exp(-std::exp(static_cast<double>(pm.a_log[h])) * (pre > 20.0 ? pre : std::log1p(std::exp(pre)))) : 1.0;
+      double c[kD], mean = 0.0;
+      for (int v = 0; v < kD; ++v) {
+        double memory = 0.0;
+        for (int i = 0; i < kD; ++i) {
+          S[i * kD + v] *= e;
+          memory += S[i * kD + v] * k[i];
+        }
+        const double delta = (from_bf16(x[2 * kKeyDim + h * kD + v]) - memory) * beta;
+        double o = 0.0;
+        for (int i = 0; i < kD; ++i) {
+          S[i * kD + v] += k[i] * delta;
+          o += S[i * kD + v] * q[i];
+        }
+        c[v] = rounded(o);
+        mean += c[v] * c[v];
+      }
+      const double inv = 1.0 / std::sqrt(mean / kD + kEps);
+      for (int v = 0; v < kD; ++v) {
+        const double n = rounded(c[v] * inv);
+        const double gated = rounded(from_bf16(pm.norm_weight[v]) * n) * silu(from_bf16(r.z[static_cast<size_t>(t) * kValueDim + h * kD + v]));
+        out[static_cast<size_t>(t) * kValueDim + h * kD + v] = to_bf16(static_cast<float>(gated));
+      }
+      if (t + 1 == r.commit) std::copy(S.begin(), S.end(), state.begin() + static_cast<size_t>(h) * kD * kD);
+    }
+  }
+  return out;
+}
+
+double rel_l2(const std::vector<uint16_t>& got, const std::vector<uint16_t>& want) {
+  double num = 0.0, den = 0.0;
+  for (size_t i = 0; i < got.size(); ++i) {
+    const double g = from_bf16(got[i]), w = from_bf16(want[i]);
+    num += (g - w) * (g - w);
+    den += w * w;
+  }
+  return std::sqrt(num / std::max(den, 1e-300));
+}
+
+template <typename T>
+size_t differing(const std::vector<T>& a, const std::vector<T>& b) {
+  if (a.size() != b.size()) return std::max(a.size(), b.size());
+  size_t n = 0;
+  for (size_t i = 0; i < a.size(); ++i) n += std::memcmp(&a[i], &b[i], sizeof(T)) != 0;
+  return n;
+}
+
+Rows random_rows(int slot, int rows, std::mt19937& rng) {
+  std::normal_distribution<float> normal(0.0f, 1.0f);
+  Rows r;
+  r.slot = slot;
+  r.rows = rows;
+  r.commit = rows;
+  r.x.resize(static_cast<size_t>(rows) * kChannels);
+  r.a.resize(static_cast<size_t>(rows) * kValueHeads);
+  r.b.resize(r.a.size());
+  r.z.resize(static_cast<size_t>(rows) * kValueDim);
+  for (auto& v : r.x) v = to_bf16(normal(rng));
+  for (auto& v : r.a) v = to_bf16(2.0f * normal(rng));
+  for (auto& v : r.b) v = to_bf16(2.0f * normal(rng));
+  for (auto& v : r.z) v = to_bf16(normal(rng));
+  return r;
+}
+
+std::vector<float> slot_of(const std::vector<float>& state, int slot) {
+  const size_t n = static_cast<size_t>(kValueHeads) * kD * kD;
+  return std::vector<float>(state.begin() + slot * n, state.begin() + (slot + 1) * n);
+}
+std::vector<uint16_t> carry_of(const std::vector<uint16_t>& carried, int slot) {
+  const size_t n = static_cast<size_t>(kChannels) * (kWidth - 1);
+  return std::vector<uint16_t>(carried.begin() + slot * n, carried.begin() + (slot + 1) * n);
+}
+
+}  // namespace
+
+int main() {
+  std::mt19937 rng(20261119);
+  std::normal_distribution<float> normal(0.0f, 1.0f);
+  std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+  Params pm;
+  pm.conv_weight.resize(static_cast<size_t>(kChannels) * kWidth);
+  for (auto& v : pm.conv_weight) v = to_bf16(0.5f * normal(rng));
+  pm.a_log.resize(kValueHeads);
+  pm.dt_bias.resize(kValueHeads);
+  for (int h = 0; h < kValueHeads; ++h) {
+    pm.a_log[h] = std::log(0.01f + 4.0f * uniform(rng));
+    pm.dt_bias[h] = normal(rng);
+  }
+  pm.norm_weight.resize(kD);
+  for (auto& v : pm.norm_weight) v = to_bf16(1.0f + 0.2f * normal(rng));
+
+  const size_t slot_state = static_cast<size_t>(kValueHeads) * kD * kD;
+  const size_t slot_carry = static_cast<size_t>(kChannels) * (kWidth - 1);
+  // slots 0..3 are used; 4 and 5 hold NaN throughout
+  auto fresh_state = [&](bool random) {
+    std::vector<float> s(kSlots * slot_state, std::nanf(""));
+    std::mt19937 local(7);
+    for (size_t i = 0; i < 4 * slot_state; ++i) s[i] = random ? 0.05f * normal(local) : 0.0f;
+    return s;
+  };
+  auto fresh_carry = [&](bool random) {
+    std::vector<uint16_t> c(kSlots * slot_carry, 0x7fc0);
+    std::mt19937 local(11);
+    for (size_t i = 0; i < 4 * slot_carry; ++i) c[i] = random ? to_bf16(normal(local)) : 0;
+    return c;
+  };
+  auto nan_slots_intact = [&](const std::vector<float>& s) {
+    for (size_t i = 4 * slot_state; i < s.size(); ++i)
+      if (!std::isnan(s[i])) return false;
+    return true;
+  };
+
+  const std::vector<Rows> batch = {random_rows(2, 1, rng), random_rows(0, 4, rng), random_rows(3, 37, rng), random_rows(1, 150, rng)};
+
+  // ---- the convolution ----
+  {
+    std::vector<uint16_t> carried = fresh_carry(true);
+    const std::vector<uint16_t> before = carried;
+    const auto got = run_conv(pm, batch, carried);
+    double worst = 0.0;
+    size_t carry_diff = 0;
+    for (size_t s = 0; s < batch.size(); ++s) {
+      std::vector<uint16_t> ref_carry = carry_of(before, batch[s].slot);
+      const auto want = conv_reference(pm, batch[s], ref_carry.data());
+      worst = std::max(worst, rel_l2(got[s], want));
+      carry_diff += differing(carry_of(carried, batch[s].slot), ref_carry);
+    }
+    report(worst < 1e-2, "conv accuracy: worst rel-L2 of a session against fp64 " + fmt(worst) + " (bound 1e-2)");
+    report(carry_diff == 0, "conv carried inputs after the call == the reference's (" + std::to_string(carry_diff) + " codes differ)");
+
+    size_t cut_diff = 0, batch_diff = 0;
+    for (size_t s = 0; s < batch.size(); ++s) {
+      const Rows& r = batch[s];
+      // alone
+      std::vector<uint16_t> alone = before;
+      const auto single = run_conv(pm, {r}, alone);
+      batch_diff += differing(single[0], got[s]) + differing(carry_of(alone, r.slot), carry_of(carried, r.slot));
+      // cut into pieces of 1, 2, 3, ... rows
+      std::vector<uint16_t> pieces_carry = before, joined;
+      for (int from = 0, size = 1; from < r.rows; from += size, ++size) {
+        const int to = std::min(r.rows, from + size);
+        const auto part = run_conv(pm, {slice(r, from, to, to - from)}, pieces_carry);
+        joined.insert(joined.end(), part[0].begin(), part[0].end());
+      }
+      cut_diff += differing(joined, got[s]) + differing(carry_of(pieces_carry, r.slot), carry_of(carried, r.slot));
+    }
+    report(batch_diff == 0, "conv batch: alone == in the batch (" + std::to_string(batch_diff) + " codes differ)");
+    report(cut_diff == 0, "conv cut: one call == the rows in pieces (" + std::to_string(cut_diff) + " codes differ)");
+
+    // commit: 150 rows, commit 2 (fewer than the carried width), then the rest from there
+    const Rows& r = batch[3];
+    std::vector<uint16_t> c1 = before, c2 = before;
+    const auto full = run_conv(pm, {slice(r, 0, r.rows, 2)}, c1);
+    run_conv(pm, {slice(r, 0, 2, 2)}, c2);
+    size_t d = differing(carry_of(c1, r.slot), carry_of(c2, r.slot)) + differing(full[0], got[3]);
+    const auto rest = run_conv(pm, {slice(r, 2, r.rows, r.rows - 2)}, c1);
+    d += differing(rest[0], std::vector<uint16_t>(got[3].begin() + 2 * kChannels, got[3].end()));
+    std::vector<uint16_t> c0 = before;
+    run_conv(pm, {slice(r, 0, r.rows, 0)}, c0);
+    d += differing(c0, before);
+    report(d == 0, "conv commit: partial commit, the rest from it, commit 0 (" + std::to_string(d) + " codes differ)");
+  }
+
+  // ---- the rule ----
+  {
+    std::vector<float> state = fresh_state(true);
+    const std::vector<float> before = state;
+    const auto got = run_scan(pm, batch, state);
+    double worst = 0.0, worst_state = 0.0, no_decay = 0.0, no_key_norm = 0.0;
+    for (size_t s = 0; s < batch.size(); ++s) {
+      const std::vector<float> start = slot_of(before, batch[s].slot);
+      std::vector<double> ref_state(start.begin(), start.end()), control(start.begin(), start.end()), control2(start.begin(), start.end());
+      const auto want = scan_reference(pm, batch[s], ref_state);
+      worst = std::max(worst, rel_l2(got[s], want));
+      const std::vector<float> end = slot_of(state, batch[s].slot);
+      double num = 0.0, den = 0.0;
+      for (size_t i = 0; i < end.size(); ++i) {
+        num += (end[i] - ref_state[i]) * (end[i] - ref_state[i]);
+        den += ref_state[i] * ref_state[i];
+      }
+      worst_state = std::max(worst_state, std::sqrt(num / den));
+      if (batch[s].rows >= 4) {
+        no_decay = std::max(no_decay, rel_l2(got[s], scan_reference(pm, batch[s], control, false, true)));
+        no_key_norm = std::max(no_key_norm, rel_l2(got[s], scan_reference(pm, batch[s], control2, true, false)));
+      }
+    }
+    report(worst < 1e-2, "rule accuracy: worst rel-L2 of a session's outputs against fp64 " + fmt(worst) + " (bound 1e-2)");
+    report(worst_state < 1e-4, "rule state: worst rel-L2 of a session's state against fp64 " + fmt(worst_state) + " (bound 1e-4)");
+    report(no_decay > 1e-2, "control, reference without the decay: rel-L2 " + fmt(no_decay) + " (must exceed 1e-2)");
+    report(no_key_norm > 1e-2, "control, reference without the keys' norm: rel-L2 " + fmt(no_key_norm) + " (must exceed 1e-2)");
+    report(nan_slots_intact(state), "state of unused slots still NaN");
+
+    size_t cut_diff = 0, batch_diff = 0;
+    for (size_t s = 0; s < batch.size(); ++s) {
+      const Rows& r = batch[s];
+      std::vector<float> alone = before;
+      const auto single = run_scan(pm, {r}, alone);
+      batch_diff += differing(single[0], got[s]) + differing(slot_of(alone, r.slot), slot_of(state, r.slot));
+      std::vector<float> pieces = before;
+      std::vector<uint16_t> joined;
+      for (int from = 0, size = 1; from < r.rows; from += size, ++size) {
+        const int to = std::min(r.rows, from + size);
+        const auto part = run_scan(pm, {slice(r, from, to, to - from)}, pieces);
+        joined.insert(joined.end(), part[0].begin(), part[0].end());
+      }
+      cut_diff += differing(joined, got[s]) + differing(slot_of(pieces, r.slot), slot_of(state, r.slot));
+    }
+    report(batch_diff == 0, "rule batch: alone == in the batch (" + std::to_string(batch_diff) + " codes or state words differ)");
+    report(cut_diff == 0, "rule cut: one call == the rows in pieces (" + std::to_string(cut_diff) + " codes or state words differ)");
+
+    // commit: a verify step of 4 rows that commits nothing, then 3 of them accepted and given again with 2 new rows
+    const Rows& r = batch[2];
+    std::vector<float> s0 = before;
+    const auto verify = run_scan(pm, {slice(r, 0, 4, 0)}, s0);
+    size_t d = differing(s0, before);
+    const auto next = run_scan(pm, {slice(r, 0, 5, 3)}, s0);
+    std::vector<float> s1 = before;
+    run_scan(pm, {slice(r, 0, 3, 3)}, s1);
+    d += differing(slot_of(s0, r.slot), slot_of(s1, r.slot));
+    d += differing(verify[0], std::vector<uint16_t>(got[2].begin(), got[2].begin() + 4 * kValueDim));
+    d += differing(next[0], std::vector<uint16_t>(got[2].begin(), got[2].begin() + 5 * kValueDim));
+    const auto rest = run_scan(pm, {slice(r, 3, r.rows, r.rows - 3)}, s0);
+    d += differing(rest[0], std::vector<uint16_t>(got[2].begin() + 3 * kValueDim, got[2].end()));
+    d += differing(slot_of(s0, r.slot), slot_of(state, r.slot));
+    report(d == 0, "rule commit: verify without commit, accepted rows given again, the rest (" + std::to_string(d) + " codes or state words differ)");
+  }
+
+  std::printf(failures ? "%d FAILED\n" : "all ok\n", failures);
+  return failures ? 1 : 0;
+}

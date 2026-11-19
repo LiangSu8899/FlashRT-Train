@@ -177,6 +177,59 @@ struct PagedAttention {
 };
 int64_t paged_attention_scratch_bytes(int64_t sequences, int64_t kv_heads, int64_t group, int64_t max_q, int64_t max_total_keys, int64_t chunk);
 void paged_attention_bf16(const PagedAttention& p);
+// ---- Gated DeltaNet token mixer (gated_delta.cu) ---------------------------------------------------------------
+// The rows of several sessions in one launch. Rows are packed session by session: row_begin [sessions + 1] is the
+// running count, row_session [rows] the session of a row, slot [sessions] the session's entry in the carried state.
+// commit [sessions]: the state written is the one after the session's first commit[s] rows (0: left as it was);
+// outputs are given for every row. What a row gets depends on its session's state before the call and the session's
+// rows up to it: not on how rows are cut into calls, nor on the other sessions.
+//
+// Causal depthwise convolution over time and SiLU: out[row, c] = bf16(silu(bf16(sum_j w[c, j] x[t - (width-1) + j]))),
+// the inputs before the session's first row taken from carried [slots, channels, width - 1] (zeros for a new session).
+// x and out [rows, channels] bf16 (out must not alias x), weight [channels, width] bf16.
+void causal_conv_silu_bf16(const uint16_t* x, const uint16_t* weight, uint16_t* carried, const int32_t* slot,
+                           const int32_t* row_session, const int32_t* row_begin, const int32_t* commit, uint16_t* out,
+                           int64_t sessions, int64_t rows, int64_t channels, int64_t width);
+// The gated delta rule token by token and the gated norm of its output (arithmetic and rounding points in
+// gated_delta.cu). qkv [rows, 2 * key_heads * 128 + value_heads * 128] bf16: queries, keys, values; a and b
+// [rows, value_heads] bf16; z and out [rows, value_heads * 128] bf16; a_log and dt_bias [value_heads] fp32;
+// norm_weight [128] bf16; state [slots, value_heads, 128 (key), 128 (value)] fp32.
+struct GatedDeltaScan {
+  const uint16_t* qkv = nullptr;
+  const uint16_t* a = nullptr;
+  const uint16_t* b = nullptr;
+  const uint16_t* z = nullptr;
+  const float* a_log = nullptr;
+  const float* dt_bias = nullptr;
+  const uint16_t* norm_weight = nullptr;
+  float* state = nullptr;
+  const int32_t* slot = nullptr;
+  const int32_t* row_begin = nullptr;
+  const int32_t* commit = nullptr;
+  uint16_t* out = nullptr;
+  int64_t sessions = 0, key_heads = 0, value_heads = 0, head_dim = 128;
+  float norm_eps = 1e-6f;
+};
+void gated_delta_scan_bf16(const GatedDeltaScan& p);
+// ---- decoder rows (decoder_rows.cu) ----------------------------------------------------------------------------
+// Rotary embedding of the first `rot` elements of every head, in place: x [rows, heads, head_dim] bf16, cos and sin
+// [rows, rot] bf16 (a row's tables; the host builds them from the row's position along each axis). With the host's
+// rounding points: x' = bf16(bf16(x cos) + bf16(rotate_half(x) sin)), rotate_half(x) = (-x[rot/2:], x[:rot/2]).
+void partial_rotary_bf16(uint16_t* x, const uint16_t* cos_table, const uint16_t* sin_table, int64_t rows, int64_t heads, int64_t head_dim,
+                         int64_t rot);
+// The same rotation with fp32 tables, computed in fp32 and rounded once: x' = bf16(x cos + rotate_half(x) sin) (a
+// host that keeps its residual stream in fp32 builds its tables in fp32 and rounds the rotated vectors).
+void partial_rotary_f32_bf16(uint16_t* x, const float* cos_table, const float* sin_table, int64_t rows, int64_t heads, int64_t head_dim,
+                             int64_t rot);
+// out = bf16(a * bf16(sigmoid(gate))); out may alias a or gate.
+void mul_sigmoid_bf16(const uint16_t* a, const uint16_t* gate, uint16_t* out, int64_t n);
+// dst[index[i], :] = src[i, :] for `rows` rows of `dim` bf16 elements (rows of the stream given as embeddings).
+void scatter_rows_bf16(uint16_t* dst, const int32_t* index, const uint16_t* src, int64_t rows, int64_t dim);
+void scatter_rows_f32(float* dst, const int32_t* index, const float* src, int64_t rows, int64_t dim);
+// Per row of logits [rows, vocab]: lse = log sum exp z and log_prob = z[ids[row]] - lse, in fp32 with a fixed order
+// (decoder_rows.cu); a row's result depends on the row alone.
+void log_prob_rows_f32(const float* logits, const int64_t* ids, float* log_prob, float* lse, int64_t rows, int64_t vocab);
+void log_prob_rows_bf16(const uint16_t* logits, const int64_t* ids, float* log_prob, float* lse, int64_t rows, int64_t vocab);
 // [b, l, h, d] <-> [b, h, l, d]
 void permute_blhd_to_bhld_bf16(const uint16_t* in, uint16_t* out, int64_t batch, int64_t len, int64_t heads,
                                int64_t head_dim);
