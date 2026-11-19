@@ -1,75 +1,99 @@
-# Direction: which layer this project owns
+# Direction: one native system, a custom pipeline per model
 
-A statement of scope for the years ahead, not a design. It says where the
-boundary between this project and its hosts sits, why there, and how the
-boundary is kept. Milestones are in [ROADMAP.md](ROADMAP.md).
+A statement of scope for the years ahead, not a design. It says what the
+FlashRT projects are building toward, what is theirs and what is a host's,
+which of the two engines owns which workload, and the order of work for the
+first language-model policy. Milestones are in [ROADMAP.md](ROADMAP.md).
 
-## The stack today
+## Position
 
-Physical AI training runs on spliced ecosystems.
+A policy's life has three computations: the update step, the rollout in
+simulation, and inference on the robot. FlashRT gives a model **one custom
+native pipeline for all three**, specialized to the end on each hardware
+class, under one arithmetic and one definition of equivalence.
 
-- **Policy hosts** (openpi, LeRobot): a model definition, a data format, a
-  loop and a checkpoint format around a framework's autograd.
-- **Language-model policies in reinforcement learning**: a trainer framework,
-  a serving engine for rollouts, a host-level cache, an orchestration layer and
-  simulators, each from a different project, joined by configuration.
+- **FlashRT** is the deployment engine: latency, small batch, deployment
+  precision, deployment hardware.
+- **FlashRT-Train** is the training cluster's engine: the update step and the
+  rollout that feeds it. Throughput, training precision, training hardware.
 
-The first version of anything here is built on those hosts, and has to be:
-their checkpoints, their configurations and their results are what a number
-is compared against.
+Hosts can be attached to, and the first version of anything is measured
+against them. The system does not depend on one.
 
-## What the splices cost
+## Why not a spliced stack
 
-Working inside these stacks showed three things.
+Reinforcement learning with a language-model policy is run today on a trainer
+framework, a general serving engine, a host-level cache tier, an orchestration
+layer and simulators, each from a different project, with private kernels
+patched into the serving engine. Working inside such a stack showed:
 
-1. **The gains are not only in kernels.** In a rollout engine, a kernel for
-   the verify step of speculative decoding was one improvement; the draft
-   head's sampling and the prefix cache's hashing were the others, and both
-   live in the scheduler and cache layer, above any kernel.
-2. **A hook into a host's internals is an adapter per host version.** It
-   patches functions that are not an interface. A host's own kernels may not
-   cover the path an optimization needs, and then the host falls back piece by
-   piece.
-3. **Some defects are visible only against an accounting of what should have
-   been computed.** A cache that silently recomputes a large share of its turns
-   produces correct tokens and no error. Nobody inside one layer of a spliced stack is
-   placed to notice.
+1. **The serving engine is general, the workload is not.** A rollout is a few
+   sessions per device with contexts that only grow. A hashed block cache, a
+   scheduler for arbitrary requests and a model zoo are machinery the workload
+   does not use and still pays for, in start-up time, in memory and in defects.
+2. **The seams are nobody's.** A cache that recomputes a large share of its
+   turns, a sampler that keeps the wrong nucleus on a peaked row: correct
+   tokens, no error, found only by accounting from outside the layer.
+3. **Patches follow the host.** Kernels hooked into a serving engine's
+   internals are rewritten when it moves, and it moves often.
+4. **The same model gets a pipeline per stage and per device**, each written
+   and validated separately.
 
-Owning kernels alone leaves the layer above them to absorb the gain, and
-carries the highest maintenance cost per unit of result.
+Kernels are no longer scarce; any team can have one written in days. What
+stays expensive is a pipeline that is trusted, kept, and the same across the
+stages. That is the thing to own.
 
-## The boundary
+## What "our own" means
 
-| Layer | Holds | Owner |
+A pipeline here is written for one model family, in the style FlashRT uses
+for inference: the step is a fixed program, captured, with every choice the
+model allows made ahead of time. For a rollout that means:
+
+| A spliced stack has | Here |
+|---|---|
+| a general serving engine | prefill, decode and verify steps of this model as step programs |
+| a hashed prefix cache, a host-level cache tier | a session owns its state; a turn computes its new tokens and nothing else; idle state can leave the device and return |
+| kernels patched into the engine | a target bundle per hardware class |
+| a sampler and a drafter of the engine | the model's sampler and draft head, with the randomness addressed and the records the update needs |
+| the trainer's forward, another implementation | the training step of the same engine |
+| objectives, data, simulators, cluster scheduling | the host's, or a thin loop; not this project's |
+
+**Designs are taken where they are good.** Another project's published
+design for a kernel or a step is adopted with credit in `NOTICE`; what enters
+is accepted by this repository's gates, not by where it came from.
+
+**Hosts stay attachable.** `flashrt_train/hosts/<host>/` holds thin adapters:
+the call a trainer framework makes to its serving engine, the checkpoint and
+configuration formats. An adapter holds no arithmetic. Hooks into a host
+engine's internals are kept only as a reference to measure against.
+
+## Which engine owns what
+
+A workload goes to the engine whose precision and hardware it shares, not by
+whether it is called inference.
+
+| | FlashRT | FlashRT-Train |
 |---|---|---|
-| Algorithm and orchestration | objectives, advantage estimation, data, simulators, the training loop, cluster scheduling | the host |
-| Host interface | checkpoint format, configuration, the call a trainer makes to get rollouts or a step | the host defines it; this project writes thin adapters |
-| Runtime state | sessions, key/value and recurrent-state pools, prefix cache, batch scheduling, speculative decoding, sampling | **this project** |
-| Step programs | decode step, verify step, prefill, training forward and backward as whole-step graphs | **this project** |
-| Kernels | per target | **this project** |
+| Workload | inference on the robot or the desk | the update step; rollout during training |
+| Optimized for | latency at small batch | throughput over sessions |
+| Precision | the deployment profile | the training profile |
+| Hardware | deployment classes | training classes |
+| Weights | fixed after load | replaced every update |
 
-In one sentence: this project owns how a step is computed, for rollout and for
-training, and does not own what is computed or why.
+What the two share: **forward kernels have one source**, FlashRT's library,
+listed here with their provenance ([LAYOUT.md](LAYOUT.md)); **one definition
+of equivalence** ([EQUIVALENCE.md](EQUIVALENCE.md)); and **the hand-over**: a
+policy trained here is deployed there, under a precision profile that is
+declared, emulated in training and certified across devices.
 
-Why the line is drawn under the host interface:
+## Per hardware class
 
-- **Agreement between rollout and training needs one owner of both sides.**
-  A spliced stack samples with one implementation and differentiates with
-  another; only an engine that runs both can state how they differ and hold
-  the difference fixed.
-- **A host's checkpoints and configurations are inputs, not things to
-  maintain.** Hosts evolve; the engine follows their formats and one narrow
-  call.
-- **The workload class is narrow on purpose.** Multi-turn, multimodal policy
-  loops over a fixed model family; not a general serving engine, not a model
-  zoo, not an API surface. The runtime layer is maintainable only because of
-  that.
-
-A vision-language-action policy and a language model that emits actions are
-the same loop at this level: an observation arrives, a prefix is encoded with
-what the cache already holds, a generation follows (tokens, or a denoising
-schedule), an action leaves; the update runs over the same weights with the
-same kernels. One step program and one runtime serve both.
+A model has one contract and one bundle per target. The contract fixes the
+arithmetic; a bundle chooses kernels, formats and fusion for one hardware
+class and may change accumulation order only. A new class is a new bundle,
+never a branch in shared code. Targets are taken in the order the hardware is
+at hand: a pipeline is brought up where it can be measured every day, and
+moved to a larger class when its structure and gates are settled.
 
 ## What rollout-training agreement is for
 
@@ -77,51 +101,46 @@ Stated carefully, because it is easy to overclaim.
 
 - **It is an invariant that can be checked.** When the rollout's recorded
   log-probabilities are the trainer's forward, bit for bit or to a stated
-  noise floor, any departure is a defect with an address. Without the
-  invariant, a real defect and ordinary numerical difference look alike.
-- **It defines "lossless".** An optimization of the rollout engine is
-  accepted against the distribution the trainer sees, not against another
-  engine's output.
+  noise floor, any departure is a defect with an address.
+- **It defines "lossless".** An optimization of the rollout is accepted
+  against the distribution the trainer sees, not against another engine.
 - **It is not a claim about learning.** Hosts train successfully with
-  rollout and trainer implementations that differ numerically. Whether closing
-  that difference changes what is learned is an open question that needs
-  training experiments, and this project does not assert an answer.
+  rollout and trainer implementations that differ numerically. Whether
+  closing that difference changes what is learned needs training
+  experiments, and this project does not assert an answer.
 
-## How the boundary is kept
+The flow-matching policy already has this form here: rollout and update in
+one engine, the replay check zero in every iteration ([POLICY.md](POLICY.md),
+[RL.md](RL.md)). The language-model policy is the same idea on a second
+model family.
 
-- **The host is the reference.** Every native path is compared with the
-  host's real code path at a pinned version: bitwise, or the engine against
-  the host next to the host against itself ([EQUIVALENCE.md](EQUIVALENCE.md)).
-  A host release reruns the comparison before the adapter moves.
-- **Adapters are thin and removable.** They live under
-  `flashrt_train/hosts/<host>/`, hold no arithmetic of their own, and print
-  what they installed and what they declined.
-- **Defects of general interest go upstream.** A patch carried here is a
-  cost; a fix accepted there is not.
-- **The runtime ships with its own accounting.** Owning the cache and the
-  scheduler means owning their correctness. Each comes with a tool that
-  computes, from a run's own trajectories, what the run should have cost.
+## Order of work: a language-model policy's rollout
 
-## Stages
+| | Stage | Accepted by |
+|---|---|---|
+| L0 | the oracle and the replay set: the trainer's forward on recorded trajectories (tokens, positions, images, the sampler's recorded log-probabilities) | the oracle against itself: the noise floor |
+| L1 | one session, native prefill and decode, one target | every position of the replay set against the oracle, at the noise floor |
+| L2 | sessions that own their state; the sampler with its records; speculative decoding with sampled drafts | a session alone equals the session among others; verify equals decode; the output distribution equals the target's; computed prefill equals the new tokens of each turn |
+| L3 | behind the call a trainer framework makes to its engine; real episodes | the same episodes on the host engine at matched state: rate, outcomes |
+| L4 | joined to the update | the agreement invariant |
+| L5 | the next hardware class | the same gates on a new bundle |
 
-1. **On the hosts.** Hooks into the host engine and the host's training step
-   through its frontends (`flashrt_train/hosts/`). Fast to a credible number,
-   brittle across host versions. This is where the work is now.
-2. **A native rollout engine for one model family**, behind the call the
-   trainer framework already makes to its serving engine, so that it is a
-   replacement and not a port. Runtime state and step programs move from hooks
-   into the engine; the adapters shrink to format and configuration.
-3. **One step program and runtime for both kinds of policy**, with the
-   training side joined: the rollout's records are what the update consumes,
-   under the agreement invariant above.
+Later, in no fixed order: idle session state off the device; the update step
+of the language model in this engine; a thin loop of our own around it.
+
+A stage that does not hold against the host engine at matched state is
+reported as that, and the plan is read again before the next stage starts.
 
 ## Open
 
-- **Net gain where a host ships its own kernels.** On targets where the host
-  already has a tuned rollout backend, the engine must first match it on the
-  ordinary step before a path the host lacks counts as a gain. Stage 2's
-  scope is set after that is measured.
-- **The cost of the runtime layer.** The class of defect found in a host's
-  cache becomes this project's to prevent. The answer proposed here is a
-  narrow workload class and accounting tools; whether that is enough is
-  learned by running it.
+- **One replica per device or tensor parallelism.** A model that fits one
+  device rolls out without collectives in the decode step and reads all of
+  its weights every step; how many sessions a device then carries decides
+  the trade. L1 and L2 start from one replica per device.
+- **How much of FlashRT's pipeline for the family carries over** to the
+  training precision and hardware classes: the recurrent-layer kernels do;
+  the projections, the sampler and the vision tower are to be written.
+- **The cost of owning the runtime.** The class of defect found in a host's
+  cache becomes this project's to prevent. The answer here is a narrow
+  workload and accounting tools that compute, from a run's own trajectories,
+  what the run should have cost.
