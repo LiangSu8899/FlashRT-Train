@@ -124,6 +124,114 @@ __global__ void log_prob_kernel(const T* logits, const int64_t* ids, float* log_
   }
 }
 
+// Philox4x32-10 (Random123): the word 0 of the block at counter (c0, c1, c2, c3) under key (k0, k1).
+__host__ __device__ inline uint32_t philox_word(uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3, uint32_t k0, uint32_t k1) {
+  for (int round = 0; round < 10; ++round) {
+    if (round > 0) {
+      k0 += 0x9E3779B9u;
+      k1 += 0xBB67AE85u;
+    }
+    const uint64_t p0 = static_cast<uint64_t>(0xD2511F53u) * c0, p1 = static_cast<uint64_t>(0xCD9E8D57u) * c2;
+    const uint32_t n0 = static_cast<uint32_t>(p1 >> 32) ^ c1 ^ k0, n1 = static_cast<uint32_t>(p1);
+    const uint32_t n2 = static_cast<uint32_t>(p0 >> 32) ^ c3 ^ k1, n3 = static_cast<uint32_t>(p0);
+    c0 = n0;
+    c1 = n1;
+    c2 = n2;
+    c3 = n3;
+  }
+  return c0;
+}
+
+// The noise of token i at (seed, position): a standard Gumbel variate from the top 24 bits of the word, u in (0, 1).
+__device__ __forceinline__ float gumbel(uint64_t seed, int64_t position, int i) {
+  const uint32_t w = philox_word(static_cast<uint32_t>(i), static_cast<uint32_t>(position), static_cast<uint32_t>(static_cast<uint64_t>(position) >> 32), 0u,
+                                 static_cast<uint32_t>(seed), static_cast<uint32_t>(seed >> 32));
+  const float u = (static_cast<float>(w >> 8) + 0.5f) * 5.9604644775390625e-8f;  // 2^-24
+  return -logf(-logf(u));
+}
+
+// One block per row: token = argmax_i (z_i / T + G_i(seed, position)), the lowest index on ties: a draw from
+// softmax(z / T) whose randomness is addressed by (seed, position, i) and by nothing else.
+template <typename T>
+__global__ void sample_kernel(const T* logits, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token, int vocab) {
+  __shared__ float best[kThreads];
+  __shared__ int at[kThreads];
+  const int64_t row = blockIdx.x;
+  const T* z = logits + row * vocab;
+  const int t = threadIdx.x;
+  const uint64_t key = seed[row];
+  const int64_t pos = position[row];
+  const float temp = temperature[row];
+  float top = -INFINITY;
+  int arg = 0x7fffffff;
+  for (int i = t; i < vocab; i += kThreads) {
+    const float s = __fadd_rn(__fdiv_rn(logit(z, i), temp), gumbel(key, pos, i));
+    if (s > top) {
+      top = s;
+      arg = i;
+    }
+  }
+  best[t] = top;
+  at[t] = arg;
+  __syncthreads();
+  if (t == 0) {
+    for (int i = 1; i < kThreads; ++i) {
+      if (best[i] > top || (best[i] == top && at[i] < arg)) {
+        top = best[i];
+        arg = at[i];
+      }
+    }
+    token[row] = arg;
+  }
+}
+
+// One block per row: the largest logit's index, the lowest index on ties.
+template <typename T>
+__global__ void argmax_kernel(const T* logits, int64_t* token, int vocab) {
+  __shared__ float best[kThreads];
+  __shared__ int at[kThreads];
+  const int64_t row = blockIdx.x;
+  const T* z = logits + row * vocab;
+  const int t = threadIdx.x;
+  float top = -INFINITY;
+  int arg = 0x7fffffff;
+  for (int i = t; i < vocab; i += kThreads) {
+    const float s = logit(z, i);
+    if (s > top) {
+      top = s;
+      arg = i;
+    }
+  }
+  best[t] = top;
+  at[t] = arg;
+  __syncthreads();
+  if (t == 0) {
+    for (int i = 1; i < kThreads; ++i) {
+      if (best[i] > top || (best[i] == top && at[i] < arg)) {
+        top = best[i];
+        arg = at[i];
+      }
+    }
+    token[row] = arg;
+  }
+}
+
+__global__ void philox_kernel(uint64_t seed, int64_t position, uint32_t* out, int64_t count) {
+  const int64_t i = (static_cast<int64_t>(blockIdx.y) * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  out[i] = philox_word(static_cast<uint32_t>(i), static_cast<uint32_t>(position), static_cast<uint32_t>(static_cast<uint64_t>(position) >> 32), 0u,
+                       static_cast<uint32_t>(seed), static_cast<uint32_t>(seed >> 32));
+}
+
+template <typename T>
+void sample_rows(const T* logits, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token, int64_t rows, int64_t vocab,
+                 const char* name) {
+  if (rows <= 0) return;
+  sample_kernel<T><<<static_cast<unsigned>(rows), kThreads, 0, static_cast<cudaStream_t>(compute_stream())>>>(
+      logits, seed, position, temperature, token, static_cast<int>(vocab));
+  check_launch(name);
+}
+
 template <typename T>
 void log_prob_rows(const T* logits, const int64_t* ids, float* log_prob, float* lse, int64_t rows, int64_t vocab, const char* name) {
   if (rows <= 0) return;
@@ -154,6 +262,33 @@ void log_prob_rows_f32(const float* logits, const int64_t* ids, float* log_prob,
 
 void log_prob_rows_bf16(const uint16_t* logits, const int64_t* ids, float* log_prob, float* lse, int64_t rows, int64_t vocab) {
   log_prob_rows(logits, ids, log_prob, lse, rows, vocab, "log_prob_rows_bf16");
+}
+
+void sample_gumbel_rows_f32(const float* logits, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token, int64_t rows,
+                            int64_t vocab) {
+  sample_rows(logits, seed, position, temperature, token, rows, vocab, "sample_gumbel_rows_f32");
+}
+
+void sample_gumbel_rows_bf16(const uint16_t* logits, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token, int64_t rows,
+                             int64_t vocab) {
+  sample_rows(logits, seed, position, temperature, token, rows, vocab, "sample_gumbel_rows_bf16");
+}
+
+void argmax_rows_bf16(const uint16_t* logits, int64_t* token, int64_t rows, int64_t vocab) {
+  if (rows <= 0) return;
+  argmax_kernel<uint16_t><<<static_cast<unsigned>(rows), kThreads, 0, static_cast<cudaStream_t>(compute_stream())>>>(logits, token, static_cast<int>(vocab));
+  check_launch("argmax_rows_bf16");
+}
+
+void sample_noise_words(uint64_t seed, int64_t position, uint32_t* out, int64_t count) {
+  if (count <= 0) return;
+  philox_kernel<<<grid_for(count), kThreads, 0, static_cast<cudaStream_t>(compute_stream())>>>(seed, position, out, count);
+  check_launch("sample_noise_words");
+}
+
+uint32_t sample_noise_word_host(uint64_t seed, int64_t position, int64_t index) {
+  return philox_word(static_cast<uint32_t>(index), static_cast<uint32_t>(position), static_cast<uint32_t>(static_cast<uint64_t>(position) >> 32), 0u,
+                     static_cast<uint32_t>(seed), static_cast<uint32_t>(seed >> 32));
 }
 
 void partial_rotary_bf16(uint16_t* x, const uint16_t* cos_table, const uint16_t* sin_table, int64_t rows, int64_t heads, int64_t head_dim,

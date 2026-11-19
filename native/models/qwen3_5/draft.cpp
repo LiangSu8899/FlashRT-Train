@@ -1,0 +1,242 @@
+// The draft head of Rollout: the family's multi-token predictor (rollout.h).
+//
+// What it computes, after the serving engines' implementation of the head. The head's input at a row i is
+// fc[norm_e(E(t_{i+1})), norm_h(g_i)]: the embedding of the token after the row first, then the target's state of
+// the row after its final norm. One full-attention decoder layer of the target's kind runs over those inputs with
+// keys and values of its own (the keys and values of a row depend on the row's input alone, so a context's are
+// computed without any attention), each row at the rotary position of the target row it reads, then the head's
+// norm and the target's lm_head: the first draft after t_{i+1}. A further draft takes the head's own output (after
+// its norm) as the state and its last draft as the token, one position further on every axis.
+// Everything here is bf16 with the stock rounding points, under either profile: a draft is a guess.
+#include "models/qwen3_5/rollout.h"
+
+#include <algorithm>
+#include <stdexcept>
+
+#include "kernels/kernels.h"
+
+namespace flashrt_train::qwen3_5 {
+namespace {
+
+template <typename T>
+DeviceBuffer upload(const std::vector<T>& host) {
+  DeviceBuffer b(std::max<size_t>(host.size(), 1) * sizeof(T));
+  if (!host.empty()) copy_host_to_device(b.data(), host.data(), host.size() * sizeof(T));
+  return b;
+}
+
+const char* const kLayer = "mtp.layers.0.";
+
+}  // namespace
+
+// The fused inputs of `items` from their rows of embeddings and states [items, hidden], and the layer's norm of them;
+// writes the items' keys and values.
+void Rollout::draft_fuse(const uint16_t* embedding, const uint16_t* state, const std::vector<DraftItem>& items, uint16_t** fused, uint16_t** normed) {
+  const Config& c = config_;
+  const int64_t m = static_cast<int64_t>(items.size()), H = c.hidden, hd = c.head_dim, kv_row = c.kv_heads * hd;
+  auto lin = [&](const uint16_t* x, const std::string& name) {
+    const Param& p = param(name);
+    uint16_t* y = draft_alloc(m, p.shape[0]);
+    blas_.linear_bf16(x, p.data.data(), nullptr, y, m, p.shape[1], p.shape[0]);
+    return y;
+  };
+  uint16_t* cat = draft_alloc(m, 2 * H);
+  uint16_t* part = draft_alloc(m, H);
+  kernels::rms_norm_bf16(embedding, w("mtp.pre_fc_norm_embedding.weight"), part, c.norm_eps, m, H);
+  kernels::copy_rows(cat, 2 * H * 2, part, H * 2, H * 2, m);
+  uint16_t* part2 = draft_alloc(m, H);
+  kernels::rms_norm_bf16(state, w("mtp.pre_fc_norm_hidden.weight"), part2, c.norm_eps, m, H);
+  kernels::copy_rows(cat + H, 2 * H * 2, part2, H * 2, H * 2, m);
+  uint16_t* f = lin(cat, "mtp.fc.weight");
+  uint16_t* hl = draft_alloc(m, H);
+  kernels::rms_norm_bf16(f, w(std::string(kLayer) + "input_layernorm.weight"), hl, c.norm_eps, m, H);
+  uint16_t* k = lin(hl, std::string(kLayer) + "self_attn.k_proj.weight");
+  const uint16_t* v = lin(hl, std::string(kLayer) + "self_attn.v_proj.weight");
+  kernels::rms_norm_bf16(k, w(std::string(kLayer) + "self_attn.k_norm.weight"), k, c.norm_eps, m * c.kv_heads, hd);
+  std::vector<Pos> pos;
+  std::vector<int32_t> index;
+  for (const DraftItem& item : items) {
+    if (item.slot < 0 || item.slot >= max_len_) throw std::runtime_error("rollout: a draft row outside the session's context");
+    pos.push_back(item.pos);
+    index.push_back(static_cast<int32_t>(static_cast<int64_t>(item.session) * max_len_ + item.slot));
+  }
+  std::vector<uint16_t> cos16, sin16;
+  rotary_tables(pos, &cos16, &sin16, nullptr, nullptr);
+  const DeviceBuffer cos = upload(cos16), sin = upload(sin16), at = upload(index);
+  kernels::partial_rotary_bf16(k, static_cast<const uint16_t*>(cos.data()), static_cast<const uint16_t*>(sin.data()), m, c.kv_heads, hd, c.rotary_dim());
+  kernels::scatter_rows_bf16(static_cast<uint16_t*>(draft_keys_.data()), static_cast<const int32_t*>(at.data()), k, m, kv_row);
+  kernels::scatter_rows_bf16(static_cast<uint16_t*>(draft_values_.data()), static_cast<const int32_t*>(at.data()), v, m, kv_row);
+  cuda_synchronize();  // the uploads are freed on return
+  *fused = f;
+  *normed = hl;
+}
+
+// The head's keys and values of the rows the last call committed: row i's from the embedding of row i + 1 and the
+// final state of row i, the last committed row of an earlier call standing in for the row before a call's first.
+void Rollout::draft_fill_call(const std::vector<SessionRows>& rows, const std::vector<int64_t>& before) {
+  const Config& c = config_;
+  const int64_t R = rows_, S = static_cast<int64_t>(rows.size()), H = c.hidden;
+  std::vector<DraftItem> items;
+  std::vector<int64_t> embedding_rows, state_rows;
+  for (int64_t s = 0; s < S; ++s) {
+    const int64_t first = row_begin_host_[static_cast<size_t>(s)];
+    const int64_t kept = rows[static_cast<size_t>(s)].commit < 0 ? rows[static_cast<size_t>(s)].count : rows[static_cast<size_t>(s)].commit;
+    const int32_t session = rows[static_cast<size_t>(s)].session;
+    for (int64_t t = 0; t < kept; ++t) {
+      const int64_t seq = before[static_cast<size_t>(s)] + t;
+      if (seq == 0) continue;  // a session's first row follows nothing
+      items.push_back({session, seq - 1, t > 0 ? row_pos_host_[static_cast<size_t>(first + t - 1)] : last_pos_[static_cast<size_t>(session)]});
+      embedding_rows.push_back(first + t);
+      state_rows.push_back(t > 0 ? first + t - 1 : R + s);
+    }
+  }
+  if (items.empty()) return;
+  const int64_t m = static_cast<int64_t>(items.size());
+  const size_t need = static_cast<size_t>(m * (12 * H + 4 * c.kv_heads * c.head_dim) + (R + S) * H) * 2 + (1u << 20);
+  draft_arena_.release(0);
+  if (draft_arena_.capacity() < need) draft_arena_.resize(need);
+  // the states the items read: this call's final states, then the calling sessions' last committed rows before it
+  uint16_t* states = draft_alloc(R + S, H);
+  kernels::copy_rows(states, H * 2, final_, H * 2, H * 2, R);
+  for (int64_t s = 0; s < S; ++s)
+    kernels::copy_rows(states + (R + s) * H, H * 2, static_cast<const uint16_t*>(last_final_.data()) + static_cast<int64_t>(rows[static_cast<size_t>(s)].session) * H, H * 2,
+                       H * 2, 1);
+  const DeviceBuffer e_at = upload(embedding_rows), s_at = upload(state_rows);
+  uint16_t* embedding = draft_alloc(m, H);
+  uint16_t* state = draft_alloc(m, H);
+  kernels::embedding_gather_bf16(embed_, static_cast<const int64_t*>(e_at.data()), embedding, m, H);
+  kernels::embedding_gather_bf16(states, static_cast<const int64_t*>(s_at.data()), state, m, H);
+  uint16_t* fused = nullptr;
+  uint16_t* normed = nullptr;
+  draft_fuse(embedding, state, items, &fused, &normed);
+}
+
+std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& context, const std::vector<DraftRow>& queries, int64_t count, bool sampled,
+                                                 float temperature) {
+  if (!has_draft_) throw std::runtime_error("rollout: the checkpoint has no draft head (mtp*.safetensors)");
+  const Config& c = config_;
+  const int64_t m = static_cast<int64_t>(queries.size()), mc = static_cast<int64_t>(context.size()), H = c.hidden, hd = c.head_dim;
+  draft_states.clear();
+  if (m == 0 || count <= 0) return std::vector<std::vector<int64_t>>(queries.size());
+  for (const std::vector<DraftRow>* list : {&context, &queries})
+    for (const DraftRow& r : *list)
+      if (r.row < 0 || r.row >= rows_) throw std::runtime_error("rollout: a draft row is not a row of the last call");
+  const int64_t widest = std::max(mc, m);
+  const size_t need = static_cast<size_t>(widest) * static_cast<size_t>(16 * H + 4 * c.intermediate + 6 * c.heads * hd + 4 * c.kv_heads * hd + 2 * c.vocab) * 2 + (1u << 20);
+  draft_arena_.release(0);
+  if (draft_arena_.capacity() < need) draft_arena_.resize(need);
+  const uint16_t* table = w("embed_tokens.weight");
+  auto gather = [&](const uint16_t* from, const std::vector<int64_t>& at, int64_t n) {
+    const DeviceBuffer index = upload(at);
+    uint16_t* out = draft_alloc(n, H);
+    kernels::embedding_gather_bf16(from, static_cast<const int64_t*>(index.data()), out, n, H);
+    cuda_synchronize();
+    return out;
+  };
+  uint16_t* fused = nullptr;
+  uint16_t* normed = nullptr;
+  if (mc > 0) {
+    const size_t mark = draft_arena_.mark();
+    std::vector<DraftItem> items;
+    std::vector<int64_t> tokens, at;
+    for (const DraftRow& r : context) {
+      items.push_back({r.session, row_seq_host_[static_cast<size_t>(r.row)], row_pos_host_[static_cast<size_t>(r.row)]});
+      tokens.push_back(r.token);
+      at.push_back(r.row);
+    }
+    draft_fuse(gather(table, tokens, mc), gather(final_, at, mc), items, &fused, &normed);
+    draft_arena_.release(mark);
+  }
+  auto lin = [&](const uint16_t* x, const std::string& name) {
+    const Param& p = param(name);
+    uint16_t* y = draft_alloc(m, p.shape[0]);
+    blas_.linear_bf16(x, p.data.data(), nullptr, y, m, p.shape[1], p.shape[0]);
+    return y;
+  };
+  uint16_t* prev = draft_alloc(m, H);  // the head's output of the last step
+  std::vector<DeviceBuffer> drafted;
+  for (int64_t j = 0; j < count; ++j) drafted.emplace_back(static_cast<size_t>(m) * 8);
+  std::vector<uint64_t> seeds;
+  std::vector<int64_t> first_tokens, at;
+  for (const DraftRow& r : queries) {
+    seeds.push_back(r.seed);
+    first_tokens.push_back(r.token);
+    at.push_back(r.row);
+  }
+  const DeviceBuffer seed = upload(seeds), temp = upload(std::vector<float>(static_cast<size_t>(m), temperature));
+  const DeviceBuffer first = upload(first_tokens);
+  const std::string layer = kLayer;
+  for (int64_t j = 0; j < count; ++j) {
+    const size_t mark = draft_arena_.mark();
+    std::vector<DraftItem> items;
+    std::vector<Pos> pos;
+    std::vector<int32_t> q_begin(1, 0), seq_len, block_table;
+    std::vector<int64_t> address;
+    int64_t total = 0;
+    for (const DraftRow& r : queries) {
+      const Pos at_row = row_pos_host_[static_cast<size_t>(r.row)];
+      const Pos p = j == 0 ? at_row : Pos{at_row[0] + j, at_row[0] + j, at_row[0] + j};
+      const int64_t slot = row_seq_host_[static_cast<size_t>(r.row)] + j;
+      items.push_back({r.session, slot, p});
+      pos.push_back(p);
+      q_begin.push_back(q_begin.back() + 1);
+      seq_len.push_back(static_cast<int32_t>(slot + 1));
+      total += slot + 1;
+      for (int64_t b = 0; b < table_width_; ++b) block_table.push_back(static_cast<int32_t>(r.session * table_width_ + b));
+      address.push_back(r.position + j);
+    }
+    uint16_t* embedding = draft_alloc(m, H);
+    kernels::embedding_gather_bf16(table, static_cast<const int64_t*>(j == 0 ? first.data() : drafted[static_cast<size_t>(j - 1)].data()), embedding, m, H);
+    const uint16_t* state = j == 0 ? gather(final_, at, m) : prev;
+    draft_fuse(embedding, state, items, &fused, &normed);
+    uint16_t* q = lin(normed, layer + "self_attn.q_proj.query");
+    const uint16_t* gate = lin(normed, layer + "self_attn.q_proj.gate");
+    kernels::rms_norm_bf16(q, w(layer + "self_attn.q_norm.weight"), q, c.norm_eps, m * c.heads, hd);
+    std::vector<uint16_t> cos16, sin16;
+    rotary_tables(pos, &cos16, &sin16, nullptr, nullptr);
+    const DeviceBuffer cos = upload(cos16), sin = upload(sin16), qb = upload(q_begin), sl = upload(seq_len), bt = upload(block_table), where = upload(address);
+    kernels::partial_rotary_bf16(q, static_cast<const uint16_t*>(cos.data()), static_cast<const uint16_t*>(sin.data()), m, c.heads, hd, c.rotary_dim());
+    uint16_t* attended = draft_alloc(m, c.heads * hd);
+    attend(q, static_cast<const uint16_t*>(draft_keys_.data()), static_cast<const uint16_t*>(draft_values_.data()), static_cast<const int32_t*>(bt.data()),
+           static_cast<const int32_t*>(qb.data()), static_cast<const int32_t*>(sl.data()), m, 1, total, attended);
+    kernels::mul_sigmoid_bf16(attended, gate, attended, m * c.heads * hd);
+    const uint16_t* mixed = lin(attended, layer + "self_attn.o_proj.weight");
+    uint16_t* y = draft_alloc(m, H);
+    kernels::add_bf16(fused, mixed, y, m * H);
+    uint16_t* h = draft_alloc(m, H);
+    kernels::rms_norm_bf16(y, w(layer + "post_attention_layernorm.weight"), h, c.norm_eps, m, H);
+    uint16_t* g = lin(h, layer + "mlp.gate_proj.weight");
+    const uint16_t* up = lin(h, layer + "mlp.up_proj.weight");
+    kernels::silu_bf16(g, g, m * c.intermediate);
+    kernels::mul_bf16(g, up, g, m * c.intermediate);
+    const uint16_t* down = lin(g, layer + "mlp.down_proj.weight");
+    kernels::add_bf16(y, down, y, m * H);
+    kernels::rms_norm_bf16(y, w("mtp.norm.weight"), prev, c.norm_eps, m, H);
+    const uint16_t* logits = lin(prev, "lm_head.weight");
+    int64_t* out = static_cast<int64_t*>(drafted[static_cast<size_t>(j)].data());
+    if (sampled) {
+      kernels::sample_gumbel_rows_bf16(logits, static_cast<const uint64_t*>(seed.data()), static_cast<const int64_t*>(where.data()),
+                                       static_cast<const float*>(temp.data()), out, m, c.vocab);
+    } else {
+      kernels::argmax_rows_bf16(logits, out, m, c.vocab);
+    }
+    cuda_synchronize();
+    if (keep_draft_states) {
+      std::vector<uint16_t> codes(static_cast<size_t>(m * H));
+      copy_device_to_host(codes.data(), prev, codes.size() * 2);
+      std::vector<float> values(codes.size());
+      for (size_t i = 0; i < codes.size(); ++i) values[i] = bf16_to_f32(codes[i]);
+      draft_states.push_back(std::move(values));
+    }
+    draft_arena_.release(mark);
+  }
+  std::vector<std::vector<int64_t>> result(static_cast<size_t>(m), std::vector<int64_t>(static_cast<size_t>(count)));
+  std::vector<int64_t> column(static_cast<size_t>(m));
+  for (int64_t j = 0; j < count; ++j) {
+    copy_device_to_host(column.data(), drafted[static_cast<size_t>(j)].data(), column.size() * 8);
+    for (int64_t i = 0; i < m; ++i) result[static_cast<size_t>(i)][static_cast<size_t>(j)] = column[static_cast<size_t>(i)];
+  }
+  return result;
+}
+
+}  // namespace flashrt_train::qwen3_5

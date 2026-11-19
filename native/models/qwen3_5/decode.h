@@ -1,0 +1,56 @@
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+#include "models/qwen3_5/rollout.h"
+
+// Sampled generation over a Rollout, with or without drafts.
+//
+// A stream's token at a position is a draw from the model's distribution there with noise addressed by (the
+// stream's seed, the position) (Rollout::sample). A draft is a guess of that draw. A step gives a stream's rows
+// [the tokens accepted at the last step, the last sampled token, the drafts], samples after the last sampled token
+// and after every draft, and keeps the drafts for as long as each equals the draw it guessed: the first draw that
+// differs from its draft is the stream's next token, and so is the draw after the last draft when all were right.
+//
+// So drafts never change what is generated. The tokens, their log-probabilities and the logits behind them are
+// those of generation without drafts, bit for bit, whatever the drafts are and wherever they come from; a drafter
+// decides only how many tokens a step yields (1 + the drafts that were right).
+namespace flashrt_train::qwen3_5 {
+
+struct Stream {
+  int32_t session = 0;
+  uint64_t seed = 0;
+  int64_t next = 0;      // the last sampled token: known, not yet given to the session
+  int64_t position = 0;  // its position (a generated token has the same index on the three rotary axes)
+  std::vector<int64_t> accepted;  // drafts that were right at the last step: they precede `next` and are given again, committed
+};
+
+struct Emitted {
+  std::vector<int64_t> tokens;     // 1 + the drafts that were right
+  std::vector<float> log_probs;    // of each, under the distribution it was drawn from
+};
+
+class Decoder {
+ public:
+  explicit Decoder(Rollout& rollout) : rollout_(rollout) {}
+
+  // One step of every stream; drafts[i] are stream i's guesses of the tokens after its `next` (any number, also
+  // none). The streams are advanced.
+  std::vector<Emitted> step(std::vector<Stream>& streams, const std::vector<std::vector<int64_t>>& drafts, float temperature = 1.0f);
+
+  // Drafts for the streams' next step from the rollout's draft head (Rollout::draft): `count` guesses of the
+  // tokens after each stream's `next`. To be called right after step() with the streams it advanced. sampled: the
+  // drafts are taken with the noise of the draws they guess.
+  std::vector<std::vector<int64_t>> propose(const std::vector<Stream>& streams, int64_t count, bool sampled, float temperature = 1.0f);
+
+ private:
+  struct Last {
+    size_t row = 0;                // the row of the step's `next`
+    std::vector<int64_t> tokens;   // what the step emitted
+  };
+  Rollout& rollout_;
+  std::vector<Last> last_;
+};
+
+}  // namespace flashrt_train::qwen3_5

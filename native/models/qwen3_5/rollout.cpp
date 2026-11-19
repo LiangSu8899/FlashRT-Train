@@ -34,7 +34,7 @@ bool kept_f32(const std::string& name) { return name.ends_with(".A_log") || name
 }  // namespace
 
 Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, int64_t layers, Profile profile)
-    : config_(Config::load(dir)), profile_(profile), max_sessions_(max_sessions), max_len_(max_len), arena_(1 << 20) {
+    : config_(Config::load(dir)), profile_(profile), max_sessions_(max_sessions), max_len_(max_len), arena_(1 << 20), draft_arena_(1 << 20) {
   if (layers > 0) {
     if (layers > config_.layers) throw std::runtime_error("rollout: the checkpoint has fewer layers than asked for");
     config_.layers = layers;
@@ -63,6 +63,15 @@ Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, 
       state_[static_cast<size_t>(i)] = DeviceBuffer(static_cast<size_t>(max_sessions_ * c.value_heads * 128 * 128) * 4);
     }
   }
+  has_draft_ = params_.count("mtp.fc.weight") != 0;
+  if (has_draft_) {
+    const size_t nbytes = static_cast<size_t>(max_sessions_ * max_len_ * c.kv_heads * c.head_dim) * 2;
+    draft_keys_ = DeviceBuffer(nbytes);
+    draft_values_ = DeviceBuffer(nbytes);
+    last_final_ = DeviceBuffer(static_cast<size_t>(max_sessions_ * c.hidden) * 2);
+    zero_device(last_final_.data(), last_final_.nbytes());
+  }
+  last_pos_.assign(static_cast<size_t>(max_sessions_), Pos{0, 0, 0});
   for (int32_t s = 0; s < max_sessions_; ++s) reset(s);
 }
 
@@ -70,7 +79,7 @@ void Rollout::load(const std::string& dir) {
   std::vector<std::string> files;
   for (const auto& entry : std::filesystem::directory_iterator(dir)) {
     const std::string name = entry.path().filename().string();
-    if (name.starts_with("model") && name.ends_with(".safetensors")) files.push_back(entry.path().string());
+    if ((name.starts_with("model") || name.starts_with("mtp")) && name.ends_with(".safetensors")) files.push_back(entry.path().string());
   }
   std::sort(files.begin(), files.end());
   if (files.empty()) throw std::runtime_error("rollout: no model*.safetensors in " + dir);
@@ -82,6 +91,8 @@ void Rollout::load(const std::string& dir) {
         name = e.name;
       } else if (e.name.starts_with(kPrefix)) {
         name = e.name.substr(std::strlen(kPrefix));
+      } else if (e.name.starts_with("mtp.")) {
+        name = e.name;  // the draft head keeps its prefix
       } else {
         continue;  // the vision tower and anything else are not this step's
       }
@@ -155,6 +166,34 @@ void Rollout::reset(int32_t session) {
   }
 }
 
+void Rollout::fork(int32_t from, int32_t to) {
+  const Config& c = config_;
+  if (from == to) return;
+  const int64_t length = lengths_.at(static_cast<size_t>(from)), kv_row = c.kv_heads * c.head_dim;
+  auto copy = [&](const DeviceBuffer& buffer, int64_t per_session, int64_t count) {  // bf16 elements
+    if (count <= 0) return;
+    uint16_t* base = static_cast<uint16_t*>(buffer.data());
+    kernels::copy_rows(base + static_cast<int64_t>(to) * per_session, count * 2, base + static_cast<int64_t>(from) * per_session, count * 2, count * 2, 1);
+  };
+  for (int64_t i = 0; i < c.layers; ++i) {
+    if (c.full_attention[static_cast<size_t>(i)]) {
+      copy(keys_[static_cast<size_t>(i)], max_len_ * kv_row, length * kv_row);
+      copy(values_[static_cast<size_t>(i)], max_len_ * kv_row, length * kv_row);
+    } else {
+      copy(carried_[static_cast<size_t>(i)], c.conv_channels() * (c.conv_width - 1), c.conv_channels() * (c.conv_width - 1));
+      copy(state_[static_cast<size_t>(i)], c.value_heads * 128 * 128 * 2, c.value_heads * 128 * 128 * 2);  // fp32 words as pairs of bf16 elements
+    }
+  }
+  if (has_draft_) {
+    copy(draft_keys_, max_len_ * kv_row, length * kv_row);
+    copy(draft_values_, max_len_ * kv_row, length * kv_row);
+    copy(last_final_, c.hidden, c.hidden);
+  }
+  cuda_synchronize();
+  lengths_.at(static_cast<size_t>(to)) = length;
+  last_pos_.at(static_cast<size_t>(to)) = last_pos_.at(static_cast<size_t>(from));
+}
+
 uint16_t* Rollout::linear(const uint16_t* x, const std::string& weight, int64_t rows) {
   const Param& p = param(weight);
   uint16_t* y = alloc(rows, p.shape[0]);
@@ -193,37 +232,74 @@ void Rollout::attention_layer(int64_t layer, const uint16_t* h, uint16_t* out) {
     kernels::copy_rows(values + at, kv_row * 2, v + first * kv_row, kv_row * 2, kv_row * 2, count);
   }
   uint16_t* attended = alloc(R, c.heads * hd);
-  const int64_t group = c.heads / c.kv_heads;
-  const int64_t need = kernels::paged_attention_scratch_bytes(pieces_, c.kv_heads, group, piece_tokens_, total_keys_, kChunk);
-  if (static_cast<int64_t>(scratch_.nbytes()) < need) scratch_ = DeviceBuffer(static_cast<size_t>(need));
+  attend(q, keys, values, static_cast<const int32_t*>(block_table_.data()), static_cast<const int32_t*>(q_begin_.data()),
+         static_cast<const int32_t*>(seq_len_.data()), pieces_, piece_tokens_, total_keys_, attended);
+  kernels::mul_sigmoid_bf16(attended, gate, attended, R * c.heads * hd);
+  const Param& o = param(layer_name(layer, "self_attn.o_proj.weight"));
+  blas_.linear_bf16(attended, o.data.data(), nullptr, out, R, o.shape[1], o.shape[0]);
+}
+
+void Rollout::attend(const uint16_t* q, const uint16_t* keys, const uint16_t* values, const int32_t* block_table, const int32_t* q_begin,
+                     const int32_t* seq_len, int64_t sequences, int64_t max_q, int64_t total_keys, uint16_t* out) {
+  const Config& c = config_;
+  const int64_t hd = c.head_dim, kv_row = c.kv_heads * hd, group = c.heads / c.kv_heads;
+  const int64_t need = kernels::paged_attention_scratch_bytes(sequences, c.kv_heads, group, max_q, total_keys, kChunk);
+  if (static_cast<int64_t>(scratch_.nbytes()) < need) {
+    cuda_synchronize();  // nothing queued may still use the old scratch
+    scratch_ = DeviceBuffer(static_cast<size_t>(need));
+  }
   kernels::PagedAttention p;
   p.q = q;
-  p.out = attended;
+  p.out = out;
   p.k = keys;
   p.v = values;
   p.block_stride = block_size_ * kv_row;
   p.head_stride = hd;
   p.slot_stride = kv_row;
-  p.block_table = static_cast<const int32_t*>(block_table_.data());
-  p.q_begin = static_cast<const int32_t*>(q_begin_.data());
-  p.seq_len = static_cast<const int32_t*>(seq_len_.data());
-  p.sequences = pieces_;
+  p.block_table = block_table;
+  p.q_begin = q_begin;
+  p.seq_len = seq_len;
+  p.sequences = sequences;
   p.table_width = table_width_;
   p.block_size = block_size_;
   p.q_heads = c.heads;
   p.kv_heads = c.kv_heads;
   p.head_dim = hd;
-  p.max_q = piece_tokens_;
-  p.max_total_keys = total_keys_;
+  p.max_q = max_q;
+  p.max_total_keys = total_keys;
   p.chunk = kChunk;
   p.scale = 1.0f / std::sqrt(static_cast<float>(hd));
   p.scratch = scratch_.data();
   p.scratch_bytes = static_cast<int64_t>(scratch_.nbytes());
   p.stream = compute_stream();
   kernels::paged_attention_bf16(p);
-  kernels::mul_sigmoid_bf16(attended, gate, attended, R * c.heads * hd);
-  const Param& o = param(layer_name(layer, "self_attn.o_proj.weight"));
-  blas_.linear_bf16(attended, o.data.data(), nullptr, out, R, o.shape[1], o.shape[0]);
+}
+
+void Rollout::rotary_tables(const std::vector<Pos>& pos, std::vector<uint16_t>* cos16, std::vector<uint16_t>* sin16, std::vector<float>* cos32,
+                            std::vector<float>* sin32) const {
+  const Config& c = config_;
+  const int64_t rot = c.rotary_dim(), half = rot / 2;
+  std::vector<float> inv_freq(static_cast<size_t>(half));
+  for (int64_t i = 0; i < half; ++i) inv_freq[static_cast<size_t>(i)] = 1.0f / std::pow(static_cast<float>(c.rope_theta), static_cast<float>(2 * i) / static_cast<float>(rot));
+  for (const Pos& p : pos) {
+    // frequency i belongs to the axis mrope_section interleaves it to: h at 1, 4, .. below 3 * section[1], w at
+    // 2, 5, .. below 3 * section[2], t elsewhere
+    for (int rep = 0; rep < 2; ++rep) {
+      for (int64_t i = 0; i < half; ++i) {
+        int axis = 0;
+        if (i % 3 == 1 && i < 3 * c.mrope_section[1]) axis = 1;
+        if (i % 3 == 2 && i < 3 * c.mrope_section[2]) axis = 2;
+        const float angle = inv_freq[static_cast<size_t>(i)] * static_cast<float>(p[static_cast<size_t>(axis)]);
+        if (cos32 != nullptr) {
+          cos32->push_back(std::cos(angle));
+          sin32->push_back(std::sin(angle));
+        } else {
+          cos16->push_back(f32_to_bf16(std::cos(angle)));
+          sin16->push_back(f32_to_bf16(std::sin(angle)));
+        }
+      }
+    }
+  }
 }
 
 void Rollout::delta_layer(int64_t layer, const uint16_t* h, uint16_t* out) {
@@ -278,12 +354,13 @@ void Rollout::append(const std::vector<SessionRows>& rows) {
   piece_tokens_ = std::max<int64_t>(1, 64 / group);  // rows of an attention block: tokens x the group's heads <= 64
   pieces_ = 0;
   total_keys_ = 0;
-  const int64_t rot = c.rotary_dim(), half = rot / 2;
   const bool stream = profile_ == Profile::fp32_stream;
   std::vector<uint16_t> cos_host, sin_host;
   std::vector<float> cos_wide, sin_wide;
-  std::vector<float> inv_freq(static_cast<size_t>(half));
-  for (int64_t i = 0; i < half; ++i) inv_freq[static_cast<size_t>(i)] = 1.0f / std::pow(static_cast<float>(c.rope_theta), static_cast<float>(2 * i) / static_cast<float>(rot));
+  std::vector<int64_t> before;
+  row_seq_host_.clear();
+  row_pos_host_.clear();
+  row_slot_host_.clear();
   for (size_t s = 0; s < rows.size(); ++s) {
     const SessionRows& r = rows[s];
     if (r.session < 0 || r.session >= max_sessions_) throw std::runtime_error("rollout: session out of range");
@@ -291,7 +368,9 @@ void Rollout::append(const std::vector<SessionRows>& rows) {
     const int64_t length = lengths_[static_cast<size_t>(r.session)];
     if (r.count <= 0 || length + r.count > max_len_) throw std::runtime_error("rollout: a session's rows do not fit its context");
     slot_host_.push_back(r.session);
-    commit.push_back(static_cast<int32_t>(r.count));
+    before.push_back(length);
+    if (r.commit > r.count) throw std::runtime_error("rollout: more committed rows than rows");
+    commit.push_back(static_cast<int32_t>(r.commit < 0 ? r.count : r.commit));
     for (int64_t t = 0; t < r.count; ++t) {
       row_session.push_back(static_cast<int32_t>(s));
       ids.push_back(r.ids[t]);
@@ -300,23 +379,9 @@ void Rollout::append(const std::vector<SessionRows>& rows) {
         const uint8_t* src = static_cast<const uint8_t*>(r.embeds) + static_cast<size_t>(r.embed_at[t]) * given_row_bytes;
         given.insert(given.end(), src, src + given_row_bytes);
       }
-      // frequency i belongs to the axis mrope_section interleaves it to: h at 1, 4, .. below 3 * section[1], w at
-      // 2, 5, .. below 3 * section[2], t elsewhere
-      for (int rep = 0; rep < 2; ++rep) {
-        for (int64_t i = 0; i < half; ++i) {
-          int axis = 0;
-          if (i % 3 == 1 && i < 3 * c.mrope_section[1]) axis = 1;
-          if (i % 3 == 2 && i < 3 * c.mrope_section[2]) axis = 2;
-          const float angle = inv_freq[static_cast<size_t>(i)] * static_cast<float>(r.pos[axis * r.count + t]);
-          if (stream) {
-            cos_wide.push_back(std::cos(angle));
-            sin_wide.push_back(std::sin(angle));
-          } else {
-            cos_host.push_back(f32_to_bf16(std::cos(angle)));
-            sin_host.push_back(f32_to_bf16(std::sin(angle)));
-          }
-        }
-      }
+      row_seq_host_.push_back(length + t);
+      row_pos_host_.push_back(Pos{r.pos[t], r.pos[r.count + t], r.pos[2 * r.count + t]});
+      row_slot_host_.push_back(r.session);
     }
     // the attention takes a few query tokens per sequence: a session's rows go in as consecutive pieces over the
     // same cache, each seeing the keys up to its last token
@@ -332,6 +397,11 @@ void Rollout::append(const std::vector<SessionRows>& rows) {
     row_begin_host_.push_back(static_cast<int32_t>(rows_));
   }
   const int64_t R = rows_;
+  if (stream) {
+    rotary_tables(row_pos_host_, nullptr, nullptr, &cos_wide, &sin_wide);
+  } else {
+    rotary_tables(row_pos_host_, &cos_host, &sin_host, nullptr, nullptr);
+  }
   slot_ = upload(slot_host_);
   row_session_ = upload(row_session);
   row_begin_ = upload(row_begin_host_);
@@ -364,6 +434,15 @@ void Rollout::append(const std::vector<SessionRows>& rows) {
     if (stream) {
       kernels::scatter_rows_f32(xf, static_cast<const int32_t*>(index.data()), static_cast<const float*>(rows_given.data()),
                                 static_cast<int64_t>(given_rows.size()), c.hidden);
+      if (has_draft_) {  // the draft head reads the rows' embeddings in bf16
+        std::vector<uint16_t> rounded(given.size() / 4);
+        const float* wide = reinterpret_cast<const float*>(given.data());
+        for (size_t i = 0; i < rounded.size(); ++i) rounded[i] = f32_to_bf16(wide[i]);
+        const DeviceBuffer rows_rounded = upload(rounded);
+        kernels::scatter_rows_bf16(x, static_cast<const int32_t*>(index.data()), static_cast<const uint16_t*>(rows_rounded.data()),
+                                   static_cast<int64_t>(given_rows.size()), c.hidden);
+        cuda_synchronize();
+      }
     } else {
       kernels::scatter_rows_bf16(x, static_cast<const int32_t*>(index.data()), static_cast<const uint16_t*>(rows_given.data()),
                                  static_cast<int64_t>(given_rows.size()), c.hidden);
@@ -388,6 +467,10 @@ void Rollout::append(const std::vector<SessionRows>& rows) {
       kernels::add_bf16(x, y, x, R * c.hidden);
     }
   };
+  if (has_draft_) {
+    embed_ = stream ? x : alloc(R, c.hidden);  // the bf16 stream is overwritten by the layers: a copy of its start
+    if (!stream) kernels::copy_rows(embed_, c.hidden * 2, x, c.hidden * 2, c.hidden * 2, R);
+  }
   if (tap) tap("embed", stream_ptr, stream_dtype, R, c.hidden);
   uint16_t* h = alloc(R, c.hidden);
   uint16_t* mix = alloc(R, c.hidden);
@@ -425,8 +508,35 @@ void Rollout::append(const std::vector<SessionRows>& rows) {
     logits_ = linear(final_, "lm_head.weight", R);
   }
   if (tap) tap("logits", logits_, logits_dtype(), R, c.vocab);
+  if (has_draft_) {
+    draft_fill_call(rows, before);
+    for (size_t s = 0; s < rows.size(); ++s) {
+      const int64_t kept = rows[s].commit < 0 ? rows[s].count : rows[s].commit;
+      if (kept <= 0) continue;
+      const int64_t last = row_begin_host_[s] + kept - 1;
+      kernels::copy_rows(static_cast<uint16_t*>(last_final_.data()) + static_cast<int64_t>(rows[s].session) * c.hidden, c.hidden * 2, final_ + last * c.hidden,
+                         c.hidden * 2, c.hidden * 2, 1);
+      last_pos_[static_cast<size_t>(rows[s].session)] = row_pos_host_[static_cast<size_t>(last)];
+    }
+  }
   cuda_synchronize();
-  for (size_t s = 0; s < rows.size(); ++s) lengths_[static_cast<size_t>(rows[s].session)] += rows[s].count;
+  for (size_t s = 0; s < rows.size(); ++s) lengths_[static_cast<size_t>(rows[s].session)] += rows[s].commit < 0 ? rows[s].count : rows[s].commit;
+}
+
+std::vector<int64_t> Rollout::sample(const std::vector<uint64_t>& seeds, const std::vector<int64_t>& positions, float temperature) {
+  if (static_cast<int64_t>(seeds.size()) != rows_ || static_cast<int64_t>(positions.size()) != rows_) throw std::runtime_error("rollout: one seed and one position per row of the last call");
+  const DeviceBuffer seed = upload(seeds), position = upload(positions), temp = upload(std::vector<float>(static_cast<size_t>(rows_), temperature));
+  DeviceBuffer out(static_cast<size_t>(rows_) * 8);
+  if (logits_dtype() == DType::F32) {
+    kernels::sample_gumbel_rows_f32(static_cast<const float*>(logits_), static_cast<const uint64_t*>(seed.data()), static_cast<const int64_t*>(position.data()),
+                                    static_cast<const float*>(temp.data()), static_cast<int64_t*>(out.data()), rows_, config_.vocab);
+  } else {
+    kernels::sample_gumbel_rows_bf16(static_cast<const uint16_t*>(logits_), static_cast<const uint64_t*>(seed.data()), static_cast<const int64_t*>(position.data()),
+                                     static_cast<const float*>(temp.data()), static_cast<int64_t*>(out.data()), rows_, config_.vocab);
+  }
+  std::vector<int64_t> host(static_cast<size_t>(rows_));
+  copy_device_to_host(host.data(), out.data(), host.size() * 8);
+  return host;
 }
 
 std::vector<float> Rollout::log_probs(const std::vector<int64_t>& targets) {

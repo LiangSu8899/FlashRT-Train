@@ -18,6 +18,9 @@ frt_train_test(test_paged_attention test_paged_attention.cpp)
 frt_train_test(test_gated_delta test_gated_delta.cpp)
 frt_train_test(test_lm_forward test_lm_forward.cpp)
 frt_train_test(replay_trajectory replay_trajectory.cpp)
+frt_train_test(test_lm_decode test_lm_decode.cpp)
+frt_train_test(test_lm_draft test_lm_draft.cpp)
+frt_train_test(generate_trajectory generate_trajectory.cpp)
 
 # Checkpoint level.
 frt_train_test(test_weights_load test_m0_load.cpp)

@@ -18,6 +18,19 @@ fp32 stream and round once to bf16, the rotary tables stay fp32 and the rotated 
 the logits are the fp32 products of the bf16 final states and head; every parameter holds a bf16 value. Written as
 reference_stream_bfloat16*.safetensors (the fp32 forward is the same function under either profile).
 
+tiny also writes a draft head (mtp.safetensors: the family's multi-token predictor, one full-attention layer over
+fused inputs fc[norm(embedding of the next token), norm(the target's final state)]) and its reference, in every
+bf16-profile dump:
+  mtp_first [n - 1, hidden]   the head's output at every row but the last, each row fused with the token after it and
+                              attending the rows before it (what the head holds over a context, teacher forced)
+  mtp_logits [n - 1, vocab]   the shared lm_head of mtp_first: the first draft at every row
+  mtp_chain_rows [m], mtp_chain_tokens [m, 3], mtp_chain_out [m, 3, hidden]
+                              from a few rows, three greedy drafts in a chain: draft j + 1 from the head's own output
+                              of draft j and draft j's token, one position further
+The host has no implementation of the head; this one is written with the host's own layer modules after the serving
+engines' (the next token's embedding first in the concatenation, the target's state after its final norm, a chained
+draft's state after the head's norm, a row's rotary position that of the target row it reads).
+
 The dumps, one file per dtype the host ran in (reference_float32.safetensors, reference_bfloat16.safetensors; with
 --device cuda the names end in _cuda):
   input_ids [n] int64, position_ids [4, n] int64 (text, t, h, w: a span of the sequence is laid out as an image grid),
@@ -71,6 +84,84 @@ def randomize(model, head, seed):
                 p.copy_(torch.randn(p.shape, generator=g))
             else:  # a linear's [out, in]
                 p.copy_(torch.randn(p.shape, generator=g) / p.shape[-1] ** 0.5)
+
+
+class DraftHead(torch.nn.Module):
+    """The multi-token predictor with the host's modules: fc over [norm(embedding), norm(state)], one full-attention
+    decoder layer's parameters, a final norm."""
+
+    def __init__(self, cfg, layer_idx):
+        super().__init__()
+        h = cfg.hidden_size
+        self.pre_fc_norm_embedding = M.Qwen3_5RMSNorm(h, eps=cfg.rms_norm_eps)
+        self.pre_fc_norm_hidden = M.Qwen3_5RMSNorm(h, eps=cfg.rms_norm_eps)
+        self.fc = torch.nn.Linear(2 * h, h, bias=False)
+        self.layers = torch.nn.ModuleList([M.Qwen3_5DecoderLayer(cfg, layer_idx)])  # a full-attention layer's index
+        self.norm = M.Qwen3_5RMSNorm(h, eps=cfg.rms_norm_eps)
+        self.cfg = cfg
+
+    def fuse(self, embedding, state):
+        return self.fc(torch.cat([self.pre_fc_norm_embedding(embedding), self.pre_fc_norm_hidden(state)], dim=-1))
+
+    def forward(self, fused, cos, sin):
+        """fused [n, hidden] with the rows' rotary tables cos / sin [n, rotated]: every row attends the rows up to
+        it. The host's attention arithmetic of a full-attention layer, written out (softmax in fp32)."""
+        layer, cfg = self.layers[0], self.cfg
+        attn = layer.self_attn
+        n, hd = fused.shape[0], cfg.head_dim
+        x = layer.input_layernorm(fused)
+        q, gate = torch.chunk(attn.q_proj(x).view(n, -1, 2 * hd), 2, dim=-1)
+        q = attn.q_norm(q).transpose(0, 1)[None]                       # [1, heads, n, hd]
+        k = attn.k_norm(attn.k_proj(x).view(n, -1, hd)).transpose(0, 1)[None]
+        v = attn.v_proj(x).view(n, -1, hd).transpose(0, 1)[None]
+        q, k = M.apply_rotary_pos_emb(q, k, cos[None], sin[None])
+        rep = cfg.num_attention_heads // cfg.num_key_value_heads
+        k, v = M.repeat_kv(k, rep), M.repeat_kv(v, rep)
+        w = torch.matmul(q, k.transpose(2, 3)) * hd ** -0.5
+        w = w + torch.full((n, n), float("-inf"), dtype=w.dtype).triu(1)
+        w = torch.softmax(w, dim=-1, dtype=torch.float32).to(q.dtype)
+        o = torch.matmul(w, v)[0].transpose(0, 1).reshape(n, -1) * torch.sigmoid(gate.reshape(n, -1))
+        y = fused + attn.o_proj(o)
+        y = y + layer.mlp(layer.post_attention_layernorm(y))
+        return self.norm(y)
+
+
+@torch.no_grad()
+def draft_reference(head, model, lm_head, out, ids, pos):
+    """The head's reference from the target's dumped final states (out["final"], this dtype's)."""
+    dtype = lm_head.dtype
+    n = ids.numel()
+    final = out["final"].to(dtype)
+    emb = model.embed_tokens(ids).to(dtype)
+    cos, sin = model.rotary_emb(final[None], pos[1:, None, :])
+    cos, sin = cos[0].to(dtype), sin[0].to(dtype)
+    fused = head.fuse(emb[1:], final[:-1])
+    first = head(fused, cos[:-1], sin[:-1])
+    out["mtp_first"] = first.float().clone()
+    out["mtp_logits"] = torch.nn.functional.linear(first, lm_head).float().clone()
+    rows = torch.tensor([n // 3, n // 2, n - 4, n - 2])
+    tokens, states = [], []
+    for r in rows.tolist():
+        seq, c, s_ = fused[: r + 1], cos[: r + 1], sin[: r + 1]
+        state, at = first[r], pos[1, r].item()
+        row_t, row_s = [], []
+        for j in range(3):
+            token = int(torch.nn.functional.linear(state, lm_head).float().argmax())
+            row_t.append(token)
+            row_s.append(state.float().clone())
+            if j == 2:
+                break
+            at += 1
+            step = torch.full((3, 1, 1), at, dtype=torch.int64)
+            cj, sj = model.rotary_emb(final[None, :1], step)
+            seq = torch.cat([seq, head.fuse(model.embed_tokens(torch.tensor([token])).to(dtype), state[None])])
+            c, s_ = torch.cat([c, cj[0].to(dtype)]), torch.cat([s_, sj[0].to(dtype)])
+            state = head(seq, c, s_)[-1]
+        tokens.append(row_t)
+        states.append(torch.stack(row_s))
+    out["mtp_chain_rows"] = rows
+    out["mtp_chain_tokens"] = torch.tensor(tokens)
+    out["mtp_chain_out"] = torch.stack(states)
 
 
 def header(path):
@@ -171,7 +262,7 @@ def keep_stream_fp32(model):
     model.norm.forward = lambda x: final(x).to(torch.bfloat16)
 
 
-def dump(model, head, ids, pos, dtype, path, extra, stored_f32, device, stream=False):
+def dump(model, head, ids, pos, dtype, path, extra, stored_f32, device, stream=False, draft=None):
     model = model.to(dtype).eval()
     if not stream:  # under fp32_stream the host holds every parameter in bf16
         for name, p in model.named_parameters():
@@ -197,6 +288,8 @@ def dump(model, head, ids, pos, dtype, path, extra, stored_f32, device, stream=F
     out["logits"] = logits[0].float().cpu().clone()
     for h in hooks:
         h.remove()
+    if draft is not None and not stream:
+        draft_reference(draft.to(dtype), model, head, out, ids, pos)
     save_file(out, path, metadata={k: str(v) for k, v in {**extra, "dtype": str(dtype), "device": device, **{"host_has_" + k: v for k, v in FAST.items()}}.items()})
     print(path, {k: tuple(v.shape) for k, v in out.items() if k in ("embed", "final", "logits")},
           "final rms", round(float(out["final"].pow(2).mean().sqrt()), 4), "logits rms", round(float(out["logits"].pow(2).mean().sqrt()), 4))
@@ -233,7 +326,19 @@ def main():
         save_file(state, os.path.join(out_dir, "model.safetensors"))
         json.dump({"model_type": "qwen3_5", "text_config": {**cfg.to_dict(), "mamba_ssm_dtype": "float32"}}, open(os.path.join(out_dir, "config.json"), "w"), indent=1)
         stored_f32 = {k[len("model.language_model."):]: v.clone() for k, v in state.items() if v.dtype == torch.float32}
+        draft = DraftHead(cfg, next(i for i, t in enumerate(cfg.layer_types) if t == "full_attention"))
+        g = torch.Generator().manual_seed(a.seed + 7)
+        with torch.no_grad():
+            for name, p in draft.named_parameters():
+                if name.endswith("norm.weight") or name.endswith("norm_embedding.weight") or name.endswith("norm_hidden.weight") or name.endswith("layernorm.weight"):
+                    p.copy_(0.2 * torch.randn(p.shape, generator=g))
+                else:
+                    p.copy_(torch.randn(p.shape, generator=g) / p.shape[-1] ** 0.5)
+        draft_state = {"mtp." + k: v.to(torch.bfloat16).contiguous() for k, v in draft.state_dict().items()}
+        draft.load_state_dict({k[len("mtp."):]: v.float() for k, v in draft_state.items()})
+        save_file(draft_state, os.path.join(out_dir, "mtp.safetensors"))
     else:
+        draft = None
         cfg, model, head, stored_f32 = load_layers(a.paths[0], a.layers, torch.float32 if torch.float32 in dtypes else torch.bfloat16)
     g = torch.Generator().manual_seed(a.seed + 1)
     ids = torch.randint(0, cfg.vocab_size, (a.tokens,), generator=g)
@@ -244,7 +349,7 @@ def main():
         keep_stream_fp32(model)
     for dtype in dtypes:
         dump(model, head, ids, pos, dtype, os.path.join(out_dir, f"reference_{'stream_' if stream else ''}{str(dtype).split('.')[-1]}{suffix}.safetensors"),
-             {"mode": a.mode, "layers": a.layers, "seed": a.seed, "profile": a.profile, "layer_types": ",".join(cfg.layer_types)}, stored_f32, a.device, stream)
+             {"mode": a.mode, "layers": a.layers, "seed": a.seed, "profile": a.profile, "layer_types": ",".join(cfg.layer_types)}, stored_f32, a.device, stream, draft)
 
 
 if __name__ == "__main__":

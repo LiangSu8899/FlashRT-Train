@@ -1,0 +1,233 @@
+// Sampled generation with and without drafts (models/qwen3_5/decode), and the sampler under it.
+//   test_lm_decode <checkpoint and reference dir> [layers=0] [profile=bf16|fp32_stream] [tokens=48]
+// The sampler (no checkpoint needed for these):
+//   noise     the device's Philox words == the host's, word for word
+//   draws     tokens drawn at 40,000 positions from one row of logits follow its softmax (chi-square, printed as
+//             z = (chi2 - df) / sqrt(2 df)); the same draws read against the softmax at another temperature must not
+//   address   a row's draw depends on its (seed, position) only: the same rows in another order and batch
+// Generation, from the reference sequence as a prompt, two streams with their own seeds:
+//   drafts    the tokens and log-probabilities generated without drafts == those generated with drafts that are
+//             all right, all wrong, and right with random corruptions, three per step, bit for bit; the tokens per
+//             step of each are printed (4, 1 and in between)
+// Control: another seed generates another sequence.
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "core/cuda_buffer.h"
+#include "core/safetensors.h"
+#include "kernels/kernels.h"
+#include "models/qwen3_5/decode.h"
+
+using namespace flashrt_train;
+
+namespace {
+
+int failures = 0;
+void report(bool ok, const std::string& text) {
+  std::printf("%s  %s\n", ok ? "ok  " : "FAIL", text.c_str());
+  if (!ok) ++failures;
+}
+
+template <typename T>
+DeviceBuffer upload(const std::vector<T>& host) {
+  DeviceBuffer b(host.size() * sizeof(T));
+  copy_host_to_device(b.data(), host.data(), host.size() * sizeof(T));
+  return b;
+}
+
+std::vector<int64_t> ints(const SafetensorsFile& f, const std::string& name) {
+  const SafetensorsEntry* e = f.find(name);
+  if (!e || e->dtype != DType::I64) throw std::runtime_error("reference: no int64 tensor " + name);
+  std::vector<int64_t> v(static_cast<size_t>(numel(e->shape)));
+  std::memcpy(v.data(), f.data(*e), v.size() * 8);
+  return v;
+}
+
+void sampler_checks() {
+  // noise
+  {
+    const int64_t count = 5000;
+    DeviceBuffer words(static_cast<size_t>(count) * 4);
+    kernels::sample_noise_words(0x0123456789abcdefull, (1ll << 33) + 77, static_cast<uint32_t*>(words.data()), count);
+    std::vector<uint32_t> got(static_cast<size_t>(count));
+    copy_device_to_host(got.data(), words.data(), got.size() * 4);
+    size_t d = 0;
+    for (int64_t i = 0; i < count; ++i) d += got[static_cast<size_t>(i)] != kernels::sample_noise_word_host(0x0123456789abcdefull, (1ll << 33) + 77, i);
+    report(d == 0, "noise: the device's Philox words == the host's (" + std::to_string(d) + " of 5000 differ)");
+  }
+  // draws from one row of logits at many positions
+  const int vocab = 60, rows = 40000;
+  std::mt19937 rng(5);
+  std::normal_distribution<float> normal(0.0f, 2.0f);
+  std::vector<float> z(vocab);
+  for (float& v : z) v = normal(rng);
+  std::vector<float> logits(static_cast<size_t>(rows) * vocab);
+  for (int r = 0; r < rows; ++r) std::copy(z.begin(), z.end(), logits.begin() + static_cast<size_t>(r) * vocab);
+  std::vector<uint64_t> seed(static_cast<size_t>(rows), 42);
+  std::vector<int64_t> position(static_cast<size_t>(rows));
+  for (int r = 0; r < rows; ++r) position[static_cast<size_t>(r)] = 1000 + r;
+  const std::vector<float> one(static_cast<size_t>(rows), 1.0f);
+  auto draw = [&](const std::vector<float>& l, const std::vector<uint64_t>& s, const std::vector<int64_t>& p) {
+    const DeviceBuffer dl = upload(l), ds = upload(s), dp = upload(p), dt = upload(std::vector<float>(p.size(), 1.0f));
+    DeviceBuffer out(p.size() * 8);
+    kernels::sample_gumbel_rows_f32(static_cast<const float*>(dl.data()), static_cast<const uint64_t*>(ds.data()), static_cast<const int64_t*>(dp.data()),
+                                    static_cast<const float*>(dt.data()), static_cast<int64_t*>(out.data()), static_cast<int64_t>(p.size()), vocab);
+    std::vector<int64_t> host(p.size());
+    copy_device_to_host(host.data(), out.data(), host.size() * 8);
+    return host;
+  };
+  const std::vector<int64_t> tokens = draw(logits, seed, position);
+  auto z_score = [&](double temperature) {
+    std::vector<double> p(vocab);
+    double m = z[0], sum = 0.0;
+    for (float v : z) m = std::max<double>(m, v);
+    for (int i = 0; i < vocab; ++i) sum += p[i] = std::exp((z[i] - m) / temperature);
+    std::vector<double> count(vocab, 0.0);
+    for (int64_t t : tokens) count[static_cast<size_t>(t)] += 1.0;
+    double chi2 = 0.0, pooled_o = 0.0, pooled_e = 0.0;
+    int df = -1;
+    for (int i = 0; i < vocab; ++i) {
+      const double e = p[i] / sum * rows;
+      if (e < 20.0) {
+        pooled_o += count[i];
+        pooled_e += e;
+      } else {
+        chi2 += (count[i] - e) * (count[i] - e) / e;
+        ++df;
+      }
+    }
+    if (pooled_e > 0.0) {
+      chi2 += (pooled_o - pooled_e) * (pooled_o - pooled_e) / pooled_e;
+      ++df;
+    }
+    return (chi2 - df) / std::sqrt(2.0 * df);
+  };
+  char text[200];
+  const double fit = z_score(1.0), other = z_score(1.3);
+  std::snprintf(text, sizeof text, "draws: 40,000 tokens against the row's softmax z = %.2f (|z| < 5); against the softmax at temperature 1.3 z = %.1f (must exceed 20)", fit, other);
+  report(std::fabs(fit) < 5.0 && other > 20.0, text);
+  // address: the rows reversed, in two batches
+  {
+    std::vector<int64_t> rp(position.rbegin(), position.rend());
+    const size_t half = rp.size() / 2;
+    std::vector<float> l1(logits.begin(), logits.begin() + half * vocab), l2(logits.begin() + half * vocab, logits.end());
+    std::vector<int64_t> p1(rp.begin(), rp.begin() + half), p2(rp.begin() + half, rp.end());
+    std::vector<uint64_t> s1(half, 42), s2(rp.size() - half, 42);
+    std::vector<int64_t> again = draw(l1, s1, p1);
+    const std::vector<int64_t> second = draw(l2, s2, p2);
+    again.insert(again.end(), second.begin(), second.end());
+    std::reverse(again.begin(), again.end());
+    size_t d = 0;
+    for (size_t i = 0; i < tokens.size(); ++i) d += again[i] != tokens[i];
+    report(d == 0, "address: the same (seed, position) rows in another order and batch (" + std::to_string(d) + " draws differ)");
+  }
+}
+
+struct Generated {
+  std::vector<int64_t> tokens;
+  std::vector<float> log_probs;
+  int steps = 0;
+};
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  try {
+    sampler_checks();
+    if (argc < 2) {
+      std::printf("no checkpoint given: the generation checks are skipped\n");
+      std::printf(failures ? "%d FAILED\n" : "all ok\n", failures);
+      return failures ? 1 : 0;
+    }
+    const std::string dir = argv[1];
+    const int64_t layers = argc > 2 ? std::atoll(argv[2]) : 0;
+    const std::string profile_name = argc > 3 ? argv[3] : "bf16";
+    const int64_t want = argc > 4 ? std::atoll(argv[4]) : 48;
+    const qwen3_5::Profile profile = profile_name == "fp32_stream" ? qwen3_5::Profile::fp32_stream : qwen3_5::Profile::bf16;
+    SafetensorsFile ref(dir + "/reference_float32.safetensors");
+    const std::vector<int64_t> ids = ints(ref, "input_ids"), pos4 = ints(ref, "position_ids");
+    const int64_t n = static_cast<int64_t>(ids.size());
+    qwen3_5::Rollout rollout(dir, 2, 1024, layers, profile);
+    qwen3_5::Decoder decoder(rollout);
+    const int64_t vocab = rollout.config().vocab;
+    std::printf("profile %s, prompt %lld tokens, %lld generated per stream\n", profile_name.c_str(), static_cast<long long>(n), static_cast<long long>(want));
+
+    // Two streams over the same prompt with their own seeds. mode: 0 no drafts; 1 drafts all right; 2 all wrong;
+    // 3 right with a third of them replaced. `truth` is the sequence without drafts (what a right draft is).
+    auto generate = [&](int mode, const std::vector<uint64_t>& seeds, const std::vector<std::vector<int64_t>>& truth) {
+      std::vector<qwen3_5::Stream> streams(2);
+      std::vector<int64_t> prompt_pos;
+      for (int axis = 1; axis < 4; ++axis) prompt_pos.insert(prompt_pos.end(), pos4.begin() + axis * n, pos4.begin() + axis * n + n - 1);
+      for (int s = 0; s < 2; ++s) {
+        rollout.reset(s);
+        rollout.append({{s, n - 1, ids.data(), prompt_pos.data()}});
+        streams[static_cast<size_t>(s)] = {s, seeds[static_cast<size_t>(s)], ids[static_cast<size_t>(n - 1)], pos4[static_cast<size_t>(n + n - 1)], {}};
+      }
+      std::vector<Generated> out(2);
+      std::mt19937 rng(17 + mode);
+      while (static_cast<int64_t>(out[0].tokens.size()) < want || static_cast<int64_t>(out[1].tokens.size()) < want) {
+        std::vector<std::vector<int64_t>> drafts(2);
+        for (size_t s = 0; s < 2; ++s) {
+          for (int j = 0; mode != 0 && j < 3; ++j) {
+            const size_t at = out[s].tokens.size() + static_cast<size_t>(j);
+            int64_t token = at < truth[s].size() ? truth[s][at] : 0;
+            if (mode == 2 || (mode == 3 && rng() % 3 == 0)) token = (token + 1 + static_cast<int64_t>(rng() % static_cast<unsigned>(vocab - 1))) % vocab;
+            drafts[s].push_back(token);
+          }
+        }
+        const std::vector<qwen3_5::Emitted> e = decoder.step(streams, drafts);
+        for (size_t s = 0; s < 2; ++s) {
+          out[s].tokens.insert(out[s].tokens.end(), e[s].tokens.begin(), e[s].tokens.end());
+          out[s].log_probs.insert(out[s].log_probs.end(), e[s].log_probs.begin(), e[s].log_probs.end());
+          ++out[s].steps;
+        }
+      }
+      return out;
+    };
+    const std::vector<uint64_t> seeds = {1234, 987654321};
+    const std::vector<Generated> plain = generate(0, seeds, {});
+    // the drafts of the other modes guess the plain sequence: generate it past `want` so that every draft has a truth
+    std::vector<std::vector<int64_t>> truth = {plain[0].tokens, plain[1].tokens};
+    const char* names[] = {"", "all right", "all wrong", "a third wrong"};
+    for (int mode = 1; mode <= 3; ++mode) {
+      const std::vector<Generated> got = generate(mode, seeds, truth);
+      size_t d = 0, compared = 0;
+      double per_step = 0.0;
+      for (size_t s = 0; s < 2; ++s) {
+        const size_t m = std::min<size_t>(static_cast<size_t>(want), std::min(got[s].tokens.size(), plain[s].tokens.size()));
+        for (size_t i = 0; i < m; ++i) {
+          d += got[s].tokens[i] != plain[s].tokens[i];
+          d += std::memcmp(&got[s].log_probs[i], &plain[s].log_probs[i], 4) != 0;
+        }
+        compared += m;
+        per_step += static_cast<double>(got[s].tokens.size()) / got[s].steps / 2.0;
+      }
+      char text[200];
+      std::snprintf(text, sizeof text, "drafts %s: tokens and log-probabilities == without drafts (%zu of %zu differ); %.2f tokens per step", names[mode], d,
+                    2 * compared, per_step);
+      report(d == 0 && compared == static_cast<size_t>(2 * want), text);
+    }
+    {
+      const std::vector<Generated> other = generate(0, {seeds[1], seeds[0]}, {});
+      size_t same = 0;
+      for (int64_t i = 0; i < want; ++i) same += other[0].tokens[static_cast<size_t>(i)] == plain[0].tokens[static_cast<size_t>(i)];
+      size_t swapped = 0;
+      for (int64_t i = 0; i < want; ++i) swapped += other[0].tokens[static_cast<size_t>(i)] != plain[1].tokens[static_cast<size_t>(i)];
+      char text[200];
+      std::snprintf(text, sizeof text, "control, the seeds exchanged: stream 0 repeats %zu of %lld of its old tokens (must be few) and differs from the other stream's old sequence in %zu (must be 0)",
+                    same, static_cast<long long>(want), swapped);
+      report(same < static_cast<size_t>(want) / 2 && swapped == 0, text);
+    }
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "error: %s\n", e.what());
+    return 2;
+  }
+  std::printf(failures ? "%d FAILED\n" : "all ok\n", failures);
+  return failures ? 1 : 0;
+}

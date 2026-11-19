@@ -230,6 +230,19 @@ void scatter_rows_f32(float* dst, const int32_t* index, const float* src, int64_
 // (decoder_rows.cu); a row's result depends on the row alone.
 void log_prob_rows_f32(const float* logits, const int64_t* ids, float* log_prob, float* lse, int64_t rows, int64_t vocab);
 void log_prob_rows_bf16(const uint16_t* logits, const int64_t* ids, float* log_prob, float* lse, int64_t rows, int64_t vocab);
+// A draw per row from softmax(z / temperature[row]) by the Gumbel-max rule with addressed noise: token = argmax_i
+// (z_i / T + G_i), G_i a standard Gumbel variate from Philox4x32-10 at counter (i, position[row]) under key
+// seed[row], the lowest index on ties. The draw depends on the row's logits, its seed and its position: the same
+// token whatever batch, call or step the row is computed in.
+void sample_gumbel_rows_f32(const float* logits, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token, int64_t rows,
+                            int64_t vocab);
+void sample_gumbel_rows_bf16(const uint16_t* logits, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token, int64_t rows,
+                             int64_t vocab);
+// token[row] = the index of the row's largest logit, the lowest on ties.
+void argmax_rows_bf16(const uint16_t* logits, int64_t* token, int64_t rows, int64_t vocab);
+// The Philox words behind the noise of indices 0 .. count - 1 at (seed, position), on the device and on the host.
+void sample_noise_words(uint64_t seed, int64_t position, uint32_t* out, int64_t count);
+uint32_t sample_noise_word_host(uint64_t seed, int64_t position, int64_t index);
 // [b, l, h, d] <-> [b, h, l, d]
 void permute_blhd_to_bhld_bf16(const uint16_t* in, uint16_t* out, int64_t batch, int64_t len, int64_t heads,
                                int64_t head_dim);
