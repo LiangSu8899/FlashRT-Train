@@ -181,8 +181,17 @@ int main(int argc, char** argv) {
       for (int64_t i = 0; i < want; ++i) d += tokens[static_cast<size_t>(i)] != plain[0].tokens[static_cast<size_t>(i)];
       report(d == 0, "fork: a copy of a session, with sampled drafts, generates the session's tokens (" + std::to_string(d) + " differ)");
     }
-    const char* names[] = {"", "greedy", "sampled with the draws' noise"};
-    for (int mode = 1; mode <= 2; ++mode) {
+    // the last two rounds draft from a list of the vocabulary: every token (the drafts, so the steps, of no list), then
+    // two tokens of every three (fewer drafts right, the same output)
+    const char* names[] = {"", "greedy", "sampled with the draws' noise", "sampled, from a list of every token", "sampled, from a list of two tokens in three"};
+    std::vector<int64_t> steps_sampled;
+    for (int round = 1; round <= 4; ++round) {
+      const int mode = round == 1 ? 1 : 2;
+      std::vector<int64_t> list;
+      const int64_t vocab = rollout.config().vocab;
+      for (int64_t t = 0; t < vocab && round >= 3; ++t)
+        if (round == 3 || t % 3 != 0) list.push_back(t);
+      rollout.set_draft_list(list);
       const std::vector<Generated> got = generate(mode);
       size_t d = 0;
       double per_step = 0.0;
@@ -193,11 +202,15 @@ int main(int argc, char** argv) {
         }
         per_step += static_cast<double>(got[s].tokens.size()) / got[s].steps / 2.0;
       }
-      char text[200];
-      std::snprintf(text, sizeof text, "drafts %s: tokens and log-probabilities == without drafts (%zu of %lld differ); %.2f tokens per step", names[mode], d,
+      char text[240];
+      std::snprintf(text, sizeof text, "drafts %s: tokens and log-probabilities == without drafts (%zu of %lld differ); %.2f tokens per step", names[round], d,
                     static_cast<long long>(4 * want), per_step);
       report(d == 0, text);
+      if (round == 2) steps_sampled = {got[0].steps, got[1].steps};
+      if (round == 3)
+        report(got[0].steps == steps_sampled[0] && got[1].steps == steps_sampled[1], "a list of every token drafts what no list does (the same steps)");
     }
+    rollout.set_draft_list({});
   } catch (const std::exception& e) {
     std::fprintf(stderr, "error: %s\n", e.what());
     return 2;

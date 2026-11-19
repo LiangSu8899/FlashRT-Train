@@ -1,6 +1,8 @@
 #pragma once
 
 #include <array>
+#include <chrono>
+#include <map>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -69,6 +71,7 @@ struct DraftRow {
 
 class Rollout {
  public:
+  static constexpr int64_t kReferenceRows = 64;  // the row count whose GEMM algorithms every call runs
   // dir: config.json and model*.safetensors in the family's layout (model.language_model.*, lm_head.weight).
   // layers > 0 keeps the first `layers` decoder layers (a reference dump of a truncated model).
   Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, int64_t layers = 0, Profile profile = Profile::bf16);
@@ -104,6 +107,11 @@ class Rollout {
   // by (seed, position), the noise of the draw it guesses (kernels::sample_gumbel_rows); otherwise the plain argmax.
   // A draft is a guess: nothing it does changes what a session holds or what is generated.
   bool has_draft_head() const { return has_draft_; }
+  // The draft head proposes from these tokens only (ascending ids; empty: the whole vocabulary): its output projection
+  // reads the list's rows of lm_head instead of all of them. A draft is a guess that the verify step checks against
+  // the draw, so the list changes how often drafts are right and never what is generated.
+  void set_draft_list(const std::vector<int64_t>& ids);
+  int64_t draft_list_size() const { return draft_list_count_; }
   std::vector<std::vector<int64_t>> draft(const std::vector<DraftRow>& context, const std::vector<DraftRow>& queries, int64_t count, bool sampled,
                                           float temperature = 1.0f);
   // With keep_draft_states set, draft() leaves the head's output of every step here: [step][queries * hidden].
@@ -115,6 +123,12 @@ class Rollout {
   std::function<void(const std::string& name, const void* data, DType dtype, int64_t rows, int64_t dim)> tap;
 
   Blas& blas() { return blas_; }
+
+  // Where a call's time goes, when time_phases is set: every phase is followed by a synchronization and its wall time
+  // added under its name (the synchronizations cost time of their own: the shares are the reading, not the total).
+  bool time_phases = false;
+  std::map<std::string, double> profile_seconds;
+  void lap(const char* name);
 
  private:
   const Param& param(const std::string& name) const;
@@ -157,12 +171,15 @@ class Rollout {
   bool has_draft_ = false;
   Arena draft_arena_;
   DeviceBuffer draft_keys_, draft_values_, last_final_;
+  DeviceBuffer draft_list_ids_, draft_list_head_;  // the list's token ids [count] and its rows of lm_head [count, hidden]
+  int64_t draft_list_count_ = 0;
   std::vector<Pos> last_pos_;
 
   // the call in progress
   int64_t rows_ = 0, sessions_ = 0, pieces_ = 0, piece_tokens_ = 0, total_keys_ = 0;
   std::vector<int32_t> row_begin_host_, slot_host_;
   DeviceBuffer slot_, row_session_, row_begin_, commit_, block_table_, q_begin_, seq_len_, cos_, sin_, ids_;
+  std::chrono::steady_clock::time_point lap_start_ = std::chrono::steady_clock::now();
   void* logits_ = nullptr;
   uint16_t* embed_ = nullptr;             // the rows' input embeddings, bf16 (given rows rounded)
   std::vector<int64_t> row_seq_host_;     // a row's index in its session

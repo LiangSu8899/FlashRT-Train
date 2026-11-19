@@ -111,6 +111,24 @@ void Rollout::draft_fill_call(const std::vector<SessionRows>& rows, const std::v
   draft_fuse(embedding, state, items, &fused, &normed);
 }
 
+void Rollout::set_draft_list(const std::vector<int64_t>& ids) {
+  const Config& c = config_;
+  for (size_t i = 0; i < ids.size(); ++i)
+    if (ids[i] < 0 || ids[i] >= c.vocab || (i > 0 && ids[i] <= ids[i - 1])) throw std::runtime_error("rollout: a draft list is ascending token ids");
+  cuda_synchronize();
+  draft_list_count_ = static_cast<int64_t>(ids.size());
+  if (ids.empty()) {
+    draft_list_ids_ = DeviceBuffer();
+    draft_list_head_ = DeviceBuffer();
+    return;
+  }
+  draft_list_ids_ = upload(ids);
+  draft_list_head_ = DeviceBuffer(ids.size() * static_cast<size_t>(c.hidden) * 2);
+  kernels::embedding_gather_bf16(w("lm_head.weight"), static_cast<const int64_t*>(draft_list_ids_.data()), static_cast<uint16_t*>(draft_list_head_.data()),
+                                 draft_list_count_, c.hidden);
+  cuda_synchronize();
+}
+
 std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& context, const std::vector<DraftRow>& queries, int64_t count, bool sampled,
                                                  float temperature) {
   if (!has_draft_) throw std::runtime_error("rollout: the checkpoint has no draft head (mtp*.safetensors)");
@@ -118,6 +136,7 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
   const int64_t m = static_cast<int64_t>(queries.size()), mc = static_cast<int64_t>(context.size()), H = c.hidden, hd = c.head_dim;
   draft_states.clear();
   if (m == 0 || count <= 0) return std::vector<std::vector<int64_t>>(queries.size());
+  lap(nullptr);
   for (const std::vector<DraftRow>* list : {&context, &queries})
     for (const DraftRow& r : *list)
       if (r.row < 0 || r.row >= rows_) throw std::runtime_error("rollout: a draft row is not a row of the last call");
@@ -212,13 +231,25 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
     const uint16_t* down = lin(g, layer + "mlp.down_proj.weight");
     kernels::add_bf16(y, down, y, m * H);
     kernels::rms_norm_bf16(y, w("mtp.norm.weight"), prev, c.norm_eps, m, H);
-    const uint16_t* logits = lin(prev, "lm_head.weight");
     int64_t* out = static_cast<int64_t*>(drafted[static_cast<size_t>(j)].data());
-    if (sampled) {
-      kernels::sample_gumbel_rows_bf16(logits, static_cast<const uint64_t*>(seed.data()), static_cast<const int64_t*>(where.data()),
-                                       static_cast<const float*>(temp.data()), out, m, c.vocab);
+    if (draft_list_count_ > 0) {
+      const int64_t* list = static_cast<const int64_t*>(draft_list_ids_.data());
+      uint16_t* logits = draft_alloc(m, draft_list_count_);
+      blas_.linear_bf16(prev, draft_list_head_.data(), nullptr, logits, m, H, draft_list_count_);
+      if (sampled) {
+        kernels::sample_gumbel_listed_bf16(logits, list, static_cast<const uint64_t*>(seed.data()), static_cast<const int64_t*>(where.data()),
+                                           static_cast<const float*>(temp.data()), out, m, draft_list_count_);
+      } else {
+        kernels::argmax_listed_bf16(logits, list, out, m, draft_list_count_);
+      }
     } else {
-      kernels::argmax_rows_bf16(logits, out, m, c.vocab);
+      const uint16_t* logits = lin(prev, "lm_head.weight");
+      if (sampled) {
+        kernels::sample_gumbel_rows_bf16(logits, static_cast<const uint64_t*>(seed.data()), static_cast<const int64_t*>(where.data()),
+                                         static_cast<const float*>(temp.data()), out, m, c.vocab);
+      } else {
+        kernels::argmax_rows_bf16(logits, out, m, c.vocab);
+      }
     }
     cuda_synchronize();
     if (keep_draft_states) {
@@ -236,6 +267,7 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
     copy_device_to_host(column.data(), drafted[static_cast<size_t>(j)].data(), column.size() * 8);
     for (int64_t i = 0; i < m; ++i) result[static_cast<size_t>(i)][static_cast<size_t>(j)] = column[static_cast<size_t>(i)];
   }
+  lap("drafts: the draft head");
   return result;
 }
 

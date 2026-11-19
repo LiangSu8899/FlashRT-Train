@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <stdexcept>
@@ -43,8 +44,13 @@ Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, 
   if (max_len_ % block_size_ != 0) throw std::runtime_error("rollout: max_len must be a multiple of the cache block (256)");
   table_width_ = max_len_ / block_size_;
   // a row's result must not depend on the rows it is computed with: every linear runs the algorithm of one reference
-  // row count
-  blas_.set_invariant(true);
+  // row count. A rollout's calls are a few rows (decode, verify, a few sessions) and a few hundred (a turn's
+  // observation), not a training batch's thousands; the algorithms cuBLASLt ranks first at kReferenceRows run those at
+  // about the speed of each call's own first choice (tests/native/probe_pinned_gemm lists the candidates by shape).
+  // Whatever replays a rollout bit for bit must use the same reference. FRT_TRAIN_LM_REFERENCE_ROWS overrides it.
+  int64_t reference_rows = kReferenceRows;
+  if (const char* rows = std::getenv("FRT_TRAIN_LM_REFERENCE_ROWS")) reference_rows = std::atoll(rows);
+  blas_.set_invariant(true, reference_rows, Blas::kReferenceBatch);
   blas_.set_reference_width(0);
   load(dir);
   lengths_.assign(static_cast<size_t>(max_sessions_), 0);
@@ -166,6 +172,14 @@ void Rollout::reset(int32_t session) {
   }
 }
 
+void Rollout::lap(const char* name) {
+  if (!time_phases) return;
+  cuda_synchronize();
+  const auto now = std::chrono::steady_clock::now();
+  if (name != nullptr) profile_seconds[name] += std::chrono::duration<double>(now - lap_start_).count();
+  lap_start_ = now;
+}
+
 void Rollout::fork(int32_t from, int32_t to) {
   const Config& c = config_;
   if (from == to) return;
@@ -208,6 +222,7 @@ void Rollout::attention_layer(int64_t layer, const uint16_t* h, uint16_t* out) {
   const uint16_t* gate = linear(h, layer_name(layer, "self_attn.q_proj.gate"), R);
   uint16_t* k = linear(h, layer_name(layer, "self_attn.k_proj.weight"), R);
   const uint16_t* v = linear(h, layer_name(layer, "self_attn.v_proj.weight"), R);
+  lap("attention: projections");
   kernels::rms_norm_bf16(q, w(layer_name(layer, "self_attn.q_norm.weight")), q, c.norm_eps, R * c.heads, hd);
   kernels::rms_norm_bf16(k, w(layer_name(layer, "self_attn.k_norm.weight")), k, c.norm_eps, R * c.kv_heads, hd);
   if (profile_ == Profile::fp32_stream) {
@@ -231,12 +246,15 @@ void Rollout::attention_layer(int64_t layer, const uint16_t* h, uint16_t* out) {
     kernels::copy_rows(keys + at, kv_row * 2, k + first * kv_row, kv_row * 2, kv_row * 2, count);
     kernels::copy_rows(values + at, kv_row * 2, v + first * kv_row, kv_row * 2, kv_row * 2, count);
   }
+  lap("attention: norms, rotary, cache write");
   uint16_t* attended = alloc(R, c.heads * hd);
   attend(q, keys, values, static_cast<const int32_t*>(block_table_.data()), static_cast<const int32_t*>(q_begin_.data()),
          static_cast<const int32_t*>(seq_len_.data()), pieces_, piece_tokens_, total_keys_, attended);
+  lap("attention: kernel");
   kernels::mul_sigmoid_bf16(attended, gate, attended, R * c.heads * hd);
   const Param& o = param(layer_name(layer, "self_attn.o_proj.weight"));
   blas_.linear_bf16(attended, o.data.data(), nullptr, out, R, o.shape[1], o.shape[0]);
+  lap("attention: gate and output projection");
 }
 
 void Rollout::attend(const uint16_t* q, const uint16_t* keys, const uint16_t* values, const int32_t* block_table, const int32_t* q_begin,
@@ -312,10 +330,12 @@ void Rollout::delta_layer(int64_t layer, const uint16_t* h, uint16_t* out) {
   const int32_t* slot = static_cast<const int32_t*>(slot_.data());
   const int32_t* row_begin = static_cast<const int32_t*>(row_begin_.data());
   const int32_t* commit = static_cast<const int32_t*>(commit_.data());
+  lap("delta: projections");
   uint16_t* mixed = alloc(R, c.conv_channels());
   kernels::causal_conv_silu_bf16(qkv, w(layer_name(layer, "linear_attn.conv1d.weight")), static_cast<uint16_t*>(carried_[static_cast<size_t>(layer)].data()),
                                  slot, static_cast<const int32_t*>(row_session_.data()), row_begin, commit, mixed, sessions_, R,
                                  c.conv_channels(), c.conv_width);
+  lap("delta: convolution");
   uint16_t* core = alloc(R, c.value_dim());
   kernels::GatedDeltaScan g;
   g.qkv = mixed;
@@ -335,12 +355,15 @@ void Rollout::delta_layer(int64_t layer, const uint16_t* h, uint16_t* out) {
   g.value_heads = c.value_heads;
   g.norm_eps = c.norm_eps;
   kernels::gated_delta_scan_bf16(g);
+  lap("delta: rule");
   const Param& o = param(layer_name(layer, "linear_attn.out_proj.weight"));
   blas_.linear_bf16(core, o.data.data(), nullptr, out, R, o.shape[1], o.shape[0]);
+  lap("delta: output projection");
 }
 
 void Rollout::append(const std::vector<SessionRows>& rows) {
   const Config& c = config_;
+  lap(nullptr);
   sessions_ = static_cast<int64_t>(rows.size());
   rows_ = 0;
   row_begin_host_.assign(1, 0);
@@ -419,6 +442,7 @@ void Rollout::append(const std::vector<SessionRows>& rows) {
   arena_.release(0);
   if (arena_.capacity() < need) arena_.resize(need);
 
+  lap("call: host arrays and uploads");
   // the residual stream x: bf16, or fp32 with the embedding widened
   uint16_t* x = alloc(R, c.hidden);
   kernels::embedding_gather_bf16(w("embed_tokens.weight"), static_cast<const int64_t*>(ids_.data()), x, R, c.hidden);
@@ -474,9 +498,11 @@ void Rollout::append(const std::vector<SessionRows>& rows) {
   if (tap) tap("embed", stream_ptr, stream_dtype, R, c.hidden);
   uint16_t* h = alloc(R, c.hidden);
   uint16_t* mix = alloc(R, c.hidden);
+  lap("call: embedding");
   for (int64_t i = 0; i < c.layers; ++i) {
     const size_t mark = arena_.mark();
     norm(layer_name(i, "input_layernorm.weight"), h);
+    lap("layer: norms and residual adds");
     if (c.full_attention[static_cast<size_t>(i)]) {
       attention_layer(i, h, mix);
     } else {
@@ -485,16 +511,20 @@ void Rollout::append(const std::vector<SessionRows>& rows) {
     if (tap) tap("mix_" + std::to_string(i), mix, DType::BF16, R, c.hidden);
     add(mix);
     norm(layer_name(i, "post_attention_layernorm.weight"), h);
+    lap("layer: norms and residual adds");
     uint16_t* gate = linear(h, layer_name(i, "mlp.gate_proj.weight"), R);
     const uint16_t* up = linear(h, layer_name(i, "mlp.up_proj.weight"), R);
+    lap("mlp: gate and up projections");
     kernels::silu_bf16(gate, gate, R * c.intermediate);
     kernels::mul_bf16(gate, up, gate, R * c.intermediate);
+    lap("mlp: activation");
     const Param& down = param(layer_name(i, "mlp.down_proj.weight"));
     blas_.linear_bf16(gate, down.data.data(), nullptr, mix, R, down.shape[1], down.shape[0]);
+    lap("mlp: down projection");
     add(mix);
     if (tap) tap("layer_" + std::to_string(i), stream_ptr, stream_dtype, R, c.hidden);
-    cuda_synchronize();  // the layer's scratch is reused by the next
-    arena_.release(mark);
+    arena_.release(mark);  // the next layer's launches queue behind this layer's on the one stream: no wait
+    lap("layer: norms and residual adds");
   }
   final_ = alloc(R, c.hidden);
   norm("norm.weight", final_);
@@ -508,6 +538,7 @@ void Rollout::append(const std::vector<SessionRows>& rows) {
     logits_ = linear(final_, "lm_head.weight", R);
   }
   if (tap) tap("logits", logits_, logits_dtype(), R, c.vocab);
+  lap("call: final norm and head");
   if (has_draft_) {
     draft_fill_call(rows, before);
     for (size_t s = 0; s < rows.size(); ++s) {
@@ -520,6 +551,7 @@ void Rollout::append(const std::vector<SessionRows>& rows) {
     }
   }
   cuda_synchronize();
+  lap("call: the draft head's keys and values of the committed rows");
   for (size_t s = 0; s < rows.size(); ++s) lengths_[static_cast<size_t>(rows[s].session)] += rows[s].commit < 0 ? rows[s].count : rows[s].commit;
 }
 
@@ -536,6 +568,7 @@ std::vector<int64_t> Rollout::sample(const std::vector<uint64_t>& seeds, const s
   }
   std::vector<int64_t> host(static_cast<size_t>(rows_));
   copy_device_to_host(host.data(), out.data(), host.size() * 8);
+  lap("sampling: draws");
   return host;
 }
 
@@ -551,6 +584,7 @@ std::vector<float> Rollout::log_probs(const std::vector<int64_t>& targets) {
   }
   std::vector<float> host(static_cast<size_t>(rows_));
   copy_device_to_host(host.data(), lp, host.size() * 4);
+  lap("sampling: log-probabilities");
   return host;
 }
 

@@ -152,8 +152,10 @@ __device__ __forceinline__ float gumbel(uint64_t seed, int64_t position, int i) 
 
 // One block per row: token = argmax_i (z_i / T + G_i(seed, position)), the lowest index on ties: a draw from
 // softmax(z / T) whose randomness is addressed by (seed, position, i) and by nothing else.
+// With `ids` (ascending), column i is the token ids[i]: its noise is that token's, and the token is what is written.
 template <typename T>
-__global__ void sample_kernel(const T* logits, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token, int vocab) {
+__global__ void sample_kernel(const T* logits, const int64_t* ids, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token,
+                              int vocab) {
   __shared__ float best[kThreads];
   __shared__ int at[kThreads];
   const int64_t row = blockIdx.x;
@@ -165,7 +167,7 @@ __global__ void sample_kernel(const T* logits, const uint64_t* seed, const int64
   float top = -INFINITY;
   int arg = 0x7fffffff;
   for (int i = t; i < vocab; i += kThreads) {
-    const float s = __fadd_rn(__fdiv_rn(logit(z, i), temp), gumbel(key, pos, i));
+    const float s = __fadd_rn(__fdiv_rn(logit(z, i), temp), gumbel(key, pos, ids != nullptr ? static_cast<int>(ids[i]) : i));
     if (s > top) {
       top = s;
       arg = i;
@@ -181,13 +183,13 @@ __global__ void sample_kernel(const T* logits, const uint64_t* seed, const int64
         arg = at[i];
       }
     }
-    token[row] = arg;
+    token[row] = ids != nullptr ? ids[arg] : arg;
   }
 }
 
 // One block per row: the largest logit's index, the lowest index on ties.
 template <typename T>
-__global__ void argmax_kernel(const T* logits, int64_t* token, int vocab) {
+__global__ void argmax_kernel(const T* logits, const int64_t* ids, int64_t* token, int vocab) {
   __shared__ float best[kThreads];
   __shared__ int at[kThreads];
   const int64_t row = blockIdx.x;
@@ -212,7 +214,7 @@ __global__ void argmax_kernel(const T* logits, int64_t* token, int vocab) {
         arg = at[i];
       }
     }
-    token[row] = arg;
+    token[row] = ids != nullptr ? ids[arg] : arg;
   }
 }
 
@@ -224,11 +226,11 @@ __global__ void philox_kernel(uint64_t seed, int64_t position, uint32_t* out, in
 }
 
 template <typename T>
-void sample_rows(const T* logits, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token, int64_t rows, int64_t vocab,
-                 const char* name) {
+void sample_rows(const T* logits, const int64_t* ids, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token, int64_t rows,
+                 int64_t vocab, const char* name) {
   if (rows <= 0) return;
   sample_kernel<T><<<static_cast<unsigned>(rows), kThreads, 0, static_cast<cudaStream_t>(compute_stream())>>>(
-      logits, seed, position, temperature, token, static_cast<int>(vocab));
+      logits, ids, seed, position, temperature, token, static_cast<int>(vocab));
   check_launch(name);
 }
 
@@ -266,18 +268,31 @@ void log_prob_rows_bf16(const uint16_t* logits, const int64_t* ids, float* log_p
 
 void sample_gumbel_rows_f32(const float* logits, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token, int64_t rows,
                             int64_t vocab) {
-  sample_rows(logits, seed, position, temperature, token, rows, vocab, "sample_gumbel_rows_f32");
+  sample_rows(logits, static_cast<const int64_t*>(nullptr), seed, position, temperature, token, rows, vocab, "sample_gumbel_rows_f32");
 }
 
 void sample_gumbel_rows_bf16(const uint16_t* logits, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token, int64_t rows,
                              int64_t vocab) {
-  sample_rows(logits, seed, position, temperature, token, rows, vocab, "sample_gumbel_rows_bf16");
+  sample_rows(logits, static_cast<const int64_t*>(nullptr), seed, position, temperature, token, rows, vocab, "sample_gumbel_rows_bf16");
+}
+
+void sample_gumbel_listed_bf16(const uint16_t* logits, const int64_t* ids, const uint64_t* seed, const int64_t* position, const float* temperature,
+                               int64_t* token, int64_t rows, int64_t count) {
+  sample_rows(logits, ids, seed, position, temperature, token, rows, count, "sample_gumbel_listed_bf16");
 }
 
 void argmax_rows_bf16(const uint16_t* logits, int64_t* token, int64_t rows, int64_t vocab) {
   if (rows <= 0) return;
-  argmax_kernel<uint16_t><<<static_cast<unsigned>(rows), kThreads, 0, static_cast<cudaStream_t>(compute_stream())>>>(logits, token, static_cast<int>(vocab));
+  argmax_kernel<uint16_t><<<static_cast<unsigned>(rows), kThreads, 0, static_cast<cudaStream_t>(compute_stream())>>>(logits, nullptr, token,
+                                                                                                                 static_cast<int>(vocab));
   check_launch("argmax_rows_bf16");
+}
+
+void argmax_listed_bf16(const uint16_t* logits, const int64_t* ids, int64_t* token, int64_t rows, int64_t count) {
+  if (rows <= 0) return;
+  argmax_kernel<uint16_t><<<static_cast<unsigned>(rows), kThreads, 0, static_cast<cudaStream_t>(compute_stream())>>>(logits, ids, token,
+                                                                                                                 static_cast<int>(count));
+  check_launch("argmax_listed_bf16");
 }
 
 void sample_noise_words(uint64_t seed, int64_t position, uint32_t* out, int64_t count) {

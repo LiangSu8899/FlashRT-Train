@@ -240,6 +240,12 @@ void sample_gumbel_rows_bf16(const uint16_t* logits, const uint64_t* seed, const
                              int64_t vocab);
 // token[row] = the index of the row's largest logit, the lowest on ties.
 void argmax_rows_bf16(const uint16_t* logits, int64_t* token, int64_t rows, int64_t vocab);
+// The two over a list of the vocabulary: logits [rows, count], column i the token ids[i] (ascending). A token's noise
+// is its noise in the draw over the whole vocabulary, so the listed draw is that draw whenever its token is on the
+// list and the list holds every token the full draw could have preferred to it.
+void sample_gumbel_listed_bf16(const uint16_t* logits, const int64_t* ids, const uint64_t* seed, const int64_t* position, const float* temperature,
+                               int64_t* token, int64_t rows, int64_t count);
+void argmax_listed_bf16(const uint16_t* logits, const int64_t* ids, int64_t* token, int64_t rows, int64_t count);
 // The Philox words behind the noise of indices 0 .. count - 1 at (seed, position), on the device and on the host.
 void sample_noise_words(uint64_t seed, int64_t position, uint32_t* out, int64_t count);
 uint32_t sample_noise_word_host(uint64_t seed, int64_t position, int64_t index);
