@@ -453,41 +453,29 @@ void Rollout::transfer(Part& from, const void* src, Part& to, void* dst, size_t 
   stream_wait_event(to.copied);  // the source is not touched before the copy is over
 }
 
-// mix = bf16(own of share 0 + own of share 1) on both shares: each takes the other's partial result, and neither
-// goes on before its own has been read.
-void Rollout::join() {
-  if (shares() == 1) return;
+// What lets each share read both partial results of the sublayer. Two devices with peer access: each marks the
+// sequence behind its result; the other waits for the mark on its device and reads the result where it lies. A
+// share's result is read by the other before the other marks the next sequence, and the share writes that buffer
+// again only two sublayers on (own alternates, rotate()), after it has seen that mark: no copy, no event, nothing the
+// host waits for. Two devices without it: events and peer copies order the two queues. One device: the other
+// share's buffer is read as it is.
+std::array<Rollout::Operands, 2> Rollout::exchange() {
   Part& a = *parts_[0];
   Part& b = *parts_[1];
-  const int64_t n = rows_ * config_.hidden;
-  const size_t nbytes = static_cast<size_t>(n) * 4;
-  const float* from_b = b.own;
-  const float* from_a = a.own;
+  const size_t nbytes = static_cast<size_t>(rows_ * config_.hidden) * 4;
+  std::array<Operands, 2> ops;
+  ops[0].first = ops[1].first = a.own;
+  ops[0].second = ops[1].second = b.own;
   if (direct_) {
-    // each share marks the sequence behind its partial result, waits on its device for the other's mark, and adds
-    // the other's result where it lies. A share's result is read by the other before the other marks the next
-    // sequence, and the share writes that buffer again only two sublayers on (own alternates), after it has seen that
-    // mark: no copy, no event, nothing the host waits for.
     const int sequence = ++sequence_;
     for (Part* part : {&a, &b}) {
       DeviceScope scope(part->device);
       kernels::mark_sequence(static_cast<int*>(part->marks.data()), sequence);
     }
-    {
-      DeviceScope scope(a.device);
-      kernels::wait_sequence(static_cast<const int*>(b.marks.data()), sequence, static_cast<int*>(a.marks.data()) + 1);
-      kernels::sum_f32_to_bf16(a.own, b.own, a.mix, n);
-    }
-    {
-      DeviceScope scope(b.device);
-      kernels::wait_sequence(static_cast<const int*>(a.marks.data()), sequence, static_cast<int*>(b.marks.data()) + 1);
-      kernels::sum_f32_to_bf16(a.own, b.own, b.mix, n);
-    }
-    std::swap(a.own, a.spare);
-    std::swap(b.own, b.spare);
-    return;
-  }
-  if (a.device != b.device) {
+    ops[0].flag = static_cast<const int*>(b.marks.data());
+    ops[1].flag = static_cast<const int*>(a.marks.data());
+    ops[0].sequence = ops[1].sequence = sequence;
+  } else if (a.device != b.device) {
     {
       DeviceScope scope(a.device);
       event_record(a.done);
@@ -510,17 +498,30 @@ void Rollout::join() {
       DeviceScope scope(b.device);
       stream_wait_event(a.copied);
     }
-    from_b = a.peer;
-    from_a = b.peer;
+    ops[0].second = a.peer;
+    ops[1].first = b.peer;
   }
-  {
-    DeviceScope scope(a.device);
-    kernels::sum_f32_to_bf16(a.own, from_b, a.mix, n);
+  return ops;
+}
+
+void Rollout::rotate() {
+  if (!direct_) return;
+  for (auto& part : parts_) std::swap(part->own, part->spare);
+}
+
+// mix = bf16(own of share 0 + own of share 1) on both shares.
+void Rollout::join() {
+  if (shares() == 1) return;
+  const std::array<Operands, 2> ops = exchange();
+  const int64_t n = rows_ * config_.hidden;
+  for (auto& owned : parts_) {
+    Part& part = *owned;
+    const Operands& o = ops[static_cast<size_t>(part.index)];
+    DeviceScope scope(part.device);
+    if (o.flag != nullptr) kernels::wait_sequence(o.flag, o.sequence, static_cast<int*>(part.marks.data()) + 1);
+    kernels::sum_f32_to_bf16(o.first, o.second, part.mix, n);
   }
-  {
-    DeviceScope scope(b.device);
-    kernels::sum_f32_to_bf16(from_a, b.own, b.mix, n);
-  }
+  rotate();
 }
 
 void Rollout::attention_layer(Part& part, int64_t layer) {
@@ -862,7 +863,49 @@ void Rollout::append(const std::vector<SessionRows>& rows) {
   });
   lap("call: embedding");
   std::vector<size_t> marks(parts_.size());
+  // A sublayer closes with its output added to the stream and the next norm of the stream. Over the fp32 stream that
+  // is one launch a share (kernels::add_norm_f32_stream: the same codes as the kernels it stands for); with a tap set
+  // the pieces are computed apart, so that the tap sees them.
+  const bool fused = stream && !tap && kernels::add_norm_fits(c.hidden);
+  auto close = [&](const std::string& next_norm, bool last) {
+    std::array<Operands, 2> ops;
+    if (cut) ops = exchange();
+    each([&](Part& part) {
+      const Operands& o = ops[static_cast<size_t>(part.index)];
+      const float* weight = static_cast<const float*>(part.param(next_norm + ".f32").data.data());
+      uint16_t* out = last ? part.final : part.h;
+      if (cut) {
+        kernels::add_norm_f32_stream(o.first, o.second, nullptr, part.xf, weight, out, R, c.hidden, c.norm_eps, o.flag, o.sequence,
+                                     o.flag != nullptr ? static_cast<int*>(part.marks.data()) + 1 : nullptr);
+      } else {
+        kernels::add_norm_f32_stream(nullptr, nullptr, part.mix, part.xf, weight, out, R, c.hidden, c.norm_eps);
+      }
+    });
+    if (cut) rotate();
+    lap("layer: norms and residual adds");
+  };
+  each([&](Part& part) { part.final = part.alloc(R, c.hidden); });
+  if (fused) {
+    each([&](Part& part) { norm(part, layer_name(0, "input_layernorm.weight"), part.h); });
+    lap("layer: norms and residual adds");
+  }
   for (int64_t i = 0; i < c.layers; ++i) {
+    if (fused) {
+      each([&](Part& part) {
+        marks[static_cast<size_t>(part.index)] = part.arena->mark();
+        if (c.full_attention[static_cast<size_t>(i)]) {
+          attention_layer(part, i);
+        } else {
+          delta_layer(part, i);
+        }
+      });
+      close(layer_name(i, "post_attention_layernorm.weight"), false);
+      each([&](Part& part) { mlp(part, i); });
+      const bool last = i + 1 == c.layers;
+      close(last ? std::string("norm.weight") : layer_name(i + 1, "input_layernorm.weight"), last);
+      each([&](Part& part) { part.arena->release(marks[static_cast<size_t>(part.index)]); });
+      continue;
+    }
     each([&](Part& part) {
       marks[static_cast<size_t>(part.index)] = part.arena->mark();
       norm(part, layer_name(i, "input_layernorm.weight"), part.h);
@@ -890,8 +933,7 @@ void Rollout::append(const std::vector<SessionRows>& rows) {
     });
   }
   each([&](Part& part) {
-    part.final = part.alloc(R, c.hidden);
-    norm(part, "norm.weight", part.final);
+    if (!fused) norm(part, "norm.weight", part.final);
     if (tap && part.index == 0) tap("final", part.final, DType::BF16, R, c.hidden);
     if (stream) {
       // bf16 operands, the fp32 accumulator kept

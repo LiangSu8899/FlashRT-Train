@@ -205,6 +205,17 @@ class Rollout {
   void mlp(Part& part, int64_t layer);
   void output_projection(Part& part, const uint16_t* x, const std::string& weight);
   void join();
+  // What each share reads to join: the two partial results in share order as that share reaches them, and, when the
+  // other's lies on its device, the mark to wait for. exchange() queues what makes them readable; rotate() follows
+  // the kernels that read them.
+  struct Operands {
+    const float* first = nullptr;
+    const float* second = nullptr;
+    const int* flag = nullptr;
+    int sequence = 0;
+  };
+  std::array<Operands, 2> exchange();
+  void rotate();
   // `nbytes` of `from`'s memory, as its queue leaves them, into `to`'s
   void transfer(Part& from, const void* src, Part& to, void* dst, size_t nbytes);
   void attend(Part& part, int64_t heads, int64_t kv_heads, const uint16_t* q, const uint16_t* keys, const uint16_t* values, const int32_t* block_table,

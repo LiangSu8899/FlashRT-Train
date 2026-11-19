@@ -50,6 +50,51 @@ std::vector<int64_t> ints(const SafetensorsFile& f, const std::string& name) {
 }
 
 void sampler_checks() {
+  // a sublayer's close in one launch against the kernels it stands for
+  {
+    const int64_t rows = 7, dim = 5120, n = rows * dim;
+    std::vector<float> a(static_cast<size_t>(n)), b(a.size()), x(a.size()), w(static_cast<size_t>(dim));
+    uint32_t state = 777u;
+    auto next = [&](float scale) {
+      state = state * 1664525u + 1013904223u;
+      return (static_cast<float>(state >> 8) / 16777216.0f - 0.5f) * scale;
+    };
+    for (size_t i = 0; i < a.size(); ++i) {
+      a[i] = next(3.0f);
+      b[i] = next(3.0f);
+      x[i] = next(i % 11 == 0 ? 400.0f : 20.0f);
+    }
+    for (float& v : w) v = bf16_to_f32(f32_to_bf16(next(0.5f)));
+    DeviceBuffer da(a.size() * 4), db(a.size() * 4), dw(w.size() * 4), x1(a.size() * 4), x2(a.size() * 4), x3(a.size() * 4), mix(a.size() * 2), inv(rows * 4),
+        o1(a.size() * 2), o2(a.size() * 2), o3(a.size() * 2);
+    copy_host_to_device(da.data(), a.data(), a.size() * 4);
+    copy_host_to_device(db.data(), b.data(), a.size() * 4);
+    copy_host_to_device(dw.data(), w.data(), w.size() * 4);
+    for (DeviceBuffer* d : {&x1, &x2, &x3}) copy_host_to_device(d->data(), x.data(), a.size() * 4);
+    const float* pa = static_cast<const float*>(da.data());
+    const float* pb = static_cast<const float*>(db.data());
+    const float* pw = static_cast<const float*>(dw.data());
+    kernels::sum_f32_to_bf16(pa, pb, static_cast<uint16_t*>(mix.data()), n);
+    kernels::add_f32_bf16(static_cast<const float*>(x1.data()), static_cast<const uint16_t*>(mix.data()), static_cast<float*>(x1.data()), n);
+    kernels::row_inv_rms_f32(static_cast<const float*>(x1.data()), static_cast<float*>(inv.data()), 1e-6f, rows, dim);
+    kernels::rms_norm_from_inv_f32_to_bf16(static_cast<const float*>(x1.data()), static_cast<const float*>(inv.data()), pw, static_cast<uint16_t*>(o1.data()), rows, dim);
+    kernels::add_norm_f32_stream(pa, pb, nullptr, static_cast<float*>(x2.data()), pw, static_cast<uint16_t*>(o2.data()), rows, dim, 1e-6f);
+    kernels::add_norm_f32_stream(nullptr, nullptr, static_cast<const uint16_t*>(mix.data()), static_cast<float*>(x3.data()), pw, static_cast<uint16_t*>(o3.data()), rows,
+                                 dim, 1e-6f);
+    std::vector<float> s1(a.size()), s2(a.size()), s3(a.size());
+    std::vector<uint16_t> n1(a.size()), n2(a.size()), n3(a.size());
+    copy_device_to_host(s1.data(), x1.data(), a.size() * 4);
+    copy_device_to_host(s2.data(), x2.data(), a.size() * 4);
+    copy_device_to_host(s3.data(), x3.data(), a.size() * 4);
+    copy_device_to_host(n1.data(), o1.data(), a.size() * 2);
+    copy_device_to_host(n2.data(), o2.data(), a.size() * 2);
+    copy_device_to_host(n3.data(), o3.data(), a.size() * 2);
+    size_t d = 0;
+    for (size_t i = 0; i < a.size(); ++i)
+      d += (std::memcmp(&s1[i], &s2[i], 4) != 0) + (std::memcmp(&s1[i], &s3[i], 4) != 0) + (n1[i] != n2[i]) + (n1[i] != n3[i]);
+    report(d == 0, "close: sum, residual add and norm in one launch == the four kernels, from partial results and from a given term (" + std::to_string(d) +
+                       " of " + std::to_string(4 * a.size()) + " values differ)");
+  }
   // the fused activation: silu then the product, each rounded, in one pass
   {
     const int64_t count = 200000;

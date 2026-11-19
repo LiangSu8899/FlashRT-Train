@@ -288,6 +288,106 @@ __global__ void wait_kernel(const volatile int* flag, int sequence, int* late) {
   if (static_cast<int>(static_cast<unsigned>(*flag) - static_cast<unsigned>(sequence)) < 0) *late = sequence;
 }
 
+// A sublayer's close in one pass, one block per row and one thread per chunk of 32 elements (the chunk of
+// kernels::row_inv_rms, whose order this keeps): y = bf16(a + b) or the y given; x += y; inv = 1 / sqrt(mean x^2 +
+// eps), the chunks' sums of squares by fused multiply-adds in element order, the chunks added in order;
+// out = bf16(x inv (1 + weight)). With a flag: the block first waits for the peer's mark (wait_kernel).
+constexpr int kNormChunk = static_cast<int>(kReduceChunk);
+
+__global__ void add_norm_kernel(const float* a, const float* b, const uint16_t* y, float* x, const float* weight, uint16_t* out, const volatile int* flag,
+                                int sequence, int* late, int dim, float eps) {
+  extern __shared__ float parts[];  // a sum per chunk, then the row's scale at [chunks]
+  const int64_t row = blockIdx.x;
+  const int c = threadIdx.x, chunks = dim / kNormChunk;
+  if (flag != nullptr) {
+    if (c == 0) {
+      int spins = 0;
+      while (static_cast<int>(static_cast<unsigned>(*flag) - static_cast<unsigned>(sequence)) < 0 && spins < (1 << 26)) ++spins;
+      if (static_cast<int>(static_cast<unsigned>(*flag) - static_cast<unsigned>(sequence)) < 0) *late = sequence;
+    }
+    __syncthreads();
+  }
+  const int64_t base = row * dim + static_cast<int64_t>(c) * kNormChunk;
+  // the chunk's operands first, by 16-byte loads none of which waits for another (they may come from the peer), then
+  // the arithmetic in element order
+  float term[kNormChunk], v[kNormChunk], w[kNormChunk];
+  if (y != nullptr) {
+    const uint4* y4 = reinterpret_cast<const uint4*>(y + base);
+    uint4 packed[kNormChunk / 8];
+#pragma unroll
+    for (int j = 0; j < kNormChunk / 8; ++j) packed[j] = y4[j];
+#pragma unroll
+    for (int j = 0; j < kNormChunk / 8; ++j) {
+      const uint32_t words[4] = {packed[j].x, packed[j].y, packed[j].z, packed[j].w};
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        term[j * 8 + 2 * k] = load_bf16(static_cast<uint16_t>(words[k] & 0xffffu));
+        term[j * 8 + 2 * k + 1] = load_bf16(static_cast<uint16_t>(words[k] >> 16));
+      }
+    }
+  } else {
+    const float4* a4 = reinterpret_cast<const float4*>(a + base);
+    const float4* b4 = reinterpret_cast<const float4*>(b + base);
+    float4 va[kNormChunk / 4], vb[kNormChunk / 4];
+#pragma unroll
+    for (int j = 0; j < kNormChunk / 4; ++j) {
+      va[j] = a4[j];
+      vb[j] = b4[j];
+    }
+#pragma unroll
+    for (int j = 0; j < kNormChunk / 4; ++j) {
+      term[j * 4 + 0] = round_bf16(__fadd_rn(va[j].x, vb[j].x));
+      term[j * 4 + 1] = round_bf16(__fadd_rn(va[j].y, vb[j].y));
+      term[j * 4 + 2] = round_bf16(__fadd_rn(va[j].z, vb[j].z));
+      term[j * 4 + 3] = round_bf16(__fadd_rn(va[j].w, vb[j].w));
+    }
+  }
+  float4* x4 = reinterpret_cast<float4*>(x + base);
+  const float4* w4 = reinterpret_cast<const float4*>(weight + c * kNormChunk);
+  float4 vx[kNormChunk / 4], vw[kNormChunk / 4];
+#pragma unroll
+  for (int j = 0; j < kNormChunk / 4; ++j) {
+    vx[j] = x4[j];
+    vw[j] = w4[j];
+  }
+  float acc = 0.0f;
+#pragma unroll
+  for (int j = 0; j < kNormChunk / 4; ++j) {
+    const float xs[4] = {vx[j].x, vx[j].y, vx[j].z, vx[j].w};
+    const float ws[4] = {vw[j].x, vw[j].y, vw[j].z, vw[j].w};
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int i = j * 4 + k;
+      v[i] = __fadd_rn(xs[k], term[i]);
+      w[i] = ws[k];
+      acc = fmaf(v[i], v[i], acc);
+    }
+    x4[j] = make_float4(v[j * 4], v[j * 4 + 1], v[j * 4 + 2], v[j * 4 + 3]);
+  }
+  parts[c] = acc;
+  __syncthreads();
+  if (c == 0) {
+    float sum = 0.0f;
+    for (int k = 0; k < chunks; ++k) sum = __fadd_rn(sum, parts[k]);
+    parts[chunks] = 1.0f / sqrtf(__fadd_rn(sum / static_cast<float>(dim), eps));
+  }
+  __syncthreads();
+  const float inv = parts[chunks];
+  uint4* o4 = reinterpret_cast<uint4*>(out + base);
+#pragma unroll
+  for (int j = 0; j < kNormChunk / 8; ++j) {
+    uint32_t words[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int i = j * 8 + 2 * k;
+      const uint32_t lo = store_bf16(__fmul_rn(__fmul_rn(v[i], inv), __fadd_rn(1.0f, w[i])));
+      const uint32_t hi = store_bf16(__fmul_rn(__fmul_rn(v[i + 1], inv), __fadd_rn(1.0f, w[i + 1])));
+      words[k] = lo | (hi << 16);
+    }
+    o4[j] = make_uint4(words[0], words[1], words[2], words[3]);
+  }
+}
+
 template <typename T>
 void sample_rows(const T* logits, const int64_t* ids, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token, int64_t rows,
                  int64_t vocab, const char* name, float* score = nullptr, int64_t first = 0) {
@@ -410,6 +510,21 @@ void mark_sequence(int* flag, int sequence) {
 void wait_sequence(const int* peer_flag, int sequence, int* late) {
   wait_kernel<<<1, 1, 0, static_cast<cudaStream_t>(compute_stream())>>>(peer_flag, sequence, late);
   check_launch("wait_sequence");
+}
+
+bool add_norm_fits(int64_t dim) { return dim % kNormChunk == 0 && dim / kNormChunk <= 1024; }
+
+void add_norm_f32_stream(const float* a, const float* b, const uint16_t* y, float* x, const float* weight, uint16_t* out, int64_t rows, int64_t dim,
+                         float eps, const int* peer_flag, int sequence, int* late) {
+  if (rows <= 0) return;
+  if (!add_norm_fits(dim)) throw std::runtime_error("add_norm_f32_stream: the row is not a whole number of chunks, or has too many");
+  for (const void* p : {static_cast<const void*>(a), static_cast<const void*>(b), static_cast<const void*>(y), static_cast<const void*>(x),
+                        static_cast<const void*>(weight), static_cast<const void*>(out)})
+    if (reinterpret_cast<uintptr_t>(p) % 16 != 0) throw std::runtime_error("add_norm_f32_stream: operands are read by 16 bytes: unaligned base");
+  const int chunks = static_cast<int>(dim / kNormChunk);
+  add_norm_kernel<<<static_cast<unsigned>(rows), chunks, (static_cast<size_t>(chunks) + 1) * sizeof(float), static_cast<cudaStream_t>(compute_stream())>>>(
+      a, b, y, x, weight, out, peer_flag, sequence, late, static_cast<int>(dim), eps);
+  check_launch("add_norm_f32_stream");
 }
 
 void sample_noise_words(uint64_t seed, int64_t position, uint32_t* out, int64_t count) {

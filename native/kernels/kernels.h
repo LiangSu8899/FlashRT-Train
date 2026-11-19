@@ -269,6 +269,14 @@ void pick_rows_bf16(const uint16_t* logits, const int64_t* index, float* out, in
 // the mark, where it lies. A wait that runs to its bound writes the sequence to *late (this device's memory).
 void mark_sequence(int* flag, int sequence);
 void wait_sequence(const int* peer_flag, int sequence, int* late);
+// A sublayer's close over an fp32 residual stream in one launch, with the rounding points and the orders of the
+// kernels it stands for: y = bf16(a + b) (sum_f32_to_bf16; a and b null: the bf16 y given), x += y (add_f32_bf16),
+// out = the norm of x under `weight` in bf16 (row_inv_rms_f32, rms_norm_from_inv_f32_to_bf16). With peer_flag: every
+// row first waits, on the device, for the peer's mark of `sequence` (wait_sequence), so a and b may lie on the peer.
+// add_norm_fits: whether a row of `dim` elements is one this kernel takes.
+bool add_norm_fits(int64_t dim);
+void add_norm_f32_stream(const float* a, const float* b, const uint16_t* y, float* x, const float* weight, uint16_t* out, int64_t rows, int64_t dim,
+                         float eps, const int* peer_flag = nullptr, int sequence = 0, int* late = nullptr);
 // out = bf16(a + b): two fp32 partial results of one product (its inner dimension cut in two) summed and rounded once.
 void sum_f32_to_bf16(const float* a, const float* b, uint16_t* out, int64_t n);
 // The Philox words behind the noise of indices 0 .. count - 1 at (seed, position), on the device and on the host.
