@@ -142,12 +142,17 @@ __host__ __device__ inline uint32_t philox_word(uint32_t c0, uint32_t c1, uint32
   return c0;
 }
 
-// The noise of token i at (seed, position): a standard Gumbel variate from the top 24 bits of the word, u in (0, 1).
+// A word as a uniform variate strictly inside (0, 1): its top 23 bits k as (k + 0.5) 2^-23, every value exact in
+// fp32. (With 24 bits k + 0.5 is not representable for the upper half of the range and the top value rounds to 1:
+// the noise of that word is then +inf and its token wins whatever its logit, once in 2^24 words, which over a
+// vocabulary of a quarter of a million tokens is one draw in 68.)
+__host__ __device__ inline float noise_uniform(uint32_t w) { return (static_cast<float>(w >> 9) + 0.5f) * 1.1920928955078125e-7f; }
+
+// The noise of token i at (seed, position): a standard Gumbel variate from the word's uniform variate.
 __device__ __forceinline__ float gumbel(uint64_t seed, int64_t position, int i) {
   const uint32_t w = philox_word(static_cast<uint32_t>(i), static_cast<uint32_t>(position), static_cast<uint32_t>(static_cast<uint64_t>(position) >> 32), 0u,
                                  static_cast<uint32_t>(seed), static_cast<uint32_t>(seed >> 32));
-  const float u = (static_cast<float>(w >> 8) + 0.5f) * 5.9604644775390625e-8f;  // 2^-24
-  return -logf(-logf(u));
+  return -logf(-logf(noise_uniform(w)));
 }
 
 // The draws and the argmax take the widest block: a maximum does not depend on how the threads share the row, and
@@ -532,6 +537,8 @@ void sample_noise_words(uint64_t seed, int64_t position, uint32_t* out, int64_t 
   philox_kernel<<<grid_for(count), kThreads, 0, static_cast<cudaStream_t>(compute_stream())>>>(seed, position, out, count);
   check_launch("sample_noise_words");
 }
+
+float sample_noise_uniform_host(uint32_t word) { return noise_uniform(word); }
 
 uint32_t sample_noise_word_host(uint64_t seed, int64_t position, int64_t index) {
   return philox_word(static_cast<uint32_t>(index), static_cast<uint32_t>(position), static_cast<uint32_t>(static_cast<uint64_t>(position) >> 32), 0u,

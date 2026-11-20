@@ -308,6 +308,9 @@ void sum_f32_to_bf16(const float* a, const float* b, uint16_t* out, int64_t n);
 // The Philox words behind the noise of indices 0 .. count - 1 at (seed, position), on the device and on the host.
 void sample_noise_words(uint64_t seed, int64_t position, uint32_t* out, int64_t count);
 uint32_t sample_noise_word_host(uint64_t seed, int64_t position, int64_t index);
+// The uniform variate a noise word stands for, strictly inside (0, 1) for every word (the Gumbel variate is
+// -log(-log(u)): a u of 0 or 1 would make it infinite and decide a draw by itself).
+float sample_noise_uniform_host(uint32_t word);
 // [b, l, h, d] <-> [b, h, l, d]
 void permute_blhd_to_bhld_bf16(const uint16_t* in, uint16_t* out, int64_t batch, int64_t len, int64_t heads,
                                int64_t head_dim);

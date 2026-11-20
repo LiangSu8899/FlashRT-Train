@@ -129,6 +129,19 @@ void sampler_checks() {
     size_t d = 0;
     for (int64_t i = 0; i < count; ++i) d += got[static_cast<size_t>(i)] != kernels::sample_noise_word_host(0x0123456789abcdefull, (1ll << 33) + 77, i);
     report(d == 0, "noise: the device's Philox words == the host's (" + std::to_string(d) + " of 5000 differ)");
+    // the uniform variate of a word is strictly inside (0, 1), at the ends of the range above all: one that reaches 1
+    // gives an infinite Gumbel variate, and over a large vocabulary some token then wins a draw a time in a hundred
+    bool inside = true;
+    float low = 1.0f, high = 0.0f;
+    for (uint32_t w : {0u, 1u, 255u, 256u, 511u, 512u, 0x7fffffffu, 0x80000000u, 0xfffffdffu, 0xfffffe00u, 0xffffff00u, 0xffffffffu}) {
+      const float u = kernels::sample_noise_uniform_host(w);
+      inside = inside && u > 0.0f && u < 1.0f && std::isfinite(-std::log(-std::log(u)));
+      low = std::min(low, u);
+      high = std::max(high, u);
+    }
+    char text[160];
+    std::snprintf(text, sizeof text, "noise: a word's uniform variate is inside (0, 1) at the ends of the range (%.3g .. 1 - %.3g)", low, 1.0 - static_cast<double>(high));
+    report(inside, text);
   }
   // draws from one row of logits at many positions
   const int vocab = 60, rows = 40000;
