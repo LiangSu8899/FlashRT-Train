@@ -21,6 +21,10 @@ Settings, under ``rollout.custom.flashrt`` (all optional):
     extra_sessions  sessions beyond max_num_seqs, kept for conversations between their turns (default 4)
     drafts          drafts a step (default 3; 0: no draft head)
     draft_list      a safetensors file with ``ids``: the tokens the draft head proposes from
+    draft_window    rows of a session the draft head's attention looks at (default: all)
+    pixel_dtype     "bf16" | "fp32": the image processor's pixel values are rounded to it before the vision tower. Set
+                    it to the trainer's ``data.pixel_dtype``: the trainer computes from the pixel values its
+                    trajectories carry, and those are stored in that dtype (default: as the processor gives them)
     prefill_rows    prompt rows given next to a decode step (default 256)
     stats           a file the server appends its counters to, one JSON line every ``stats_seconds`` (default 30)
 What it does not do yet: top_p / top_k sampling, the sampler's top-k heads, weight updates from a trainer, sleep.
@@ -105,6 +109,12 @@ class FlashRTServer:
         self.decoder = lm.Decoder(path, sessions, max_len, str(s.get("profile", "fp32_stream")), self.devices if len(self.devices) > 1 else [],
                                   pool_rows=pool_rows)
         self.tower = VisionTower(path, device="cuda:0")
+        pixel_dtype = s.get("pixel_dtype")
+        if pixel_dtype not in (None, "bf16", "bfloat16", "fp32", "float32"):
+            raise ValueError(f"rollout.custom.flashrt.pixel_dtype: bf16 or fp32, not {pixel_dtype!r}")
+        import torch
+
+        self.pixel_dtype = None if pixel_dtype is None else (torch.bfloat16 if str(pixel_dtype).startswith("bf") else torch.float32)
         drafts = int(s.get("drafts", 3))
         if s.get("draft_list") and self.decoder.has_draft_head and drafts > 0:
             from safetensors.numpy import load_file
@@ -112,6 +122,8 @@ class FlashRTServer:
             self.decoder.set_draft_list(load_file(str(s["draft_list"]))["ids"])
         elif self.decoder.has_draft_head and self.decoder.shares > 1 and drafts > 0:
             raise ValueError("a model in two shares drafts from a list: set rollout.custom.flashrt.draft_list")
+        if s.get("draft_window") is not None:
+            self.decoder.set_draft_window(int(s["draft_window"]))
         self.server = lm_serve.Server(self.decoder, self.tower.image_token, drafts=drafts, prefill_rows=int(s.get("prefill_rows", 256)),
                                       seed=int(getattr(config, "seed", 0) or 0) + self.replica_rank)
         generation = getattr(self.model_config, "generation_config", None)
@@ -147,7 +159,7 @@ class FlashRTServer:
 
                     def image(index, pictures=pictures, cache=cache):
                         if index not in cache:  # the pictures from this one on, in one call of the tower
-                            for offset, encoded in enumerate(self.tower.encode(pictures[index:], self.decoder.embed_dtype)):
+                            for offset, encoded in enumerate(self.tower.encode(pictures[index:], self.decoder.embed_dtype, self.pixel_dtype)):
                                 cache[index + offset] = encoded
                         return cache[index]
 

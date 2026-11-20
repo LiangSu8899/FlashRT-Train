@@ -7,7 +7,9 @@ the binding and the native decoder, against the trainer's log-probabilities.
 language model received), trainer_log_probs [n] (log p(token t+1 | <= t) at row t), generated [n] (token t+1 was
 sampled). <pixels.pt>: a dict with multi_modal_inputs {pixel_values, image_grid_thw} of the same trajectory.
 Reports: the tower's embeddings against the recorded ones, the rule's positions against the recorded ones, and the
-decoder's log-probabilities of the sampled tokens against the trainer's.
+decoder's log-probabilities of the sampled tokens against the trainer's. When <pixels.pt> is a rollout's record of the
+trajectory (prompts, responses, response_mask, rollout_log_probs), also what the rollout recorded against the trainer's
+and against this replay: a rollout served by this decoder from the same image rows recorded this replay's values.
 """
 import argparse
 
@@ -34,7 +36,8 @@ def main():
     devices = [int(d) for d in a.devices.split(",")] if a.devices else []
     decoder = lm.Decoder(a.checkpoint, 1, (n + 255) // 256 * 256, a.profile, devices)
     tower = VisionTower(a.checkpoint, device=f"cuda:{devices[0] if devices else 0}")
-    mm = torch.load(a.pixels, map_location="cpu")["multi_modal_inputs"]
+    record = torch.load(a.pixels, map_location="cpu", weights_only=False)
+    mm = record["multi_modal_inputs"]
     images = tower.encode_pixels(mm["pixel_values"].float(), mm["image_grid_thw"], decoder.embed_dtype)
     got = np.concatenate([i.embeds for i in images]).astype(np.float32)
     want = t["image_embeds"].astype(np.float32)
@@ -56,6 +59,19 @@ def main():
     sampled = t["generated"].astype(bool)
     d = np.abs(out[sampled] - t["trainer_log_probs"][sampled].astype(np.float32))
     print(f"engine - trainer     tokens {int(sampled.sum())}  mean |d| {d.mean():.5f}  p50 {np.median(d):.5f}  p99 {np.quantile(d, 0.99):.4f}  max {d.max():.3f}")
+    if "rollout_log_probs" in record:
+        n_prompt, n_response = int(record["prompts"].numel()), int(record["responses"].numel())
+        mask = record["response_mask"][:n_response].bool().numpy()
+        at = n_prompt - 1 + np.nonzero(mask)[0]  # the row whose target is response token j
+        recorded_lp = record["rollout_log_probs"][:n_response].float().numpy()[mask]
+        d = np.abs(recorded_lp - t["trainer_log_probs"][at].astype(np.float32))
+        print(f"rollout - trainer    tokens {at.size}  mean |d| {d.mean():.5f}  p50 {np.median(d):.5f}  p99 {np.quantile(d, 0.99):.4f}  max {d.max():.3f}")
+        d = np.abs(recorded_lp - out[at])
+        print(f"rollout - this replay  tokens {at.size}  the same {int((d == 0).sum())}  mean |d| {d.mean():.5f}  p99 {np.quantile(d, 0.99):.4f}  max {d.max():.3f}")
+        turn = np.nonzero(mask & ~np.concatenate([[False], mask[:-1]]))[0]  # a turn's first generated token
+        per_turn = [float(np.abs(record["rollout_log_probs"][:n_response].float().numpy()[b:e][mask[b:e]] - out[n_prompt - 1 + b : n_prompt - 1 + e][mask[b:e]]).mean())
+                    for b, e in zip(turn, list(turn[1:]) + [n_response])]
+        print("  by turn, mean |d| rollout - replay: " + " ".join(f"{x:.4f}" for x in per_turn[:24]))
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ from __future__ import annotations
 import glob
 import json
 import os
-from typing import Sequence
+from typing import Optional, Sequence
 
 import numpy as np
 import torch
@@ -59,8 +59,11 @@ class VisionTower:
             at += hh * ww
         return images
 
-    def encode(self, pictures: Sequence, embed_dtype=np.float32) -> list[Image]:
-        """PIL images (or what the family's image processor takes)."""
+    def encode(self, pictures: Sequence, embed_dtype=np.float32, pixel_dtype: Optional[torch.dtype] = None) -> list[Image]:
+        """PIL images (or what the family's image processor takes). ``pixel_dtype``: the processor's pixel values are
+        rounded to it before the tower computes from them. A trainer that is given its trajectories' pixel values in
+        bf16 (verl's ``data.pixel_dtype``) computes from the rounded values; a rollout whose recorded probabilities
+        are to be the trainer's must too."""
         if not pictures:
             return []
         if self.processor is None:
@@ -68,4 +71,5 @@ class VisionTower:
 
             self.processor = AutoImageProcessor.from_pretrained(self.model_dir)
         batch = self.processor(images=list(pictures), return_tensors="pt")
-        return self.encode_pixels(batch["pixel_values"], batch["image_grid_thw"], embed_dtype)
+        pixels = batch["pixel_values"] if pixel_dtype is None else batch["pixel_values"].to(pixel_dtype)
+        return self.encode_pixels(pixels, batch["image_grid_thw"], embed_dtype)
