@@ -51,6 +51,10 @@ Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, 
   }
   if (pool_rows <= 0) pool_rows = max_sessions_ * max_len_;
   if (const char* rows = std::getenv("FRT_TRAIN_LM_DRAFT_WINDOW")) set_draft_window(std::atoll(rows));
+  if (const char* how = std::getenv("FRT_TRAIN_LM_LINEAR")) {
+    if (std::string(how) != "stream" && std::string(how) != "blas") throw std::runtime_error("FRT_TRAIN_LM_LINEAR: stream or blas");
+    stream_linear_ = std::string(how) == "stream";
+  }
   pool_blocks_ = (pool_rows + block_size_ - 1) / block_size_;
   blocks_.assign(static_cast<size_t>(max_sessions_), {});
   for (int64_t b = pool_blocks_ - 1; b >= 0; --b) free_blocks_.push_back(static_cast<int32_t>(b));  // block 0 is taken first
@@ -440,10 +444,31 @@ void Rollout::fork(int32_t from, int32_t to) {
   last_pos_.at(static_cast<size_t>(to)) = last_pos_.at(static_cast<size_t>(from));
 }
 
+// A few rows read a projection's weights once, and the time is the read: the more warps read at once the closer to the
+// device's rate, and a warp owns 8 or 16 output columns of a segment. So a product of few outputs is cut in more
+// segments: the smallest power of two (at most 8) that gives 16384 column-segments, as far as `in` divides.
+int64_t Rollout::stream_segments(int64_t in, int64_t out) {
+  int64_t segments = 1;
+  while (segments < 8 && out * segments < 16384) segments *= 2;
+  while (segments > 1 && in % (32 * segments) != 0) segments /= 2;
+  return segments;
+}
+
+void Rollout::product(Part& part, const uint16_t* x, const void* w, void* y, int64_t rows, int64_t in, int64_t out, bool f32_out) {
+  const int64_t segments = stream_segments(in, out);
+  if (stream_linear_ && kernels::stream_linear_fits(in, out, segments)) {
+    kernels::stream_linear_bf16(x, static_cast<const uint16_t*>(w), y, rows, in, out, segments, f32_out, compute_stream());
+  } else if (f32_out) {
+    part.blas->matmul(DType::BF16, DType::F32, false, x, rows, in, in, rows * in, true, w, out, in, in, out * in, y, out, rows * out, 1);
+  } else {
+    part.blas->linear_bf16(x, w, nullptr, y, rows, in, out);
+  }
+}
+
 uint16_t* Rollout::linear(Part& part, const uint16_t* x, const std::string& weight, int64_t rows) {
   const Param& p = part.param(weight);
   uint16_t* y = part.alloc(rows, p.shape[0]);
-  part.blas->linear_bf16(x, p.data.data(), nullptr, y, rows, p.shape[1], p.shape[0]);
+  product(part, x, p.data.data(), y, rows, p.shape[1], p.shape[0], false);
   return y;
 }
 
@@ -453,9 +478,9 @@ void Rollout::output_projection(Part& part, const uint16_t* x, const std::string
   const Param& p = part.param(weight);
   const int64_t out = p.shape[0], in = p.shape[1];
   if (shares() == 1) {
-    part.blas->linear_bf16(x, p.data.data(), nullptr, part.mix, rows_, in, out);
+    product(part, x, p.data.data(), part.mix, rows_, in, out, false);
   } else {
-    part.blas->matmul(DType::BF16, DType::F32, false, x, rows_, in, in, rows_ * in, true, p.data.data(), out, in, in, out * in, part.own, out, rows_ * out, 1);
+    product(part, x, p.data.data(), part.own, rows_, in, out, true);
   }
 }
 
@@ -1017,8 +1042,7 @@ void Rollout::append(const std::vector<SessionRows>& rows) {
     if (stream) {
       // bf16 operands, the fp32 accumulator kept
       part.logits = part.arena->alloc(static_cast<size_t>(R * part.vocab) * 4);
-      part.blas->matmul(DType::BF16, DType::F32, false, part.final, R, c.hidden, c.hidden, R * c.hidden, true, part.w("lm_head.weight"), part.vocab, c.hidden,
-                        c.hidden, part.vocab * c.hidden, part.logits, part.vocab, R * part.vocab, 1);
+      product(part, part.final, part.w("lm_head.weight"), part.logits, R, c.hidden, part.vocab, true);
     } else {
       part.logits = linear(part, part.final, "lm_head.weight", R);
     }

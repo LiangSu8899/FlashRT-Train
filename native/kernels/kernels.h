@@ -182,6 +182,14 @@ struct PagedAttention {
 };
 int64_t paged_attention_scratch_bytes(int64_t sequences, int64_t kv_heads, int64_t group, int64_t max_q, int64_t max_total_keys, int64_t chunk);
 void paged_attention_bf16(const PagedAttention& p);
+// ---- A linear over a few rows that only reads its weights (stream_linear.cu) -------------------------------------
+// y[rows, out] = x[rows, in] w[out, in]^T: bf16 operands, fp32 accumulation, y bf16 or (f32_out) the fp32 sums.
+// A row's result depends on the row, the weights and `segments` (the cut of `in` whose sums are added in order: part
+// of the arithmetic, the caller's per layer) and on nothing else: not on the call's other rows or their number.
+// `in` must be a multiple of 32 * segments (stream_linear_fits); x and w 16-byte aligned.
+bool stream_linear_fits(int64_t in, int64_t out, int64_t segments);
+void stream_linear_bf16(const uint16_t* x, const uint16_t* w, void* y, int64_t rows, int64_t in, int64_t out, int64_t segments, bool f32_out,
+                        void* stream = nullptr);
 // ---- Gated DeltaNet token mixer (gated_delta.cu) ---------------------------------------------------------------
 // The rows of several sessions in one launch. Rows are packed session by session: row_begin [sessions + 1] is the
 // running count, row_session [rows] the session of a row, slot [sessions] the session's entry in the carried state.

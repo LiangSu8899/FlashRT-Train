@@ -221,6 +221,12 @@ class Rollout {
   // the process, which two devices with peer access would both write
   static void rms_norm(Arena& arena, const uint16_t* x, const uint16_t* weight, uint16_t* out, float eps, int64_t rows, int64_t dim);
   uint16_t* linear(Part& part, const uint16_t* x, const std::string& weight, int64_t rows);
+  // y[rows, out] = x[rows, in] w[out, in]^T, bf16 operands; y bf16 or (f32_out) the fp32 sums. The kernel is the
+  // model's choice (stream_linear_): cuBLASLt's algorithm of the reference rows, or the linear that only reads its
+  // weights (kernels/stream_linear.cu) where the shape fits it. Either computes a row from the row alone.
+  void product(Part& part, const uint16_t* x, const void* w, void* y, int64_t rows, int64_t in, int64_t out, bool f32_out);
+  // The cut of a product's `in` whose sums the streaming linear adds in order: from the shape alone.
+  static int64_t stream_segments(int64_t in, int64_t out);
   // The sublayer's output in part.mix: the layer's own bf16 product (one share), or the shares' partial results in
   // part.own, exchanged and summed by join().
   void attention_layer(Part& part, int64_t layer);
@@ -291,6 +297,7 @@ class Rollout {
   DeviceBuffer draft_list_ids_, draft_list_head_;  // the list's token ids [count] and its rows of lm_head [count, hidden]
   int64_t draft_list_count_ = 0;
   int64_t draft_window_ = 0;
+  bool stream_linear_ = false;  // FRT_TRAIN_LM_LINEAR=stream
   std::vector<Pos> last_pos_;
 
   // the call in progress

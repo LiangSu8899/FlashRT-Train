@@ -39,7 +39,7 @@ void Rollout::draft_fuse_at(const uint16_t* embedding, const uint16_t* state, in
   auto lin = [&](const uint16_t* x, const std::string& name) {
     const Param& p = param(name);
     uint16_t* y = draft_alloc(m, p.shape[0]);
-    lead_part().blas->linear_bf16(x, p.data.data(), nullptr, y, m, p.shape[1], p.shape[0]);
+    product(lead_part(), x, p.data.data(), y, m, p.shape[1], p.shape[0], false);
     return y;
   };
   uint16_t* cat = draft_alloc(m, 2 * H);
@@ -206,7 +206,7 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
   auto lin = [&](const uint16_t* x, const std::string& name) {
     const Param& p = param(name);
     uint16_t* y = draft_alloc(m, p.shape[0]);
-    lead_part().blas->linear_bf16(x, p.data.data(), nullptr, y, m, p.shape[1], p.shape[0]);
+    product(lead_part(), x, p.data.data(), y, m, p.shape[1], p.shape[0], false);
     return y;
   };
   uint16_t* prev = draft_alloc(m, H);  // the head's output of the last step
@@ -291,7 +291,7 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
     if (draft_list_count_ > 0) {
       const int64_t* list = static_cast<const int64_t*>(draft_list_ids_.data());
       uint16_t* logits = draft_alloc(m, draft_list_count_);
-      lead_part().blas->linear_bf16(prev, draft_list_head_.data(), nullptr, logits, m, H, draft_list_count_);
+      product(lead_part(), prev, draft_list_head_.data(), logits, m, H, draft_list_count_, false);
       if (sampled) {
         kernels::sample_gumbel_listed_bf16(logits, list, static_cast<const uint64_t*>(seed.data()), static_cast<const int64_t*>(where.data()) + j * m,
                                            static_cast<const float*>(temp.data()), out, m, draft_list_count_);

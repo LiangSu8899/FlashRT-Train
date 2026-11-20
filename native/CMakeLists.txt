@@ -54,6 +54,7 @@ add_library(flashrt_train_native STATIC
   kernels/attention.cu
   kernels/paged_attention.cu
   kernels/gated_delta.cu
+  kernels/stream_linear.cu
   kernels/decoder_rows.cu
   kernels/temporal.cu
   kernels/vision_attention.cu
