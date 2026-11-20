@@ -179,6 +179,9 @@ struct PagedAttention {
   void* scratch = nullptr;  // paged_attention_scratch_bytes(...) bytes
   int64_t scratch_bytes = 0;
   void* stream = nullptr;   // cudaStream_t
+  // The shape of the work, not part of the arithmetic. 0: picked by the launch. Tests set them to cover every one:
+  // the rows of a block (16, 32 or 64, at least max_q * q_heads / kv_heads) and the K / V tiles it holds (1 or 2).
+  int32_t block_rows = 0, buffers = 0;
 };
 int64_t paged_attention_scratch_bytes(int64_t sequences, int64_t kv_heads, int64_t group, int64_t max_q, int64_t max_total_keys, int64_t chunk);
 void paged_attention_bf16(const PagedAttention& p);

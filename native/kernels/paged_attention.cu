@@ -33,8 +33,19 @@
 // tokens; seq_len [sequences] is the number of keys the sequence's last query token sees (the cache already holds the
 // query tokens' own keys: query token i of n sees the first seq_len - (n - 1 - i)).
 //
-// Structure: one block per (chunk of a sequence, key/value head); 16 rows per warp, 16 or 64 rows per block by the
-// most query tokens of a sequence; 32-key K and V tiles double-buffered with cp.async. The chunks of the batch are
+// Structure: one block per (chunk of a sequence, key/value head), four warps; 16 rows per warp, the block's rows
+// (16, 32 or 64, by the most query tokens of a sequence) on its first warps, the others only issue loads. The time a
+// block takes per 32-key tile is its own work (issuing the loads, the products, the exponentials), not the memory's,
+// until the blocks a device runs at once reach its read rate together; shared memory bounds how many run at once.
+// Two ways to hold the tiles, the same arithmetic:
+//   - two tiles of K and two of V: the next tile of both loads during all of the current one, the shortest time per
+//     tile of a block;
+//   - one of each: V loads during Q K, the next K from the end of Q K on. About 1.5 times the time per tile, two
+//     thirds of the shared memory or less.
+// A launch whose blocks all run at once with two tiles takes two; one with more blocks than that takes one, when
+// that at least doubles the blocks at once (a long context on a device whose multiprocessor holds one block of two
+// tiles). Launches of at most 16 rows take two. tests/native/test_paged_attention bench times a launch either way.
+// The chunks of the batch are
 // numbered in sequence order by a small kernel first (from the lengths, on the device), so the grid depends only on
 // the bounds the caller passes (a captured graph can replay it with other lengths); blocks past the batch's last
 // chunk return after one load.
@@ -43,6 +54,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime_api.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
@@ -54,7 +66,6 @@ namespace {
 
 constexpr int kHeadDim = 256;
 constexpr int kKeysPerTile = 32;
-constexpr int kStages = 2;                 // cp.async double buffering of the K / V tiles
 constexpr int kSmemStride = kHeadDim + 8;  // bf16 elements per smem row: 528 bytes, rows start in distinct bank groups
 constexpr int kTileElems = kKeysPerTile * kSmemStride;
 constexpr int kNTiles = kKeysPerTile / 8;   // n8-tiles of S per warp per tile
@@ -94,6 +105,9 @@ __device__ __forceinline__ void cp_async_16(void* smem, const void* gmem, bool v
 }
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 __device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
+// Waits until at most kPending of the thread's latest groups are still on their way.
+template <int kPending>
+__device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(kPending)); }
 
 __device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void* p) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
@@ -158,19 +172,22 @@ __global__ void k_paged_attention_plan(const Args a) {
   }
 }
 
-template <int kRows>
+template <int kRows, int kBuffers>
 struct Shape {
-  static constexpr int kWarps = kRows / 16, kThreads = kWarps * 32, kQElems = kRows * kSmemStride;
-  static constexpr size_t kSmemBytes = static_cast<size_t>(kQElems + 2 * kStages * kTileElems) * 2;
+  static constexpr int kWarps = 4, kThreads = kWarps * 32, kQElems = kRows * kSmemStride;
+  static constexpr size_t kSmemBytes = static_cast<size_t>(kQElems + 2 * kBuffers * kTileElems) * 2;
 };
 
-template <int kRows>
-__global__ void __launch_bounds__(Shape<kRows>::kThreads, 1) k_paged_attention(const Args a) {
-  constexpr int kThreads = Shape<kRows>::kThreads, kQElems = Shape<kRows>::kQElems;
+// kRows rows a block (16 a warp, on the first kRows / 16 of its four); kBuffers tiles of K and of V in shared memory
+// (2 or 1). Neither changes a row's arithmetic: a row sits in the same lane of the same 16-row product and a tile
+// holds the same keys.
+template <int kRows, int kBuffers>
+__global__ void __launch_bounds__((Shape<kRows, kBuffers>::kThreads), 1) k_paged_attention(const Args a) {
+  constexpr int kThreads = Shape<kRows, kBuffers>::kThreads, kQElems = Shape<kRows, kBuffers>::kQElems;
   extern __shared__ __align__(128) uint8_t smem_raw[];
   uint16_t* q_smem = reinterpret_cast<uint16_t*>(smem_raw);
-  uint16_t* k_stage = q_smem + kQElems;                // [kStages][kTileElems]
-  uint16_t* v_stage = k_stage + kStages * kTileElems;  // [kStages][kTileElems]
+  uint16_t* k_tiles = q_smem + kQElems;  // [kBuffers][kTileElems]
+  uint16_t* v_tiles = k_tiles + kBuffers * kTileElems;
 
   // the block's chunk among the batch's: the last sequence that starts at or before it
   const int head = blockIdx.y, work = blockIdx.x;
@@ -194,6 +211,7 @@ __global__ void __launch_bounds__(Shape<kRows>::kThreads, 1) k_paged_attention(c
   const int tiles = (key_end - key_begin + kKeysPerTile - 1) / kKeysPerTile;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, t = lane & 3;
   // the lane's two rows and their limits (0 for rows the sequence does not have: every key masked)
+  const bool active = warp * 16 < rows;  // a warp without rows only loads
   const int r_lo = warp * 16 + (lane >> 2), r_hi = r_lo + 8;
   const int lim[2] = {r_lo < rows ? len - (n_q - 1 - r_lo / a.group) : 0, r_hi < rows ? len - (n_q - 1 - r_hi / a.group) : 0};
 
@@ -207,14 +225,12 @@ __global__ void __launch_bounds__(Shape<kRows>::kThreads, 1) k_paged_attention(c
   }
   const int32_t* table = a.block_table + static_cast<int64_t>(seq) * a.table_width;
   const int64_t head_offset = static_cast<int64_t>(head) * a.head_stride;
-  // the 32 keys from key0 (a multiple of 32) and their values into a stage; keys from key_end on are zeros
-  const auto load_tile = [&](int key0, int stage) {
+  // the 32 keys from key0 (a multiple of 32) and / or their values into tiles; keys from key_end on are zeros
+  const auto load_tile = [&](uint16_t* k_dst, uint16_t* v_dst, int key0) {
     const int block0 = key0 / a.block_size, slot0 = key0 - block0 * a.block_size;
     const int keys = min(kKeysPerTile, key_end - key0);
     const int64_t base0 = static_cast<int64_t>(table[block0]) * a.block_stride + head_offset;
     const int64_t base1 = slot0 + keys > a.block_size ? static_cast<int64_t>(table[block0 + 1]) * a.block_stride + head_offset : 0;
-    uint16_t* k_dst = k_stage + stage * kTileElems;
-    uint16_t* v_dst = v_stage + stage * kTileElems;
     const int piece = tid % kPieces;
     for (int r = tid / kPieces; r < kKeysPerTile; r += kThreads / kPieces) {
       const bool valid = r < keys;
@@ -225,11 +241,11 @@ __global__ void __launch_bounds__(Shape<kRows>::kThreads, 1) k_paged_attention(c
         base = base1;
       }
       const int64_t offset = valid ? base + static_cast<int64_t>(slot) * a.slot_stride + piece * 8 : 0;
-      cp_async_16(k_dst + r * kSmemStride + piece * 8, a.k + offset, valid);
-      cp_async_16(v_dst + r * kSmemStride + piece * 8, a.v + offset, valid);
+      if (k_dst) cp_async_16(k_dst + r * kSmemStride + piece * 8, a.k + offset, valid);
+      if (v_dst) cp_async_16(v_dst + r * kSmemStride + piece * 8, a.v + offset, valid);
     }
   };
-  load_tile(key_begin, 0);
+  load_tile(k_tiles, kBuffers == 2 ? v_tiles : nullptr, key_begin);
   cp_async_commit();
 
   float m[2] = {neg_inf(), neg_inf()}, l[2] = {0.0f, 0.0f};
@@ -242,16 +258,26 @@ __global__ void __launch_bounds__(Shape<kRows>::kThreads, 1) k_paged_attention(c
   const int v_row0 = (lane & 7) + ((lane >> 3) & 1) * 8, v_col0 = (lane >> 4) * 8;
 
   for (int j = 0; j < tiles; ++j) {
-    const int stage = j & 1, key0 = key_begin + j * kKeysPerTile;
+    const int key0 = key_begin + j * kKeysPerTile, buffer = kBuffers == 2 ? (j & 1) : 0;
+    uint16_t* k_tile = k_tiles + buffer * kTileElems;
+    uint16_t* v_tile = v_tiles + buffer * kTileElems;
     cp_async_wait_all();
-    __syncthreads();  // tile j visible to every warp; every warp is done with tile j - 1 (the other stage)
-    if (j + 1 < tiles) {
-      load_tile(key0 + kKeysPerTile, stage ^ 1);
+    __syncthreads();  // K of tile j visible to every warp; every warp is done with tile j - 1
+    if (kBuffers == 2) {  // tile j + 1 into the other buffers, during all of tile j
+      if (j + 1 < tiles) load_tile(k_tiles + (buffer ^ 1) * kTileElems, v_tiles + (buffer ^ 1) * kTileElems, key0 + kKeysPerTile);
+    } else {  // V of tile j, during Q K
+      load_tile(nullptr, v_tile, key0);
+    }
+    cp_async_commit();
+    if (active) qk_tile(s, q_smem, k_tile, warp, lane);
+    if (kBuffers == 1) {
+      __syncthreads();  // every warp is done with K of tile j: K of tile j + 1 from here on
+      if (j + 1 < tiles) load_tile(k_tile, nullptr, key0 + kKeysPerTile);
       cp_async_commit();
     }
-    if (warp * 16 >= rows) continue;  // a warp without rows only loads
-    qk_tile(s, q_smem, k_stage + stage * kTileElems, warp, lane);
-
+    float rescale[2] = {1.0f, 1.0f};
+    uint32_t p[kKSteps][4];
+    if (active) {
     // base-2 logits and the rows' maxima over the allowed keys of the tile
     float tile_max[2] = {neg_inf(), neg_inf()};
 #pragma unroll
@@ -263,7 +289,6 @@ __global__ void __launch_bounds__(Shape<kRows>::kThreads, 1) k_paged_attention(c
         s[n][i] = z;
         if (key0 + n * 8 + 2 * t + (i & 1) < lim[h]) tile_max[h] = fmaxf(tile_max[h], z);
       }
-    float rescale[2];
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
       tile_max[h] = fmaxf(tile_max[h], __shfl_xor_sync(0xffffffffu, tile_max[h], 1));
@@ -287,7 +312,6 @@ __global__ void __launch_bounds__(Shape<kRows>::kThreads, 1) k_paged_attention(c
     // probabilities relative to the running maximum; P fragments: the C layout of n8-tiles 2kk, 2kk+1 is the A layout
     // of k-step kk (keys kk*16 .. +15)
     float part[2] = {0.0f, 0.0f};
-    uint32_t p[kKSteps][4];
 #pragma unroll
     for (int kk = 0; kk < kKSteps; ++kk) {
       float pv[2][4];
@@ -316,8 +340,14 @@ __global__ void __launch_bounds__(Shape<kRows>::kThreads, 1) k_paged_attention(c
       part[h] += __shfl_xor_sync(0xffffffffu, part[h], 2);
       l[h] = l[h] * rescale[h] + part[h];
     }
+    }
+    if (kBuffers == 1) {
+      cp_async_wait<1>();  // V of tile j has arrived; K of tile j + 1 may still be on its way
+      __syncthreads();     // V of tile j visible to every warp
+    }
+    if (!active) continue;
     // O += P V: B = V[keys kk*16.., d n2*16..] via ldmatrix.trans; one x4 covers two n8-tiles of d
-    const uint16_t* v_smem = v_stage + stage * kTileElems + v_row0 * kSmemStride + v_col0;
+    const uint16_t* v_smem = v_tile + v_row0 * kSmemStride + v_col0;
     uint32_t vf[2][4];
     ldmatrix_x4_trans(vf[0], v_smem);
 #pragma unroll
@@ -374,20 +404,38 @@ __global__ void __launch_bounds__(kMergeThreads) k_paged_attention_merge(const A
   *reinterpret_cast<uint32_t*>(out + out_row * kHeadDim + d) = chunks > 0 ? pack_bf16x2(o0 / l, o1 / l) : 0u;
 }
 
-template <int kRows>
-void launch(const Args& args, int64_t sequences, cudaStream_t stream) {
-  constexpr size_t kSmemBytes = Shape<kRows>::kSmemBytes;
-  static bool attribute_set[64] = {};  // the attribute belongs to a device's context: once per device
+template <int kRows, int kBuffers>
+void launch(const Args& args, cudaStream_t stream) {
+  constexpr size_t kSmemBytes = Shape<kRows, kBuffers>::kSmemBytes;
+  static bool attribute_set[64] = {};  // the attribute belongs to a device's context: once per device (and per shape)
   int device = 0;
   cudaGetDevice(&device);
   if (device < 0 || device >= 64 || !attribute_set[device]) {
-    if (cudaFuncSetAttribute(k_paged_attention<kRows>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmemBytes)) != cudaSuccess) {
+    if (cudaFuncSetAttribute(k_paged_attention<kRows, kBuffers>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmemBytes)) != cudaSuccess) {
       throw std::runtime_error("paged attention: cannot reserve " + std::to_string(kSmemBytes) + " bytes of shared memory");
     }
     if (device >= 0 && device < 64) attribute_set[device] = true;
   }
   const dim3 grid(static_cast<unsigned>(args.max_work), static_cast<unsigned>(args.kv_heads));
-  k_paged_attention<kRows><<<grid, Shape<kRows>::kThreads, kSmemBytes, stream>>>(args);
+  k_paged_attention<kRows, kBuffers><<<grid, Shape<kRows, kBuffers>::kThreads, kSmemBytes, stream>>>(args);
+}
+
+// The blocks of `block_bytes` of shared memory the current device runs at once (0: unknown).
+int64_t blocks_at_once(size_t block_bytes) {
+  static int64_t processors[64] = {}, shared[64] = {};  // per device
+  int device = 0;
+  cudaGetDevice(&device);
+  if (device < 0 || device >= 64) return 0;
+  if (processors[device] == 0) {
+    int count = 0, bytes = 0;
+    if (cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&bytes, cudaDevAttrMaxSharedMemoryPerMultiprocessor, device) != cudaSuccess || count <= 0) {
+      return 0;
+    }
+    shared[device] = bytes;
+    processors[device] = count;
+  }
+  return processors[device] * std::max<int64_t>(1, shared[device] / static_cast<int64_t>(block_bytes));
 }
 
 // A bound of the batch's chunks: every sequence ends with at most one partial chunk.
@@ -450,15 +498,30 @@ void paged_attention_bf16(const PagedAttention& p) {
   a.scale2 = p.scale * kLog2e;
   const cudaStream_t stream = static_cast<cudaStream_t>(p.stream);
   k_paged_attention_plan<<<1, 256, 0, stream>>>(a);
-  // FRT_PAGED_ROWS (experiments): the block shape, when it holds the rows
-  static const int64_t forced = std::getenv("FRT_PAGED_ROWS") ? std::atoll(std::getenv("FRT_PAGED_ROWS")) : 0;
-  const int64_t shape = forced >= max_rows ? forced : (max_rows <= 16 ? 16 : 64);
+  // The block's rows and tiles: the caller's (tests), FRT_PAGED_ROWS / FRT_PAGED_BUFFERS (experiments), or picked.
+  static const int64_t env_rows = std::getenv("FRT_PAGED_ROWS") ? std::atoll(std::getenv("FRT_PAGED_ROWS")) : 0;
+  static const int64_t env_buffers = std::getenv("FRT_PAGED_BUFFERS") ? std::atoll(std::getenv("FRT_PAGED_BUFFERS")) : 0;
+  const int64_t forced_rows = p.block_rows ? p.block_rows : env_rows, forced_buffers = p.buffers ? p.buffers : env_buffers;
+  int64_t buffers = 2;
+  if (forced_buffers == 1 || forced_buffers == 2) {
+    buffers = forced_buffers;
+  } else if (max_rows > 16) {
+    // the launch's blocks: every sequence ends with a partial chunk or none (the middle of the two), and a tenth
+    // more than fit at once before the other way is taken (just past what fits, both take about the same time)
+    const int64_t blocks = (p.max_total_keys / p.chunk + (p.sequences + 1) / 2) * p.kv_heads;
+    const int64_t two = blocks_at_once(Shape<64, 2>::kSmemBytes);
+    const int64_t one = max_rows <= 32 ? blocks_at_once(Shape<32, 1>::kSmemBytes) : blocks_at_once(Shape<64, 1>::kSmemBytes);
+    if (two > 0 && blocks * 10 > two * 11 && one >= 2 * two) buffers = 1;
+  }
+  // with two tiles the 64-row block is the faster one for 17 to 32 rows as well; with one, the 32-row block
+  int64_t shape = max_rows <= 16 ? 16 : (max_rows <= 32 && buffers == 1 ? 32 : 64);
+  if ((forced_rows == 16 || forced_rows == 32 || forced_rows == 64) && forced_rows >= max_rows) shape = forced_rows;
   if (shape == 16) {
-    launch<16>(a, p.sequences, stream);
+    buffers == 1 ? launch<16, 1>(a, stream) : launch<16, 2>(a, stream);
   } else if (shape == 32) {
-    launch<32>(a, p.sequences, stream);
+    buffers == 1 ? launch<32, 1>(a, stream) : launch<32, 2>(a, stream);
   } else {
-    launch<64>(a, p.sequences, stream);
+    buffers == 1 ? launch<64, 1>(a, stream) : launch<64, 2>(a, stream);
   }
   const dim3 grid(static_cast<unsigned>(max_rows), static_cast<unsigned>(p.sequences * p.kv_heads));
   k_paged_attention_merge<<<grid, kMergeThreads, 0, stream>>>(a, p.out);
