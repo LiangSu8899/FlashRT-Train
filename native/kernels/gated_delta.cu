@@ -95,9 +95,11 @@ __global__ void conv_carry_kernel(const uint16_t* x, uint16_t* carried, const in
   for (int j = 0; j < width - 1; ++j) carry[j] = next[j];
 }
 
-// One block per (value head, session), thread v owning column v of the state. Shared memory: the state
-// [128 keys][128 values] fp32, the token's q' and k' and the head's outputs.
-__global__ void scan_kernel(const uint16_t* qkv, const uint16_t* a, const uint16_t* b, const uint16_t* z, const float* a_log,
+// The rule written plainly, one element at a time: the reference of scan_kernel below, which computes the same
+// values in the same order (tests/native/test_gated_delta compares them code for code). One block per (value head,
+// session), thread v owning column v of the state. Shared memory: the state [128 keys][128 values] fp32, the
+// token's q' and k' and the head's outputs.
+__global__ void scan_plain_kernel(const uint16_t* qkv, const uint16_t* a, const uint16_t* b, const uint16_t* z, const float* a_log,
                             const float* dt_bias, const uint16_t* norm_weight, float* state, const int32_t* slot,
                             const int32_t* row_begin, const int32_t* commit, uint16_t* out, int key_heads, int value_heads,
                             float norm_eps) {
@@ -183,6 +185,149 @@ __global__ void scan_kernel(const uint16_t* qkv, const uint16_t* a, const uint16
   }
 }
 
+// scan_plain_kernel with its reads issued ahead of the arithmetic. A thread's column is 128 state values that every
+// row scales, reads against k', updates and reads against q': written element by element, each read waits for the
+// store before it (the compiler cannot tell the state from the vectors it is read against) and the row costs 256
+// read latencies. Here a run of kRun elements is read into registers first, by loads none of which waits for another,
+// then computed in element order, then stored: the same values, the same order of every sum.
+constexpr int kRun = 16;
+
+__global__ void scan_kernel(const uint16_t* qkv, const uint16_t* a, const uint16_t* b, const uint16_t* z, const float* a_log,
+                            const float* dt_bias, const uint16_t* norm_weight, float* state, const int32_t* slot,
+                            const int32_t* row_begin, const int32_t* commit, uint16_t* out, int key_heads, int value_heads,
+                            float norm_eps) {
+  extern __shared__ float smem[];
+  float* S = smem;                       // [kDim][kDim], S[k * kDim + v]
+  float* qs = smem + kDim * kDim;        // q', then the head's outputs for the norm
+  float* ks = qs + kDim;
+  float* scalars = ks + kDim;            // [0] 1/|q| * scale, [1] 1/|k|, [2] rsqrt(mean c^2 + eps)
+
+  const int h = blockIdx.x;
+  const int s = blockIdx.y;
+  const int v = threadIdx.x;
+  const int kh = h / (value_heads / key_heads);
+  const int first = row_begin[s], rows = row_begin[s + 1] - first, keep = commit[s];
+  if (rows <= 0) return;
+  const int key_dim = key_heads * kDim, value_dim = value_heads * kDim;
+  const int channels = 2 * key_dim + value_dim;
+  float* global = state + ((static_cast<int64_t>(slot[s]) * value_heads + h) * kDim) * kDim;
+
+  for (int k0 = 0; k0 < kDim; k0 += kRun) {
+    float run[kRun];
+#pragma unroll
+    for (int i = 0; i < kRun; ++i) run[i] = global[(k0 + i) * kDim + v];
+#pragma unroll
+    for (int i = 0; i < kRun; ++i) S[(k0 + i) * kDim + v] = run[i];
+  }
+  const float w = load_bf16(norm_weight[v]);
+  const float neg_rate = -expf(a_log[h]);
+  const float bias = dt_bias[h];
+  const float scale = rsqrtf(static_cast<float>(kDim));
+  __syncthreads();
+
+  for (int t = 0; t < rows; ++t) {
+    const int64_t row = first + t;
+    const uint16_t* x = qkv + row * channels;
+    qs[v] = load_bf16(x[kh * kDim + v]);
+    ks[v] = load_bf16(x[key_dim + kh * kDim + v]);
+    const float value = load_bf16(x[2 * key_dim + h * kDim + v]);
+    const float beta = load_bf16(store_bf16(1.0f / (1.0f + expf(-load_bf16(b[row * value_heads + h])))));
+    const float pre = load_bf16(a[row * value_heads + h]) + bias;
+    const float decay = expf(neg_rate * (pre > kSoftplusThreshold ? pre : log1pf(expf(pre))));
+    const float gate = silu(load_bf16(z[row * value_dim + h * kDim + v]));
+    __syncthreads();
+    if (v == 0) {
+      float nq = 0.0f, nk = 0.0f;
+      for (int k0 = 0; k0 < kDim; k0 += kRun) {
+        float q2[kRun], k2[kRun];
+#pragma unroll
+        for (int i = 0; i < kRun; ++i) {
+          const float qe = qs[k0 + i], ke = ks[k0 + i];
+          q2[i] = load_bf16(store_bf16(qe * qe));
+          k2[i] = load_bf16(store_bf16(ke * ke));
+        }
+#pragma unroll
+        for (int i = 0; i < kRun; ++i) {
+          nq += q2[i];
+          nk += k2[i];
+        }
+      }
+      scalars[0] = load_bf16(store_bf16(rsqrtf(load_bf16(store_bf16(load_bf16(store_bf16(nq)) + kL2Eps)))));
+      scalars[1] = load_bf16(store_bf16(rsqrtf(load_bf16(store_bf16(load_bf16(store_bf16(nk)) + kL2Eps)))));
+    }
+    __syncthreads();
+    const float qv = load_bf16(store_bf16(qs[v] * scalars[0])) * scale, kv = load_bf16(store_bf16(ks[v] * scalars[1]));
+    __syncthreads();
+    qs[v] = qv;
+    ks[v] = kv;
+    __syncthreads();
+
+    float memory = 0.0f;
+    for (int k0 = 0; k0 < kDim; k0 += kRun) {
+      float e[kRun], kk[kRun];
+#pragma unroll
+      for (int i = 0; i < kRun; ++i) {
+        e[i] = S[(k0 + i) * kDim + v];
+        kk[i] = ks[k0 + i];
+      }
+#pragma unroll
+      for (int i = 0; i < kRun; ++i) {
+        e[i] = e[i] * decay;
+        memory = __fmaf_rn(e[i], kk[i], memory);
+      }
+#pragma unroll
+      for (int i = 0; i < kRun; ++i) S[(k0 + i) * kDim + v] = e[i];
+    }
+    const float delta = (value - memory) * beta;
+    float o = 0.0f;
+    for (int k0 = 0; k0 < kDim; k0 += kRun) {
+      float e[kRun], kk[kRun], qq[kRun];
+#pragma unroll
+      for (int i = 0; i < kRun; ++i) {
+        e[i] = S[(k0 + i) * kDim + v];
+        kk[i] = ks[k0 + i];
+        qq[i] = qs[k0 + i];
+      }
+#pragma unroll
+      for (int i = 0; i < kRun; ++i) {
+        e[i] = __fmaf_rn(kk[i], delta, e[i]);
+        o = __fmaf_rn(e[i], qq[i], o);
+      }
+#pragma unroll
+      for (int i = 0; i < kRun; ++i) S[(k0 + i) * kDim + v] = e[i];
+    }
+    const float c = load_bf16(store_bf16(o));
+    __syncthreads();  // every thread is done with q'
+    qs[v] = c;
+    __syncthreads();
+    if (v == 0) {
+      float sum = 0.0f;
+      for (int k0 = 0; k0 < kDim; k0 += kRun) {
+        float cc[kRun];
+#pragma unroll
+        for (int i = 0; i < kRun; ++i) cc[i] = qs[k0 + i];
+#pragma unroll
+        for (int i = 0; i < kRun; ++i) sum = __fmaf_rn(cc[i], cc[i], sum);
+      }
+      scalars[2] = rsqrtf(sum / static_cast<float>(kDim) + norm_eps);
+    }
+    __syncthreads();
+    const float n = load_bf16(store_bf16(c * scalars[2]));
+    const float gated = load_bf16(store_bf16(w * n)) * gate;
+    out[row * value_dim + h * kDim + v] = store_bf16(gated);
+    if (t + 1 == keep) {
+      for (int k0 = 0; k0 < kDim; k0 += kRun) {
+        float run[kRun];
+#pragma unroll
+        for (int i = 0; i < kRun; ++i) run[i] = S[(k0 + i) * kDim + v];
+#pragma unroll
+        for (int i = 0; i < kRun; ++i) global[(k0 + i) * kDim + v] = run[i];
+      }
+    }
+    __syncthreads();
+  }
+}
+
 dim3 grid_for(int64_t count, int threads) {
   const int64_t blocks = (count + threads - 1) / threads;
   if (blocks <= 65535) return dim3(static_cast<unsigned>(blocks));
@@ -216,11 +361,19 @@ void gated_delta_scan_bf16(const GatedDeltaScan& p) {
   int device = 0;
   cudaGetDevice(&device);
   if (device < 0 || device >= 64 || !configured[device]) {
-    const cudaError err = cudaFuncSetAttribute(scan_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
+    cudaError err = cudaFuncSetAttribute(scan_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
+    if (err == cudaSuccess) err = cudaFuncSetAttribute(scan_plain_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
     if (err != cudaSuccess) throw std::runtime_error(std::string("gated_delta_scan_bf16: shared memory: ") + cudaGetErrorName(err));
     if (device >= 0 && device < 64) configured[device] = true;
   }
   const dim3 grid(static_cast<unsigned>(p.value_heads), static_cast<unsigned>(p.sessions));
+  if (p.plain) {
+    scan_plain_kernel<<<grid, kDim, smem, static_cast<cudaStream_t>(compute_stream())>>>(
+        p.qkv, p.a, p.b, p.z, p.a_log, p.dt_bias, p.norm_weight, p.state, p.slot, p.row_begin, p.commit, p.out,
+        static_cast<int>(p.key_heads), static_cast<int>(p.value_heads), p.norm_eps);
+    check_launch("gated_delta_scan_bf16 (plain)");
+    return;
+  }
   scan_kernel<<<grid, kDim, smem, static_cast<cudaStream_t>(compute_stream())>>>(
       p.qkv, p.a, p.b, p.z, p.a_log, p.dt_bias, p.norm_weight, p.state, p.slot, p.row_begin, p.commit, p.out,
       static_cast<int>(p.key_heads), static_cast<int>(p.value_heads), p.norm_eps);

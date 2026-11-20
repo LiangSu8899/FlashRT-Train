@@ -211,6 +211,7 @@ struct GatedDeltaScan {
   uint16_t* out = nullptr;
   int64_t sessions = 0, key_heads = 0, value_heads = 0, head_dim = 128;
   float norm_eps = 1e-6f;
+  bool plain = false;  // the rule written one element at a time: the same codes, slower (the reference of the default)
 };
 void gated_delta_scan_bf16(const GatedDeltaScan& p);
 // ---- decoder rows (decoder_rows.cu) ----------------------------------------------------------------------------

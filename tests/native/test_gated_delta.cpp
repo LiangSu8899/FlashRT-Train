@@ -149,7 +149,10 @@ std::vector<std::vector<uint16_t>> run_conv(const Params& pm, const std::vector<
   return result;
 }
 
-std::vector<std::vector<uint16_t>> run_scan(const Params& pm, const std::vector<Rows>& sessions, std::vector<float>& state) {
+// `plain`: the rule one element at a time (the default kernel's reference). `ms`: the median time of a launch, over
+// launches that go on from each other's state (the outputs and the state returned are then not one call's).
+std::vector<std::vector<uint16_t>> run_scan(const Params& pm, const std::vector<Rows>& sessions, std::vector<float>& state, bool plain = false,
+                                            float* ms = nullptr) {
   const Packed p = pack(sessions);
   Device<uint16_t> qkv(p.x), a(p.a), b(p.b), z(p.z), norm(pm.norm_weight), out(std::vector<uint16_t>(p.z.size(), 0x7fc0));
   Device<float> a_log(pm.a_log), dt_bias(pm.dt_bias), st(state);
@@ -158,8 +161,26 @@ std::vector<std::vector<uint16_t>> run_scan(const Params& pm, const std::vector<
   g.qkv = qkv.p; g.a = a.p; g.b = b.p; g.z = z.p; g.a_log = a_log.p; g.dt_bias = dt_bias.p; g.norm_weight = norm.p;
   g.state = st.p; g.slot = slot.p; g.row_begin = row_begin.p; g.commit = commit.p; g.out = out.p;
   g.sessions = static_cast<int64_t>(sessions.size()); g.key_heads = kKeyHeads; g.value_heads = kValueHeads; g.norm_eps = kEps;
+  g.plain = plain;
   flashrt_train::kernels::gated_delta_scan_bf16(g);
   check(cudaDeviceSynchronize(), "scan");
+  if (ms != nullptr) {
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    cudaEventCreate(&e0);
+    cudaEventCreate(&e1);
+    std::vector<float> times(31);
+    for (float& t : times) {
+      cudaEventRecord(e0);
+      flashrt_train::kernels::gated_delta_scan_bf16(g);
+      cudaEventRecord(e1);
+      cudaEventSynchronize(e1);
+      cudaEventElapsedTime(&t, e0, e1);
+    }
+    std::sort(times.begin(), times.end());
+    *ms = times[times.size() / 2];
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+  }
   state = st.download();
   const std::vector<uint16_t> all = out.download();
   std::vector<std::vector<uint16_t>> result;
@@ -443,6 +464,32 @@ int main() {
     d += differing(rest[0], std::vector<uint16_t>(got[2].begin() + 3 * kValueDim, got[2].end()));
     d += differing(slot_of(s0, r.slot), slot_of(state, r.slot));
     report(d == 0, "rule commit: verify without commit, accepted rows given again, the rest (" + std::to_string(d) + " codes or state words differ)");
+
+    // the kernel against the rule written one element at a time: the batch, and a verify step that keeps one row
+    std::vector<float> plain_state = before;
+    const auto plain = run_scan(pm, batch, plain_state, true);
+    size_t pd = differing(plain_state, state);
+    for (size_t i = 0; i < batch.size(); ++i) pd += differing(plain[i], got[i]);
+    std::vector<float> f1 = before, p1 = before;
+    const auto fast_verify = run_scan(pm, {slice(r, 0, 5, 1)}, f1), plain_verify = run_scan(pm, {slice(r, 0, 5, 1)}, p1, true);
+    pd += differing(fast_verify[0], plain_verify[0]) + differing(f1, p1);
+    report(pd == 0, "rule kernel == the rule one element at a time (" + std::to_string(pd) + " codes or state words differ)");
+
+    // what a launch costs, by rows a session and sessions (microseconds, median of 31): the kernel, then the plain one
+    std::printf("rule launch, microseconds (kernel / plain):");
+    for (int sessions : {1, 2}) {
+      for (int rows : {1, 4, 7}) {
+        std::vector<Rows> some;  // the two long sessions of the batch, their first rows
+        for (int i = 0; i < sessions; ++i) some.push_back(slice(batch[static_cast<size_t>(3 - i)], 0, rows, 1));
+        std::vector<float> ts = before;
+        float fast_ms = 0.0f, plain_ms = 0.0f;
+        run_scan(pm, some, ts, false, &fast_ms);
+        ts = before;
+        run_scan(pm, some, ts, true, &plain_ms);
+        std::printf("  %d x %d rows %.1f / %.1f", sessions, rows, 1e3f * fast_ms, 1e3f * plain_ms);
+      }
+    }
+    std::printf("\n");
   }
 
   std::printf(failures ? "%d FAILED\n" : "all ok\n", failures);
