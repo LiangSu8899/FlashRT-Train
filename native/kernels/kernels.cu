@@ -2485,6 +2485,47 @@ void copy_rows(void* dst, int64_t dst_pitch, const void* src, int64_t src_pitch,
   FRT_LAUNCH(k_copy_rows_bytes, rows * width, static_cast<const uint8_t*>(src), src_pitch, static_cast<uint8_t*>(dst), dst_pitch, width);
 }
 
+struct ColumnPieces {
+  uint16_t* dst[4];
+  int64_t first[5];  // the pieces' first columns, and the total
+};
+
+__global__ void k_split_columns(const uint16_t* src, ColumnPieces pieces, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t total = pieces.first[4], r = i / total, c = i % total;
+  int p = 0;
+  while (c >= pieces.first[p + 1]) ++p;
+  pieces.dst[p][r * (pieces.first[p + 1] - pieces.first[p]) + (c - pieces.first[p])] = src[i];
+}
+
+// The same in 16-byte vectors (8 elements): the pieces' first columns and the total in vectors.
+__global__ void k_split_columns_vec(const uint4* src, ColumnPieces pieces, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t total = pieces.first[4], r = i / total, c = i % total;
+  int p = 0;
+  while (c >= pieces.first[p + 1]) ++p;
+  reinterpret_cast<uint4*>(pieces.dst[p])[r * (pieces.first[p + 1] - pieces.first[p]) + (c - pieces.first[p])] = src[i];
+}
+
+void split_columns_bf16(const uint16_t* src, int64_t rows, uint16_t* const dst[4], const int64_t width[4]) {
+  ColumnPieces pieces;
+  pieces.first[0] = 0;
+  bool vectors = aligned_to(src, 16);
+  for (int i = 0; i < 4; ++i) {
+    pieces.dst[i] = dst[i];
+    pieces.first[i + 1] = pieces.first[i] + width[i];
+    vectors = vectors && width[i] % 8 == 0 && (width[i] == 0 || aligned_to(dst[i], 16));
+  }
+  if (vectors) {
+    for (int i = 1; i <= 4; ++i) pieces.first[i] /= 8;
+    FRT_LAUNCH(k_split_columns_vec, rows * pieces.first[4], reinterpret_cast<const uint4*>(src), pieces);
+    return;
+  }
+  FRT_LAUNCH(k_split_columns, rows * pieces.first[4], src, pieces);
+}
+
 __global__ void k_zero_row_tail(uint16_t* buf, int64_t k_len, int64_t k_pitch, int64_t n) {
   const int64_t i = FRT_INDEX();
   if (i >= n) return;

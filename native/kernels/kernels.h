@@ -21,6 +21,9 @@ void zero_bytes(void* dst, int64_t nbytes);
 // SMs (16-byte vectors when every pitch, width and base allows), where a copy-engine memcpy of the same shape runs at
 // a fraction of the memory bandwidth.
 void copy_rows(void* dst, int64_t dst_pitch, const void* src, int64_t src_pitch, int64_t width, int64_t rows);
+// src [rows, sum of widths] bf16 cut along its columns into up to four arrays, dst[i] [rows, width[i]], in order (a
+// piece that is not used: width 0). For a product over stacked weights, whose pieces go to different readers.
+void split_columns_bf16(const uint16_t* src, int64_t rows, uint16_t* const dst[4], const int64_t width[4]);
 // buf[r, k_len.. k_pitch) = 0 for `rows` bf16 rows of pitch k_pitch: the padding keys of probabilities and logit gradients,
 // so that a GEMM over the padded key extent adds exact zeros.
 void zero_row_tail_bf16(uint16_t* buf, int64_t rows, int64_t k_len, int64_t k_pitch);

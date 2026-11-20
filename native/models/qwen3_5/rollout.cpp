@@ -352,6 +352,36 @@ void Rollout::load(const std::string& dir) {
     part->param("lm_head.weight");
     part->param("norm.weight");
   }
+  // A token mixer's projections of the layer's input, stacked into one matrix per layer and share (their rows in the
+  // order the layer cuts the product): one product reads them instead of four.
+  for (auto& owned : parts_) {
+    Part& part = *owned;
+    DeviceScope scope(part.device);
+    for (int64_t i = 0; i < c.layers; ++i) {
+      const bool full = c.full_attention[static_cast<size_t>(i)];
+      const std::vector<std::string> names = full ? std::vector<std::string>{"self_attn.q_proj.query", "self_attn.q_proj.gate", "self_attn.k_proj.weight", "self_attn.v_proj.weight"}
+                                                  : std::vector<std::string>{"linear_attn.in_proj_qkv.weight", "linear_attn.in_proj_z.weight", "linear_attn.in_proj_b.weight",
+                                                                             "linear_attn.in_proj_a.weight"};
+      int64_t rows = 0;
+      const int64_t in = part.param(layer_name(i, names[0].c_str())).shape.at(1);
+      for (const std::string& name : names) {
+        const Param& p = part.param(layer_name(i, name.c_str()));
+        if (p.shape.size() != 2 || p.shape[1] != in || p.dtype != DType::BF16) throw std::runtime_error("rollout: unexpected shape of " + name);
+        rows += p.shape[0];
+      }
+      DeviceBuffer stacked(static_cast<size_t>(rows * in) * 2);
+      size_t at = 0;
+      for (const std::string& name : names) {
+        const std::string key = layer_name(i, name.c_str());
+        const Param& p = part.param(key);
+        const size_t nbytes = static_cast<size_t>(p.shape[0] * in) * 2;
+        copy_device_to_device(static_cast<char*>(stacked.data()) + at, p.data.data(), nbytes);
+        at += nbytes;
+        part.params.erase(key);
+      }
+      part.params[layer_name(i, full ? "self_attn.in_proj" : "linear_attn.in_proj")] = Param{std::move(stacked), {rows, in}, DType::BF16};
+    }
+  }
 }
 
 void Rollout::reset(int32_t session) {
@@ -602,10 +632,18 @@ void Rollout::attention_layer(Part& part, int64_t layer) {
   const Config& c = config_;
   const int64_t R = rows_, hd = c.head_dim, kv_row = part.kv_heads * hd;
   const uint16_t* h = part.h;
-  uint16_t* q = linear(part, h, layer_name(layer, "self_attn.q_proj.query"), R);
-  const uint16_t* gate = linear(part, h, layer_name(layer, "self_attn.q_proj.gate"), R);
-  uint16_t* k = linear(part, h, layer_name(layer, "self_attn.k_proj.weight"), R);
-  const uint16_t* v = linear(part, h, layer_name(layer, "self_attn.v_proj.weight"), R);
+  // queries, gates, keys and values: one product over the stacked projections, cut into its four readers' arrays
+  const int64_t q_row = part.heads * hd;
+  const uint16_t* stacked = linear(part, h, layer_name(layer, "self_attn.in_proj"), R);
+  uint16_t* q = part.alloc(R, q_row);
+  uint16_t* gate = part.alloc(R, q_row);
+  uint16_t* k = part.alloc(R, kv_row);
+  uint16_t* v = part.alloc(R, kv_row);
+  {
+    uint16_t* const pieces[4] = {q, gate, k, v};
+    const int64_t widths[4] = {q_row, q_row, kv_row, kv_row};
+    kernels::split_columns_bf16(stacked, R, pieces, widths);
+  }
   lap("attention: projections");
   rms_norm(*part.arena, q, part.w(layer_name(layer, "self_attn.q_norm.weight")), q, c.norm_eps, R * part.heads, hd);
   rms_norm(*part.arena, k, part.w(layer_name(layer, "self_attn.k_norm.weight")), k, c.norm_eps, R * part.kv_heads, hd);
@@ -715,10 +753,17 @@ void Rollout::delta_layer(Part& part, int64_t layer) {
   const Config& c = config_;
   const int64_t R = rows_;
   const uint16_t* h = part.h;
-  const uint16_t* qkv = linear(part, h, layer_name(layer, "linear_attn.in_proj_qkv.weight"), R);
-  const uint16_t* z = linear(part, h, layer_name(layer, "linear_attn.in_proj_z.weight"), R);
-  const uint16_t* b = linear(part, h, layer_name(layer, "linear_attn.in_proj_b.weight"), R);
-  const uint16_t* a = linear(part, h, layer_name(layer, "linear_attn.in_proj_a.weight"), R);
+  // q | k | v, z, b and a: one product over the stacked projections, cut into its readers' arrays
+  const uint16_t* stacked = linear(part, h, layer_name(layer, "linear_attn.in_proj"), R);
+  uint16_t* qkv = part.alloc(R, part.conv_channels());
+  uint16_t* z = part.alloc(R, part.value_dim());
+  uint16_t* b = part.alloc(R, part.value_heads);
+  uint16_t* a = part.alloc(R, part.value_heads);
+  {
+    uint16_t* const pieces[4] = {qkv, z, b, a};
+    const int64_t widths[4] = {part.conv_channels(), part.value_dim(), part.value_heads, part.value_heads};
+    kernels::split_columns_bf16(stacked, R, pieces, widths);
+  }
   const int32_t* slot = static_cast<const int32_t*>(part.slot.data());
   const int32_t* row_begin = static_cast<const int32_t*>(part.row_begin.data());
   const int32_t* commit = static_cast<const int32_t*>(part.commit.data());
