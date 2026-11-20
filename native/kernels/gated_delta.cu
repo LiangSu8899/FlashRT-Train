@@ -95,6 +95,13 @@ __global__ void conv_carry_kernel(const uint16_t* x, uint16_t* carried, const in
   for (int j = 0; j < width - 1; ++j) carry[j] = next[j];
 }
 
+// A sum over a head's 128 elements is eight partial sums, element k into sum k mod 8 in ascending k, combined in
+// pairs: ((0 + 1) + (2 + 3)) + ((4 + 5) + (6 + 7)). One chain of 128 dependent operations a sum, four sums a row, is
+// what a row would otherwise wait for.
+__device__ __forceinline__ float combine8(const float* p) {
+  return __fadd_rn(__fadd_rn(__fadd_rn(p[0], p[1]), __fadd_rn(p[2], p[3])), __fadd_rn(__fadd_rn(p[4], p[5]), __fadd_rn(p[6], p[7])));
+}
+
 // The rule written plainly, one element at a time: the reference of scan_kernel below, which computes the same
 // values in the same order (tests/native/test_gated_delta compares them code for code). One block per (value head,
 // session), thread v owning column v of the state. Shared memory: the state [128 keys][128 values] fp32, the
@@ -134,11 +141,12 @@ __global__ void scan_plain_kernel(const uint16_t* qkv, const uint16_t* a, const 
     const float value = load_bf16(x[2 * key_dim + h * kDim + v]);
     __syncthreads();
     if (v == 0) {
-      float nq = 0.0f, nk = 0.0f;
+      float pq[8] = {}, pk[8] = {};
       for (int k = 0; k < kDim; ++k) {
-        nq += load_bf16(store_bf16(qs[k] * qs[k]));
-        nk += load_bf16(store_bf16(ks[k] * ks[k]));
+        pq[k & 7] = __fadd_rn(pq[k & 7], load_bf16(store_bf16(qs[k] * qs[k])));
+        pk[k & 7] = __fadd_rn(pk[k & 7], load_bf16(store_bf16(ks[k] * ks[k])));
       }
+      const float nq = combine8(pq), nk = combine8(pk);
       scalars[0] = load_bf16(store_bf16(rsqrtf(load_bf16(store_bf16(load_bf16(store_bf16(nq)) + kL2Eps)))));
       scalars[1] = load_bf16(store_bf16(rsqrtf(load_bf16(store_bf16(load_bf16(store_bf16(nk)) + kL2Eps)))));
     }
@@ -152,27 +160,29 @@ __global__ void scan_plain_kernel(const uint16_t* qkv, const uint16_t* a, const 
     const float decay = expf(neg_rate * (pre > kSoftplusThreshold ? pre : log1pf(expf(pre))));
     __syncthreads();
 
-    float memory = 0.0f;
+    float pm[8] = {};
     for (int k = 0; k < kDim; ++k) {
       const float e = S[k * kDim + v] * decay;
       S[k * kDim + v] = e;
-      memory = __fmaf_rn(e, ks[k], memory);
+      pm[k & 7] = __fmaf_rn(e, ks[k], pm[k & 7]);
     }
+    const float memory = combine8(pm);
     const float delta = (value - memory) * beta;
-    float o = 0.0f;
+    float po[8] = {};
     for (int k = 0; k < kDim; ++k) {
       const float e = __fmaf_rn(ks[k], delta, S[k * kDim + v]);
       S[k * kDim + v] = e;
-      o = __fmaf_rn(e, qs[k], o);
+      po[k & 7] = __fmaf_rn(e, qs[k], po[k & 7]);
     }
+    const float o = combine8(po);
     const float c = load_bf16(store_bf16(o));
     __syncthreads();  // every thread is done with q'
     qs[v] = c;
     __syncthreads();
     if (v == 0) {
-      float sum = 0.0f;
-      for (int k = 0; k < kDim; ++k) sum = __fmaf_rn(qs[k], qs[k], sum);
-      scalars[2] = rsqrtf(sum / static_cast<float>(kDim) + norm_eps);
+      float ps[8] = {};
+      for (int k = 0; k < kDim; ++k) ps[k & 7] = __fmaf_rn(qs[k], qs[k], ps[k & 7]);
+      scalars[2] = rsqrtf(combine8(ps) / static_cast<float>(kDim) + norm_eps);
     }
     __syncthreads();
     const float n = load_bf16(store_bf16(c * scalars[2]));
@@ -189,7 +199,8 @@ __global__ void scan_plain_kernel(const uint16_t* qkv, const uint16_t* a, const 
 // row scales, reads against k', updates and reads against q': written element by element, each read waits for the
 // store before it (the compiler cannot tell the state from the vectors it is read against) and the row costs 256
 // read latencies. Here a run of kRun elements is read into registers first, by loads none of which waits for another,
-// then computed in element order, then stored: the same values, the same order of every sum.
+// then computed in element order, then stored: the same values, the same order of every sum (a run is 16 elements,
+// so element i of a run goes to partial sum i mod 8).
 constexpr int kRun = 16;
 
 __global__ void scan_kernel(const uint16_t* qkv, const uint16_t* a, const uint16_t* b, const uint16_t* z, const float* a_log,
@@ -201,6 +212,8 @@ __global__ void scan_kernel(const uint16_t* qkv, const uint16_t* a, const uint16
   float* qs = smem + kDim * kDim;        // q', then the head's outputs for the norm
   float* ks = qs + kDim;
   float* scalars = ks + kDim;            // [0] 1/|q| * scale, [1] 1/|k|, [2] rsqrt(mean c^2 + eps)
+  float* squares = scalars + 4;          // [2][kDim]: the rounded squares of q and k, element by element
+  float* lanes = squares + 2 * kDim;     // [2][8]: the eight partial sums of each
 
   const int h = blockIdx.x;
   const int s = blockIdx.y;
@@ -228,30 +241,38 @@ __global__ void scan_kernel(const uint16_t* qkv, const uint16_t* a, const uint16
   for (int t = 0; t < rows; ++t) {
     const int64_t row = first + t;
     const uint16_t* x = qkv + row * channels;
-    qs[v] = load_bf16(x[kh * kDim + v]);
-    ks[v] = load_bf16(x[key_dim + kh * kDim + v]);
+    const float q_in = load_bf16(x[kh * kDim + v]), k_in = load_bf16(x[key_dim + kh * kDim + v]);
+    qs[v] = q_in;
+    ks[v] = k_in;
+    // the two norms: every thread its element's rounded square, eight threads a partial sum each (element k in sum
+    // k mod 8, ascending), one thread the pairs
+    squares[v] = load_bf16(store_bf16(q_in * q_in));
+    squares[kDim + v] = load_bf16(store_bf16(k_in * k_in));
     const float value = load_bf16(x[2 * key_dim + h * kDim + v]);
     const float beta = load_bf16(store_bf16(1.0f / (1.0f + expf(-load_bf16(b[row * value_heads + h])))));
     const float pre = load_bf16(a[row * value_heads + h]) + bias;
     const float decay = expf(neg_rate * (pre > kSoftplusThreshold ? pre : log1pf(expf(pre))));
     const float gate = silu(load_bf16(z[row * value_dim + h * kDim + v]));
     __syncthreads();
-    if (v == 0) {
-      float nq = 0.0f, nk = 0.0f;
-      for (int k0 = 0; k0 < kDim; k0 += kRun) {
-        float q2[kRun], k2[kRun];
+    if (v < 8) {
+      float q2[kDim / 8], k2[kDim / 8];
 #pragma unroll
-        for (int i = 0; i < kRun; ++i) {
-          const float qe = qs[k0 + i], ke = ks[k0 + i];
-          q2[i] = load_bf16(store_bf16(qe * qe));
-          k2[i] = load_bf16(store_bf16(ke * ke));
-        }
-#pragma unroll
-        for (int i = 0; i < kRun; ++i) {
-          nq += q2[i];
-          nk += k2[i];
-        }
+      for (int i = 0; i < kDim / 8; ++i) {
+        q2[i] = squares[v + 8 * i];
+        k2[i] = squares[kDim + v + 8 * i];
       }
+      float sq = 0.0f, sk = 0.0f;
+#pragma unroll
+      for (int i = 0; i < kDim / 8; ++i) {
+        sq = __fadd_rn(sq, q2[i]);
+        sk = __fadd_rn(sk, k2[i]);
+      }
+      lanes[v] = sq;
+      lanes[8 + v] = sk;
+    }
+    __syncthreads();
+    if (v == 0) {
+      const float nq = combine8(lanes), nk = combine8(lanes + 8);
       scalars[0] = load_bf16(store_bf16(rsqrtf(load_bf16(store_bf16(load_bf16(store_bf16(nq)) + kL2Eps)))));
       scalars[1] = load_bf16(store_bf16(rsqrtf(load_bf16(store_bf16(load_bf16(store_bf16(nk)) + kL2Eps)))));
     }
@@ -262,7 +283,7 @@ __global__ void scan_kernel(const uint16_t* qkv, const uint16_t* a, const uint16
     ks[v] = kv;
     __syncthreads();
 
-    float memory = 0.0f;
+    float pm[8] = {};
     for (int k0 = 0; k0 < kDim; k0 += kRun) {
       float e[kRun], kk[kRun];
 #pragma unroll
@@ -273,13 +294,14 @@ __global__ void scan_kernel(const uint16_t* qkv, const uint16_t* a, const uint16
 #pragma unroll
       for (int i = 0; i < kRun; ++i) {
         e[i] = e[i] * decay;
-        memory = __fmaf_rn(e[i], kk[i], memory);
+        pm[i & 7] = __fmaf_rn(e[i], kk[i], pm[i & 7]);
       }
 #pragma unroll
       for (int i = 0; i < kRun; ++i) S[(k0 + i) * kDim + v] = e[i];
     }
+    const float memory = combine8(pm);
     const float delta = (value - memory) * beta;
-    float o = 0.0f;
+    float po[8] = {};
     for (int k0 = 0; k0 < kDim; k0 += kRun) {
       float e[kRun], kk[kRun], qq[kRun];
 #pragma unroll
@@ -291,26 +313,27 @@ __global__ void scan_kernel(const uint16_t* qkv, const uint16_t* a, const uint16
 #pragma unroll
       for (int i = 0; i < kRun; ++i) {
         e[i] = __fmaf_rn(kk[i], delta, e[i]);
-        o = __fmaf_rn(e[i], qq[i], o);
+        po[i & 7] = __fmaf_rn(e[i], qq[i], po[i & 7]);
       }
 #pragma unroll
       for (int i = 0; i < kRun; ++i) S[(k0 + i) * kDim + v] = e[i];
     }
+    const float o = combine8(po);
     const float c = load_bf16(store_bf16(o));
     __syncthreads();  // every thread is done with q'
     qs[v] = c;
     __syncthreads();
-    if (v == 0) {
+    if (v < 8) {
+      float cc[kDim / 8];
+#pragma unroll
+      for (int i = 0; i < kDim / 8; ++i) cc[i] = qs[v + 8 * i];
       float sum = 0.0f;
-      for (int k0 = 0; k0 < kDim; k0 += kRun) {
-        float cc[kRun];
 #pragma unroll
-        for (int i = 0; i < kRun; ++i) cc[i] = qs[k0 + i];
-#pragma unroll
-        for (int i = 0; i < kRun; ++i) sum = __fmaf_rn(cc[i], cc[i], sum);
-      }
-      scalars[2] = rsqrtf(sum / static_cast<float>(kDim) + norm_eps);
+      for (int i = 0; i < kDim / 8; ++i) sum = __fmaf_rn(cc[i], cc[i], sum);
+      lanes[v] = sum;
     }
+    __syncthreads();
+    if (v == 0) scalars[2] = rsqrtf(combine8(lanes) / static_cast<float>(kDim) + norm_eps);
     __syncthreads();
     const float n = load_bf16(store_bf16(c * scalars[2]));
     const float gated = load_bf16(store_bf16(w * n)) * gate;
@@ -356,7 +379,7 @@ void gated_delta_scan_bf16(const GatedDeltaScan& p) {
   if (p.sessions <= 0) return;
   if (p.key_heads <= 0 || p.value_heads % p.key_heads != 0) throw std::runtime_error("gated_delta_scan_bf16: value heads must be a multiple of key heads");
   if (p.head_dim != kDim) throw std::runtime_error("gated_delta_scan_bf16: head_dim must be 128");
-  const size_t smem = (static_cast<size_t>(kDim) * kDim + 2 * kDim + 4) * sizeof(float);
+  const size_t smem = (static_cast<size_t>(kDim) * kDim + 4 * kDim + 4 + 16) * sizeof(float);
   static bool configured[64] = {};  // the attribute belongs to a device's context: once per device
   int device = 0;
   cudaGetDevice(&device);
