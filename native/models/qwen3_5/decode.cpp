@@ -15,6 +15,8 @@ std::vector<Emitted> Decoder::step(std::vector<Stream>& streams, const std::vect
   size_t total = 0;
   for (size_t i = 0; i < n; ++i) {
     const Stream& s = streams[i];
+    if (!this->replay && static_cast<int64_t>(drafts[i].size()) > Rollout::kStageRows) throw std::runtime_error("decode: more drafts than rows a call can keep");
+    if (!this->replay && !s.accepted.empty()) throw std::runtime_error("decode: a stream with rows to give again, and replay off");
     const int64_t replay = static_cast<int64_t>(s.accepted.size()), count = replay + 1 + static_cast<int64_t>(drafts[i].size());
     ids[i] = s.accepted;
     ids[i].push_back(s.next);
@@ -49,7 +51,11 @@ std::vector<Emitted> Decoder::step(std::vector<Stream>& streams, const std::vect
       out[i].tokens.push_back(draws[at + j]);
       out[i].log_probs.push_back(log_probs[at + j]);
     }
-    s.accepted.assign(drafts[i].begin(), drafts[i].begin() + static_cast<std::ptrdiff_t>(right));
+    if (this->replay) {
+      s.accepted.assign(drafts[i].begin(), drafts[i].begin() + static_cast<std::ptrdiff_t>(right));
+    } else {
+      rollout_.accept(s.session, static_cast<int64_t>(right));
+    }
     s.next = draws[at + right];
     s.position += static_cast<int64_t>(right) + 1;
     last_[i].tokens = out[i].tokens;

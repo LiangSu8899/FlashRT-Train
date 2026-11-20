@@ -105,6 +105,14 @@ class Rollout {
   // [rows, hidden] bf16, in the order given, stay valid until the next call. logits() is the uncut model's (one
   // share); logits_bytes() copies them to the host whatever the shares, [rows, vocab] in logits_dtype().
   void append(const std::vector<SessionRows>& rows);
+  // The first `rows` speculative rows of the session's last call are kept: the session is as if they had been
+  // committed, and they are not given again. Their keys and values are in the caches already; the Gated DeltaNet
+  // layers staged what each row did to their state and their carried inputs, and the session's next call applies it
+  // (kernels::CausalConv), to the bits a call with those rows committed leaves. At most kStageRows of a call's
+  // speculative rows can be kept, once per call. The draft head's keys and values of kept rows are the caller's to
+  // add (draft()'s context).
+  static constexpr int64_t kStageRows = 4;
+  void accept(int32_t session, int64_t rows);
   int64_t rows() const { return rows_; }
   const void* logits() const;
   std::vector<uint8_t> logits_bytes();
@@ -168,6 +176,9 @@ class Rollout {
     // convolution inputs [max_sessions, channels, width - 1] bf16 and the state [max_sessions, value_heads, 128, 128]
     // fp32 (Gated DeltaNet)
     std::vector<DeviceBuffer> keys, values, carried, state;
+    // per Gated DeltaNet layer: what the speculative rows of a session's last call did (accept())
+    std::vector<DeviceBuffer> conv_stage, rule_stage;
+    DeviceBuffer apply;  // the call in progress: per session, how many staged rows precede its rows
     DeviceBuffer scratch;
     // the call in progress
     DeviceBuffer slot, row_session, row_begin, commit, block_table, q_begin, seq_len, cos, sin;
@@ -245,6 +256,11 @@ class Rollout {
   int sequence_ = 0;
   void check_marks();
   std::vector<int64_t> lengths_;
+  std::vector<int32_t> pending_;  // per session: staged rows kept since its last call
+  struct LastCall {               // a session's rows in the last call (first < 0: none)
+    int64_t first = -1, commit = 0, count = 0;
+  };
+  std::vector<LastCall> last_call_;
 
   // the draft head: its keys and values per session, laid out as an attention layer's; the final state and the
   // rotary position of every session's last committed row (what the next row's token is fused with)

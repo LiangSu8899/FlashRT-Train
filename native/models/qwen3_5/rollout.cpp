@@ -101,6 +101,8 @@ Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, 
   }
   load(dir);
   lengths_.assign(static_cast<size_t>(max_sessions_), 0);
+  pending_.assign(static_cast<size_t>(max_sessions_), 0);
+  last_call_.assign(static_cast<size_t>(max_sessions_), LastCall{});
   for (auto& owned : parts_) {
     Part& part = *owned;
     DeviceScope scope(part.device);
@@ -108,6 +110,8 @@ Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, 
     part.values.resize(part.keys.size());
     part.carried.resize(part.keys.size());
     part.state.resize(part.keys.size());
+    part.conv_stage.resize(part.keys.size());
+    part.rule_stage.resize(part.keys.size());
     for (int64_t i = 0; i < c.layers; ++i) {
       if (c.full_attention[static_cast<size_t>(i)]) {
         const size_t nbytes = static_cast<size_t>(max_sessions_ * max_len_ * part.kv_heads * c.head_dim) * 2;
@@ -116,6 +120,10 @@ Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, 
       } else {
         part.carried[static_cast<size_t>(i)] = DeviceBuffer(static_cast<size_t>(max_sessions_ * part.conv_channels() * (c.conv_width - 1)) * 2);
         part.state[static_cast<size_t>(i)] = DeviceBuffer(static_cast<size_t>(max_sessions_ * part.value_heads * 128 * 128) * 4);
+        part.conv_stage[static_cast<size_t>(i)] = DeviceBuffer(static_cast<size_t>(max_sessions_ * kStageRows * part.conv_channels()) * 2);
+        part.rule_stage[static_cast<size_t>(i)] = DeviceBuffer(static_cast<size_t>(kernels::gated_delta_stage_floats(max_sessions_, kStageRows, part.value_heads)) * 4);
+        zero_device(part.conv_stage[static_cast<size_t>(i)].data(), part.conv_stage[static_cast<size_t>(i)].nbytes());
+        zero_device(part.rule_stage[static_cast<size_t>(i)].data(), part.rule_stage[static_cast<size_t>(i)].nbytes());
       }
     }
   }
@@ -336,6 +344,8 @@ void Rollout::load(const std::string& dir) {
 void Rollout::reset(int32_t session) {
   const Config& c = config_;
   lengths_.at(static_cast<size_t>(session)) = 0;
+  pending_.at(static_cast<size_t>(session)) = 0;
+  last_call_.at(static_cast<size_t>(session)) = LastCall{};
   for (auto& owned : parts_) {
     Part& part = *owned;
     DeviceScope scope(part.device);
@@ -376,6 +386,11 @@ void Rollout::fork(int32_t from, int32_t to) {
       } else {
         copy(part.carried[static_cast<size_t>(i)], part.conv_channels() * (c.conv_width - 1), part.conv_channels() * (c.conv_width - 1));
         copy(part.state[static_cast<size_t>(i)], part.value_heads * 128 * 128 * 2, part.value_heads * 128 * 128 * 2);  // fp32 words as pairs of bf16 elements
+        if (pending_.at(static_cast<size_t>(from)) > 0) {  // the staged rows the copy still has to apply
+          const int64_t conv = kStageRows * part.conv_channels(), rule = kernels::gated_delta_stage_floats(1, kStageRows, part.value_heads) * 2;
+          copy(part.conv_stage[static_cast<size_t>(i)], conv, conv);
+          copy(part.rule_stage[static_cast<size_t>(i)], rule, rule);
+        }
       }
     }
   }
@@ -388,6 +403,8 @@ void Rollout::fork(int32_t from, int32_t to) {
   }
   sync();
   lengths_.at(static_cast<size_t>(to)) = length;
+  pending_.at(static_cast<size_t>(to)) = pending_.at(static_cast<size_t>(from));
+  last_call_.at(static_cast<size_t>(to)) = LastCall{};
   last_pos_.at(static_cast<size_t>(to)) = last_pos_.at(static_cast<size_t>(from));
 }
 
@@ -642,9 +659,24 @@ void Rollout::delta_layer(Part& part, int64_t layer) {
   const int32_t* commit = static_cast<const int32_t*>(part.commit.data());
   lap("delta: projections");
   uint16_t* mixed = part.alloc(R, part.conv_channels());
-  kernels::causal_conv_silu_bf16(qkv, part.w(layer_name(layer, "linear_attn.conv1d.weight")), static_cast<uint16_t*>(part.carried[static_cast<size_t>(layer)].data()),
-                                 slot, static_cast<const int32_t*>(part.row_session.data()), row_begin, commit, mixed, sessions_, R,
-                                 part.conv_channels(), c.conv_width);
+  const int32_t* apply = static_cast<const int32_t*>(part.apply.data());
+  kernels::CausalConv conv;
+  conv.x = qkv;
+  conv.weight = part.w(layer_name(layer, "linear_attn.conv1d.weight"));
+  conv.carried = static_cast<uint16_t*>(part.carried[static_cast<size_t>(layer)].data());
+  conv.slot = slot;
+  conv.row_session = static_cast<const int32_t*>(part.row_session.data());
+  conv.row_begin = row_begin;
+  conv.commit = commit;
+  conv.out = mixed;
+  conv.sessions = sessions_;
+  conv.rows = R;
+  conv.channels = part.conv_channels();
+  conv.width = c.conv_width;
+  conv.staged = static_cast<uint16_t*>(part.conv_stage[static_cast<size_t>(layer)].data());
+  conv.apply = apply;
+  conv.stage_rows = kStageRows;
+  kernels::causal_conv_silu_bf16(conv);
   lap("delta: convolution");
   uint16_t* core = part.alloc(R, part.value_dim());
   kernels::GatedDeltaScan g;
@@ -664,6 +696,9 @@ void Rollout::delta_layer(Part& part, int64_t layer) {
   g.key_heads = part.key_heads;
   g.value_heads = part.value_heads;
   g.norm_eps = c.norm_eps;
+  g.stage = static_cast<float*>(part.rule_stage[static_cast<size_t>(layer)].data());
+  g.apply = apply;
+  g.stage_rows = kStageRows;
   kernels::gated_delta_scan_bf16(g);
   lap("delta: rule");
   output_projection(part, core, layer_name(layer, "linear_attn.out_proj.weight"));
@@ -691,7 +726,7 @@ void Rollout::append(const std::vector<SessionRows>& rows) {
   rows_ = 0;
   row_begin_host_.assign(1, 0);
   slot_host_.clear();
-  std::vector<int32_t> row_session, commit, q_begin(1, 0), seq_len, block_table;
+  std::vector<int32_t> row_session, commit, q_begin(1, 0), seq_len, block_table, apply;
   std::vector<int64_t> ids;
   std::vector<int32_t> given_rows;
   std::vector<uint8_t> given;
@@ -717,6 +752,7 @@ void Rollout::append(const std::vector<SessionRows>& rows) {
     before.push_back(length);
     if (r.commit > r.count) throw std::runtime_error("rollout: more committed rows than rows");
     commit.push_back(static_cast<int32_t>(r.commit < 0 ? r.count : r.commit));
+    apply.push_back(pending_[static_cast<size_t>(r.session)]);
     for (int64_t t = 0; t < r.count; ++t) {
       row_session.push_back(static_cast<int32_t>(s));
       ids.push_back(r.ids[t]);
@@ -760,6 +796,7 @@ void Rollout::append(const std::vector<SessionRows>& rows) {
     part.row_session = upload(row_session);
     part.row_begin = upload(row_begin_host_);
     part.commit = upload(commit);
+    part.apply = upload(apply);
     part.q_begin = upload(q_begin);
     part.seq_len = upload(seq_len);
     part.block_table = upload(block_table);
@@ -962,7 +999,33 @@ void Rollout::append(const std::vector<SessionRows>& rows) {
   sync();
   check_marks();
   lap("call: the draft head's keys and values of the committed rows");
-  for (size_t s = 0; s < rows.size(); ++s) lengths_[static_cast<size_t>(rows[s].session)] += rows[s].commit < 0 ? rows[s].count : rows[s].commit;
+  for (LastCall& call : last_call_) call = LastCall{};
+  for (size_t s = 0; s < rows.size(); ++s) {
+    const int64_t kept = rows[s].commit < 0 ? rows[s].count : rows[s].commit;
+    lengths_[static_cast<size_t>(rows[s].session)] += kept;
+    pending_[static_cast<size_t>(rows[s].session)] = 0;  // the call applied them
+    last_call_[static_cast<size_t>(rows[s].session)] = LastCall{row_begin_host_[s], kept, rows[s].count};
+  }
+}
+
+void Rollout::accept(int32_t session, int64_t rows) {
+  if (rows == 0) return;
+  LastCall& call = last_call_.at(static_cast<size_t>(session));
+  if (call.first < 0) throw std::runtime_error("rollout: the session had no rows in the last call");
+  if (pending_[static_cast<size_t>(session)] != 0) throw std::runtime_error("rollout: rows of a call are kept once");
+  if (rows < 0 || rows > std::min(call.count - call.commit, kStageRows)) throw std::runtime_error("rollout: more rows kept than the call staged");
+  const int64_t last = call.first + call.commit + rows - 1;
+  pending_[static_cast<size_t>(session)] = static_cast<int32_t>(rows);
+  lengths_[static_cast<size_t>(session)] += rows;
+  call.commit += rows;
+  if (has_draft_) {  // the row the session's next row is fused with
+    const Config& c = config_;
+    Part& lead = lead_part();
+    DeviceScope scope(lead.device);
+    kernels::copy_rows(static_cast<uint16_t*>(last_final_.data()) + static_cast<int64_t>(session) * c.hidden, c.hidden * 2, lead.final + last * c.hidden,
+                       c.hidden * 2, c.hidden * 2, 1);
+    last_pos_[static_cast<size_t>(session)] = row_pos_host_[static_cast<size_t>(last)];
+  }
 }
 
 const void* Rollout::logits() const {

@@ -217,6 +217,22 @@ int main(int argc, char** argv) {
         report(got[0].steps == steps_sampled[0] && got[1].steps == steps_sampled[1], "a list of every token drafts what no list does (the same steps)");
     }
     rollout.set_draft_list(cut ? every : std::vector<int64_t>{});
+    {
+      // the drafts that were right kept (the default) against given again as committed rows: the same streams
+      const std::vector<Generated> kept = generate(2);
+      decoder.replay = true;
+      const std::vector<Generated> again = generate(2);
+      decoder.replay = false;
+      size_t d = 0;
+      for (size_t s = 0; s < 2; ++s) {
+        d += kept[s].steps != again[s].steps;
+        for (int64_t i = 0; i < want; ++i) {
+          d += kept[s].tokens[static_cast<size_t>(i)] != again[s].tokens[static_cast<size_t>(i)];
+          d += std::memcmp(&kept[s].log_probs[static_cast<size_t>(i)], &again[s].log_probs[static_cast<size_t>(i)], 4) != 0;
+        }
+      }
+      report(d == 0, "kept: right drafts kept == right drafts given again (tokens, log-probabilities, steps; " + std::to_string(d) + " differ)");
+    }
   } catch (const std::exception& e) {
     std::fprintf(stderr, "error: %s\n", e.what());
     return 2;

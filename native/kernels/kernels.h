@@ -192,6 +192,28 @@ void paged_attention_bf16(const PagedAttention& p);
 void causal_conv_silu_bf16(const uint16_t* x, const uint16_t* weight, uint16_t* carried, const int32_t* slot,
                            const int32_t* row_session, const int32_t* row_begin, const int32_t* commit, uint16_t* out,
                            int64_t sessions, int64_t rows, int64_t channels, int64_t width);
+// Rows kept without being given again. A call's rows after the committed ones are speculative; when some of them are
+// kept, a later call need not compute them a second time: the kernels stage what such a row did (the convolution its
+// input, the rule its update of the state), for the first stage_rows of them, and apply [sessions] tells a call how
+// many of a session's staged rows precede its rows. Applying staged rows gives the carried inputs and the state that
+// giving the rows again as committed rows gives, bit for bit.
+struct CausalConv {
+  const uint16_t* x = nullptr;
+  const uint16_t* weight = nullptr;
+  uint16_t* carried = nullptr;
+  const int32_t* slot = nullptr;
+  const int32_t* row_session = nullptr;
+  const int32_t* row_begin = nullptr;
+  const int32_t* commit = nullptr;
+  uint16_t* out = nullptr;
+  int64_t sessions = 0, rows = 0, channels = 0, width = 0;
+  uint16_t* staged = nullptr;      // [slots, stage_rows, channels] bf16; null: nothing staged, nothing applied
+  const int32_t* apply = nullptr;  // [sessions]; null: none
+  int64_t stage_rows = 0;
+};
+void causal_conv_silu_bf16(const CausalConv& p);
+// The rule's stage: gated_delta_stage_floats(slots, stage_rows, value_heads) fp32.
+int64_t gated_delta_stage_floats(int64_t slots, int64_t stage_rows, int64_t value_heads);
 // The gated delta rule token by token and the gated norm of its output (arithmetic and rounding points in
 // gated_delta.cu). qkv [rows, 2 * key_heads * 128 + value_heads * 128] bf16: queries, keys, values; a and b
 // [rows, value_heads] bf16; z and out [rows, value_heads * 128] bf16; a_log and dt_bias [value_heads] fp32;
@@ -212,6 +234,9 @@ struct GatedDeltaScan {
   int64_t sessions = 0, key_heads = 0, value_heads = 0, head_dim = 128;
   float norm_eps = 1e-6f;
   bool plain = false;  // the rule written one element at a time: the same codes, slower (the reference of the default)
+  float* stage = nullptr;          // staged rows (CausalConv): null: nothing staged, nothing applied
+  const int32_t* apply = nullptr;  // [sessions]; null: none
+  int64_t stage_rows = 0;
 };
 void gated_delta_scan_bf16(const GatedDeltaScan& p);
 // ---- decoder rows (decoder_rows.cu) ----------------------------------------------------------------------------

@@ -27,7 +27,7 @@ namespace {
 
 constexpr int kD = 128, kKeyHeads = 16, kValueHeads = 48, kWidth = 4;
 constexpr int kKeyDim = kKeyHeads * kD, kValueDim = kValueHeads * kD, kChannels = 2 * kKeyDim + kValueDim;
-constexpr int kSlots = 6;
+constexpr int kSlots = 6, kStageRows = 4;
 constexpr float kEps = 1e-6f;
 int failures = 0;
 
@@ -134,12 +134,27 @@ Packed pack(const std::vector<Rows>& sessions) {
 }
 
 // The convolution on the device: outputs per session, `carried` updated in place.
-std::vector<std::vector<uint16_t>> run_conv(const Params& pm, const std::vector<Rows>& sessions, std::vector<uint16_t>& carried) {
+// With `staged` ([slots, kStageRows, channels]): the rows after the committed ones are staged, and the first `kept`
+// staged rows of every session precede the call's rows.
+std::vector<std::vector<uint16_t>> run_conv(const Params& pm, const std::vector<Rows>& sessions, std::vector<uint16_t>& carried,
+                                            std::vector<uint16_t>* staged = nullptr, int kept = 0) {
   const Packed p = pack(sessions);
   Device<uint16_t> x(p.x), weight(pm.conv_weight), carry(carried), out(std::vector<uint16_t>(p.x.size(), 0x7fc0));
   Device<int32_t> slot(p.slot), row_session(p.row_session), row_begin(p.row_begin), commit(p.commit);
-  flashrt_train::kernels::causal_conv_silu_bf16(x.p, weight.p, carry.p, slot.p, row_session.p, row_begin.p, commit.p, out.p,
-                                                static_cast<int64_t>(sessions.size()), p.rows, kChannels, kWidth);
+  if (staged == nullptr) {
+    flashrt_train::kernels::causal_conv_silu_bf16(x.p, weight.p, carry.p, slot.p, row_session.p, row_begin.p, commit.p, out.p,
+                                                  static_cast<int64_t>(sessions.size()), p.rows, kChannels, kWidth);
+  } else {
+    Device<uint16_t> st(*staged);
+    Device<int32_t> apply(std::vector<int32_t>(sessions.size(), kept));
+    flashrt_train::kernels::CausalConv c;
+    c.x = x.p; c.weight = weight.p; c.carried = carry.p; c.slot = slot.p; c.row_session = row_session.p; c.row_begin = row_begin.p;
+    c.commit = commit.p; c.out = out.p; c.sessions = static_cast<int64_t>(sessions.size()); c.rows = p.rows; c.channels = kChannels;
+    c.width = kWidth; c.staged = st.p; c.apply = apply.p; c.stage_rows = kStageRows;
+    flashrt_train::kernels::causal_conv_silu_bf16(c);
+    check(cudaDeviceSynchronize(), "conv");
+    *staged = st.download();
+  }
   check(cudaDeviceSynchronize(), "conv");
   carried = carry.download();
   const std::vector<uint16_t> all = out.download();
@@ -152,7 +167,7 @@ std::vector<std::vector<uint16_t>> run_conv(const Params& pm, const std::vector<
 // `plain`: the rule one element at a time (the default kernel's reference). `ms`: the median time of a launch, over
 // launches that go on from each other's state (the outputs and the state returned are then not one call's).
 std::vector<std::vector<uint16_t>> run_scan(const Params& pm, const std::vector<Rows>& sessions, std::vector<float>& state, bool plain = false,
-                                            float* ms = nullptr) {
+                                            float* ms = nullptr, std::vector<float>* stage = nullptr, int kept = 0) {
   const Packed p = pack(sessions);
   Device<uint16_t> qkv(p.x), a(p.a), b(p.b), z(p.z), norm(pm.norm_weight), out(std::vector<uint16_t>(p.z.size(), 0x7fc0));
   Device<float> a_log(pm.a_log), dt_bias(pm.dt_bias), st(state);
@@ -162,8 +177,16 @@ std::vector<std::vector<uint16_t>> run_scan(const Params& pm, const std::vector<
   g.state = st.p; g.slot = slot.p; g.row_begin = row_begin.p; g.commit = commit.p; g.out = out.p;
   g.sessions = static_cast<int64_t>(sessions.size()); g.key_heads = kKeyHeads; g.value_heads = kValueHeads; g.norm_eps = kEps;
   g.plain = plain;
+  Device<float> stage_dev(stage != nullptr ? *stage : std::vector<float>(1, 0.0f));
+  Device<int32_t> apply(std::vector<int32_t>(sessions.size(), kept));
+  if (stage != nullptr) {
+    g.stage = stage_dev.p;
+    g.apply = apply.p;
+    g.stage_rows = kStageRows;
+  }
   flashrt_train::kernels::gated_delta_scan_bf16(g);
   check(cudaDeviceSynchronize(), "scan");
+  if (stage != nullptr) *stage = stage_dev.download();
   if (ms != nullptr) {
     cudaEvent_t e0 = nullptr, e1 = nullptr;
     cudaEventCreate(&e0);
@@ -400,6 +423,53 @@ int main() {
     run_conv(pm, {slice(r, 0, r.rows, 0)}, c0);
     d += differing(c0, before);
     report(d == 0, "conv commit: partial commit, the rest from it, commit 0 (" + std::to_string(d) + " codes differ)");
+  }
+
+  // ---- rows kept without being given again ----
+  {
+    const Rows& r = batch[3];
+    size_t d = 0;
+    // the convolution: 5 rows of which 1 is committed; 2 of the others kept; the next calls go on from there
+    {
+      std::vector<uint16_t> direct = fresh_carry(true), carried = direct, staged(static_cast<size_t>(kSlots) * kStageRows * kChannels, 0x7fc0);
+      const auto want = run_conv(pm, {slice(r, 0, 12, 12)}, direct);
+      const auto first = run_conv(pm, {slice(r, 0, 5, 1)}, carried, &staged, 0);
+      const auto second = run_conv(pm, {slice(r, 3, 9, 4)}, carried, &staged, 2);
+      const auto third = run_conv(pm, {slice(r, 7, 12, 5)}, carried, &staged, 0);
+      d += differing(first[0], std::vector<uint16_t>(want[0].begin(), want[0].begin() + 5 * kChannels));
+      d += differing(second[0], std::vector<uint16_t>(want[0].begin() + 3 * kChannels, want[0].begin() + 9 * kChannels));
+      d += differing(third[0], std::vector<uint16_t>(want[0].begin() + 7 * kChannels, want[0].begin() + 12 * kChannels));
+      d += differing(carry_of(carried, r.slot), carry_of(direct, r.slot));
+      // three kept, then a call that commits one row: fewer rows than the carried width on both sides
+      std::vector<uint16_t> direct2 = fresh_carry(true), carried2 = direct2;
+      run_conv(pm, {slice(r, 0, 5, 5)}, direct2);
+      run_conv(pm, {slice(r, 0, 4, 1)}, carried2, &staged, 0);
+      const auto next = run_conv(pm, {slice(r, 4, 6, 1)}, carried2, &staged, 3);
+      d += differing(next[0], std::vector<uint16_t>(want[0].begin() + 4 * kChannels, want[0].begin() + 6 * kChannels));
+      d += differing(carry_of(carried2, r.slot), carry_of(direct2, r.slot));
+    }
+    report(d == 0, "conv kept: staged rows applied == the rows given again (" + std::to_string(d) + " codes differ)");
+    // the rule, the kernel and the plain one
+    size_t e = 0;
+    for (bool plain : {false, true}) {
+      std::vector<float> direct = fresh_state(true), state = direct, stage(static_cast<size_t>(flashrt_train::kernels::gated_delta_stage_floats(kSlots, kStageRows, kValueHeads)), NAN);
+      const auto want = run_scan(pm, {slice(r, 0, 12, 12)}, direct, plain);
+      const auto first = run_scan(pm, {slice(r, 0, 5, 1)}, state, plain, nullptr, &stage, 0);
+      const auto second = run_scan(pm, {slice(r, 3, 9, 4)}, state, plain, nullptr, &stage, 2);
+      const auto third = run_scan(pm, {slice(r, 7, 12, 5)}, state, plain, nullptr, &stage, 0);
+      e += differing(first[0], std::vector<uint16_t>(want[0].begin(), want[0].begin() + 5 * kValueDim));
+      e += differing(second[0], std::vector<uint16_t>(want[0].begin() + 3 * kValueDim, want[0].begin() + 9 * kValueDim));
+      e += differing(third[0], std::vector<uint16_t>(want[0].begin() + 7 * kValueDim, want[0].begin() + 12 * kValueDim));
+      e += differing(slot_of(state, r.slot), slot_of(direct, r.slot));
+      // kept rows and no committed row after them: the state is still the one after the kept rows
+      std::vector<float> direct2 = fresh_state(true), state2 = direct2;
+      run_scan(pm, {slice(r, 0, 4, 4)}, direct2, plain);
+      run_scan(pm, {slice(r, 0, 4, 1)}, state2, plain, nullptr, &stage, 0);
+      const auto verify = run_scan(pm, {slice(r, 4, 6, 0)}, state2, plain, nullptr, &stage, 3);
+      e += differing(verify[0], std::vector<uint16_t>(want[0].begin() + 4 * kValueDim, want[0].begin() + 6 * kValueDim));
+      e += differing(slot_of(state2, r.slot), slot_of(direct2, r.slot));
+    }
+    report(e == 0, "rule kept: staged rows applied == the rows given again, the kernel and the plain one (" + std::to_string(e) + " codes or state words differ)");
   }
 
   // ---- the rule ----

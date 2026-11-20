@@ -9,9 +9,10 @@
 //
 // A stream's token at a position is a draw from the model's distribution there with noise addressed by (the
 // stream's seed, the position) (Rollout::sample). A draft is a guess of that draw. A step gives a stream's rows
-// [the tokens accepted at the last step, the last sampled token, the drafts], samples after the last sampled token
-// and after every draft, and keeps the drafts for as long as each equals the draw it guessed: the first draw that
-// differs from its draft is the stream's next token, and so is the draw after the last draft when all were right.
+// [the last sampled token, the drafts], samples after the last sampled token and after every draft, and keeps the
+// drafts for as long as each equals the draw it guessed: the first draw that differs from its draft is the stream's
+// next token, and so is the draw after the last draft when all were right. The drafts that were right are rows the
+// session already computed: they are kept (Rollout::accept), not given again.
 //
 // So drafts never change what is generated. The tokens, their log-probabilities and the logits behind them are
 // those of generation without drafts, bit for bit, whatever the drafts are and wherever they come from; a drafter
@@ -23,7 +24,7 @@ struct Stream {
   uint64_t seed = 0;
   int64_t next = 0;      // the last sampled token: known, not yet given to the session
   int64_t position = 0;  // its position (a generated token has the same index on the three rotary axes)
-  std::vector<int64_t> accepted;  // drafts that were right at the last step: they precede `next` and are given again, committed
+  std::vector<int64_t> accepted;  // Decoder::replay only: the drafts that were right at the last step, given again before `next`
 };
 
 struct Emitted {
@@ -34,6 +35,10 @@ struct Emitted {
 class Decoder {
  public:
   explicit Decoder(Rollout& rollout) : rollout_(rollout) {}
+
+  // The drafts that were right are given again as committed rows of the next step instead of being kept: more rows a
+  // step, the same tokens and log-probabilities (the reference of keeping them).
+  bool replay = false;
 
   // One step of every stream; drafts[i] are stream i's guesses of the tokens after its `next` (any number, also
   // none). The streams are advanced.
