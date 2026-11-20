@@ -120,6 +120,11 @@ void Rollout::draft_fill_call(const std::vector<SessionRows>& rows, const std::v
   draft_fuse(embedding, state, items, &fused, &normed);
 }
 
+void Rollout::set_draft_window(int64_t rows) {
+  if (rows < 0) throw std::runtime_error("rollout: a draft window is a number of rows, 0 for the whole context");
+  draft_window_ = rows;
+}
+
 void Rollout::set_draft_list(const std::vector<int64_t>& ids) {
   const Config& c = config_;
   for (size_t i = 0; i < ids.size(); ++i)
@@ -221,7 +226,7 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
   // waits for until their tokens are read
   const int64_t rot = c.rotary_dim();
   std::vector<uint16_t> cos_all, sin_all;
-  std::vector<int32_t> q_begin(1, 0), seq_all, block_table, slot_all;
+  std::vector<int32_t> q_begin(1, 0), seq_all, first_all, block_table, slot_all;
   std::vector<int64_t> address_all, totals(static_cast<size_t>(count), 0);
   for (int64_t j = 0; j < count; ++j) {
     std::vector<Pos> pos;
@@ -231,9 +236,12 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
       if (slot < 0 || slot >= max_len_) throw std::runtime_error("rollout: a draft row outside the session's context");
       reserve_rows(r.session, slot + 1);
       pos.push_back(j == 0 ? at_row : Pos{at_row[0] + j, at_row[0] + j, at_row[0] + j});
+      // the window: from the chunk that holds the key `draft_window_` rows back
+      const int64_t from = draft_window_ > 0 && slot + 1 > draft_window_ ? (slot + 1 - draft_window_) / kAttentionChunk * kAttentionChunk : 0;
       seq_all.push_back(static_cast<int32_t>(slot + 1));
+      first_all.push_back(static_cast<int32_t>(from));
       slot_all.push_back(static_cast<int32_t>(cache_row(r.session, slot)));
-      totals[static_cast<size_t>(j)] += slot + 1;
+      totals[static_cast<size_t>(j)] += slot + 1 - from;
       address_all.push_back(r.position + j);
     }
     rotary_tables(pos, &cos_all, &sin_all, nullptr, nullptr);
@@ -244,7 +252,7 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
     for (int64_t b = 0; b < table_width_; ++b) block_table.push_back(b < static_cast<int64_t>(held.size()) ? held[static_cast<size_t>(b)] : 0);
   }
   const DeviceBuffer cos = upload(cos_all), sin = upload(sin_all), qb = upload(q_begin), sl = upload(seq_all), bt = upload(block_table),
-                     where = upload(address_all), slots = upload(slot_all), state_rows = upload(at);
+                     where = upload(address_all), slots = upload(slot_all), state_rows = upload(at), sf = upload(first_all);
   for (int64_t j = 0; j < count; ++j) {
     const size_t mark = draft_arena_->mark();
     const uint16_t* cos_j = static_cast<const uint16_t*>(cos.data()) + j * m * rot;
@@ -265,7 +273,8 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
     kernels::partial_rotary_bf16(q, cos_j, sin_j, m, c.heads, hd, rot);
     uint16_t* attended = draft_alloc(m, c.heads * hd);
     attend(lead_part(), c.heads, c.kv_heads, q, static_cast<const uint16_t*>(draft_keys_.data()), static_cast<const uint16_t*>(draft_values_.data()), static_cast<const int32_t*>(bt.data()),
-           static_cast<const int32_t*>(qb.data()), static_cast<const int32_t*>(sl.data()) + j * m, m, 1, total, attended);
+           static_cast<const int32_t*>(qb.data()), static_cast<const int32_t*>(sl.data()) + j * m, m, 1, total, attended,
+           draft_window_ > 0 ? static_cast<const int32_t*>(sf.data()) + j * m : nullptr);
     kernels::mul_sigmoid_bf16(attended, gate, attended, m * c.heads * hd);
     const uint16_t* mixed = lin(attended, layer + "self_attn.o_proj.weight");
     uint16_t* y = draft_alloc(m, H);

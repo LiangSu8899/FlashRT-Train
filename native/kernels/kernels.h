@@ -168,9 +168,12 @@ struct PagedAttention {
   const int32_t* block_table = nullptr;  // [sequences, table_width]: physical block of a sequence's position / block_size
   const int32_t* q_begin = nullptr;      // [sequences + 1]: running count of query tokens
   const int32_t* seq_len = nullptr;      // [sequences]: keys the sequence's last query token sees (its own included)
+  // [sequences] or null: the first key the sequence's query tokens see, a multiple of chunk (null: 0). Nothing below it
+  // is read; the result is that of the sequence without those keys.
+  const int32_t* seq_first = nullptr;
   int64_t sequences = 0, table_width = 0, block_size = 0, q_heads = 0, kv_heads = 0, head_dim = 0;
   int64_t max_q = 0;    // a bound of the query tokens of a sequence; max_q * q_heads / kv_heads <= 64
-  int64_t max_total_keys = 0;  // a bound of the sum of seq_len over the sequences with query tokens
+  int64_t max_total_keys = 0;  // a bound of the sum of seq_len - seq_first over the sequences with query tokens
   int64_t chunk = 0;           // keys per partial result, a power of two >= 32: part of the arithmetic, keep it fixed
   float scale = 0.0f;
   void* scratch = nullptr;  // paged_attention_scratch_bytes(...) bytes

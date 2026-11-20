@@ -14,7 +14,7 @@ import numpy as np
 
 from flashrt_train.native import _find_library
 
-ABI_VERSION = 2
+ABI_VERSION = 3
 MAX_DRAFTS = 4
 
 
@@ -169,6 +169,10 @@ class Decoder:
     def set_draft_list(self, ids: Sequence[int]) -> None:
         a = np.unique(np.asarray(ids, dtype=np.int64))
         _check(self._lib.frt_lm_set_draft_list(self._handle, a.ctypes.data_as(ctypes.c_void_p), ctypes.c_int64(a.size)))
+
+    def set_draft_window(self, rows: int) -> None:
+        """The draft head's attention looks at a session's last ``rows`` keys (0: all): drafts only, not what is generated."""
+        _check(self._lib.frt_lm_set_draft_window(self._handle, ctypes.c_int64(rows)))
 
     def step(self, context: Sequence[Rows], streams: Sequence[Stream], temperature: float = 1.0, stops: Sequence[int] = ()) -> None:
         """One call of the decoder. Every stream's ``tokens`` / ``log_probs`` are what it emitted; its ``next`` and

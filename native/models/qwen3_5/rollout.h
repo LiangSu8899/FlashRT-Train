@@ -83,6 +83,7 @@ struct DraftRow {
 class Rollout {
  public:
   static constexpr int64_t kReferenceRows = 64;  // the row count whose GEMM algorithms every call runs
+  static constexpr int64_t kAttentionChunk = 1024;  // keys per partial result of the attention: part of its arithmetic
   // dir: config.json and model*.safetensors in the family's layout (model.language_model.*, lm_head.weight).
   // layers > 0 keeps the first `layers` decoder layers (a reference dump of a truncated model).
   // devices: one share of the model per entry (empty: FRT_TRAIN_LM_DEVICES when set, else the whole model on the
@@ -144,6 +145,11 @@ class Rollout {
   // the draw, so the list changes how often drafts are right and never what is generated.
   void set_draft_list(const std::vector<int64_t>& ids);
   int64_t draft_list_size() const { return draft_list_count_; }
+  // The draft head's attention looks at the last `rows` keys of a session (rounded up to the attention's chunk; 0:
+  // all of them): on a long context the head's reads then stop growing with it. Like the list, a guess's business:
+  // it changes how often drafts are right and never what is generated. Default: FRT_TRAIN_LM_DRAFT_WINDOW, else 0.
+  void set_draft_window(int64_t rows);
+  int64_t draft_window() const { return draft_window_; }
   std::vector<std::vector<int64_t>> draft(const std::vector<DraftRow>& context, const std::vector<DraftRow>& queries, int64_t count, bool sampled,
                                           float temperature = 1.0f);
   // With keep_draft_states set, draft() leaves the head's output of every step here: [step][queries * hidden].
@@ -236,7 +242,8 @@ class Rollout {
   // `nbytes` of `from`'s memory, as its queue leaves them, into `to`'s
   void transfer(Part& from, const void* src, Part& to, void* dst, size_t nbytes);
   void attend(Part& part, int64_t heads, int64_t kv_heads, const uint16_t* q, const uint16_t* keys, const uint16_t* values, const int32_t* block_table,
-              const int32_t* q_begin, const int32_t* seq_len, int64_t sequences, int64_t max_q, int64_t total_keys, uint16_t* out);
+              const int32_t* q_begin, const int32_t* seq_len, int64_t sequences, int64_t max_q, int64_t total_keys, uint16_t* out,
+              const int32_t* seq_first = nullptr);
   struct DraftItem {
     int32_t session;
     int64_t slot;  // the sequence index whose keys and values the item is
@@ -283,6 +290,7 @@ class Rollout {
   DeviceBuffer draft_keys_, draft_values_, last_final_;
   DeviceBuffer draft_list_ids_, draft_list_head_;  // the list's token ids [count] and its rows of lm_head [count, hidden]
   int64_t draft_list_count_ = 0;
+  int64_t draft_window_ = 0;
   std::vector<Pos> last_pos_;
 
   // the call in progress

@@ -73,7 +73,7 @@ int main(int argc, char** argv) {
     const std::vector<int64_t> ids = read<int64_t>(ref32, "input_ids", DType::I64), pos4 = read<int64_t>(ref32, "position_ids", DType::I64);
     const int64_t n = static_cast<int64_t>(ids.size());
     const std::vector<int64_t> pos(pos4.begin() + n, pos4.end());
-    qwen3_5::Rollout rollout(dir, 2, 1024, layers, profile);
+    qwen3_5::Rollout rollout(dir, 2, 4096, layers, profile);
     if (!rollout.has_draft_head()) throw std::runtime_error("the checkpoint directory has no mtp*.safetensors");
     const int64_t H = rollout.config().hidden, V = rollout.config().vocab;
     std::printf("profile %s, %lld rows\n", profile_name.c_str(), static_cast<long long>(n));
@@ -232,6 +232,61 @@ int main(int argc, char** argv) {
         }
       }
       report(d == 0, "kept: right drafts kept == right drafts given again (tokens, log-probabilities, steps; " + std::to_string(d) + " differ)");
+    }
+    {
+      // a draft window: the head's attention sees the end of a long context. What is generated does not move; a
+      // window wider than the context drafts what no window does; a narrow one drafts something else (a reading).
+      const int64_t length = 2 * qwen3_5::Rollout::kAttentionChunk + 300;  // text rows: the reference's tokens over and over
+      std::vector<int64_t> long_ids(static_cast<size_t>(length)), long_pos(static_cast<size_t>(3 * length));
+      for (int64_t i = 0; i < length; ++i) {
+        long_ids[static_cast<size_t>(i)] = ids[static_cast<size_t>(i % n)];
+        for (int axis = 0; axis < 3; ++axis) long_pos[static_cast<size_t>(axis * length + i)] = i;
+      }
+      struct Round {
+        std::vector<int64_t> tokens, drafts;
+        std::vector<float> log_probs;
+        int64_t steps = 0;
+      };
+      auto round = [&](int64_t window, bool drafting) {
+        rollout.set_draft_window(window);
+        rollout.reset(0);
+        rollout.reset(1);
+        for (int64_t at = 0; at < length - 1;) {  // the prompt in pieces
+          const int64_t to = std::min(length - 1, at + 512);
+          std::vector<int64_t> p;
+          for (int axis = 0; axis < 3; ++axis) p.insert(p.end(), long_pos.begin() + axis * length + at, long_pos.begin() + axis * length + to);
+          rollout.append({{0, to - at, long_ids.data() + at, p.data()}});
+          at = to;
+        }
+        std::vector<qwen3_5::Stream> streams = {{0, seeds[0], long_ids[static_cast<size_t>(length - 1)], length - 1, {}}};
+        std::vector<std::vector<int64_t>> drafts(1);
+        Round out;
+        while (static_cast<int64_t>(out.tokens.size()) < want) {
+          const std::vector<qwen3_5::Emitted> e = decoder.step(streams, drafts);
+          out.tokens.insert(out.tokens.end(), e[0].tokens.begin(), e[0].tokens.end());
+          out.log_probs.insert(out.log_probs.end(), e[0].log_probs.begin(), e[0].log_probs.end());
+          ++out.steps;
+          if (drafting) drafts = decoder.propose(streams, 3, true);
+          out.drafts.insert(out.drafts.end(), drafts[0].begin(), drafts[0].end());
+        }
+        return out;
+      };
+      const Round none = round(0, false), whole = round(0, true), wide = round(4 * length, true), narrow = round(256, true);
+      rollout.set_draft_window(0);
+      size_t d = 0;
+      for (const Round* r : {&whole, &wide, &narrow}) {
+        for (int64_t i = 0; i < want; ++i) {
+          d += r->tokens[static_cast<size_t>(i)] != none.tokens[static_cast<size_t>(i)];
+          d += std::memcmp(&r->log_probs[static_cast<size_t>(i)], &none.log_probs[static_cast<size_t>(i)], 4) != 0;
+        }
+      }
+      report(d == 0, "window: tokens and log-probabilities == without drafts, whatever the head sees (" + std::to_string(d) + " differ)");
+      report(wide.drafts == whole.drafts && wide.steps == whole.steps, "window: wider than the context drafts what the whole context does");
+      size_t moved = 0;
+      for (size_t i = 0; i < std::min(narrow.drafts.size(), whole.drafts.size()); ++i) moved += narrow.drafts[i] != whole.drafts[i];
+      std::printf("reading: a window of 256 rows on %lld: %zu of %zu drafts differ from the whole context's; %.2f tokens per step against %.2f\n",
+                  static_cast<long long>(length), moved, whole.drafts.size(), static_cast<double>(narrow.tokens.size()) / static_cast<double>(narrow.steps),
+                  static_cast<double>(whole.tokens.size()) / static_cast<double>(whole.steps));
     }
   } catch (const std::exception& e) {
     std::fprintf(stderr, "error: %s\n", e.what());

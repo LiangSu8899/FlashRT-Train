@@ -113,6 +113,13 @@ int frt_lm_set_draft_list(frt_lm* lm, const int64_t* ids, int64_t count) {
   });
 }
 
+int frt_lm_set_draft_window(frt_lm* lm, int64_t rows) {
+  return guarded([&] {
+    need(lm != nullptr && rows >= 0, "frt_lm_set_draft_window: null handle or a negative window");
+    lm->rollout->set_draft_window(rows);
+  });
+}
+
 int frt_lm_step(frt_lm* lm, const frt_lm_rows* context, int32_t contexts, frt_lm_stream* streams, int32_t count, float temperature,
                 const int64_t* stops, int32_t stop_count) {
   return guarded([&] {

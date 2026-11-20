@@ -16,7 +16,7 @@ namespace flashrt_train::qwen3_5 {
 namespace {
 
 const char* const kPrefix = "model.language_model.";
-constexpr int64_t kChunk = 1024;  // keys per partial result of the attention: part of its arithmetic
+constexpr int64_t kChunk = Rollout::kAttentionChunk;
 
 std::string layer_name(int64_t layer, const char* rest) { return "layers." + std::to_string(layer) + "." + rest; }
 
@@ -50,6 +50,7 @@ Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, 
     if (const char* rows = std::getenv("FRT_TRAIN_LM_POOL_ROWS")) pool_rows = std::atoll(rows);
   }
   if (pool_rows <= 0) pool_rows = max_sessions_ * max_len_;
+  if (const char* rows = std::getenv("FRT_TRAIN_LM_DRAFT_WINDOW")) set_draft_window(std::atoll(rows));
   pool_blocks_ = (pool_rows + block_size_ - 1) / block_size_;
   blocks_.assign(static_cast<size_t>(max_sessions_), {});
   for (int64_t b = pool_blocks_ - 1; b >= 0; --b) free_blocks_.push_back(static_cast<int32_t>(b));  // block 0 is taken first
@@ -621,7 +622,8 @@ void Rollout::attention_layer(Part& part, int64_t layer) {
 }
 
 void Rollout::attend(Part& part, int64_t heads, int64_t kv_heads, const uint16_t* q, const uint16_t* keys, const uint16_t* values, const int32_t* block_table,
-                     const int32_t* q_begin, const int32_t* seq_len, int64_t sequences, int64_t max_q, int64_t total_keys, uint16_t* out) {
+                     const int32_t* q_begin, const int32_t* seq_len, int64_t sequences, int64_t max_q, int64_t total_keys, uint16_t* out,
+                     const int32_t* seq_first) {
   const Config& c = config_;
   const int64_t hd = c.head_dim, kv_row = kv_heads * hd, group = heads / kv_heads;
   const int64_t need = kernels::paged_attention_scratch_bytes(sequences, kv_heads, group, max_q, total_keys, kChunk);
@@ -640,6 +642,7 @@ void Rollout::attend(Part& part, int64_t heads, int64_t kv_heads, const uint16_t
   p.block_table = block_table;
   p.q_begin = q_begin;
   p.seq_len = seq_len;
+  p.seq_first = seq_first;
   p.sequences = sequences;
   p.table_width = table_width_;
   p.block_size = block_size_;

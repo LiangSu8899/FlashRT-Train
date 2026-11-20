@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define FRT_LM_ABI_VERSION 2
+#define FRT_LM_ABI_VERSION 3
 #define FRT_LM_MAX_DRAFTS 4 /* drafts a stream may bring to a step (the rows a call can keep) */
 
 typedef struct frt_lm frt_lm;
@@ -83,6 +83,8 @@ int frt_lm_fork(frt_lm* lm, int32_t from, int32_t to);
 
 /* The draft head proposes from these tokens only (ascending; count 0: the whole vocabulary). */
 int frt_lm_set_draft_list(frt_lm* lm, const int64_t* ids, int64_t count);
+/* The draft head's attention looks at the last `rows` keys of a session (0: all of them). */
+int frt_lm_set_draft_window(frt_lm* lm, int64_t rows);
 
 /* One call of the decoder: the context rows and a step of the streams (either may be empty). stops: tokens that end
  * a stream's turn. The streams' output fields are written and their next / position advanced. */

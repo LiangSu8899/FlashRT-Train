@@ -16,6 +16,10 @@
 //   - keys at or above a row's limit enter with probability exactly 0 and never touch the row's m and l.
 // So the token decoded alone at a step and the same token verified among draft tokens later get the same bits.
 //
+// A window (seq_first): a sequence's query tokens see the keys from seq_first on, a multiple of the chunk, and the
+// kernel reads nothing below it. The chunks keep their absolute cuts, so the result is that of the sequence without
+// its first seq_first keys. For a reader that may look at less than the whole context (a draft head).
+//
 // Arithmetic per row, per chunk: s = fp32 dot(q, k) over head_dim (tensor cores, fp32 accumulation); z = s * (scale *
 // log2 e) in fp32; over the tiles in key order m = running maximum of z over the allowed keys, with l and O rescaled by
 // 2^(m_old - m_new) when it rises; p = 2^(z - m) in fp32; l += the tile's sum of p (the four lanes' sums over their 8
@@ -66,6 +70,7 @@ struct Args {
   const int32_t* block_table;
   const int32_t* q_begin;
   const int32_t* seq_len;
+  const int32_t* seq_first;  // null: every sequence from its first key
   int32_t* first_chunk;  // [sequences + 1]: a sequence's first chunk among the batch's
   float* part_o;   // [chunk of the batch, kv head, row, 256]
   float* part_ml;  // [chunk of the batch, kv head, row, 2]
@@ -73,6 +78,12 @@ struct Args {
   int32_t sequences, table_width, block_size, chunk, chunk_shift, max_work, q_heads, kv_heads, group, max_rows;
   float scale2;  // scale * log2 e
 };
+
+// The chunks a sequence's keys below `limit` fall in, from the chunk of its first attended key.
+__device__ __forceinline__ int skipped_chunks(const Args& a, int seq) { return a.seq_first ? a.seq_first[seq] >> a.chunk_shift : 0; }
+__device__ __forceinline__ int chunks_below(const Args& a, int seq, int limit) {
+  return max(((limit + a.chunk - 1) >> a.chunk_shift) - skipped_chunks(a, seq), 0);
+}
 
 __device__ __forceinline__ float neg_inf() { return __int_as_float(0xff800000); }
 __device__ __forceinline__ uint32_t smem_addr(const void* p) { return static_cast<uint32_t>(__cvta_generic_to_shared(p)); }
@@ -142,7 +153,7 @@ __device__ __forceinline__ void qk_tile(float (&s)[kNTiles][4], const uint16_t* 
 __global__ void k_paged_attention_plan(const Args a) {
   for (int i = threadIdx.x; i <= a.sequences; i += blockDim.x) {
     int first = 0;
-    for (int j = 0; j < i; ++j) first += a.q_begin[j + 1] > a.q_begin[j] ? (a.seq_len[j] + a.chunk - 1) >> a.chunk_shift : 0;
+    for (int j = 0; j < i; ++j) first += a.q_begin[j + 1] > a.q_begin[j] ? chunks_below(a, j, a.seq_len[j]) : 0;
     a.first_chunk[i] = first;
   }
 }
@@ -174,7 +185,7 @@ __global__ void __launch_bounds__(Shape<kRows>::kThreads, 1) k_paged_attention(c
     }
   }
   while (a.first_chunk[seq + 1] <= work) ++seq;  // sequences without chunks share their start with the next one
-  const int chunk_index = work - a.first_chunk[seq];
+  const int chunk_index = work - a.first_chunk[seq] + skipped_chunks(a, seq);
   const int q0 = a.q_begin[seq], n_q = a.q_begin[seq + 1] - q0;
   const int len = a.seq_len[seq];
   const int key_begin = chunk_index << a.chunk_shift;
@@ -342,7 +353,7 @@ __global__ void __launch_bounds__(kMergeThreads) k_paged_attention_merge(const A
   if (r >= n_q * a.group) return;
   const int token = r / a.group;
   const int limit = a.seq_len[seq] - (n_q - 1 - token);
-  const int chunks = limit > 0 ? (limit + a.chunk - 1) >> a.chunk_shift : 0;
+  const int chunks = limit > 0 ? chunks_below(a, seq, limit) : 0;
   const int64_t stride = static_cast<int64_t>(a.kv_heads) * a.max_rows;
   const int64_t row0 = a.first_chunk[seq] * stride + static_cast<int64_t>(head) * a.max_rows + r;
   const int d = 2 * threadIdx.x;
@@ -418,6 +429,7 @@ void paged_attention_bf16(const PagedAttention& p) {
   a.block_table = p.block_table;
   a.q_begin = p.q_begin;
   a.seq_len = p.seq_len;
+  a.seq_first = p.seq_first;
   a.first_chunk = static_cast<int32_t*>(p.scratch);
   a.part_o = reinterpret_cast<float*>(static_cast<char*>(p.scratch) + plan_bytes(p.sequences));
   a.part_ml = a.part_o + partial_rows(p.sequences, p.kv_heads, group, p.max_q, p.max_total_keys, p.chunk) * kHeadDim;

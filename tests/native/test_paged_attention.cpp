@@ -7,6 +7,8 @@
 //   verify     query token i of n in one call == the token alone, with the sequence cut after it (a decode step), for
 //              n = 2, 4, 5, 8, 10 (the 16-, 32- and 64-row blocks);
 //   blocks     the same logical cache on other physical blocks == itself;
+//   window     a sequence seen from key f on (seq_first, a multiple of the chunk; the keys below f are NaN) == the
+//              sequence without its first f keys, alone and in a batch with sequences seen whole;
 //   unused cache slots hold NaN: a read past a sequence's keys shows up in every check.
 // The chunk size is part of the arithmetic: two chunk sizes differ by accumulation-order noise (reported, not gated).
 #include <algorithm>
@@ -81,6 +83,7 @@ struct Geometry {
 // A sequence's logical cache and its query tokens.
 struct Seq {
   int len = 0, n_q = 0;
+  int first = 0;  // the first key its query tokens see
   std::vector<uint16_t> k, v;  // [len, kv_heads, 256]
   std::vector<uint16_t> q;     // [n_q, q_heads, 256]
 };
@@ -138,7 +141,8 @@ std::vector<uint16_t> run(const Geometry& g, const std::vector<const Seq*>& batc
   std::shuffle(order.begin(), order.end(), rng);
   const int64_t slot_stride = 2 * kD, head_stride = static_cast<int64_t>(g.block_size) * slot_stride, block_stride = g.kv_heads * head_stride;
   std::vector<uint16_t> cache(static_cast<size_t>(physical) * block_stride, 0x7fc0);
-  std::vector<int32_t> table(static_cast<size_t>(n) * width, 0), q_begin(n + 1, 0), seq_len(n);
+  std::vector<int32_t> table(static_cast<size_t>(n) * width, 0), q_begin(n + 1, 0), seq_len(n), seq_first(n, 0);
+  bool windows = false;
   std::vector<uint16_t> q;
   int next = 0;
   for (int i = 0; i < n; ++i) {
@@ -154,10 +158,12 @@ std::vector<uint16_t> run(const Geometry& g, const std::vector<const Seq*>& batc
     }
     q_begin[i + 1] = q_begin[i] + s.n_q;
     seq_len[i] = s.len;
+    seq_first[i] = s.first;
+    windows = windows || s.first != 0;
     q.insert(q.end(), s.q.begin(), s.q.end());
   }
   Device<uint16_t> d_cache(cache), d_q(q), d_out(q.size());
-  Device<int32_t> d_table(table), d_begin(q_begin), d_len(seq_len);
+  Device<int32_t> d_table(table), d_begin(q_begin), d_len(seq_len), d_first(seq_first);
   check(cudaMemset(d_out.p, 0xff, q.size() * 2), "memset");
   flashrt_train::kernels::PagedAttention p;
   p.q = d_q.p;
@@ -170,6 +176,7 @@ std::vector<uint16_t> run(const Geometry& g, const std::vector<const Seq*>& batc
   p.block_table = d_table.p;
   p.q_begin = d_begin.p;
   p.seq_len = d_len.p;
+  p.seq_first = windows ? d_first.p : nullptr;
   p.sequences = n;
   p.table_width = width;
   p.block_size = g.block_size;
@@ -301,6 +308,36 @@ void checks() {
       const std::vector<uint16_t> other = run(g, batch, moved, scale);
       diff = differing(other.data(), all.data(), all.size());
       expect(diff == 0, "blocks: other physical blocks and a larger bound (" + std::to_string(diff) + " codes differ)" + tag);
+
+      {
+        // sequences 0, 1 and 5 seen from a chunk boundary on, their keys below it NaN, next to the others seen whole
+        const int firsts[] = {chunk, 2 * chunk, 0, 0, 0, 3 * chunk};
+        std::vector<Seq> seen = seqs, cut = seqs;
+        const size_t key = static_cast<size_t>(g.kv_heads) * kD;
+        for (int i = 0; i < 6; ++i) {
+          const int f = firsts[i];
+          if (f == 0 || f >= seqs[i].len - seqs[i].n_q) continue;
+          seen[i].first = f;
+          std::fill(seen[i].k.begin(), seen[i].k.begin() + f * key, 0x7fc0);
+          std::fill(seen[i].v.begin(), seen[i].v.begin() + f * key, 0x7fc0);
+          cut[i].len -= f;
+          cut[i].k.erase(cut[i].k.begin(), cut[i].k.begin() + f * key);
+          cut[i].v.erase(cut[i].v.begin(), cut[i].v.begin() + f * key);
+        }
+        std::vector<const Seq*> seen_batch, cut_batch;
+        for (int i = 0; i < 6; ++i) seen_batch.push_back(&seen[i]), cut_batch.push_back(&cut[i]);
+        const std::vector<uint16_t> a = run(g, seen_batch, r, scale), b = run(g, cut_batch, r, scale);
+        diff = differing(a.data(), b.data(), a.size());
+        size_t windowed = 0;
+        for (int i = 0; i < 6; ++i) {
+          if (seen[i].first == 0) continue;
+          ++windowed;
+          const std::vector<uint16_t> alone = run(g, {&seen[i]}, r, scale);
+          diff += differing(alone.data(), b.data() + begin[i], alone.size());
+        }
+        expect(diff == 0 && windowed > 0, "window: seen from key f on == without the first f keys, in a batch and alone (" + std::to_string(windowed) +
+                                              " sequences, " + std::to_string(diff) + " codes differ)" + tag);
+      }
 
       if (chunk == 1024) {
         Run half = r;
