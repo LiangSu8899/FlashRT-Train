@@ -53,6 +53,51 @@ class Request:
     tag: object = None  # the host's own handle
 
 
+def prompt_rows(
+    session: int,
+    new: np.ndarray,
+    position: int,
+    images: int,
+    image_token: int,
+    hidden: int,
+    image: Optional[Callable[[int], Image]],
+) -> tuple[Optional[lm.Rows], int, int]:
+    """The rows of the tokens ``new`` after a context whose next rotary index is ``position`` and that holds ``images``
+    images: their positions by the family's rule and the embeddings of their image tokens (``image(i)`` is the
+    prompt's i-th image). Returns the rows (None when there are none), the next rotary index and the image count."""
+    m = new.size
+    if m == 0:
+        return None, position, images
+    pos = np.empty((3, m), dtype=np.int64)
+    embed_at = np.full(m, -1, dtype=np.int32)
+    embeds = []
+    cur, index, offset, i = position, images, 0, 0
+    is_image = new == image_token
+    edges = np.flatnonzero(np.diff(is_image.astype(np.int8))) + 1  # where a run of text or of image tokens ends
+    for j in np.append(edges, m):
+        n = int(j) - i
+        if not is_image[i]:
+            pos[:, i:j] = cur + np.arange(n)
+            cur += n
+        else:
+            if image is None:
+                raise ValueError("the prompt has image tokens and the request no images")
+            picture = image(index)
+            h, w = picture.grid
+            if h * w != n or picture.embeds.shape != (n, hidden):
+                raise ValueError(f"image {index}: {n} placeholder tokens for {h} x {w} patches of {picture.embeds.shape}")
+            pos[0, i:j] = cur
+            pos[1, i:j] = cur + np.repeat(np.arange(h), w)
+            pos[2, i:j] = cur + np.tile(np.arange(w), h)
+            embed_at[i:j] = offset + np.arange(n)
+            embeds.append(picture.embeds)
+            offset += n
+            cur += max(h, w)
+            index += 1
+        i = int(j)
+    return lm.Rows(session, new, pos, np.concatenate(embeds) if embeds else None, embed_at if embeds else None), cur, index
+
+
 class _Session:
     def __init__(self, slot: int, max_len: int) -> None:
         self.slot = slot
@@ -89,7 +134,7 @@ class Server:
         self.ticks = 0
         self.serial = 0
         self.stats = {"requests": 0, "prompt_rows": 0, "held_rows": 0, "new_sessions": 0, "evictions": 0, "tokens": 0, "steps": 0,
-                      "stream_steps": 0, "context_rows": 0}
+                      "stream_steps": 0, "context_rows": 0, "freed_for_room": 0}
 
     # ---- requests ----------------------------------------------------------------------------------------------
     def submit(
@@ -170,41 +215,10 @@ class Server:
         """The rows the session lacks: the prompt after what it holds, but for the last token."""
         s, ids = request.session, request.ids
         new = ids[s.length : ids.size - 1]
-        m = new.size
-        request._position, request._images = s.position, s.images
-        if m == 0:
-            request.rows = None
-            return
-        pos = np.empty((3, m), dtype=np.int64)
-        embed_at = np.full(m, -1, dtype=np.int32)
-        embeds = []
-        cur, index, offset, i = s.position, s.images, 0, 0
-        is_image = new == self.image_token
-        edges = np.flatnonzero(np.diff(is_image.astype(np.int8))) + 1  # where a run of text or of image tokens ends
-        for j in np.append(edges, m):
-            n = int(j) - i
-            if not is_image[i]:
-                pos[:, i:j] = cur + np.arange(n)
-                cur += n
-            else:
-                if request.image is None:
-                    raise ValueError("the prompt has image tokens and the request no images")
-                image = request.image(index)
-                h, w = image.grid
-                if h * w != n or image.embeds.shape != (n, self.decoder.hidden):
-                    raise ValueError(f"image {index}: {n} placeholder tokens for {h} x {w} patches of {image.embeds.shape}")
-                pos[0, i:j] = cur
-                pos[1, i:j] = cur + np.repeat(np.arange(h), w)
-                pos[2, i:j] = cur + np.tile(np.arange(w), h)
-                embed_at[i:j] = offset + np.arange(n)
-                embeds.append(image.embeds)
-                offset += n
-                cur += max(h, w)
-                index += 1
-            i = int(j)
-        request.rows = lm.Rows(s.slot, new, pos, np.concatenate(embeds) if embeds else None, embed_at if embeds else None)
         request.given = 0
-        request._position, request._images = cur, index
+        request.rows, request._position, request._images = prompt_rows(
+            s.slot, new, s.position, s.images, self.image_token, self.decoder.hidden, request.image
+        )
 
     def _start(self, request: Request) -> None:
         """The prompt is held but for its last token: the request's stream starts from that token."""
@@ -231,6 +245,17 @@ class Server:
             return []
         self.ticks += 1
         budget = self.prefill_rows if self.decoding else self.idle_prefill_rows
+        # room in the caches for this call's rows (a session takes them in blocks): the sessions no request holds are
+        # given up, the least recently used first, until there is
+        need = budget + (len(self.decoding) + len(self.filling)) * 768
+        while self.decoder.free_rows() < need:
+            idle = [s for s in self.sessions if not s.busy and s.length]
+            if not idle:
+                break  # every session is serving a request: the call fails if it runs out
+            oldest = min(idle, key=lambda s: s.used)
+            self.decoder.reset(oldest.slot)
+            oldest.length, oldest.position, oldest.images = 0, 0, 0
+            self.stats["freed_for_room"] += 1
         context, pieces = [], []
         for request in self.filling:
             if budget <= 0:

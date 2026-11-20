@@ -36,7 +36,8 @@ bool kept_f32(const std::string& name) { return name.ends_with(".A_log") || name
 
 }  // namespace
 
-Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, int64_t layers, Profile profile, const std::vector<int>& devices)
+Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, int64_t layers, Profile profile, const std::vector<int>& devices,
+                 int64_t pool_rows)
     : config_(Config::load(dir)), profile_(profile), max_sessions_(max_sessions), max_len_(max_len) {
   if (layers > 0) {
     if (layers > config_.layers) throw std::runtime_error("rollout: the checkpoint has fewer layers than asked for");
@@ -45,6 +46,13 @@ Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, 
   }
   if (max_len_ % block_size_ != 0) throw std::runtime_error("rollout: max_len must be a multiple of the cache block (256)");
   table_width_ = max_len_ / block_size_;
+  if (pool_rows <= 0) {
+    if (const char* rows = std::getenv("FRT_TRAIN_LM_POOL_ROWS")) pool_rows = std::atoll(rows);
+  }
+  if (pool_rows <= 0) pool_rows = max_sessions_ * max_len_;
+  pool_blocks_ = (pool_rows + block_size_ - 1) / block_size_;
+  blocks_.assign(static_cast<size_t>(max_sessions_), {});
+  for (int64_t b = pool_blocks_ - 1; b >= 0; --b) free_blocks_.push_back(static_cast<int32_t>(b));  // block 0 is taken first
   const Config& c = config_;
   std::vector<int> where = devices;
   if (where.empty()) {
@@ -114,7 +122,7 @@ Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, 
     part.rule_stage.resize(part.keys.size());
     for (int64_t i = 0; i < c.layers; ++i) {
       if (c.full_attention[static_cast<size_t>(i)]) {
-        const size_t nbytes = static_cast<size_t>(max_sessions_ * max_len_ * part.kv_heads * c.head_dim) * 2;
+        const size_t nbytes = static_cast<size_t>(pool_blocks_ * block_size_ * part.kv_heads * c.head_dim) * 2;
         part.keys[static_cast<size_t>(i)] = DeviceBuffer(nbytes);
         part.values[static_cast<size_t>(i)] = DeviceBuffer(nbytes);
       } else {
@@ -132,7 +140,7 @@ Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, 
     DeviceScope scope(lead_part().device);
     draft_arena_ = std::make_unique<Arena>(1 << 20);
     if (has_draft_) {
-      const size_t nbytes = static_cast<size_t>(max_sessions_ * max_len_ * c.kv_heads * c.head_dim) * 2;
+      const size_t nbytes = static_cast<size_t>(pool_blocks_ * block_size_ * c.kv_heads * c.head_dim) * 2;
       draft_keys_ = DeviceBuffer(nbytes);
       draft_values_ = DeviceBuffer(nbytes);
       last_final_ = DeviceBuffer(static_cast<size_t>(max_sessions_ * c.hidden) * 2);
@@ -346,6 +354,9 @@ void Rollout::reset(int32_t session) {
   lengths_.at(static_cast<size_t>(session)) = 0;
   pending_.at(static_cast<size_t>(session)) = 0;
   last_call_.at(static_cast<size_t>(session)) = LastCall{};
+  std::vector<int32_t>& held = blocks_.at(static_cast<size_t>(session));
+  for (auto it = held.rbegin(); it != held.rend(); ++it) free_blocks_.push_back(*it);
+  held.clear();
   for (auto& owned : parts_) {
     Part& part = *owned;
     DeviceScope scope(part.device);
@@ -366,14 +377,34 @@ void Rollout::lap(const char* name) {
   lap_start_ = now;
 }
 
+void Rollout::reserve_rows(int32_t session, int64_t rows) {
+  std::vector<int32_t>& held = blocks_.at(static_cast<size_t>(session));
+  const int64_t need = (std::min(rows, max_len_) + block_size_ - 1) / block_size_;
+  while (static_cast<int64_t>(held.size()) < need) {
+    if (free_blocks_.empty()) throw std::runtime_error("rollout: the attention caches are full (no free block; pool_rows)");
+    held.push_back(free_blocks_.back());
+    free_blocks_.pop_back();
+  }
+}
+
 void Rollout::fork(int32_t from, int32_t to) {
   const Config& c = config_;
   if (from == to) return;
+  reset(to);
   const int64_t length = lengths_.at(static_cast<size_t>(from));
+  reserve_rows(to, length);
   auto copy = [&](const DeviceBuffer& buffer, int64_t per_session, int64_t count) {  // bf16 elements
     if (count <= 0) return;
     uint16_t* base = static_cast<uint16_t*>(buffer.data());
     kernels::copy_rows(base + static_cast<int64_t>(to) * per_session, count * 2, base + static_cast<int64_t>(from) * per_session, count * 2, count * 2, 1);
+  };
+  // a cache's rows of the session, block by block
+  auto copy_cache = [&](const DeviceBuffer& buffer, int64_t kv_row) {
+    uint16_t* base = static_cast<uint16_t*>(buffer.data());
+    for (int64_t row = 0; row < length; row += block_size_) {
+      const int64_t n = std::min(block_size_, length - row) * kv_row;
+      kernels::copy_rows(base + cache_row(to, row) * kv_row, n * 2, base + cache_row(from, row) * kv_row, n * 2, n * 2, 1);
+    }
   };
   for (auto& owned : parts_) {
     Part& part = *owned;
@@ -381,8 +412,8 @@ void Rollout::fork(int32_t from, int32_t to) {
     const int64_t kv_row = part.kv_heads * c.head_dim;
     for (int64_t i = 0; i < c.layers; ++i) {
       if (c.full_attention[static_cast<size_t>(i)]) {
-        copy(part.keys[static_cast<size_t>(i)], max_len_ * kv_row, length * kv_row);
-        copy(part.values[static_cast<size_t>(i)], max_len_ * kv_row, length * kv_row);
+        copy_cache(part.keys[static_cast<size_t>(i)], kv_row);
+        copy_cache(part.values[static_cast<size_t>(i)], kv_row);
       } else {
         copy(part.carried[static_cast<size_t>(i)], part.conv_channels() * (c.conv_width - 1), part.conv_channels() * (c.conv_width - 1));
         copy(part.state[static_cast<size_t>(i)], part.value_heads * 128 * 128 * 2, part.value_heads * 128 * 128 * 2);  // fp32 words as pairs of bf16 elements
@@ -397,8 +428,8 @@ void Rollout::fork(int32_t from, int32_t to) {
   if (has_draft_) {
     DeviceScope scope(lead_part().device);
     const int64_t kv_row = c.kv_heads * c.head_dim;
-    copy(draft_keys_, max_len_ * kv_row, length * kv_row);
-    copy(draft_values_, max_len_ * kv_row, length * kv_row);
+    copy_cache(draft_keys_, kv_row);
+    copy_cache(draft_values_, kv_row);
     copy(last_final_, c.hidden, c.hidden);
   }
   sync();
@@ -569,9 +600,15 @@ void Rollout::attention_layer(Part& part, int64_t layer) {
   uint16_t* values = static_cast<uint16_t*>(part.values[static_cast<size_t>(layer)].data());
   for (int64_t s = 0; s < sessions_; ++s) {
     const int64_t first = row_begin_host_[static_cast<size_t>(s)], count = row_begin_host_[static_cast<size_t>(s) + 1] - first;
-    const int64_t at = (static_cast<int64_t>(slot_host_[static_cast<size_t>(s)]) * max_len_ + lengths_[static_cast<size_t>(slot_host_[static_cast<size_t>(s)])]) * kv_row;
-    kernels::copy_rows(keys + at, kv_row * 2, k + first * kv_row, kv_row * 2, kv_row * 2, count);
-    kernels::copy_rows(values + at, kv_row * 2, v + first * kv_row, kv_row * 2, kv_row * 2, count);
+    const int32_t session = slot_host_[static_cast<size_t>(s)];
+    const int64_t length = lengths_[static_cast<size_t>(session)];
+    for (int64_t t = 0; t < count;) {  // the rows' runs within a cache block
+      const int64_t n = std::min(count - t, block_size_ - (length + t) % block_size_);
+      const int64_t at = cache_row(session, length + t) * kv_row;
+      kernels::copy_rows(keys + at, kv_row * 2, k + (first + t) * kv_row, kv_row * 2, kv_row * 2, n);
+      kernels::copy_rows(values + at, kv_row * 2, v + (first + t) * kv_row, kv_row * 2, kv_row * 2, n);
+      t += n;
+    }
   }
   lap("attention: norms, rotary, cache write");
   uint16_t* attended = part.alloc(R, part.heads * hd);
@@ -748,6 +785,7 @@ void Rollout::append(const std::vector<SessionRows>& rows) {
     if (std::find(slot_host_.begin(), slot_host_.end(), r.session) != slot_host_.end()) throw std::runtime_error("rollout: a session appears twice in a call");
     const int64_t length = lengths_[static_cast<size_t>(r.session)];
     if (r.count <= 0 || length + r.count > max_len_) throw std::runtime_error("rollout: a session's rows do not fit its context");
+    reserve_rows(r.session, length + r.count + 2 * kStageRows);  // and the rows a draft head may write past them
     slot_host_.push_back(r.session);
     before.push_back(length);
     if (r.commit > r.count) throw std::runtime_error("rollout: more committed rows than rows");
@@ -772,7 +810,8 @@ void Rollout::append(const std::vector<SessionRows>& rows) {
       q_begin.push_back(q_begin.back() + static_cast<int32_t>(to - from));
       seq_len.push_back(static_cast<int32_t>(length + to));
       total_keys_ += length + to;
-      for (int64_t j = 0; j < table_width_; ++j) block_table.push_back(static_cast<int32_t>(r.session * table_width_ + j));
+      const std::vector<int32_t>& held = blocks_[static_cast<size_t>(r.session)];
+      for (int64_t j = 0; j < table_width_; ++j) block_table.push_back(j < static_cast<int64_t>(held.size()) ? held[static_cast<size_t>(j)] : 0);
       ++pieces_;
     }
     rows_ += r.count;

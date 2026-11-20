@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define FRT_LM_ABI_VERSION 1
+#define FRT_LM_ABI_VERSION 2
 #define FRT_LM_MAX_DRAFTS 4 /* drafts a stream may bring to a step (the rows a call can keep) */
 
 typedef struct frt_lm frt_lm;
@@ -29,6 +29,7 @@ typedef struct frt_lm_config {
   int32_t max_sessions;
   int64_t max_len;        /* rows a session can hold; a multiple of 256 */
   int32_t layers;         /* 0: all */
+  int64_t pool_rows;      /* rows all sessions hold together (the attention caches' size); 0: max_sessions * max_len */
 } frt_lm_config;
 
 typedef struct frt_lm_info {
@@ -74,6 +75,9 @@ int frt_lm_get_info(frt_lm* lm, frt_lm_info* info);
 
 int frt_lm_reset(frt_lm* lm, int32_t session);
 int frt_lm_length(frt_lm* lm, int32_t session, int64_t* length);
+/* Rows the attention caches can still take, over all sessions (a session takes them in blocks of 256 and returns
+ * them on reset). A call that needs more fails: the host frees sessions it no longer needs first. */
+int frt_lm_free_rows(frt_lm* lm, int64_t* rows);
 /* `to` becomes a copy of `from`. */
 int frt_lm_fork(frt_lm* lm, int32_t from, int32_t to);
 
@@ -84,6 +88,11 @@ int frt_lm_set_draft_list(frt_lm* lm, const int64_t* ids, int64_t count);
  * a stream's turn. The streams' output fields are written and their next / position advanced. */
 int frt_lm_step(frt_lm* lm, const frt_lm_rows* context, int32_t contexts, frt_lm_stream* streams, int32_t count, float temperature,
                 const int64_t* stops, int32_t stop_count);
+
+/* Rows given and scored: the context rows are appended (committed) and log_probs [sum of counts], in the rows'
+ * order, takes log p(targets[row] | the row's context). What a trainer's forward gives for the same tokens, so a
+ * recorded trajectory can be replayed against it. */
+int frt_lm_score(frt_lm* lm, const frt_lm_rows* context, int32_t contexts, const int64_t* targets, float* log_probs);
 
 /* Drafts for the next step of the streams of the last frt_lm_step (the same array, in its order): `drafts` guesses
  * each of the tokens after a stream's next, written to its draft / drafts fields. sampled: with the noise of the draws

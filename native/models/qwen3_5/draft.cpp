@@ -68,8 +68,9 @@ void Rollout::draft_fuse(const uint16_t* embedding, const uint16_t* state, const
   std::vector<int32_t> index;
   for (const DraftItem& item : items) {
     if (item.slot < 0 || item.slot >= max_len_) throw std::runtime_error("rollout: a draft row outside the session's context");
+    reserve_rows(item.session, item.slot + 1);
     pos.push_back(item.pos);
-    index.push_back(static_cast<int32_t>(static_cast<int64_t>(item.session) * max_len_ + item.slot));
+    index.push_back(static_cast<int32_t>(cache_row(item.session, item.slot)));
   }
   std::vector<uint16_t> cos16, sin16;
   rotary_tables(pos, &cos16, &sin16, nullptr, nullptr);
@@ -228,9 +229,10 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
       const Pos at_row = row_pos_host_[static_cast<size_t>(r.row)];
       const int64_t slot = row_seq_host_[static_cast<size_t>(r.row)] + j;
       if (slot < 0 || slot >= max_len_) throw std::runtime_error("rollout: a draft row outside the session's context");
+      reserve_rows(r.session, slot + 1);
       pos.push_back(j == 0 ? at_row : Pos{at_row[0] + j, at_row[0] + j, at_row[0] + j});
       seq_all.push_back(static_cast<int32_t>(slot + 1));
-      slot_all.push_back(static_cast<int32_t>(static_cast<int64_t>(r.session) * max_len_ + slot));
+      slot_all.push_back(static_cast<int32_t>(cache_row(r.session, slot)));
       totals[static_cast<size_t>(j)] += slot + 1;
       address_all.push_back(r.position + j);
     }
@@ -238,7 +240,8 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
   }
   for (const DraftRow& r : queries) {
     q_begin.push_back(q_begin.back() + 1);
-    for (int64_t b = 0; b < table_width_; ++b) block_table.push_back(static_cast<int32_t>(r.session * table_width_ + b));
+    const std::vector<int32_t>& held = blocks_[static_cast<size_t>(r.session)];
+    for (int64_t b = 0; b < table_width_; ++b) block_table.push_back(b < static_cast<int64_t>(held.size()) ? held[static_cast<size_t>(b)] : 0);
   }
   const DeviceBuffer cos = upload(cos_all), sin = upload(sin_all), qb = upload(q_begin), sl = upload(seq_all), bt = upload(block_table),
                      where = upload(address_all), slots = upload(slot_all), state_rows = upload(at);

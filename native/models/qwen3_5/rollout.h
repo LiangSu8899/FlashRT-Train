@@ -87,8 +87,14 @@ class Rollout {
   // layers > 0 keeps the first `layers` decoder layers (a reference dump of a truncated model).
   // devices: one share of the model per entry (empty: FRT_TRAIN_LM_DEVICES when set, else the whole model on the
   // current device). One or two shares.
+  // max_len: the rows a session can hold. pool_rows: the rows all sessions hold together, the size of the attention
+  // caches; 0: max_sessions * max_len (every session can be full at once), or FRT_TRAIN_LM_POOL_ROWS when set. The
+  // caches are a pool of blocks of 256 rows: a session takes blocks as it grows and returns them on reset(), so
+  // sessions of very different lengths share the memory. A call that needs a block when none is free fails.
   Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, int64_t layers = 0, Profile profile = Profile::bf16,
-          const std::vector<int>& devices = {});
+          const std::vector<int>& devices = {}, int64_t pool_rows = 0);
+  int64_t free_rows() const { return static_cast<int64_t>(free_blocks_.size()) * block_size_; }
+  int64_t pool_rows() const { return pool_blocks_ * block_size_; }
   ~Rollout();
   int64_t shares() const { return static_cast<int64_t>(parts_.size()); }
 
@@ -256,6 +262,14 @@ class Rollout {
   int sequence_ = 0;
   void check_marks();
   std::vector<int64_t> lengths_;
+  // the attention caches' blocks: which a session holds, in order, and which are free
+  int64_t pool_blocks_ = 0;
+  std::vector<std::vector<int32_t>> blocks_;
+  std::vector<int32_t> free_blocks_;
+  void reserve_rows(int32_t session, int64_t rows);  // blocks for the session's first `rows` rows
+  int64_t cache_row(int32_t session, int64_t row) const {  // where a session's row lies in the caches
+    return static_cast<int64_t>(blocks_[static_cast<size_t>(session)][static_cast<size_t>(row / block_size_)]) * block_size_ + row % block_size_;
+  }
   std::vector<int32_t> pending_;  // per session: staged rows kept since its last call
   struct LastCall {               // a session's rows in the last call (first < 0: none)
     int64_t first = -1, commit = 0, count = 0;

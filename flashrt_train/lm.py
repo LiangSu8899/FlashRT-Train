@@ -14,7 +14,7 @@ import numpy as np
 
 from flashrt_train.native import _find_library
 
-ABI_VERSION = 1
+ABI_VERSION = 2
 MAX_DRAFTS = 4
 
 
@@ -27,6 +27,7 @@ class _Config(ctypes.Structure):
         ("max_sessions", ctypes.c_int32),
         ("max_len", ctypes.c_int64),
         ("layers", ctypes.c_int32),
+        ("pool_rows", ctypes.c_int64),
     ]
 
 
@@ -122,10 +123,11 @@ class Decoder:
         profile: str = "fp32_stream",
         devices: Sequence[int] = (),
         layers: int = 0,
+        pool_rows: int = 0,
     ) -> None:
         lib = _load()
         devs = (ctypes.c_int32 * max(len(devices), 1))(*devices)
-        config = _Config(model_dir.encode(), profile.encode(), devs if devices else None, len(devices), max_sessions, max_len, layers)
+        config = _Config(model_dir.encode(), profile.encode(), devs if devices else None, len(devices), max_sessions, max_len, layers, pool_rows)
         handle = ctypes.c_void_p()
         _check(lib.frt_lm_create(ctypes.byref(config), ctypes.byref(handle)))
         self._lib, self._handle = lib, handle
@@ -155,6 +157,12 @@ class Decoder:
         _check(self._lib.frt_lm_length(self._handle, ctypes.c_int32(session), ctypes.byref(out)))
         return out.value
 
+    def free_rows(self) -> int:
+        """Rows the attention caches can still take, over all sessions."""
+        out = ctypes.c_int64()
+        _check(self._lib.frt_lm_free_rows(self._handle, ctypes.byref(out)))
+        return out.value
+
     def fork(self, source: int, target: int) -> None:
         _check(self._lib.frt_lm_fork(self._handle, ctypes.c_int32(source), ctypes.c_int32(target)))
 
@@ -165,23 +173,7 @@ class Decoder:
     def step(self, context: Sequence[Rows], streams: Sequence[Stream], temperature: float = 1.0, stops: Sequence[int] = ()) -> None:
         """One call of the decoder. Every stream's ``tokens`` / ``log_probs`` are what it emitted; its ``next`` and
         ``position`` are advanced, its drafts cleared."""
-        keep = []  # the arrays the C structs point into
-        rows = (_Rows * max(len(context), 1))()
-        for i, c in enumerate(context):
-            ids = np.ascontiguousarray(c.ids, dtype=np.int64)
-            pos = np.ascontiguousarray(c.pos, dtype=np.int64)
-            if pos.shape != (3, ids.size):
-                raise ValueError(f"positions {pos.shape} for {ids.size} rows: [3, rows] expected")
-            rows[i].session, rows[i].count = c.session, ids.size
-            rows[i].ids, rows[i].pos = ids.ctypes.data, pos.ctypes.data
-            keep += [ids, pos]
-            if c.embeds is not None:
-                embeds = np.ascontiguousarray(c.embeds, dtype=self.embed_dtype)
-                at = np.ascontiguousarray(c.embed_at, dtype=np.int32)
-                if at.size != ids.size or embeds.ndim != 2 or embeds.shape[1] != self.hidden:
-                    raise ValueError("embeds [m, hidden] with embed_at [rows] expected")
-                rows[i].embeds, rows[i].embed_at = embeds.ctypes.data, at.ctypes.data
-                keep += [embeds, at]
+        rows, keep = self._rows(context)
         native = (_Stream * max(len(streams), 1))()
         for i, s in enumerate(streams):
             if len(s.drafts) > MAX_DRAFTS:
@@ -204,6 +196,37 @@ class Decoder:
             s.next, s.position, s.drafts = int(native[i].next), int(native[i].position), []
         self._last = native  # the streams of this step, as the library advanced them: what propose() is asked about
         self._last_count = len(streams)
+
+    def _rows(self, context: Sequence[Rows]):
+        keep = []  # the arrays the C structs point into
+        rows = (_Rows * max(len(context), 1))()
+        for i, c in enumerate(context):
+            ids = np.ascontiguousarray(c.ids, dtype=np.int64)
+            pos = np.ascontiguousarray(c.pos, dtype=np.int64)
+            if pos.shape != (3, ids.size):
+                raise ValueError(f"positions {pos.shape} for {ids.size} rows: [3, rows] expected")
+            rows[i].session, rows[i].count = c.session, ids.size
+            rows[i].ids, rows[i].pos = ids.ctypes.data, pos.ctypes.data
+            keep += [ids, pos]
+            if c.embeds is not None:
+                embeds = np.ascontiguousarray(c.embeds, dtype=self.embed_dtype)
+                at = np.ascontiguousarray(c.embed_at, dtype=np.int32)
+                if at.size != ids.size or embeds.ndim != 2 or embeds.shape[1] != self.hidden:
+                    raise ValueError("embeds [m, hidden] with embed_at [rows] expected")
+                rows[i].embeds, rows[i].embed_at = embeds.ctypes.data, at.ctypes.data
+                keep += [embeds, at]
+        return rows, keep
+
+    def score(self, context: Sequence[Rows], targets: Sequence[int]) -> np.ndarray:
+        """Gives the rows (committed) and returns log p(targets[row] | the row's context) for each, in the rows' order."""
+        rows, keep = self._rows(context)
+        t = np.ascontiguousarray(targets, dtype=np.int64)
+        if t.size != sum(int(c.ids.size if hasattr(c.ids, "size") else len(c.ids)) for c in context):
+            raise ValueError("one target per row")
+        out = np.empty(t.size, dtype=np.float32)
+        _check(self._lib.frt_lm_score(self._handle, rows, ctypes.c_int32(len(context)), t.ctypes.data_as(ctypes.c_void_p), out.ctypes.data_as(ctypes.c_void_p)))
+        self._last_count = -1
+        return out
 
     def propose(self, streams: Sequence[Stream], drafts: int, sampled: bool = True, temperature: float = 1.0) -> None:
         """Drafts for the next step of the streams of the last ``step`` (all of them, in its order), into their

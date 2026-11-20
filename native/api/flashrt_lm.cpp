@@ -58,7 +58,8 @@ int frt_lm_create(const frt_lm_config* config, frt_lm** out) {
     for (int32_t i = 0; i < config->device_count; ++i) devices.push_back(config->devices[i]);
     auto lm = std::make_unique<frt_lm>();
     lm->rollout = std::make_unique<qwen3_5::Rollout>(config->model_dir, config->max_sessions, config->max_len, config->layers,
-                                                     profile == "fp32_stream" ? qwen3_5::Profile::fp32_stream : qwen3_5::Profile::bf16, devices);
+                                                     profile == "fp32_stream" ? qwen3_5::Profile::fp32_stream : qwen3_5::Profile::bf16, devices,
+                                                     config->pool_rows);
     lm->decoder = std::make_unique<qwen3_5::Decoder>(*lm->rollout);
     *out = lm.release();
   });
@@ -88,6 +89,13 @@ int frt_lm_length(frt_lm* lm, int32_t session, int64_t* length) {
   return guarded([&] {
     need(lm != nullptr && length != nullptr, "frt_lm_length: null argument");
     *length = lm->rollout->length(session);
+  });
+}
+
+int frt_lm_free_rows(frt_lm* lm, int64_t* rows) {
+  return guarded([&] {
+    need(lm != nullptr && rows != nullptr, "frt_lm_free_rows: null argument");
+    *rows = lm->rollout->free_rows();
   });
 }
 
@@ -146,6 +154,24 @@ int frt_lm_step(frt_lm* lm, const frt_lm_rows* context, int32_t contexts, frt_lm
     }
     lm->last = s;
     lm->step_seconds += now() - t0;
+  });
+}
+
+int frt_lm_score(frt_lm* lm, const frt_lm_rows* context, int32_t contexts, const int64_t* targets, float* log_probs) {
+  return guarded([&] {
+    need(lm != nullptr && context != nullptr && contexts > 0 && targets != nullptr && log_probs != nullptr, "frt_lm_score: null argument");
+    std::vector<qwen3_5::SessionRows> rows;
+    int64_t total = 0;
+    for (int32_t i = 0; i < contexts; ++i) {
+      const frt_lm_rows& c = context[i];
+      need(c.count > 0 && c.ids != nullptr && c.pos != nullptr, "frt_lm_score: a context without rows");
+      rows.push_back(qwen3_5::SessionRows{c.session, c.count, c.ids, c.pos, c.embeds, c.embed_at});
+      total += c.count;
+    }
+    lm->rollout->append(rows);
+    const std::vector<float> got = lm->rollout->log_probs(std::vector<int64_t>(targets, targets + total));
+    for (int64_t i = 0; i < total; ++i) log_probs[i] = got[static_cast<size_t>(i)];
+    lm->last.clear();
   });
 }
 
