@@ -25,6 +25,7 @@ struct Stream {
   int64_t next = 0;      // the last sampled token: known, not yet given to the session
   int64_t position = 0;  // its position (a generated token has the same index on the three rotary axes)
   std::vector<int64_t> accepted;  // Decoder::replay only: the drafts that were right at the last step, given again before `next`
+  int64_t limit = 0;     // the most tokens a step may emit for the stream (its remaining budget); 0: no limit
 };
 
 struct Emitted {
@@ -41,8 +42,12 @@ class Decoder {
   bool replay = false;
 
   // One step of every stream; drafts[i] are stream i's guesses of the tokens after its `next` (any number, also
-  // none). The streams are advanced.
-  std::vector<Emitted> step(std::vector<Stream>& streams, const std::vector<std::vector<int64_t>>& drafts, float temperature = 1.0f);
+  // none). The streams are advanced. A stream emits up to its limit and no further than the first of `stops`
+  // (a token that ends its turn): what it emits is then a prefix of what it would have, and the drafts kept are those
+  // before the last emitted token, which stays the stream's `next`. `context`: rows of other sessions given in the
+  // same call (a prompt's rows; their logits are not read).
+  std::vector<Emitted> step(std::vector<Stream>& streams, const std::vector<std::vector<int64_t>>& drafts, float temperature = 1.0f,
+                            const std::vector<int64_t>& stops = {}, const std::vector<SessionRows>& context = {});
 
   // Drafts for the streams' next step from the rollout's draft head (Rollout::draft): `count` guesses of the
   // tokens after each stream's `next`. To be called right after step() with the streams it advanced. sampled: the

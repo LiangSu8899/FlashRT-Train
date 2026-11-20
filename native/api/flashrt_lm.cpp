@@ -1,0 +1,178 @@
+#include "api/flashrt_lm.h"
+
+#include <chrono>
+#include <exception>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "core/cuda_buffer.h"
+#include "models/qwen3_5/decode.h"
+
+using namespace flashrt_train;
+
+struct frt_lm {
+  std::unique_ptr<qwen3_5::Rollout> rollout;
+  std::unique_ptr<qwen3_5::Decoder> decoder;
+  std::vector<qwen3_5::Stream> last;  // the streams of the last step, for propose
+  double step_seconds = 0.0, propose_seconds = 0.0;
+};
+
+namespace {
+
+thread_local std::string g_error;
+
+template <typename Fn>
+int guarded(Fn&& fn) {
+  try {
+    fn();
+    return 0;
+  } catch (const std::exception& e) {
+    g_error = e.what();
+  } catch (...) {
+    g_error = "unknown error";
+  }
+  return 1;
+}
+
+void need(bool ok, const char* what) {
+  if (!ok) throw std::runtime_error(what);
+}
+
+double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+}  // namespace
+
+extern "C" {
+
+const char* frt_lm_last_error(void) { return g_error.c_str(); }
+int frt_lm_abi_version(void) { return FRT_LM_ABI_VERSION; }
+
+int frt_lm_create(const frt_lm_config* config, frt_lm** out) {
+  return guarded([&] {
+    need(config != nullptr && out != nullptr && config->model_dir != nullptr, "frt_lm_create: null argument");
+    const std::string profile = config->profile != nullptr ? config->profile : "bf16";
+    need(profile == "bf16" || profile == "fp32_stream", "frt_lm_create: profile must be bf16 or fp32_stream");
+    std::vector<int> devices;
+    for (int32_t i = 0; i < config->device_count; ++i) devices.push_back(config->devices[i]);
+    auto lm = std::make_unique<frt_lm>();
+    lm->rollout = std::make_unique<qwen3_5::Rollout>(config->model_dir, config->max_sessions, config->max_len, config->layers,
+                                                     profile == "fp32_stream" ? qwen3_5::Profile::fp32_stream : qwen3_5::Profile::bf16, devices);
+    lm->decoder = std::make_unique<qwen3_5::Decoder>(*lm->rollout);
+    *out = lm.release();
+  });
+}
+
+void frt_lm_destroy(frt_lm* lm) { delete lm; }
+
+int frt_lm_get_info(frt_lm* lm, frt_lm_info* info) {
+  return guarded([&] {
+    need(lm != nullptr && info != nullptr, "frt_lm_get_info: null argument");
+    info->vocab = lm->rollout->config().vocab;
+    info->hidden = lm->rollout->config().hidden;
+    info->shares = static_cast<int32_t>(lm->rollout->shares());
+    info->has_draft_head = lm->rollout->has_draft_head() ? 1 : 0;
+    info->embed_is_f32 = lm->rollout->profile() == qwen3_5::Profile::fp32_stream ? 1 : 0;
+  });
+}
+
+int frt_lm_reset(frt_lm* lm, int32_t session) {
+  return guarded([&] {
+    need(lm != nullptr, "frt_lm_reset: null decoder");
+    lm->rollout->reset(session);
+  });
+}
+
+int frt_lm_length(frt_lm* lm, int32_t session, int64_t* length) {
+  return guarded([&] {
+    need(lm != nullptr && length != nullptr, "frt_lm_length: null argument");
+    *length = lm->rollout->length(session);
+  });
+}
+
+int frt_lm_fork(frt_lm* lm, int32_t from, int32_t to) {
+  return guarded([&] {
+    need(lm != nullptr, "frt_lm_fork: null decoder");
+    lm->rollout->fork(from, to);
+  });
+}
+
+int frt_lm_set_draft_list(frt_lm* lm, const int64_t* ids, int64_t count) {
+  return guarded([&] {
+    need(lm != nullptr && (count == 0 || ids != nullptr), "frt_lm_set_draft_list: null argument");
+    lm->rollout->set_draft_list(std::vector<int64_t>(ids, ids + count));
+  });
+}
+
+int frt_lm_step(frt_lm* lm, const frt_lm_rows* context, int32_t contexts, frt_lm_stream* streams, int32_t count, float temperature,
+                const int64_t* stops, int32_t stop_count) {
+  return guarded([&] {
+    need(lm != nullptr && (contexts == 0 || context != nullptr) && (count == 0 || streams != nullptr), "frt_lm_step: null argument");
+    need(contexts > 0 || count > 0, "frt_lm_step: nothing to do");
+    const double t0 = now();
+    std::vector<qwen3_5::SessionRows> rows;
+    for (int32_t i = 0; i < contexts; ++i) {
+      const frt_lm_rows& c = context[i];
+      need(c.count > 0 && c.ids != nullptr && c.pos != nullptr, "frt_lm_step: a context without rows");
+      qwen3_5::SessionRows r{c.session, c.count, c.ids, c.pos, c.embeds, c.embed_at};
+      rows.push_back(r);
+    }
+    std::vector<qwen3_5::Stream> s(static_cast<size_t>(count));
+    std::vector<std::vector<int64_t>> drafts(static_cast<size_t>(count));
+    for (int32_t i = 0; i < count; ++i) {
+      const frt_lm_stream& in = streams[i];
+      need(in.drafts >= 0 && in.drafts <= FRT_LM_MAX_DRAFTS, "frt_lm_step: too many drafts");
+      s[static_cast<size_t>(i)].session = in.session;
+      s[static_cast<size_t>(i)].seed = in.seed;
+      s[static_cast<size_t>(i)].next = in.next;
+      s[static_cast<size_t>(i)].position = in.position;
+      s[static_cast<size_t>(i)].limit = in.limit;
+      drafts[static_cast<size_t>(i)].assign(in.draft, in.draft + in.drafts);
+    }
+    const std::vector<int64_t> stop(stops, stops + (stops != nullptr ? stop_count : 0));
+    const std::vector<qwen3_5::Emitted> e = lm->decoder->step(s, drafts, temperature, stop, rows);
+    for (int32_t i = 0; i < count; ++i) {
+      frt_lm_stream& out = streams[i];
+      const qwen3_5::Emitted& got = e[static_cast<size_t>(i)];
+      out.emitted = static_cast<int32_t>(got.tokens.size());
+      for (size_t j = 0; j < got.tokens.size(); ++j) {
+        out.tokens[j] = got.tokens[j];
+        out.log_probs[j] = got.log_probs[j];
+      }
+      out.next = s[static_cast<size_t>(i)].next;
+      out.position = s[static_cast<size_t>(i)].position;
+      out.drafts = 0;
+    }
+    lm->last = s;
+    lm->step_seconds += now() - t0;
+  });
+}
+
+int frt_lm_propose(frt_lm* lm, frt_lm_stream* streams, int32_t count, int32_t drafts, int32_t sampled, float temperature) {
+  return guarded([&] {
+    need(lm != nullptr && (count == 0 || streams != nullptr), "frt_lm_propose: null argument");
+    need(drafts >= 0 && drafts <= FRT_LM_MAX_DRAFTS, "frt_lm_propose: too many drafts");
+    need(static_cast<size_t>(count) == lm->last.size(), "frt_lm_propose: the streams of the last step, all of them, in its order");
+    for (int32_t i = 0; i < count; ++i) streams[i].drafts = 0;
+    if (count == 0 || drafts == 0 || !lm->rollout->has_draft_head()) return;
+    const double t0 = now();
+    const std::vector<std::vector<int64_t>> d = lm->decoder->propose(lm->last, drafts, sampled != 0, temperature);
+    for (int32_t i = 0; i < count; ++i) {
+      streams[i].drafts = static_cast<int32_t>(d[static_cast<size_t>(i)].size());
+      for (size_t j = 0; j < d[static_cast<size_t>(i)].size(); ++j) streams[i].draft[j] = d[static_cast<size_t>(i)][j];
+    }
+    lm->propose_seconds += now() - t0;
+  });
+}
+
+int frt_lm_times(frt_lm* lm, double* queue_seconds, double* step_seconds, double* propose_seconds) {
+  return guarded([&] {
+    need(lm != nullptr, "frt_lm_times: null decoder");
+    if (queue_seconds != nullptr) *queue_seconds = lm->rollout->queue_seconds;
+    if (step_seconds != nullptr) *step_seconds = lm->step_seconds;
+    if (propose_seconds != nullptr) *propose_seconds = lm->propose_seconds;
+  });
+}
+
+}  // extern "C"

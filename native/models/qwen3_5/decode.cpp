@@ -1,10 +1,12 @@
 #include "models/qwen3_5/decode.h"
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace flashrt_train::qwen3_5 {
 
-std::vector<Emitted> Decoder::step(std::vector<Stream>& streams, const std::vector<std::vector<int64_t>>& drafts, float temperature) {
+std::vector<Emitted> Decoder::step(std::vector<Stream>& streams, const std::vector<std::vector<int64_t>>& drafts, float temperature,
+                                   const std::vector<int64_t>& stops, const std::vector<SessionRows>& context) {
   if (drafts.size() != streams.size()) throw std::runtime_error("decode: one draft list per stream");
   const size_t n = streams.size();
   std::vector<std::vector<int64_t>> ids(n), pos(n);
@@ -36,7 +38,19 @@ std::vector<Emitted> Decoder::step(std::vector<Stream>& streams, const std::vect
     }
     total += static_cast<size_t>(count);
   }
+  // the context's rows after the streams': their draws are made like any row's and not read
+  for (const SessionRows& c : context) {
+    rows.push_back(c);
+    for (int64_t t = 0; t < c.count; ++t) {
+      seeds.push_back(0);
+      draw_at.push_back(0);
+    }
+  }
   rollout_.append(rows);
+  if (n == 0) {
+    last_.clear();
+    return {};
+  }
   const std::vector<int64_t> draws = rollout_.sample(seeds, draw_at, temperature);
   const std::vector<float> log_probs = rollout_.log_probs(draws);
   std::vector<Emitted> out(n);
@@ -47,6 +61,12 @@ std::vector<Emitted> Decoder::step(std::vector<Stream>& streams, const std::vect
     last_[i].row = at;
     size_t right = 0;
     while (right < drafts[i].size() && drafts[i][right] == draws[at + right]) ++right;
+    size_t emit = right + 1;  // what the drafts allow; then the turn's end and the budget
+    for (size_t j = 0; j < emit; ++j) {
+      if (std::find(stops.begin(), stops.end(), draws[at + j]) != stops.end()) emit = j + 1;
+    }
+    if (s.limit > 0) emit = std::min(emit, static_cast<size_t>(s.limit));
+    right = emit - 1;  // the drafts before the last emitted token are kept
     for (size_t j = 0; j <= right; ++j) {
       out[i].tokens.push_back(draws[at + j]);
       out[i].log_probs.push_back(log_probs[at + j]);

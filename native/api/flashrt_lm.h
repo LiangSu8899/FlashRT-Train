@@ -1,0 +1,98 @@
+// FlashRT-Train C ABI, the language-model rollout: a model's decoder behind the calls a host's serving loop makes.
+//
+// The host owns the requests: which session a prompt continues, when a turn ends, what is batched with what. The
+// decoder owns the arithmetic and the sessions' device state. A session is a context that only grows: a call gives
+// some sessions more rows (a prompt's tokens, with their rotary positions and, for image tokens, their embeddings)
+// and advances some streams by a step (models/qwen3_5/rollout.h, decode.h). What a row gets does not depend on how
+// the rows are cut into calls or on the other sessions of a call, so the host batches freely.
+//
+// Every function returns 0 on success or a nonzero code; frt_lm_last_error() describes the last failure on this
+// thread. A decoder is used from one thread at a time. A call leaves the thread's current device as it found it.
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define FRT_LM_ABI_VERSION 1
+#define FRT_LM_MAX_DRAFTS 4 /* drafts a stream may bring to a step (the rows a call can keep) */
+
+typedef struct frt_lm frt_lm;
+
+typedef struct frt_lm_config {
+  const char* model_dir;  /* config.json, model*.safetensors and, for a draft head, mtp*.safetensors */
+  const char* profile;    /* "bf16" | "fp32_stream": where the forward rounds (rollout.h) */
+  const int32_t* devices; /* one share of the model per entry; null: the whole model on the current device */
+  int32_t device_count;
+  int32_t max_sessions;
+  int64_t max_len;        /* rows a session can hold; a multiple of 256 */
+  int32_t layers;         /* 0: all */
+} frt_lm_config;
+
+typedef struct frt_lm_info {
+  int64_t vocab, hidden;
+  int32_t shares, has_draft_head, embed_is_f32; /* embed_is_f32: given rows are fp32 (fp32_stream), else bf16 */
+} frt_lm_info;
+
+/* Rows a session is given: `count` tokens after what it holds. pos [3][count] = (t, h, w). embeds / embed_at: rows
+ * whose embedding is given instead of looked up, embed_at [count] an index into embeds [.., hidden] or -1 (both null:
+ * every row is looked up). All committed. */
+typedef struct frt_lm_rows {
+  int32_t session;
+  int64_t count;
+  const int64_t* ids;
+  const int64_t* pos;
+  const void* embeds;
+  const int32_t* embed_at;
+} frt_lm_rows;
+
+/* A stream's step. In: its session, the seed of its draws, its last sampled token (known, not yet given to the
+ * session) with that token's rotary position, its drafts of the tokens after it, the most tokens it may emit (0: no
+ * limit). Out: what it emitted (1 + the drafts kept, cut at the first stop token and at the limit) with the
+ * log-probabilities; next and position are advanced to the last emitted token, which is again not yet given. */
+typedef struct frt_lm_stream {
+  int32_t session;
+  uint64_t seed;
+  int64_t next;
+  int64_t position;
+  int32_t drafts;
+  int64_t draft[FRT_LM_MAX_DRAFTS];
+  int64_t limit;
+  int32_t emitted;
+  int64_t tokens[1 + FRT_LM_MAX_DRAFTS];
+  float log_probs[1 + FRT_LM_MAX_DRAFTS];
+} frt_lm_stream;
+
+const char* frt_lm_last_error(void);
+int frt_lm_abi_version(void);
+
+int frt_lm_create(const frt_lm_config* config, frt_lm** out);
+void frt_lm_destroy(frt_lm* lm);
+int frt_lm_get_info(frt_lm* lm, frt_lm_info* info);
+
+int frt_lm_reset(frt_lm* lm, int32_t session);
+int frt_lm_length(frt_lm* lm, int32_t session, int64_t* length);
+/* `to` becomes a copy of `from`. */
+int frt_lm_fork(frt_lm* lm, int32_t from, int32_t to);
+
+/* The draft head proposes from these tokens only (ascending; count 0: the whole vocabulary). */
+int frt_lm_set_draft_list(frt_lm* lm, const int64_t* ids, int64_t count);
+
+/* One call of the decoder: the context rows and a step of the streams (either may be empty). stops: tokens that end
+ * a stream's turn. The streams' output fields are written and their next / position advanced. */
+int frt_lm_step(frt_lm* lm, const frt_lm_rows* context, int32_t contexts, frt_lm_stream* streams, int32_t count, float temperature,
+                const int64_t* stops, int32_t stop_count);
+
+/* Drafts for the next step of the streams of the last frt_lm_step (the same array, in its order): `drafts` guesses
+ * each of the tokens after a stream's next, written to its draft / drafts fields. sampled: with the noise of the draws
+ * they guess. A decoder without a draft head writes none. */
+int frt_lm_propose(frt_lm* lm, frt_lm_stream* streams, int32_t count, int32_t drafts, int32_t sampled, float temperature);
+
+/* Seconds the decoder has spent queueing its calls and in all, since it was made (the host's accounting). */
+int frt_lm_times(frt_lm* lm, double* queue_seconds, double* step_seconds, double* propose_seconds);
+
+#ifdef __cplusplus
+}
+#endif

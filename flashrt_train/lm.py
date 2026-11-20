@@ -1,0 +1,223 @@
+"""ctypes binding of the language-model rollout (native/api/flashrt_lm.h).
+
+The shared library is found as ``flashrt_train.native`` finds it (``FRT_TRAIN_LIB`` or next to the package). A
+``Decoder`` holds a model's sessions on the device; ``step`` gives some sessions more rows and advances some streams,
+``propose`` asks the draft head for the next step's drafts. One thread at a time.
+"""
+from __future__ import annotations
+
+import ctypes
+from dataclasses import dataclass, field
+from typing import Optional, Sequence
+
+import numpy as np
+
+from flashrt_train.native import _find_library
+
+ABI_VERSION = 1
+MAX_DRAFTS = 4
+
+
+class _Config(ctypes.Structure):
+    _fields_ = [
+        ("model_dir", ctypes.c_char_p),
+        ("profile", ctypes.c_char_p),
+        ("devices", ctypes.POINTER(ctypes.c_int32)),
+        ("device_count", ctypes.c_int32),
+        ("max_sessions", ctypes.c_int32),
+        ("max_len", ctypes.c_int64),
+        ("layers", ctypes.c_int32),
+    ]
+
+
+class _Info(ctypes.Structure):
+    _fields_ = [
+        ("vocab", ctypes.c_int64),
+        ("hidden", ctypes.c_int64),
+        ("shares", ctypes.c_int32),
+        ("has_draft_head", ctypes.c_int32),
+        ("embed_is_f32", ctypes.c_int32),
+    ]
+
+
+class _Rows(ctypes.Structure):
+    _fields_ = [
+        ("session", ctypes.c_int32),
+        ("count", ctypes.c_int64),
+        ("ids", ctypes.c_void_p),
+        ("pos", ctypes.c_void_p),
+        ("embeds", ctypes.c_void_p),
+        ("embed_at", ctypes.c_void_p),
+    ]
+
+
+class _Stream(ctypes.Structure):
+    _fields_ = [
+        ("session", ctypes.c_int32),
+        ("seed", ctypes.c_uint64),
+        ("next", ctypes.c_int64),
+        ("position", ctypes.c_int64),
+        ("drafts", ctypes.c_int32),
+        ("draft", ctypes.c_int64 * MAX_DRAFTS),
+        ("limit", ctypes.c_int64),
+        ("emitted", ctypes.c_int32),
+        ("tokens", ctypes.c_int64 * (1 + MAX_DRAFTS)),
+        ("log_probs", ctypes.c_float * (1 + MAX_DRAFTS)),
+    ]
+
+
+@dataclass
+class Rows:
+    """Rows a session is given: tokens after what it holds, their positions [3, count] (t, h, w) and, for the rows
+    whose embedding is given instead of looked up, ``embeds`` [m, hidden] with ``embed_at`` [count] (an index or -1)."""
+
+    session: int
+    ids: np.ndarray
+    pos: np.ndarray
+    embeds: Optional[np.ndarray] = None
+    embed_at: Optional[np.ndarray] = None
+
+
+@dataclass
+class Stream:
+    """A stream between steps: its last sampled token (known, not yet given to the session) and that token's position."""
+
+    session: int
+    seed: int
+    next: int
+    position: int
+    drafts: list[int] = field(default_factory=list)
+    limit: int = 0  # the most tokens the next step may emit; 0: no limit
+    tokens: list[int] = field(default_factory=list)  # what the last step emitted
+    log_probs: list[float] = field(default_factory=list)
+
+
+_lib = None
+
+
+def _load():
+    global _lib
+    if _lib is None:
+        lib = ctypes.CDLL(_find_library())
+        lib.frt_lm_last_error.restype = ctypes.c_char_p
+        if lib.frt_lm_abi_version() != ABI_VERSION:
+            raise RuntimeError(f"libflashrt_train has rollout ABI {lib.frt_lm_abi_version()}, this binding {ABI_VERSION}")
+        lib.frt_lm_destroy.argtypes = [ctypes.c_void_p]
+        lib.frt_lm_destroy.restype = None
+        _lib = lib
+    return _lib
+
+
+def _check(code: int) -> None:
+    if code != 0:
+        raise RuntimeError(_load().frt_lm_last_error().decode())
+
+
+class Decoder:
+    def __init__(
+        self,
+        model_dir: str,
+        max_sessions: int,
+        max_len: int,
+        profile: str = "fp32_stream",
+        devices: Sequence[int] = (),
+        layers: int = 0,
+    ) -> None:
+        lib = _load()
+        devs = (ctypes.c_int32 * max(len(devices), 1))(*devices)
+        config = _Config(model_dir.encode(), profile.encode(), devs if devices else None, len(devices), max_sessions, max_len, layers)
+        handle = ctypes.c_void_p()
+        _check(lib.frt_lm_create(ctypes.byref(config), ctypes.byref(handle)))
+        self._lib, self._handle = lib, handle
+        info = _Info()
+        _check(lib.frt_lm_get_info(handle, ctypes.byref(info)))
+        self.vocab, self.hidden, self.shares = info.vocab, info.hidden, info.shares
+        self.has_draft_head = bool(info.has_draft_head)
+        self.embed_dtype = np.float32 if info.embed_is_f32 else np.uint16  # given rows: fp32, or bf16 codes
+        self.max_sessions, self.max_len = max_sessions, max_len
+
+    def close(self) -> None:
+        if self._handle:
+            self._lib.frt_lm_destroy(self._handle)
+            self._handle = None
+
+    def __del__(self) -> None:  # pragma: no cover
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def reset(self, session: int) -> None:
+        _check(self._lib.frt_lm_reset(self._handle, ctypes.c_int32(session)))
+
+    def length(self, session: int) -> int:
+        out = ctypes.c_int64()
+        _check(self._lib.frt_lm_length(self._handle, ctypes.c_int32(session), ctypes.byref(out)))
+        return out.value
+
+    def fork(self, source: int, target: int) -> None:
+        _check(self._lib.frt_lm_fork(self._handle, ctypes.c_int32(source), ctypes.c_int32(target)))
+
+    def set_draft_list(self, ids: Sequence[int]) -> None:
+        a = np.unique(np.asarray(ids, dtype=np.int64))
+        _check(self._lib.frt_lm_set_draft_list(self._handle, a.ctypes.data_as(ctypes.c_void_p), ctypes.c_int64(a.size)))
+
+    def step(self, context: Sequence[Rows], streams: Sequence[Stream], temperature: float = 1.0, stops: Sequence[int] = ()) -> None:
+        """One call of the decoder. Every stream's ``tokens`` / ``log_probs`` are what it emitted; its ``next`` and
+        ``position`` are advanced, its drafts cleared."""
+        keep = []  # the arrays the C structs point into
+        rows = (_Rows * max(len(context), 1))()
+        for i, c in enumerate(context):
+            ids = np.ascontiguousarray(c.ids, dtype=np.int64)
+            pos = np.ascontiguousarray(c.pos, dtype=np.int64)
+            if pos.shape != (3, ids.size):
+                raise ValueError(f"positions {pos.shape} for {ids.size} rows: [3, rows] expected")
+            rows[i].session, rows[i].count = c.session, ids.size
+            rows[i].ids, rows[i].pos = ids.ctypes.data, pos.ctypes.data
+            keep += [ids, pos]
+            if c.embeds is not None:
+                embeds = np.ascontiguousarray(c.embeds, dtype=self.embed_dtype)
+                at = np.ascontiguousarray(c.embed_at, dtype=np.int32)
+                if at.size != ids.size or embeds.ndim != 2 or embeds.shape[1] != self.hidden:
+                    raise ValueError("embeds [m, hidden] with embed_at [rows] expected")
+                rows[i].embeds, rows[i].embed_at = embeds.ctypes.data, at.ctypes.data
+                keep += [embeds, at]
+        native = (_Stream * max(len(streams), 1))()
+        for i, s in enumerate(streams):
+            if len(s.drafts) > MAX_DRAFTS:
+                raise ValueError(f"a stream brings at most {MAX_DRAFTS} drafts")
+            native[i].session, native[i].seed, native[i].next, native[i].position = s.session, s.seed, s.next, s.position
+            native[i].drafts, native[i].limit = len(s.drafts), s.limit
+            for j, d in enumerate(s.drafts):
+                native[i].draft[j] = d
+        stop = np.ascontiguousarray(stops, dtype=np.int64)
+        _check(
+            self._lib.frt_lm_step(
+                self._handle, rows, ctypes.c_int32(len(context)), native, ctypes.c_int32(len(streams)), ctypes.c_float(temperature),
+                stop.ctypes.data_as(ctypes.c_void_p), ctypes.c_int32(stop.size),
+            )
+        )
+        for i, s in enumerate(streams):
+            n = native[i].emitted
+            s.tokens = [int(native[i].tokens[j]) for j in range(n)]
+            s.log_probs = [float(native[i].log_probs[j]) for j in range(n)]
+            s.next, s.position, s.drafts = int(native[i].next), int(native[i].position), []
+        self._last = native  # the streams of this step, as the library advanced them: what propose() is asked about
+        self._last_count = len(streams)
+
+    def propose(self, streams: Sequence[Stream], drafts: int, sampled: bool = True, temperature: float = 1.0) -> None:
+        """Drafts for the next step of the streams of the last ``step`` (all of them, in its order), into their
+        ``drafts``."""
+        if len(streams) != getattr(self, "_last_count", -1):
+            raise ValueError("propose() takes the streams of the last step, all of them, in its order")
+        if not streams or drafts == 0 or not self.has_draft_head:
+            return
+        native = self._last
+        _check(self._lib.frt_lm_propose(self._handle, native, ctypes.c_int32(len(streams)), ctypes.c_int32(drafts), ctypes.c_int32(int(sampled)), ctypes.c_float(temperature)))
+        for i, s in enumerate(streams):
+            s.drafts = [int(native[i].draft[j]) for j in range(native[i].drafts)]
+
+    def times(self) -> dict[str, float]:
+        q, s, p = ctypes.c_double(), ctypes.c_double(), ctypes.c_double()
+        _check(self._lib.frt_lm_times(self._handle, ctypes.byref(q), ctypes.byref(s), ctypes.byref(p)))
+        return {"queue": q.value, "step": s.value, "propose": p.value}
