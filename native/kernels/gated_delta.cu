@@ -117,6 +117,58 @@ __global__ void conv_carry_kernel(const uint16_t* x, uint16_t* carried, const in
   }
 }
 
+// The two kernels above in one pass, for calls of a few rows a session (decode and verify steps): one thread per
+// (session, channel) computes the channel's outputs over the session's rows from the history as it was, then updates
+// the history. The same values in the same order as the two.
+__global__ void conv_session_kernel(const uint16_t* x, const uint16_t* weight, uint16_t* carried, const int32_t* slot, const int32_t* row_begin,
+                                    const int32_t* commit, uint16_t* out, uint16_t* staged, const int32_t* apply, int stage_rows, int channels,
+                                    int width, int64_t count) {
+  const int64_t i = (static_cast<int64_t>(blockIdx.y) * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  const int s = static_cast<int>(i / channels);
+  const int c = static_cast<int>(i - static_cast<int64_t>(s) * channels);
+  const int64_t first = row_begin[s];
+  const int rows = row_begin[s + 1] - row_begin[s];
+  const int n = commit[s], kept = apply != nullptr ? apply[s] : 0;
+  uint16_t* carry = carried + (static_cast<int64_t>(slot[s]) * channels + c) * (width - 1);
+  uint16_t* stage = staged != nullptr ? staged + static_cast<int64_t>(slot[s]) * stage_rows * channels + c : nullptr;  // row u at stage[u * channels]
+  float w[9];
+  for (int j = 0; j < width; ++j) w[j] = load_bf16(weight[static_cast<int64_t>(c) * width + j]);
+  for (int t = 0; t < rows; ++t) {
+    float acc = 0.0f;
+    for (int j = 0; j < width; ++j) {
+      const int at = t - (width - 1) + j;
+      float v;
+      if (at >= 0) {
+        v = load_bf16(x[(first + at) * channels + c]);
+      } else if (at + kept >= 0) {
+        v = load_bf16(stage[static_cast<int64_t>(at + kept) * channels]);
+      } else {
+        v = load_bf16(carry[width - 1 + at + kept]);
+      }
+      acc = __fmaf_rn(w[j], v, acc);
+    }
+    out[(first + t) * channels + c] = store_bf16(silu(load_bf16(store_bf16(acc))));
+  }
+  if (n + kept > 0) {
+    uint16_t next[8];
+    for (int j = 0; j < width - 1; ++j) {
+      const int at = kept + n - (width - 1) + j;
+      if (at >= kept) {
+        next[j] = x[(first + at - kept) * channels + c];
+      } else if (at >= 0) {
+        next[j] = stage[static_cast<int64_t>(at) * channels];
+      } else {
+        next[j] = carry[width - 1 + at];
+      }
+    }
+    for (int j = 0; j < width - 1; ++j) carry[j] = next[j];
+  }
+  if (stage != nullptr) {
+    for (int u = 0; u < stage_rows && n + u < rows; ++u) stage[static_cast<int64_t>(u) * channels] = x[(first + n + u) * channels + c];
+  }
+}
+
 // A sum over a head's 128 elements is eight partial sums, element k into sum k mod 8 in ascending k, combined in
 // pairs: ((0 + 1) + (2 + 3)) + ((4 + 5) + (6 + 7)). One chain of 128 dependent operations a sum, four sums a row, is
 // what a row would otherwise wait for.
@@ -451,6 +503,14 @@ void causal_conv_silu_bf16(const CausalConv& p) {
   if ((p.apply != nullptr || p.stage_rows > 0) && p.staged == nullptr) throw std::runtime_error("causal_conv_silu_bf16: staged rows without their buffer");
   const auto stream = static_cast<cudaStream_t>(compute_stream());
   const int64_t outputs = p.rows * p.channels;
+  if (p.rows <= 8 * p.sessions) {  // a few rows a session: one kernel
+    const int64_t entries = p.sessions * p.channels;
+    conv_session_kernel<<<grid_for(entries, kConvThreads), kConvThreads, 0, stream>>>(
+        p.x, p.weight, p.carried, p.slot, p.row_begin, p.commit, p.out, p.staged, p.apply, static_cast<int>(p.stage_rows), static_cast<int>(p.channels),
+        static_cast<int>(p.width), entries);
+    check_launch("causal_conv_silu_bf16 sessions");
+    return;
+  }
   conv_rows_kernel<<<grid_for(outputs, kConvThreads), kConvThreads, 0, stream>>>(
       p.x, p.weight, p.carried, p.slot, p.row_session, p.row_begin, p.out, p.staged, p.apply, static_cast<int>(p.stage_rows),
       static_cast<int>(p.channels), static_cast<int>(p.width), outputs);
