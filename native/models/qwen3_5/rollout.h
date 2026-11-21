@@ -272,7 +272,7 @@ class Rollout {
   void transfer(Part& from, const void* src, Part& to, void* dst, size_t nbytes);
   void attend(Part& part, int64_t heads, int64_t kv_heads, const uint16_t* q, const uint16_t* keys, const uint16_t* values, const int32_t* block_table,
               const int32_t* q_begin, const int32_t* seq_len, int64_t sequences, int64_t max_q, int64_t total_keys, uint16_t* out,
-              const int32_t* seq_first = nullptr);
+              const int32_t* seq_first = nullptr, const uint16_t* gate = nullptr, int64_t gate_pitch = 0);
   struct DraftItem {
     int32_t session;
     int64_t slot;  // the sequence index whose keys and values the item is

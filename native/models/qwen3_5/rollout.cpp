@@ -727,16 +727,15 @@ void Rollout::attention_layer(Part& part, int64_t layer) {
   lap("attention: norms, rotary, cache write");
   uint16_t* attended = part.alloc(R, part.heads * hd);
   attend(part, part.heads, part.kv_heads, q, keys, values, static_cast<const int32_t*>(part.block_table.data()), static_cast<const int32_t*>(part.q_begin.data()),
-         static_cast<const int32_t*>(part.seq_len.data()), pieces_, piece_tokens_max_, total_keys_, attended);
-  lap("attention: kernel");
-  kernels::mul_sigmoid_rows_bf16(attended, gate, gate_pitch, attended, R, q_row);
+         static_cast<const int32_t*>(part.seq_len.data()), pieces_, piece_tokens_max_, total_keys_, attended, nullptr, gate, gate_pitch);
+  lap("attention: kernel");  // the gate is the attention's last step
   output_projection(part, attended, layer_name(layer, "self_attn.o_proj.weight"));
   lap("attention: gate and output projection");
 }
 
 void Rollout::attend(Part& part, int64_t heads, int64_t kv_heads, const uint16_t* q, const uint16_t* keys, const uint16_t* values, const int32_t* block_table,
                      const int32_t* q_begin, const int32_t* seq_len, int64_t sequences, int64_t max_q, int64_t total_keys, uint16_t* out,
-                     const int32_t* seq_first) {
+                     const int32_t* seq_first, const uint16_t* gate, int64_t gate_pitch) {
   const Config& c = config_;
   const int64_t hd = c.head_dim, kv_row = kv_heads * hd, group = heads / kv_heads;
   const int64_t need = kernels::paged_attention_scratch_bytes(sequences, kv_heads, group, max_q, total_keys, kChunk);
@@ -756,6 +755,8 @@ void Rollout::attend(Part& part, int64_t heads, int64_t kv_heads, const uint16_t
   p.q_begin = q_begin;
   p.seq_len = seq_len;
   p.seq_first = seq_first;
+  p.gate = gate;
+  p.gate_pitch = gate_pitch;
   p.sequences = sequences;
   p.table_width = table_width_;
   p.block_size = block_size_;

@@ -368,8 +368,7 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
       uint16_t* attended = draft_alloc(part, m, part.heads * hd);
       attend(part, part.heads, part.kv_heads, q, static_cast<const uint16_t*>(part.draft_keys.data()), static_cast<const uint16_t*>(part.draft_values.data()),
              static_cast<const int32_t*>(bt[p].data()), static_cast<const int32_t*>(qb[p].data()), static_cast<const int32_t*>(sl[p].data()) + j * m, m, 1, total, attended,
-             draft_window_ > 0 ? static_cast<const int32_t*>(sf[p].data()) + j * m : nullptr);
-      kernels::mul_sigmoid_bf16(attended, gate, attended, m * part.heads * hd);
+             draft_window_ > 0 ? static_cast<const int32_t*>(sf[p].data()) + j * m : nullptr, gate, part.heads * hd);
       if (P == 1) {
         mixed[p] = lin(attended, layer + "self_attn.o_proj.weight");
       } else {

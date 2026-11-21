@@ -182,6 +182,10 @@ struct PagedAttention {
   void* scratch = nullptr;  // paged_attention_scratch_bytes(...) bytes
   int64_t scratch_bytes = 0;
   void* stream = nullptr;   // cudaStream_t
+  // null, or [query tokens, gate_pitch] bf16 (gate_pitch 0: q_heads * head_dim): out = bf16(out sigmoid(gate)) with
+  // the sigmoid rounded to bf16 first (mul_sigmoid_bf16), in the launch that writes out.
+  const uint16_t* gate = nullptr;
+  int64_t gate_pitch = 0;
   // The shape of the work, not part of the arithmetic. 0: picked by the launch. Tests set them to cover every one:
   // the rows of a block (16, 24, 32 or 64, at least max_q * q_heads / kv_heads), the K / V tiles it holds (1 or 2)
   // and the warps a group of 16 rows is on (1; 2 for up to 32 rows, the only way a block has 24).

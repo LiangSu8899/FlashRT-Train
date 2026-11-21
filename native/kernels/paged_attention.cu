@@ -85,7 +85,9 @@ struct Args {
   const int32_t* q_begin;
   const int32_t* seq_len;
   const int32_t* seq_first;  // null: every sequence from its first key
-  int32_t* first_chunk;  // [sequences + 1]: a sequence's first chunk among the batch's
+  int32_t* first_chunk;  // [sequences + 1]: a sequence's first chunk among the batch's; null: every block counts them itself
+  const uint16_t* gate;  // null, or [query tokens, gate_pitch]: out = bf16(out sigmoid(gate)), the merge's last step
+  int64_t gate_pitch;
   float* part_o;   // [chunk of the batch, kv head, row, 256]
   float* part_ml;  // [chunk of the batch, kv head, row, 2]
   int64_t block_stride, head_stride, slot_stride;
@@ -97,6 +99,43 @@ struct Args {
 __device__ __forceinline__ int skipped_chunks(const Args& a, int seq) { return a.seq_first ? a.seq_first[seq] >> a.chunk_shift : 0; }
 __device__ __forceinline__ int chunks_below(const Args& a, int seq, int limit) {
   return max(((limit + a.chunk - 1) >> a.chunk_shift) - skipped_chunks(a, seq), 0);
+}
+
+// The chunks of the sequences before `seq` (a sequence without query tokens has none): the plan's array, or counted.
+__device__ __forceinline__ int chunks_before(const Args& a, int seq) {
+  if (a.first_chunk != nullptr) return a.first_chunk[seq];
+  int first = 0;
+  for (int j = 0; j < seq; ++j) first += a.q_begin[j + 1] > a.q_begin[j] ? chunks_below(a, j, a.seq_len[j]) : 0;
+  return first;
+}
+// The sequence chunk `work` of the batch belongs to and the chunks before that sequence; false past the last chunk.
+__device__ __forceinline__ bool chunk_sequence(const Args& a, int work, int& seq, int& before) {
+  if (a.first_chunk == nullptr) {  // a few sequences: counted here, without the plan's launch
+    int first = 0;
+    for (int j = 0; j < a.sequences; ++j) {
+      const int n = a.q_begin[j + 1] > a.q_begin[j] ? chunks_below(a, j, a.seq_len[j]) : 0;
+      if (work < first + n) {
+        seq = j;
+        before = first;
+        return true;
+      }
+      first += n;
+    }
+    return false;
+  }
+  if (work >= a.first_chunk[a.sequences]) return false;
+  seq = 0;
+  for (int hi = a.sequences; hi - seq > 1;) {
+    const int mid = (seq + hi) >> 1;
+    if (a.first_chunk[mid] <= work) {
+      seq = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  while (a.first_chunk[seq + 1] <= work) ++seq;  // sequences without chunks share their start with the next one
+  before = a.first_chunk[seq];
+  return true;
 }
 
 __device__ __forceinline__ float neg_inf() { return __int_as_float(0xff800000); }
@@ -194,18 +233,9 @@ __global__ void __launch_bounds__((Shape<kRows, kBuffers>::kThreads), 1) k_paged
 
   // the block's chunk among the batch's: the last sequence that starts at or before it
   const int head = blockIdx.y, work = blockIdx.x;
-  if (work >= a.first_chunk[a.sequences]) return;
-  int seq = 0;
-  for (int hi = a.sequences; hi - seq > 1;) {
-    const int mid = (seq + hi) >> 1;
-    if (a.first_chunk[mid] <= work) {
-      seq = mid;
-    } else {
-      hi = mid;
-    }
-  }
-  while (a.first_chunk[seq + 1] <= work) ++seq;  // sequences without chunks share their start with the next one
-  const int chunk_index = work - a.first_chunk[seq] + skipped_chunks(a, seq);
+  int seq = 0, before = 0;
+  if (!chunk_sequence(a, work, seq, before)) return;
+  const int chunk_index = work - before + skipped_chunks(a, seq);
   const int q0 = a.q_begin[seq], n_q = a.q_begin[seq + 1] - q0;
   const int len = a.seq_len[seq];
   const int key_begin = chunk_index << a.chunk_shift;
@@ -405,18 +435,9 @@ __global__ void __launch_bounds__((PairShape<kRows, kBuffers>::kThreads), 1) k_p
   Exchange* exchange = reinterpret_cast<Exchange*>(v_tiles + kBuffers * kTileElems);
 
   const int head = blockIdx.y, work = blockIdx.x;
-  if (work >= a.first_chunk[a.sequences]) return;
-  int seq = 0;
-  for (int hi = a.sequences; hi - seq > 1;) {
-    const int mid = (seq + hi) >> 1;
-    if (a.first_chunk[mid] <= work) {
-      seq = mid;
-    } else {
-      hi = mid;
-    }
-  }
-  while (a.first_chunk[seq + 1] <= work) ++seq;
-  const int chunk_index = work - a.first_chunk[seq] + skipped_chunks(a, seq);
+  int seq = 0, before = 0;
+  if (!chunk_sequence(a, work, seq, before)) return;
+  const int chunk_index = work - before + skipped_chunks(a, seq);
   const int q0 = a.q_begin[seq], n_q = a.q_begin[seq + 1] - q0;
   const int len = a.seq_len[seq];
   const int key_begin = chunk_index << a.chunk_shift;
@@ -647,7 +668,7 @@ __global__ void __launch_bounds__(kMergeThreads) k_paged_attention_merge(const A
   const int limit = a.seq_len[seq] - (n_q - 1 - token);
   const int chunks = limit > 0 ? chunks_below(a, seq, limit) : 0;
   const int64_t stride = static_cast<int64_t>(a.kv_heads) * a.max_rows;
-  const int64_t row0 = a.first_chunk[seq] * stride + static_cast<int64_t>(head) * a.max_rows + r;
+  const int64_t row0 = chunks_before(a, seq) * stride + static_cast<int64_t>(head) * a.max_rows + r;
   const int d = 2 * threadIdx.x;
   float m = neg_inf(), l = 0.0f, o0 = 0.0f, o1 = 0.0f;
   for (int c = 0; c < chunks; ++c) {
@@ -663,7 +684,19 @@ __global__ void __launch_bounds__(kMergeThreads) k_paged_attention_merge(const A
     m = m_new;
   }
   const int64_t out_row = static_cast<int64_t>(q0 + token) * a.q_heads + head * a.group + r % a.group;
-  *reinterpret_cast<uint32_t*>(out + out_row * kHeadDim + d) = chunks > 0 ? pack_bf16x2(o0 / l, o1 / l) : 0u;
+  uint32_t pair = chunks > 0 ? pack_bf16x2(o0 / l, o1 / l) : 0u;
+  if (a.gate != nullptr) {  // out sigmoid(gate): the sigmoid rounded to bf16, then the product
+    const uint32_t g = *reinterpret_cast<const uint32_t*>(a.gate + static_cast<int64_t>(q0 + token) * a.gate_pitch + (head * a.group + r % a.group) * kHeadDim + d);
+    float x[2], s[2];
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+      x[e] = __bfloat162float(__ushort_as_bfloat16(static_cast<uint16_t>(pair >> (16 * e))));
+      const float gate = __bfloat162float(__ushort_as_bfloat16(static_cast<uint16_t>(g >> (16 * e))));
+      s[e] = __bfloat162float(__float2bfloat16_rn(1.0f / (1.0f + expf(-gate))));
+    }
+    pair = pack_bf16x2(x[0] * s[0], x[1] * s[1]);
+  }
+  *reinterpret_cast<uint32_t*>(out + out_row * kHeadDim + d) = pair;
 }
 
 template <int kRows, int kBuffers>
@@ -780,7 +813,10 @@ void paged_attention_bf16(const PagedAttention& p) {
   a.q_begin = p.q_begin;
   a.seq_len = p.seq_len;
   a.seq_first = p.seq_first;
-  a.first_chunk = static_cast<int32_t*>(p.scratch);
+  // up to 32 sequences every block counts the chunks before its own; more, a small kernel numbers them first
+  a.first_chunk = p.sequences > 32 ? static_cast<int32_t*>(p.scratch) : nullptr;
+  a.gate = p.gate;
+  a.gate_pitch = p.gate_pitch > 0 ? p.gate_pitch : p.q_heads * p.head_dim;
   a.part_o = reinterpret_cast<float*>(static_cast<char*>(p.scratch) + plan_bytes(p.sequences));
   a.part_ml = a.part_o + partial_rows(p.sequences, p.kv_heads, group, p.max_q, p.max_total_keys, p.chunk) * kHeadDim;
   a.block_stride = p.block_stride;
@@ -799,7 +835,7 @@ void paged_attention_bf16(const PagedAttention& p) {
   a.max_rows = static_cast<int32_t>(max_rows);
   a.scale2 = p.scale * kLog2e;
   const cudaStream_t stream = static_cast<cudaStream_t>(p.stream);
-  k_paged_attention_plan<<<1, 256, 0, stream>>>(a);
+  if (a.first_chunk != nullptr) k_paged_attention_plan<<<1, 256, 0, stream>>>(a);
   // The block's shape: the caller's (tests), FRT_PAGED_ROWS / FRT_PAGED_BUFFERS / FRT_PAGED_PAIR (experiments), or picked.
   static const int64_t env_rows = std::getenv("FRT_PAGED_ROWS") ? std::atoll(std::getenv("FRT_PAGED_ROWS")) : 0;
   static const int64_t env_buffers = std::getenv("FRT_PAGED_BUFFERS") ? std::atoll(std::getenv("FRT_PAGED_BUFFERS")) : 0;

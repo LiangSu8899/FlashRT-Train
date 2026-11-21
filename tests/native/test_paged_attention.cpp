@@ -121,6 +121,7 @@ struct Run {
   int64_t max_total_keys = 0;
   int block_rows = 0, buffers = 0;  // 0: the launch's pick
   int group_warps = 0;
+  const std::vector<uint16_t>* gate = nullptr;  // [query tokens of the batch, q_heads, 256]: applied by the launch
 };
 
 // The batch through the kernel: out [query tokens of the batch, q_heads, 256].
@@ -195,6 +196,8 @@ std::vector<uint16_t> run(const Geometry& g, const std::vector<const Seq*>& batc
   p.block_rows = r.block_rows;
   p.buffers = r.buffers;
   p.group_warps = r.group_warps;
+  Device<uint16_t> d_gate(r.gate != nullptr ? *r.gate : std::vector<uint16_t>(8));
+  if (r.gate != nullptr) p.gate = d_gate.p;
   flashrt_train::kernels::paged_attention_bf16(p);
   check(cudaDeviceSynchronize(), "paged attention");
   return d_out.download();
@@ -296,6 +299,35 @@ void checks() {
         diff += differing(alone.data(), all.data() + begin[i], alone.size());
       }
       expect(diff == 0, "batch: alone == in the batch (" + std::to_string(diff) + " codes differ)" + tag);
+
+      {  // more sequences than a block counts by itself (a kernel numbers the chunks first): each as alone
+        std::vector<const Seq*> many;
+        for (int rep = 0; rep < 7; ++rep)
+          for (const Seq& one : seqs) many.push_back(&one);
+        const std::vector<uint16_t> out = run(g, many, r, scale);
+        size_t differ = 0, at = 0;
+        for (const Seq* one : many) {
+          const size_t n = static_cast<size_t>(one->n_q) * row;
+          differ += differing(out.data() + at, all.data() + begin[static_cast<size_t>(one - seqs.data())], n);
+          at += n;
+        }
+        expect(differ == 0, "many sequences: 42 in a launch, each as in the batch of 6 (" + std::to_string(differ) + " codes differ)" + tag);
+      }
+      {  // the gate as the launch's last step == mul_sigmoid_bf16 over the launch's output
+        std::vector<uint16_t> gate(all.size());
+        std::mt19937 gate_rng(99);
+        std::normal_distribution<float> normal(0.0f, 3.0f);
+        for (auto& x : gate) x = to_bf16(normal(gate_rng));
+        Run gated = r;
+        gated.gate = &gate;
+        const std::vector<uint16_t> fused = run(g, batch, gated, scale);
+        Device<uint16_t> d_all(all), d_gate(gate), d_two(all.size());
+        flashrt_train::kernels::mul_sigmoid_bf16(d_all.p, d_gate.p, d_two.p, static_cast<int64_t>(all.size()));
+        check(cudaDeviceSynchronize(), "mul_sigmoid");
+        const std::vector<uint16_t> two = d_two.download();
+        const size_t differ = differing(fused.data(), two.data(), two.size());
+        expect(differ == 0, "gate: applied by the launch == mul_sigmoid over its output (" + std::to_string(differ) + " codes differ)" + tag);
+      }
 
       diff = 0;
       for (size_t i = 0; i < seqs.size(); ++i) {
