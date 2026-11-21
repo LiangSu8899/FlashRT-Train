@@ -183,6 +183,7 @@ Rollout::~Rollout() {
     }
     cudaDeviceSynchronize();
     for (auto& entry : step_graphs_) graph_destroy(entry.second.graph[part->index], entry.second.exec[part->index]);
+    for (auto& entry : draft_graphs_) graph_destroy(entry.second.graph[part->index], entry.second.exec[part->index]);
     if (step_stream_[part->index] != nullptr) cudaStreamDestroy(static_cast<cudaStream_t>(step_stream_[part->index]));
     event_destroy(part->done);
     event_destroy(part->copied);
@@ -558,13 +559,14 @@ int* Rollout::mark_cell(Part& writer) {
 // With graphs the bound is the next of a ladder of whole numbers of 8192 keys, each an eighth above the one before:
 // a graph's launches keep their bound, and the calls of many steps share one (the blocks past the keys there are
 // return at once).
-int64_t Rollout::attention_bound() const {
-  if (!step_graphs_on_) return total_keys_;
+int64_t Rollout::key_bound(int64_t keys) const {
+  if (!step_graphs_on_) return keys;
   constexpr int64_t kQuantum = 8192;
   int64_t bound = kQuantum;
-  while (bound < total_keys_) bound = (bound + bound / 8 + kQuantum - 1) / kQuantum * kQuantum;
+  while (bound < keys) bound = (bound + bound / 8 + kQuantum - 1) / kQuantum * kQuantum;
   return bound;
 }
+int64_t Rollout::attention_bound() const { return key_bound(total_keys_); }
 
 Rollout::StepKey Rollout::step_key(int64_t key_bound) {
   StepKey key;
@@ -629,11 +631,9 @@ void Rollout::put_step(const StepGraphs& graphs) {
   embed_ = graphs.embed;
 }
 
-void Rollout::capture_step(const StepKey& key, const std::function<void()>& work) {
-  StepGraphs graphs, start;
-  const int before = sequence_;
-  keep_step(start, before);  // the host as it is now: put back if the work cannot be captured
-  const auto t0 = std::chrono::steady_clock::now();
+// The work queued on the devices' capturing streams (recorded, not run) and made into a graph a device. False, with
+// nothing kept, when it holds something that cannot be captured or throws.
+bool Rollout::capture_work(StepGraphs& graphs, const std::function<void()>& work) {
   for (auto& part : parts_) {
     DeviceScope scope(part->device);
     void*& stream = step_stream_[part->index];
@@ -641,23 +641,65 @@ void Rollout::capture_step(const StepKey& key, const std::function<void()>& work
     set_compute_stream(stream);
     capture_begin(stream);
   }
-  std::exception_ptr error;
-  try {
-    work();  // queued on the capturing streams: recorded, not run
-  } catch (...) {
-    error = std::current_exception();
-  }
   bool whole = true;
+  try {
+    work();
+  } catch (...) {
+    whole = false;
+  }
   for (auto& part : parts_) {
     DeviceScope scope(part->device);
     graphs.graph[part->index] = capture_end(step_stream_[part->index]);
     set_compute_stream(nullptr);
     whole = whole && graphs.graph[part->index] != nullptr;
   }
+  if (!whole) {
+    for (int p = 0; p < 2; ++p) {
+      graph_destroy(graphs.graph[p], nullptr);
+      graphs.graph[p] = nullptr;
+    }
+    return false;
+  }
+  for (auto& part : parts_) {
+    DeviceScope scope(part->device);
+    graphs.exec[part->index] = graph_instantiate(graphs.graph[part->index]);
+  }
+  return true;
+}
+
+void Rollout::launch_graphs(StepGraphs& graphs) {
+  for (auto& part : parts_) {
+    DeviceScope scope(part->device);
+    graph_launch(graphs.exec[part->index], step_stream_[part->index]);
+  }
+  graphs.used = ++step_clock_;
+}
+
+void Rollout::store_graphs(std::map<StepKey, StepGraphs>& cache, const StepKey& key, const StepGraphs& graphs) {
+  if (cache.size() >= 24) {  // the one replayed longest ago makes room
+    auto oldest = cache.begin();
+    for (auto it = cache.begin(); it != cache.end(); ++it)
+      if (it->second.used < oldest->second.used) oldest = it;
+    sync();  // nothing of it may still be running
+    for (auto& part : parts_) {
+      DeviceScope scope(part->device);
+      graph_destroy(oldest->second.graph[part->index], oldest->second.exec[part->index]);
+    }
+    cache.erase(oldest);
+  }
+  cache[key] = graphs;
+  ++step_captures;
+}
+
+void Rollout::capture_step(const StepKey& key, const std::function<void()>& work) {
+  StepGraphs graphs, start;
+  const int before = sequence_;
+  keep_step(start, before);  // the host as it is now: put back if the work cannot be captured
+  const auto t0 = std::chrono::steady_clock::now();
   // a buffer the work reads replaced while it was queued (the first launches name the old one), or something in it
   // that cannot be captured: the work is queued again the usual way, and the shape is left alone from here on
-  if (error || !whole || step_key(key.key_bound).places != key.places) {
-    for (int p = 0; p < 2; ++p) graph_destroy(graphs.graph[p], nullptr);
+  if (!capture_work(graphs, work) || step_key(key.key_bound).places != key.places) {
+    for (int p = 0; p < 2; ++p) graph_destroy(graphs.graph[p], graphs.exec[p]);
     put_step(start);
     sequence_ = before;
     step_seen_[key] = -(1 << 20);
@@ -665,47 +707,20 @@ void Rollout::capture_step(const StepKey& key, const std::function<void()>& work
     work();
     return;
   }
-  const auto t1 = std::chrono::steady_clock::now();
-  for (auto& part : parts_) {
-    DeviceScope scope(part->device);
-    graphs.exec[part->index] = graph_instantiate(graphs.graph[part->index]);
-  }
-  const auto t2 = std::chrono::steady_clock::now();
   static const bool report = std::getenv("FRT_TRAIN_LM_GRAPH_REPORT") != nullptr && std::string(std::getenv("FRT_TRAIN_LM_GRAPH_REPORT")) == "2";
   if (report)
-    std::fprintf(stderr, "rollout: graph of %lld rows, %lld sessions, bound %lld, places %016llx: queued in %.1f ms, made in %.1f ms\n",
-                 static_cast<long long>(key.rows), static_cast<long long>(key.sessions), static_cast<long long>(key.key_bound),
-                 static_cast<unsigned long long>(key.places), std::chrono::duration<double, std::milli>(t1 - t0).count(),
-                 std::chrono::duration<double, std::milli>(t2 - t1).count());
+    std::fprintf(stderr, "rollout: graph of %lld rows, %lld sessions, bound %lld, places %016llx: made in %.1f ms\n", static_cast<long long>(key.rows),
+                 static_cast<long long>(key.sessions), static_cast<long long>(key.key_bound), static_cast<unsigned long long>(key.places),
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   keep_step(graphs, before);
-  for (auto& part : parts_) {
-    DeviceScope scope(part->device);
-    graph_launch(graphs.exec[part->index], step_stream_[part->index]);
-  }
-  graphs.used = ++step_clock_;
-  if (step_graphs_.size() >= 24) {  // the one replayed longest ago makes room
-    auto oldest = step_graphs_.begin();
-    for (auto it = step_graphs_.begin(); it != step_graphs_.end(); ++it)
-      if (it->second.used < oldest->second.used) oldest = it;
-    sync();  // nothing of it may still be running
-    for (auto& part : parts_) {
-      DeviceScope scope(part->device);
-      graph_destroy(oldest->second.graph[part->index], oldest->second.exec[part->index]);
-    }
-    step_graphs_.erase(oldest);
-  }
-  step_graphs_[key] = graphs;
-  ++step_captures;
+  launch_graphs(graphs);
+  store_graphs(step_graphs_, key, graphs);
 }
 
 void Rollout::replay_step(StepGraphs& graphs) {
-  for (auto& part : parts_) {
-    DeviceScope scope(part->device);
-    graph_launch(graphs.exec[part->index], step_stream_[part->index]);
-  }
+  launch_graphs(graphs);
   put_step(graphs);  // the host as the work leaves it
   sequence_ += graphs.sequences;
-  graphs.used = ++step_clock_;
   ++step_replays;
 }
 

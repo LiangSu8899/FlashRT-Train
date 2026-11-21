@@ -232,8 +232,13 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
   // share reads them where they lie)
   const int64_t partial_floats = std::max(m, rows_) * H;
   // (the context's buffers are kept through the call: a share may still be reading them when the drafts are queued)
-  const size_t need = static_cast<size_t>(widest + mc) * static_cast<size_t>(16 * H + 4 * c.intermediate + 6 * c.heads * hd + 4 * c.kv_heads * hd + 2 * c.vocab) * 2 +
-                      (P > 1 ? static_cast<size_t>(2 * count * partial_floats) * 4 : 0) + (1u << 20);
+  const size_t per_row = static_cast<size_t>(16 * H + 4 * c.intermediate + 6 * c.heads * hd + 4 * c.kv_heads * hd + 2 * c.vocab) * 2;
+  // the drafts' buffers lie from the arena's start whatever the context rows are (a graph of the drafts names them);
+  // the context's lie above them
+  const size_t drafts_need =
+      (static_cast<size_t>(m) * per_row + (P > 1 ? static_cast<size_t>(2 * count * partial_floats) * 4 : 0) + (1u << 20) + 4095) / 4096 * 4096;
+  const size_t need = drafts_need + (mc > 0 ? static_cast<size_t>(2 * mc) * per_row + (1u << 20) : 0);
+  (void)widest;
   bool grow = false;
   for (auto& owned : parts_) grow = grow || owned->draft_arena->capacity() < need;
   if (grow) sync();  // nothing queued may still use the old scratch
@@ -241,6 +246,7 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
     DeviceScope there(owned->device);
     owned->draft_arena->release(0);
     if (owned->draft_arena->capacity() < need) owned->draft_arena->resize(need);
+    owned->draft_inputs.reset();  // the last drafts' arrays: read before this call
   }
   auto marks = [&]() {
     std::array<size_t, 2> at{};
@@ -258,6 +264,7 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
   };
   DraftRows fused;
   if (mc > 0) {
+    for (auto& owned : parts_) owned->draft_arena->seek(drafts_need);
     std::vector<DraftItem> items;
     std::vector<int64_t> tokens, at;
     for (const DraftRow& r : context) {
@@ -266,6 +273,7 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
       at.push_back(r.row);
     }
     draft_fuse(gather(table, tokens, mc), gather(lead.final, at, mc), items, &fused);
+    for (auto& owned : parts_) owned->draft_arena->seek(0);
   }
   uint16_t* prev = draft_alloc(m, H);  // the head's output of the last step
   std::vector<std::array<std::array<float*, 2>, 2>> own(static_cast<size_t>(count));  // [draft][projection][share]
@@ -275,7 +283,7 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
         for (auto& owned : parts_)
           projection[static_cast<size_t>(owned->index)] = static_cast<float*>(owned->draft_arena->alloc(static_cast<size_t>(partial_floats) * 4));
   }
-  int64_t* drafted = static_cast<int64_t*>(lead.inputs.take(static_cast<size_t>(count * m) * 8));  // [draft][query]
+  int64_t* drafted = static_cast<int64_t*>(lead.draft_inputs.take(static_cast<size_t>(count * m) * 8));  // [draft][query]
   std::vector<uint64_t> seeds;
   std::vector<int64_t> first_tokens, at;
   for (const DraftRow& r : queries) {
@@ -283,8 +291,8 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
     first_tokens.push_back(r.token);
     at.push_back(r.row);
   }
-  const Placed seed{lead.inputs.put(seeds)}, temp{lead.inputs.put(std::vector<float>(static_cast<size_t>(m), temperature))};
-  const Placed first{lead.inputs.put(first_tokens)};
+  const Placed seed{lead.draft_inputs.put(seeds)}, temp{lead.draft_inputs.put(std::vector<float>(static_cast<size_t>(m), temperature))};
+  const Placed first{lead.draft_inputs.put(first_tokens)};
   const std::string layer = kLayer;
   // every draft's tables and indices at once: the drafts are then queued one behind the other with nothing the host
   // waits for until their tokens are read
@@ -315,12 +323,14 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
     const std::vector<int32_t>& held = blocks_[static_cast<size_t>(r.session)];
     for (int64_t b = 0; b < table_width_; ++b) block_table.push_back(b < static_cast<int64_t>(held.size()) ? held[static_cast<size_t>(b)] : 0);
   }
-  const Placed where{lead.inputs.put(address_all)}, state_rows{lead.inputs.put(at)};
+  if (step_graphs_on_)
+    for (int64_t& total : totals) total = key_bound(total);  // a graph's launches keep their bound
+  const Placed where{lead.draft_inputs.put(address_all)}, state_rows{lead.draft_inputs.put(at)};
   std::array<Placed, 2> cos, sin, qb, sl, bt, slots, sf;  // a copy per share
   for (auto& owned : parts_) {
     const size_t p = static_cast<size_t>(owned->index);
     DeviceScope there(owned->device);
-    CallBuffers& in = owned->inputs;
+    CallBuffers& in = owned->draft_inputs;
     cos[p].ptr = in.put(cos_all);
     sin[p].ptr = in.put(sin_all);
     qb[p].ptr = in.put(q_begin);
@@ -329,6 +339,9 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
     slots[p].ptr = in.put(slot_all);
     sf[p].ptr = in.put(first_all);
   }
+  // The drafts: queued launch by launch, or, for queries of a shape that has come before, replayed from the graphs
+  // the devices captured of them (rollout.cpp, the call's device work).
+  const auto drafts_work = [&]() {
   for (int64_t j = 0; j < count; ++j) {
     const std::array<size_t, 2> mark = marks();
     std::array<const uint16_t*, 2> cos_j{}, sin_j{};
@@ -437,6 +450,74 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
       draft_states.push_back(std::move(values));
     }
     release(mark);
+  }
+  };
+  if (!(step_graphs_on_ && !time_phases && !keep_draft_states && (P == 1 || direct_))) {
+    drafts_work();
+  } else {
+    rebase();  // the drafts' sequences are counted from here
+    int64_t widest_total = 0;
+    for (const int64_t total : totals) widest_total = std::max(widest_total, total);
+    for (auto& owned : parts_) {  // the attention's scratch, before a launch that uses it is captured
+      Part& part = *owned;
+      const int64_t scratch = kernels::paged_attention_scratch_bytes(m, part.kv_heads, part.heads / part.kv_heads, 1, widest_total, kAttentionChunk);
+      if (static_cast<int64_t>(part.scratch.nbytes()) < scratch) {
+        sync();
+        DeviceScope there(part.device);
+        part.scratch = DeviceBuffer(static_cast<size_t>(scratch));
+      }
+    }
+    const auto places = [&]() {
+      uint64_t h = 1469598103934665603ull;
+      const auto add = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+      const auto at_place = [&](const void* ptr) { add(reinterpret_cast<uintptr_t>(ptr)); };
+      for (const int64_t total : totals) add(static_cast<uint64_t>(total));
+      for (const Placed* placed : {&seed, &temp, &first, &where, &state_rows}) at_place(placed->data());
+      at_place(drafted);
+      at_place(lead.final);
+      at_place(prev);
+      for (auto& owned : parts_) {
+        const size_t p = static_cast<size_t>(owned->index);
+        for (const Placed* placed : {&cos[p], &sin[p], &qb[p], &sl[p], &bt[p], &slots[p], &sf[p]}) at_place(placed->data());
+        at_place(owned->draft_arena->base());
+        at_place(owned->scratch.data());
+      }
+      add(static_cast<uint64_t>(draft_window_));
+      return h;
+    };
+    StepKey key;
+    key.rows = m;
+    key.sessions = count;
+    key.pieces = rows_;
+    key.piece_tokens = (sampled ? 1 : 0) | (draft_list_count_ > 0 ? 2 : 0);
+    key.key_bound = totals[0];
+    key.places = places();
+    const auto found = draft_graphs_.find(key);
+    if (found != draft_graphs_.end()) {
+      launch_graphs(found->second);
+      sequence_ += found->second.sequences;
+      ++step_replays;
+    } else if (++draft_seen_[key] < 2) {
+      if (draft_seen_.size() > 256) draft_seen_.clear();
+      drafts_work();
+    } else {
+      draft_seen_.erase(key);
+      StepGraphs graphs;
+      const int before = sequence_;
+      const std::array<size_t, 2> tops = marks();
+      if (!capture_work(graphs, drafts_work) || places() != key.places) {  // not capturable: the usual way, from the same state
+        for (int p = 0; p < 2; ++p) graph_destroy(graphs.graph[p], graphs.exec[p]);
+        for (auto& owned : parts_) owned->draft_arena->seek(tops[static_cast<size_t>(owned->index)]);
+        sequence_ = before;
+        draft_seen_[key] = -(1 << 20);
+        ++step_refused;
+        drafts_work();
+      } else {
+        graphs.sequences = sequence_ - before;
+        launch_graphs(graphs);
+        store_graphs(draft_graphs_, key, graphs);
+      }
+    }
   }
   std::vector<std::vector<int64_t>> result(static_cast<size_t>(m), std::vector<int64_t>(static_cast<size_t>(count)));
   std::vector<int64_t> columns(static_cast<size_t>(count * m));

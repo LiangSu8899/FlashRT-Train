@@ -207,6 +207,7 @@ class Rollout {
     DeviceBuffer scratch;
     // the call in progress: its small arrays (pieces of `inputs`, void at the next call)
     CallBuffers inputs;
+    CallBuffers draft_inputs;  // the small arrays of the draft head's drafts: their places depend on the queries alone
     Placed apply;  // per session, how many staged rows precede its rows
     Placed slot, row_session, row_begin, commit, block_table, cache_at, q_begin, seq_len, cos, sin;
     uint16_t* x = nullptr;   // the residual stream, bf16 (under fp32_stream: the rows' input embeddings rounded)
@@ -353,6 +354,13 @@ class Rollout {
   uint64_t step_clock_ = 0;
   StepKey step_key(int64_t key_bound);
   void capture_step(const StepKey& key, const std::function<void()>& work);
+  bool capture_work(StepGraphs& graphs, const std::function<void()>& work);
+  void launch_graphs(StepGraphs& graphs);
+  void store_graphs(std::map<StepKey, StepGraphs>& cache, const StepKey& key, const StepGraphs& graphs);
+  // the draft head's drafts of a call, the same way: its key's rows are the queries, its sessions the drafts
+  std::map<StepKey, StepGraphs> draft_graphs_;
+  std::map<StepKey, int> draft_seen_;
+  int64_t key_bound(int64_t keys) const;  // the ladder's bound of a number of keys
   void replay_step(StepGraphs& graphs);
   void keep_step(StepGraphs& graphs, int sequences_before);
   void put_step(const StepGraphs& graphs);
