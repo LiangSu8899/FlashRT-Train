@@ -8,9 +8,20 @@ namespace flashrt_train {
 void check_cuda(int status, const char* what);
 void cuda_synchronize();
 // Stream that device work is queued on: kernel launches, cuBLASLt calls and the asynchronous copies below (a
-// cudaStream_t; nullptr is the legacy default stream). Graph capture needs a non-default stream. Process-wide.
+// cudaStream_t; nullptr is the legacy default stream). Graph capture needs a non-default stream. One per device:
+// the calls set and return the current device's.
 void set_compute_stream(void* stream);
 void* compute_stream();
+// A graph of the work queued on a stream, for the current device: stream_create a stream to capture on (make it the
+// compute stream while the work is queued), capture_begin, the work (queued, not run), capture_end (the graph;
+// null when the region held something that cannot be captured), graph_instantiate, then graph_launch as often as
+// wanted. The captured launches keep their arguments: the memory they name must still be the same.
+void* stream_create();
+void capture_begin(void* stream);
+void* capture_end(void* stream);
+void* graph_instantiate(void* graph);
+void graph_launch(void* exec, void* stream);
+void graph_destroy(void* graph, void* exec);
 void copy_host_to_device(void* dst, const void* src, size_t nbytes);
 void copy_device_to_host(void* dst, const void* src, size_t nbytes);
 void copy_device_to_device(void* dst, const void* src, size_t nbytes);

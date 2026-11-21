@@ -24,6 +24,12 @@ void Arena::release(size_t mark) {
   top_ = mark;
 }
 
+void Arena::seek(size_t mark) {
+  if (mark > buffer_.nbytes()) throw std::runtime_error("arena seek past its capacity");
+  top_ = mark;
+  if (top_ > peak_) peak_ = top_;
+}
+
 void Arena::resize(size_t capacity_bytes) {
   if (top_ != 0) throw std::runtime_error("Arena::resize with live allocations");
   buffer_.reset();

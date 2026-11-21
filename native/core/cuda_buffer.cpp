@@ -18,18 +18,56 @@ void check_cuda(int status, const char* what) {
 void cuda_synchronize() { check_cuda(cudaDeviceSynchronize(), "cudaDeviceSynchronize"); }
 
 namespace {
-cudaStream_t g_compute_stream = nullptr;
+// One compute stream a device: the current device's is the one in use (two devices can each capture a graph).
+constexpr int kStreamDevices = 64;
+cudaStream_t g_compute_streams[kStreamDevices] = {};
+int stream_slot() {
+  int device = 0;
+  cudaGetDevice(&device);
+  return device >= 0 && device < kStreamDevices ? device : 0;
+}
 }  // namespace
 
-void set_compute_stream(void* stream) { g_compute_stream = static_cast<cudaStream_t>(stream); }
-void* compute_stream() { return g_compute_stream; }
+void set_compute_stream(void* stream) { g_compute_streams[stream_slot()] = static_cast<cudaStream_t>(stream); }
+void* compute_stream() { return g_compute_streams[stream_slot()]; }
+
+void* stream_create() {
+  cudaStream_t stream = nullptr;
+  check_cuda(cudaStreamCreate(&stream), "cudaStreamCreate");
+  return stream;
+}
+void capture_begin(void* stream) {
+  check_cuda(cudaStreamBeginCapture(static_cast<cudaStream_t>(stream), cudaStreamCaptureModeRelaxed), "cudaStreamBeginCapture");
+}
+void* capture_end(void* stream) {
+  cudaGraph_t graph = nullptr;
+  const cudaError status = cudaStreamEndCapture(static_cast<cudaStream_t>(stream), &graph);
+  if (status != cudaSuccess) {
+    cudaGetLastError();
+    if (graph != nullptr) cudaGraphDestroy(graph);
+    return nullptr;
+  }
+  return graph;
+}
+void* graph_instantiate(void* graph) {
+  cudaGraphExec_t exec = nullptr;
+  check_cuda(cudaGraphInstantiate(&exec, static_cast<cudaGraph_t>(graph), 0), "cudaGraphInstantiate");
+  return exec;
+}
+void graph_launch(void* exec, void* stream) {
+  check_cuda(cudaGraphLaunch(static_cast<cudaGraphExec_t>(exec), static_cast<cudaStream_t>(stream)), "cudaGraphLaunch");
+}
+void graph_destroy(void* graph, void* exec) {
+  if (exec != nullptr) cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(exec));
+  if (graph != nullptr) cudaGraphDestroy(static_cast<cudaGraph_t>(graph));
+}
 
 void copy_host_to_device(void* dst, const void* src, size_t nbytes) {
   check_cuda(cudaMemcpy(dst, src, nbytes, cudaMemcpyHostToDevice), "cudaMemcpy H2D");
 }
 
 void copy_device_to_host(void* dst, const void* src, size_t nbytes) {
-  if (g_compute_stream) check_cuda(cudaStreamSynchronize(g_compute_stream), "cudaStreamSynchronize");  // work queued before the read
+  if (const cudaStream_t stream = static_cast<cudaStream_t>(compute_stream())) check_cuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize");  // work queued before the read
   check_cuda(cudaMemcpy(dst, src, nbytes, cudaMemcpyDeviceToHost), "cudaMemcpy D2H");
 }
 
@@ -37,23 +75,23 @@ void copy_device_to_host(void* dst, const void* src, size_t nbytes) {
 // catches up, turning each per-sample copy into a synchronization point). Host reads go through the D2H copy, which
 // synchronizes.
 void copy_device_to_device(void* dst, const void* src, size_t nbytes) {
-  if (nbytes) check_cuda(cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyDeviceToDevice, g_compute_stream), "cudaMemcpyAsync D2D");
+  if (nbytes) check_cuda(cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(compute_stream())), "cudaMemcpyAsync D2D");
 }
 
 void copy_bytes(void* dst, const void* src, size_t nbytes) {
   if (!nbytes) return;
-  check_cuda(cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyDefault, g_compute_stream), "cudaMemcpyAsync");
-  check_cuda(cudaStreamSynchronize(g_compute_stream), "cudaStreamSynchronize");
+  check_cuda(cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyDefault, static_cast<cudaStream_t>(compute_stream())), "cudaMemcpyAsync");
+  check_cuda(cudaStreamSynchronize(static_cast<cudaStream_t>(compute_stream())), "cudaStreamSynchronize");
 }
 
 void copy_device_to_device_2d(void* dst, size_t dst_pitch, const void* src, size_t src_pitch, size_t width, size_t rows) {
   if (width && rows) {
-    check_cuda(cudaMemcpy2DAsync(dst, dst_pitch, src, src_pitch, width, rows, cudaMemcpyDeviceToDevice, g_compute_stream), "cudaMemcpy2DAsync D2D");
+    check_cuda(cudaMemcpy2DAsync(dst, dst_pitch, src, src_pitch, width, rows, cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(compute_stream())), "cudaMemcpy2DAsync D2D");
   }
 }
 
 void copy_host_to_device_async(void* dst, const void* src, size_t nbytes) {
-  if (nbytes) check_cuda(cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyHostToDevice, g_compute_stream), "cudaMemcpyAsync H2D");
+  if (nbytes) check_cuda(cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyHostToDevice, static_cast<cudaStream_t>(compute_stream())), "cudaMemcpyAsync H2D");
 }
 
 void zero_device(void* dst, size_t nbytes) {
@@ -128,12 +166,12 @@ void event_destroy(void* event) {
   if (event) cudaEventDestroy(static_cast<cudaEvent_t>(event));
 }
 
-void event_record(void* event) { check_cuda(cudaEventRecord(static_cast<cudaEvent_t>(event), g_compute_stream), "cudaEventRecord"); }
+void event_record(void* event) { check_cuda(cudaEventRecord(static_cast<cudaEvent_t>(event), static_cast<cudaStream_t>(compute_stream())), "cudaEventRecord"); }
 
-void stream_wait_event(void* event) { check_cuda(cudaStreamWaitEvent(g_compute_stream, static_cast<cudaEvent_t>(event), 0), "cudaStreamWaitEvent"); }
+void stream_wait_event(void* event) { check_cuda(cudaStreamWaitEvent(static_cast<cudaStream_t>(compute_stream()), static_cast<cudaEvent_t>(event), 0), "cudaStreamWaitEvent"); }
 
 void copy_peer_async(void* dst, int dst_device, const void* src, int src_device, size_t nbytes) {
-  if (nbytes) check_cuda(cudaMemcpyPeerAsync(dst, dst_device, src, src_device, nbytes, g_compute_stream), "cudaMemcpyPeerAsync");
+  if (nbytes) check_cuda(cudaMemcpyPeerAsync(dst, dst_device, src, src_device, nbytes, static_cast<cudaStream_t>(compute_stream())), "cudaMemcpyPeerAsync");
 }
 
 void copy_peer(void* dst, int dst_device, const void* src, int src_device, size_t nbytes) {

@@ -14,6 +14,10 @@ class Arena {
   void* alloc(size_t nbytes, size_t alignment = 64);
   size_t mark() const { return top_; }
   void release(size_t mark);
+  // The top set to a mark taken after the same allocations were made before (a replayed call's buffers lie where
+  // they did): the allocations up to it count as made.
+  void seek(size_t mark);
+  const void* base() const { return buffer_.data(); }
   size_t used() const { return top_; }
   size_t peak() const { return peak_; }
   void reset_peak() { peak_ = top_; }  // start measuring the high-water mark from here
