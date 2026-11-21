@@ -28,6 +28,7 @@ using namespace flashrt_train;
 namespace {
 
 int failures = 0;
+uint64_t codes = 1469598103934665603ull;  // of every output the checks read back: the same under any shape of the work
 void expect(bool ok, const std::string& what) {
   std::printf("%s  %s\n", ok ? "ok  " : "FAIL", what.c_str());
   if (!ok) ++failures;
@@ -67,6 +68,8 @@ std::vector<T> run(const DeviceBuffer& x, const DeviceBuffer& w, int64_t rows, i
   cuda_synchronize();
   std::vector<T> host(static_cast<size_t>(rows * out));
   copy_device_to_host(host.data(), y.data(), host.size() * sizeof(T));
+  const uint8_t* bytes = reinterpret_cast<const uint8_t*>(host.data());
+  for (size_t i = 0; i < host.size() * sizeof(T); ++i) codes = (codes ^ bytes[i]) * 1099511628211ull;
   return host;
 }
 
@@ -170,6 +173,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "error: %s\n", e.what());
     return 2;
   }
+  std::printf("codes of the outputs: %016llx\n", static_cast<unsigned long long>(codes));
   std::printf(failures ? "%d FAILED\n" : "all ok\n", failures);
   return failures ? 1 : 0;
 }
