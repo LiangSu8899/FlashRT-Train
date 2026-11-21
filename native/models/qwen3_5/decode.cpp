@@ -46,7 +46,8 @@ std::vector<Emitted> Decoder::step(std::vector<Stream>& streams, const std::vect
       draw_at.push_back(0);
     }
   }
-  rollout_.append(rows);
+  const Rollout::Draws ask{&seeds, &draw_at, temperature};
+  rollout_.append(rows, n == 0 ? nullptr : &ask);
   if (n == 0) {
     last_.clear();
     return {};

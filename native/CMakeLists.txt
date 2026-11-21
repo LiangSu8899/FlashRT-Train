@@ -43,6 +43,7 @@ add_library(flashrt_train_native STATIC
   core/tensor.cpp
   core/safetensors.cpp
   core/cuda_buffer.cpp
+  core/call_buffers.cpp
   core/arena.cpp
   core/weights.cpp
   core/adapter.cpp

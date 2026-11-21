@@ -300,12 +300,12 @@ __global__ void max_sum_exp_kernel(const T* logits, float* max_out, float* sum_o
   }
 }
 
-// out[row] = logits[row, index[row]] as fp32; rows with a negative index are left alone.
+// out[row] = logits[row, index[row] - first] as fp32; rows with a negative index are left alone.
 template <typename T>
-__global__ void pick_kernel(const T* logits, const int64_t* index, float* out, int vocab, int rows) {
+__global__ void pick_kernel(const T* logits, const int64_t* index, float* out, int vocab, int rows, int64_t first) {
   const int row = blockIdx.x * blockDim.x + threadIdx.x;
   if (row >= rows || index[row] < 0) return;
-  out[row] = logit(logits + static_cast<int64_t>(row) * vocab, static_cast<int>(index[row]));
+  out[row] = logit(logits + static_cast<int64_t>(row) * vocab, static_cast<int>(index[row] - first));
 }
 
 __global__ void sum_round_kernel(const float* a, const float* b, uint16_t* out, int64_t count) {
@@ -529,17 +529,17 @@ void max_sum_exp_rows_bf16(const uint16_t* logits, float* max_out, float* sum_ou
   check_launch("max_sum_exp_rows_bf16");
 }
 
-void pick_rows_f32(const float* logits, const int64_t* index, float* out, int64_t rows, int64_t count) {
+void pick_rows_f32(const float* logits, const int64_t* index, float* out, int64_t rows, int64_t count, int64_t first) {
   if (rows <= 0) return;
   pick_kernel<float><<<grid_for(rows), kThreads, 0, static_cast<cudaStream_t>(compute_stream())>>>(logits, index, out, static_cast<int>(count),
-                                                                                             static_cast<int>(rows));
+                                                                                             static_cast<int>(rows), first);
   check_launch("pick_rows_f32");
 }
 
-void pick_rows_bf16(const uint16_t* logits, const int64_t* index, float* out, int64_t rows, int64_t count) {
+void pick_rows_bf16(const uint16_t* logits, const int64_t* index, float* out, int64_t rows, int64_t count, int64_t first) {
   if (rows <= 0) return;
   pick_kernel<uint16_t><<<grid_for(rows), kThreads, 0, static_cast<cudaStream_t>(compute_stream())>>>(logits, index, out, static_cast<int>(count),
-                                                                                                static_cast<int>(rows));
+                                                                                                static_cast<int>(rows), first);
   check_launch("pick_rows_bf16");
 }
 

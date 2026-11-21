@@ -26,11 +26,6 @@ DeviceBuffer upload(const void* host, size_t nbytes) {
   return b;
 }
 
-template <typename T>
-DeviceBuffer upload(const std::vector<T>& host) {
-  return upload(host.data(), host.size() * sizeof(T));
-}
-
 // The fp32 parameters the Gated DeltaNet reads as they are.
 bool kept_f32(const std::string& name) { return name.ends_with(".A_log") || name.ends_with(".dt_bias"); }
 
@@ -837,7 +832,7 @@ void Rollout::mlp(Part& part, int64_t layer) {
   lap("mlp: down projection");
 }
 
-void Rollout::append(const std::vector<SessionRows>& rows) {
+void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
   const Config& c = config_;
   const auto queue_start = std::chrono::steady_clock::now();
   lap(nullptr);
@@ -914,18 +909,21 @@ void Rollout::append(const std::vector<SessionRows>& rows) {
       work(*owned);
     }
   };
+  sync();  // whatever the last call's pieces were still queued for
   each([&](Part& part) {
-    part.slot = upload(slot_host_);
-    part.row_session = upload(row_session);
-    part.row_begin = upload(row_begin_host_);
-    part.commit = upload(commit);
-    part.apply = upload(apply);
-    part.q_begin = upload(q_begin);
-    part.seq_len = upload(seq_len);
-    part.block_table = upload(block_table);
-    part.cache_at = upload(cache_at);
-    part.cos = stream ? upload(cos_wide) : upload(cos_host);
-    part.sin = stream ? upload(sin_wide) : upload(sin_host);
+    CallBuffers& in = part.inputs;
+    in.reset();
+    part.slot.ptr = in.put(slot_host_);
+    part.row_session.ptr = in.put(row_session);
+    part.row_begin.ptr = in.put(row_begin_host_);
+    part.commit.ptr = in.put(commit);
+    part.apply.ptr = in.put(apply);
+    part.q_begin.ptr = in.put(q_begin);
+    part.seq_len.ptr = in.put(seq_len);
+    part.block_table.ptr = in.put(block_table);
+    part.cache_at.ptr = in.put(cache_at);
+    part.cos.ptr = stream ? in.put(cos_wide) : in.put(cos_host);
+    part.sin.ptr = stream ? in.put(sin_wide) : in.put(sin_host);
     // activations of the call: a bump arena sized for it (a layer's buffers are released when the layer is done)
     const int64_t widest = std::max({c.hidden, part.intermediate, part.conv_channels(), part.heads * c.head_dim, part.vocab});
     const size_t need = static_cast<size_t>(R) * static_cast<size_t>((cut ? 16 : 8) * c.hidden + 12 * widest + 2 * part.vocab + 8) * 2 + (1u << 20);
@@ -935,7 +933,7 @@ void Rollout::append(const std::vector<SessionRows>& rows) {
   Part& lead = lead_part();
   {
     DeviceScope scope(lead.device);
-    ids_ = upload(ids);
+    ids_.ptr = lead.inputs.put(ids);
   }
   lap("call: host arrays and uploads");
 
@@ -952,7 +950,7 @@ void Rollout::append(const std::vector<SessionRows>& rows) {
       kernels::cast_bf16_to_f32(lead.x, lead.xf, R * c.hidden);
     }
     if (!given_rows.empty()) {
-      const DeviceBuffer index = upload(given_rows), rows_given = upload(given);
+      const Placed index{lead.inputs.put(given_rows)}, rows_given{lead.inputs.put(given)};
       if (stream) {
         kernels::scatter_rows_f32(lead.xf, static_cast<const int32_t*>(index.data()), static_cast<const float*>(rows_given.data()),
                                   static_cast<int64_t>(given_rows.size()), c.hidden);
@@ -960,16 +958,14 @@ void Rollout::append(const std::vector<SessionRows>& rows) {
           std::vector<uint16_t> rounded(given.size() / 4);
           const float* wide = reinterpret_cast<const float*>(given.data());
           for (size_t i = 0; i < rounded.size(); ++i) rounded[i] = f32_to_bf16(wide[i]);
-          const DeviceBuffer rows_rounded = upload(rounded);
+          const Placed rows_rounded{lead.inputs.put(rounded)};
           kernels::scatter_rows_bf16(lead.x, static_cast<const int32_t*>(index.data()), static_cast<const uint16_t*>(rows_rounded.data()),
                                      static_cast<int64_t>(given_rows.size()), c.hidden);
-          cuda_synchronize();
         }
       } else {
         kernels::scatter_rows_bf16(lead.x, static_cast<const int32_t*>(index.data()), static_cast<const uint16_t*>(rows_given.data()),
                                    static_cast<int64_t>(given_rows.size()), c.hidden);
       }
-      cuda_synchronize();  // the uploads are freed on leaving the scope
     }
     if (has_draft_) {
       embed_ = stream ? lead.x : lead.alloc(R, c.hidden);  // the bf16 stream is overwritten by the layers: a copy of its start
@@ -1106,6 +1102,8 @@ void Rollout::append(const std::vector<SessionRows>& rows) {
     if (tap && !cut) tap("logits", part.logits, logits_dtype(), R, c.vocab);
   });
   lap("call: final norm and head");
+  drawn_.queued = false;
+  if (draws != nullptr) queue_draws(*draws->seeds, *draws->positions, draws->temperature);
   queue_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - queue_start).count();  // the draft head's fill waits
   if (has_draft_) {
     DeviceScope scope(lead.device);
@@ -1173,82 +1171,110 @@ std::vector<uint8_t> Rollout::logits_bytes() {
   return all;
 }
 
-std::vector<int64_t> Rollout::sample(const std::vector<uint64_t>& seeds, const std::vector<int64_t>& positions, float temperature) {
+void Rollout::queue_draws(const std::vector<uint64_t>& seeds, const std::vector<int64_t>& positions, float temperature) {
   if (static_cast<int64_t>(seeds.size()) != rows_ || static_cast<int64_t>(positions.size()) != rows_) throw std::runtime_error("rollout: one seed and one position per row of the last call");
-  const std::vector<float> temps(static_cast<size_t>(rows_), temperature);
-  std::vector<int64_t> host(static_cast<size_t>(rows_));
-  if (shares() == 1) {
-    Part& part = lead_part();
-    const DeviceBuffer seed = upload(seeds), position = upload(positions), temp = upload(temps);
-    DeviceBuffer out(static_cast<size_t>(rows_) * 8), scratch(static_cast<size_t>(kernels::sample_scratch_bytes(rows_)));
-    if (logits_dtype() == DType::F32) {
-      kernels::sample_gumbel_rows_f32(static_cast<const float*>(part.logits), static_cast<const uint64_t*>(seed.data()), static_cast<const int64_t*>(position.data()),
-                                      static_cast<const float*>(temp.data()), static_cast<int64_t*>(out.data()), rows_, config_.vocab, scratch.data());
-    } else {
-      kernels::sample_gumbel_rows_bf16(static_cast<const uint16_t*>(part.logits), static_cast<const uint64_t*>(seed.data()), static_cast<const int64_t*>(position.data()),
-                                       static_cast<const float*>(temp.data()), static_cast<int64_t*>(out.data()), rows_, config_.vocab, scratch.data());
-    }
-    copy_device_to_host(host.data(), out.data(), host.size() * 8);
-    lap("sampling: draws");
-    return host;
-  }
-  // every share's winner under the same rule and noise, then the larger sum (the lower token on a tie): the draw over
-  // the whole row
-  struct Work {
-    DeviceBuffer seed, position, temp, token, score, scratch;
-  };
-  std::vector<Work> work(parts_.size());
+  const int64_t R = rows_;
+  const std::vector<float> temps(static_cast<size_t>(R), temperature);
+  const bool wide = logits_dtype() == DType::F32;
   for (auto& owned : parts_) {
     Part& part = *owned;
     DeviceScope scope(part.device);
-    Work& k = work[static_cast<size_t>(part.index)];
-    k.seed = upload(seeds);
-    k.position = upload(positions);
-    k.temp = upload(temps);
-    k.token = DeviceBuffer(static_cast<size_t>(rows_) * 8);
-    k.score = DeviceBuffer(static_cast<size_t>(rows_) * 4);
-    k.scratch = DeviceBuffer(static_cast<size_t>(kernels::sample_scratch_bytes(rows_)));
-    if (logits_dtype() == DType::F32) {
-      kernels::sample_gumbel_share_f32(static_cast<const float*>(part.logits), part.vocab_first, static_cast<const uint64_t*>(k.seed.data()),
-                                       static_cast<const int64_t*>(k.position.data()), static_cast<const float*>(k.temp.data()),
-                                       static_cast<int64_t*>(k.token.data()), static_cast<float*>(k.score.data()), rows_, part.vocab, k.scratch.data());
+    CallBuffers& in = part.inputs;
+    const uint64_t* seed = static_cast<const uint64_t*>(in.put(seeds));
+    const int64_t* position = static_cast<const int64_t*>(in.put(positions));
+    const float* temp = static_cast<const float*>(in.put(temps));
+    const size_t scratch_bytes = static_cast<size_t>(kernels::sample_scratch_bytes(R));
+    void* scratch = scratch_bytes > 0 ? in.take(scratch_bytes) : nullptr;
+    int64_t* token = static_cast<int64_t*>(in.take(static_cast<size_t>(R) * 24));
+    float* f = reinterpret_cast<float*>(token + R);
+    if (shares() == 1) {  // the draws, then their log-probabilities from the tokens where they lie
+      if (wide) {
+        kernels::sample_gumbel_rows_f32(static_cast<const float*>(part.logits), seed, position, temp, token, R, config_.vocab, scratch);
+        kernels::log_prob_rows_f32(static_cast<const float*>(part.logits), token, f, f + R, R, config_.vocab);
+      } else {
+        kernels::sample_gumbel_rows_bf16(static_cast<const uint16_t*>(part.logits), seed, position, temp, token, R, config_.vocab, scratch);
+        kernels::log_prob_rows_bf16(static_cast<const uint16_t*>(part.logits), token, f, f + R, R, config_.vocab);
+      }
     } else {
-      kernels::sample_gumbel_share_bf16(static_cast<const uint16_t*>(part.logits), part.vocab_first, static_cast<const uint64_t*>(k.seed.data()),
-                                        static_cast<const int64_t*>(k.position.data()), static_cast<const float*>(k.temp.data()),
-                                        static_cast<int64_t*>(k.token.data()), static_cast<float*>(k.score.data()), rows_, part.vocab, k.scratch.data());
-    }
-  }
-  std::vector<float> best(static_cast<size_t>(rows_));
-  for (auto& owned : parts_) {
-    Part& part = *owned;
-    DeviceScope scope(part.device);
-    std::vector<int64_t> token(static_cast<size_t>(rows_));
-    std::vector<float> score(static_cast<size_t>(rows_));
-    copy_device_to_host(token.data(), work[static_cast<size_t>(part.index)].token.data(), token.size() * 8);
-    copy_device_to_host(score.data(), work[static_cast<size_t>(part.index)].score.data(), score.size() * 4);
-    for (size_t r = 0; r < host.size(); ++r) {
-      if (part.index == 0 || score[r] > best[r]) {  // shares in token order: a tie keeps the lower token
-        best[r] = score[r];
-        host[r] = token[r];
+      // every share's winner under the same rule and noise with its sum, the share's (max, sum exp), and the logit of
+      // its winner: the draw over the whole row is the winner with the larger sum, and that share holds its logit
+      if (wide) {
+        const float* z = static_cast<const float*>(part.logits);
+        kernels::sample_gumbel_share_f32(z, part.vocab_first, seed, position, temp, token, f, R, part.vocab, scratch);
+        kernels::max_sum_exp_rows_f32(z, f + R, f + 2 * R, R, part.vocab);
+        kernels::pick_rows_f32(z, token, f + 3 * R, R, part.vocab, part.vocab_first);
+      } else {
+        const uint16_t* z = static_cast<const uint16_t*>(part.logits);
+        kernels::sample_gumbel_share_bf16(z, part.vocab_first, seed, position, temp, token, f, R, part.vocab, scratch);
+        kernels::max_sum_exp_rows_bf16(z, f + R, f + 2 * R, R, part.vocab);
+        kernels::pick_rows_bf16(z, token, f + 3 * R, R, part.vocab, part.vocab_first);
       }
     }
+    drawn_.out[static_cast<size_t>(part.index)] = token;
   }
+  drawn_.queued = true;
+  drawn_.read = false;
+  drawn_.seeds = seeds;
+  drawn_.positions = positions;
+  drawn_.temperature = temperature;
+}
+
+void Rollout::read_draws() {
+  const size_t R = static_cast<size_t>(rows_), P = parts_.size();
+  std::vector<std::vector<int64_t>> token(P, std::vector<int64_t>(R));
+  std::vector<std::vector<float>> f(P, std::vector<float>(4 * R));
+  std::vector<uint8_t> block(R * 24);
+  for (auto& owned : parts_) {
+    const size_t p = static_cast<size_t>(owned->index);
+    DeviceScope scope(owned->device);
+    copy_device_to_host(block.data(), drawn_.out[p], block.size());
+    std::memcpy(token[p].data(), block.data(), R * 8);
+    std::memcpy(f[p].data(), block.data() + R * 8, R * 16);
+  }
+  drawn_.tokens.assign(R, 0);
+  drawn_.log_probs.assign(R, 0.0f);
+  for (size_t r = 0; r < R; ++r) {
+    if (P == 1) {
+      drawn_.tokens[r] = token[0][r];
+      drawn_.log_probs[r] = f[0][r];
+      continue;
+    }
+    size_t winner = 0;  // shares in token order: a tie keeps the lower token
+    for (size_t p = 1; p < P; ++p)
+      if (f[p][r] > f[winner][r]) winner = p;
+    drawn_.tokens[r] = token[winner][r];
+    // the row's log sum exp from the shares' (max, sum exp) in share order, on the host in fp64
+    double top = -INFINITY, sum = 0.0;
+    for (size_t p = 0; p < P; ++p) top = std::max(top, static_cast<double>(f[p][R + r]));
+    for (size_t p = 0; p < P; ++p) sum += static_cast<double>(f[p][2 * R + r]) * std::exp(static_cast<double>(f[p][R + r]) - top);
+    drawn_.log_probs[r] = static_cast<float>(static_cast<double>(f[winner][3 * R + r]) - (top + std::log(sum)));
+  }
+  drawn_.read = true;
+}
+
+std::vector<int64_t> Rollout::sample(const std::vector<uint64_t>& seeds, const std::vector<int64_t>& positions, float temperature) {
+  if (static_cast<int64_t>(seeds.size()) != rows_ || static_cast<int64_t>(positions.size()) != rows_) throw std::runtime_error("rollout: one seed and one position per row of the last call");
+  if (!(drawn_.queued && drawn_.temperature == temperature && drawn_.seeds == seeds && drawn_.positions == positions)) queue_draws(seeds, positions, temperature);
+  if (!drawn_.read) read_draws();
   lap("sampling: draws");
-  return host;
+  return drawn_.tokens;
 }
 
 std::vector<float> Rollout::log_probs(const std::vector<int64_t>& targets) {
   if (static_cast<int64_t>(targets.size()) != rows_) throw std::runtime_error("rollout: one target per row of the last call");
+  if (drawn_.queued && drawn_.read && targets == drawn_.tokens) {  // of the draws: computed with them
+    lap("sampling: log-probabilities");
+    return drawn_.log_probs;
+  }
   std::vector<float> host(static_cast<size_t>(rows_));
   if (shares() == 1) {
     Part& part = lead_part();
-    const DeviceBuffer ids = upload(targets);
-    DeviceBuffer out(static_cast<size_t>(rows_) * 8);
-    float* lp = static_cast<float*>(out.data());
+    const int64_t* ids = static_cast<const int64_t*>(part.inputs.put(targets));
+    float* lp = static_cast<float*>(part.inputs.take(static_cast<size_t>(rows_) * 8));
     if (logits_dtype() == DType::F32) {
-      kernels::log_prob_rows_f32(static_cast<const float*>(part.logits), static_cast<const int64_t*>(ids.data()), lp, lp + rows_, rows_, config_.vocab);
+      kernels::log_prob_rows_f32(static_cast<const float*>(part.logits), ids, lp, lp + rows_, rows_, config_.vocab);
     } else {
-      kernels::log_prob_rows_bf16(static_cast<const uint16_t*>(part.logits), static_cast<const int64_t*>(ids.data()), lp, lp + rows_, rows_, config_.vocab);
+      kernels::log_prob_rows_bf16(static_cast<const uint16_t*>(part.logits), ids, lp, lp + rows_, rows_, config_.vocab);
     }
     copy_device_to_host(host.data(), lp, host.size() * 4);
     lap("sampling: log-probabilities");
@@ -1256,34 +1282,30 @@ std::vector<float> Rollout::log_probs(const std::vector<int64_t>& targets) {
   }
   // every share's (max, sum exp) and the target's logit from the share that holds it; the row's log sum exp from the
   // shares' in share order, on the host in fp64
-  struct Work {
-    DeviceBuffer index, out;  // out: max [rows], sum [rows], picked [rows]
-  };
-  std::vector<Work> work(parts_.size());
+  std::vector<float*> out(parts_.size());  // per share: max [rows], sum [rows], picked [rows]
   for (auto& owned : parts_) {
     Part& part = *owned;
     DeviceScope scope(part.device);
-    Work& k = work[static_cast<size_t>(part.index)];
     std::vector<int64_t> local(targets.size());
     for (size_t r = 0; r < targets.size(); ++r) {
       const int64_t t = targets[r] - part.vocab_first;
       local[r] = t >= 0 && t < part.vocab ? t : -1;
     }
-    k.index = upload(local);
-    k.out = DeviceBuffer(static_cast<size_t>(rows_) * 12);
-    float* out = static_cast<float*>(k.out.data());
+    const int64_t* index = static_cast<const int64_t*>(part.inputs.put(local));
+    float* o = static_cast<float*>(part.inputs.take(static_cast<size_t>(rows_) * 12));
+    out[static_cast<size_t>(part.index)] = o;
     if (logits_dtype() == DType::F32) {
-      kernels::max_sum_exp_rows_f32(static_cast<const float*>(part.logits), out, out + rows_, rows_, part.vocab);
-      kernels::pick_rows_f32(static_cast<const float*>(part.logits), static_cast<const int64_t*>(k.index.data()), out + 2 * rows_, rows_, part.vocab);
+      kernels::max_sum_exp_rows_f32(static_cast<const float*>(part.logits), o, o + rows_, rows_, part.vocab);
+      kernels::pick_rows_f32(static_cast<const float*>(part.logits), index, o + 2 * rows_, rows_, part.vocab);
     } else {
-      kernels::max_sum_exp_rows_bf16(static_cast<const uint16_t*>(part.logits), out, out + rows_, rows_, part.vocab);
-      kernels::pick_rows_bf16(static_cast<const uint16_t*>(part.logits), static_cast<const int64_t*>(k.index.data()), out + 2 * rows_, rows_, part.vocab);
+      kernels::max_sum_exp_rows_bf16(static_cast<const uint16_t*>(part.logits), o, o + rows_, rows_, part.vocab);
+      kernels::pick_rows_bf16(static_cast<const uint16_t*>(part.logits), index, o + 2 * rows_, rows_, part.vocab);
     }
   }
   std::vector<std::vector<float>> got(parts_.size(), std::vector<float>(static_cast<size_t>(rows_) * 3));
   for (auto& owned : parts_) {
     DeviceScope scope(owned->device);
-    copy_device_to_host(got[static_cast<size_t>(owned->index)].data(), work[static_cast<size_t>(owned->index)].out.data(), static_cast<size_t>(rows_) * 12);
+    copy_device_to_host(got[static_cast<size_t>(owned->index)].data(), out[static_cast<size_t>(owned->index)], static_cast<size_t>(rows_) * 12);
   }
   for (int64_t r = 0; r < rows_; ++r) {
     double top = -INFINITY, sum = 0.0, target = 0.0;

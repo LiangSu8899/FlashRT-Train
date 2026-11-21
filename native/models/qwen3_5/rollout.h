@@ -12,6 +12,7 @@
 
 #include "core/arena.h"
 #include "core/blas.h"
+#include "core/call_buffers.h"
 #include "core/cuda_buffer.h"
 #include "core/tensor.h"
 #include "models/qwen3_5/config.h"
@@ -111,7 +112,15 @@ class Rollout {
   // Appends the rows. logits() [rows, vocab] (bf16, or fp32 under fp32_stream: logits_dtype()) and final()
   // [rows, hidden] bf16, in the order given, stay valid until the next call. logits() is the uncut model's (one
   // share); logits_bytes() copies them to the host whatever the shares, [rows, vocab] in logits_dtype().
-  void append(const std::vector<SessionRows>& rows);
+  // `draws`: the draws the caller will ask of the rows (sample() with these arguments, then log_probs() of what it
+  // returns). Given here they are queued behind the call's own work, and the two reads wait for nothing more; what
+  // they return is the same.
+  struct Draws {
+    const std::vector<uint64_t>* seeds = nullptr;
+    const std::vector<int64_t>* positions = nullptr;
+    float temperature = 1.0f;
+  };
+  void append(const std::vector<SessionRows>& rows, const Draws* draws = nullptr);
   // The first `rows` speculative rows of the session's last call are kept: the session is as if they had been
   // committed, and they are not given again. Their keys and values are in the caches already; the Gated DeltaNet
   // layers staged what each row did to their state and their carried inputs, and the session's next call applies it
@@ -173,6 +182,10 @@ class Rollout {
 
  private:
   using Pos = std::array<int64_t, 3>;
+  struct Placed {  // a piece of a share's CallBuffers
+    void* ptr = nullptr;
+    void* data() const { return ptr; }
+  };
   // A share of the model: its slice of every weight, its heads' caches and states, and its copy of the call's
   // arrays and of the residual stream, on one device.
   struct Part {
@@ -190,10 +203,11 @@ class Rollout {
     std::vector<DeviceBuffer> keys, values, carried, state;
     // per Gated DeltaNet layer: what the speculative rows of a session's last call did (accept())
     std::vector<DeviceBuffer> conv_stage, rule_stage;
-    DeviceBuffer apply;  // the call in progress: per session, how many staged rows precede its rows
     DeviceBuffer scratch;
-    // the call in progress
-    DeviceBuffer slot, row_session, row_begin, commit, block_table, cache_at, q_begin, seq_len, cos, sin;
+    // the call in progress: its small arrays (pieces of `inputs`, void at the next call)
+    CallBuffers inputs;
+    Placed apply;  // per session, how many staged rows precede its rows
+    Placed slot, row_session, row_begin, commit, block_table, cache_at, q_begin, seq_len, cos, sin;
     uint16_t* x = nullptr;   // the residual stream, bf16 (under fp32_stream: the rows' input embeddings rounded)
     float* xf = nullptr;     // the residual stream in fp32 (fp32_stream)
     float* inv = nullptr;
@@ -318,7 +332,22 @@ class Rollout {
   // the call in progress
   int64_t rows_ = 0, sessions_ = 0, pieces_ = 0, piece_tokens_ = 0, total_keys_ = 0;
   std::vector<int32_t> row_begin_host_, slot_host_;
-  DeviceBuffer ids_;
+  Placed ids_;
+  // the call's draws, queued by append() or by sample(): per share a block of token [rows] int64 and four fp32 arrays
+  // [rows] (one share: the draws' log-probabilities and log sum exp; shares: the share winner's sum, the share's
+  // max and sum exp, the winner's logit)
+  struct Drawn {
+    bool queued = false, read = false;
+    std::vector<uint64_t> seeds;
+    std::vector<int64_t> positions;
+    float temperature = 0.0f;
+    std::array<void*, 2> out{};
+    std::vector<int64_t> tokens;
+    std::vector<float> log_probs;
+  };
+  Drawn drawn_;
+  void queue_draws(const std::vector<uint64_t>& seeds, const std::vector<int64_t>& positions, float temperature);
+  void read_draws();
   std::chrono::steady_clock::time_point lap_start_ = std::chrono::steady_clock::now();
   uint16_t* embed_ = nullptr;             // the rows' input embeddings, bf16 (given rows rounded), on the first share
   std::vector<int64_t> row_seq_host_;     // a row's index in its session

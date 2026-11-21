@@ -300,15 +300,16 @@ void argmax_listed_bf16(const uint16_t* logits, const int64_t* ids, int64_t* tok
 //                        draw is the share winner with the largest score, the lowest token on ties.
 //   max_sum_exp_rows     m = max z and s = sum exp(z - m) over the share (log_prob_rows' order within it):
 //                        log sum exp over the row = M + log(sum over shares of s exp(m - M)), M the largest m.
-//   pick_rows            out[row] = logits[row, index[row]] in fp32, for the rows whose index is not negative.
+//   pick_rows            out[row] = logits[row, index[row] - first] in fp32, for the rows whose index is not negative
+//                        (first: the share's first token, for an index that is a token).
 void sample_gumbel_share_f32(const float* logits, int64_t first, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token,
                              float* score, int64_t rows, int64_t count, void* scratch = nullptr);
 void sample_gumbel_share_bf16(const uint16_t* logits, int64_t first, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token,
                               float* score, int64_t rows, int64_t count, void* scratch = nullptr);
 void max_sum_exp_rows_f32(const float* logits, float* max_out, float* sum_out, int64_t rows, int64_t count);
 void max_sum_exp_rows_bf16(const uint16_t* logits, float* max_out, float* sum_out, int64_t rows, int64_t count);
-void pick_rows_f32(const float* logits, const int64_t* index, float* out, int64_t rows, int64_t count);
-void pick_rows_bf16(const uint16_t* logits, const int64_t* index, float* out, int64_t rows, int64_t count);
+void pick_rows_f32(const float* logits, const int64_t* index, float* out, int64_t rows, int64_t count, int64_t first = 0);
+void pick_rows_bf16(const uint16_t* logits, const int64_t* index, float* out, int64_t rows, int64_t count, int64_t first = 0);
 // Two devices with peer access ordering their queues without the host: mark_sequence writes `sequence` to this
 // device's flag behind whatever its queue holds; wait_sequence, queued on the other device, returns once the peer's
 // flag has reached `sequence` (numbers only grow), so the kernels queued after it may read what the peer wrote before

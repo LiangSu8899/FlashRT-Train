@@ -19,7 +19,7 @@ namespace flashrt_train::qwen3_5 {
 namespace {
 
 template <typename T>
-DeviceBuffer upload(const std::vector<T>& host) {
+DeviceBuffer upload(const std::vector<T>& host) {  // an array that outlives the calls
   DeviceBuffer b(std::max<size_t>(host.size(), 1) * sizeof(T));
   if (!host.empty()) copy_host_to_device(b.data(), host.data(), host.size() * sizeof(T));
   return b;
@@ -32,7 +32,7 @@ const char* const kLayer = "mtp.layers.0.";
 // The fused inputs of `m` items from their rows of embeddings and states [m, hidden] (on the first share), and the
 // layer's norm of them, on every share; writes the items' keys and values at `at` (session * max_len + slot) into
 // every share's cache, rotated by the rows' tables. Everything is queued: the tables and the index are device memory
-// (a copy per share) the caller keeps until the queues have passed.
+// (a copy per share) that stays until the queues have passed.
 void Rollout::draft_fuse_at(const uint16_t* embedding, const uint16_t* state, int64_t m, const std::array<const uint16_t*, 2>& cos,
                             const std::array<const uint16_t*, 2>& sin, const std::array<const int32_t*, 2>& at, DraftRows* out) {
   const Config& c = config_;
@@ -81,7 +81,7 @@ void Rollout::draft_fuse_at(const uint16_t* embedding, const uint16_t* state, in
   }
 }
 
-// The same from the items on the host; complete on return.
+// The same from the items on the host (their tables and index: pieces of the shares' call buffers); queued.
 void Rollout::draft_fuse(const uint16_t* embedding, const uint16_t* state, const std::vector<DraftItem>& items, DraftRows* out) {
   std::vector<Pos> pos;
   std::vector<int32_t> index;
@@ -93,21 +93,16 @@ void Rollout::draft_fuse(const uint16_t* embedding, const uint16_t* state, const
   }
   std::vector<uint16_t> cos16, sin16;
   rotary_tables(pos, &cos16, &sin16, nullptr, nullptr);
-  std::array<DeviceBuffer, 2> cos, sin, at;
   std::array<const uint16_t*, 2> cos_p{}, sin_p{};
   std::array<const int32_t*, 2> at_p{};
   for (auto& owned : parts_) {
     const size_t p = static_cast<size_t>(owned->index);
     DeviceScope scope(owned->device);
-    cos[p] = upload(cos16);
-    sin[p] = upload(sin16);
-    at[p] = upload(index);
-    cos_p[p] = static_cast<const uint16_t*>(cos[p].data());
-    sin_p[p] = static_cast<const uint16_t*>(sin[p].data());
-    at_p[p] = static_cast<const int32_t*>(at[p].data());
+    cos_p[p] = static_cast<const uint16_t*>(owned->inputs.put(cos16));
+    sin_p[p] = static_cast<const uint16_t*>(owned->inputs.put(sin16));
+    at_p[p] = static_cast<const int32_t*>(owned->inputs.put(index));
   }
   draft_fuse_at(embedding, state, static_cast<int64_t>(items.size()), cos_p, sin_p, at_p, out);
-  sync();  // the uploads are freed on return
 }
 
 // The shares' partial results of an output projection of the draft layer, summed where they are read.
@@ -163,11 +158,13 @@ void Rollout::draft_fill_call(const std::vector<SessionRows>& rows, const std::v
   for (int64_t s = 0; s < S; ++s)
     kernels::copy_rows(states + (R + s) * H, H * 2, static_cast<const uint16_t*>(last_final_.data()) + static_cast<int64_t>(rows[static_cast<size_t>(s)].session) * H, H * 2,
                        H * 2, 1);
-  const DeviceBuffer e_at = upload(embedding_rows), s_at = upload(state_rows);
+  CallBuffers& in = lead_part().inputs;
+  const int64_t* e_at = static_cast<const int64_t*>(in.put(embedding_rows));
+  const int64_t* s_at = static_cast<const int64_t*>(in.put(state_rows));
   uint16_t* embedding = draft_alloc(m, H);
   uint16_t* state = draft_alloc(m, H);
-  kernels::embedding_gather_bf16(embed_, static_cast<const int64_t*>(e_at.data()), embedding, m, H);
-  kernels::embedding_gather_bf16(states, static_cast<const int64_t*>(s_at.data()), state, m, H);
+  kernels::embedding_gather_bf16(embed_, e_at, embedding, m, H);
+  kernels::embedding_gather_bf16(states, s_at, state, m, H);
   DraftRows fused;
   draft_fuse(embedding, state, items, &fused);
 }
@@ -234,8 +231,12 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
   // a share's partial results of the layer's two output projections, per draft: kept until the call is over (the other
   // share reads them where they lie)
   const int64_t partial_floats = std::max(m, rows_) * H;
-  const size_t need = static_cast<size_t>(widest) * static_cast<size_t>(16 * H + 4 * c.intermediate + 6 * c.heads * hd + 4 * c.kv_heads * hd + 2 * c.vocab) * 2 +
+  // (the context's buffers are kept through the call: a share may still be reading them when the drafts are queued)
+  const size_t need = static_cast<size_t>(widest + mc) * static_cast<size_t>(16 * H + 4 * c.intermediate + 6 * c.heads * hd + 4 * c.kv_heads * hd + 2 * c.vocab) * 2 +
                       (P > 1 ? static_cast<size_t>(2 * count * partial_floats) * 4 : 0) + (1u << 20);
+  bool grow = false;
+  for (auto& owned : parts_) grow = grow || owned->draft_arena->capacity() < need;
+  if (grow) sync();  // nothing queued may still use the old scratch
   for (auto& owned : parts_) {
     DeviceScope there(owned->device);
     owned->draft_arena->release(0);
@@ -251,15 +252,12 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
   };
   const uint16_t* table = w("embed_tokens.weight");
   auto gather = [&](const uint16_t* from, const std::vector<int64_t>& at, int64_t n) {
-    const DeviceBuffer index = upload(at);
     uint16_t* out = draft_alloc(n, H);
-    kernels::embedding_gather_bf16(from, static_cast<const int64_t*>(index.data()), out, n, H);
-    cuda_synchronize();
+    kernels::embedding_gather_bf16(from, static_cast<const int64_t*>(lead.inputs.put(at)), out, n, H);
     return out;
   };
   DraftRows fused;
   if (mc > 0) {
-    const std::array<size_t, 2> mark = marks();
     std::vector<DraftItem> items;
     std::vector<int64_t> tokens, at;
     for (const DraftRow& r : context) {
@@ -268,7 +266,6 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
       at.push_back(r.row);
     }
     draft_fuse(gather(table, tokens, mc), gather(lead.final, at, mc), items, &fused);
-    release(mark);
   }
   uint16_t* prev = draft_alloc(m, H);  // the head's output of the last step
   std::vector<std::array<std::array<float*, 2>, 2>> own(static_cast<size_t>(count));  // [draft][projection][share]
@@ -278,8 +275,7 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
         for (auto& owned : parts_)
           projection[static_cast<size_t>(owned->index)] = static_cast<float*>(owned->draft_arena->alloc(static_cast<size_t>(partial_floats) * 4));
   }
-  std::vector<DeviceBuffer> drafted;
-  for (int64_t j = 0; j < count; ++j) drafted.emplace_back(static_cast<size_t>(m) * 8);
+  int64_t* drafted = static_cast<int64_t*>(lead.inputs.take(static_cast<size_t>(count * m) * 8));  // [draft][query]
   std::vector<uint64_t> seeds;
   std::vector<int64_t> first_tokens, at;
   for (const DraftRow& r : queries) {
@@ -287,8 +283,8 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
     first_tokens.push_back(r.token);
     at.push_back(r.row);
   }
-  const DeviceBuffer seed = upload(seeds), temp = upload(std::vector<float>(static_cast<size_t>(m), temperature));
-  const DeviceBuffer first = upload(first_tokens);
+  const Placed seed{lead.inputs.put(seeds)}, temp{lead.inputs.put(std::vector<float>(static_cast<size_t>(m), temperature))};
+  const Placed first{lead.inputs.put(first_tokens)};
   const std::string layer = kLayer;
   // every draft's tables and indices at once: the drafts are then queued one behind the other with nothing the host
   // waits for until their tokens are read
@@ -319,18 +315,19 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
     const std::vector<int32_t>& held = blocks_[static_cast<size_t>(r.session)];
     for (int64_t b = 0; b < table_width_; ++b) block_table.push_back(b < static_cast<int64_t>(held.size()) ? held[static_cast<size_t>(b)] : 0);
   }
-  const DeviceBuffer where = upload(address_all), state_rows = upload(at);
-  std::array<DeviceBuffer, 2> cos, sin, qb, sl, bt, slots, sf;  // a copy per share
+  const Placed where{lead.inputs.put(address_all)}, state_rows{lead.inputs.put(at)};
+  std::array<Placed, 2> cos, sin, qb, sl, bt, slots, sf;  // a copy per share
   for (auto& owned : parts_) {
     const size_t p = static_cast<size_t>(owned->index);
     DeviceScope there(owned->device);
-    cos[p] = upload(cos_all);
-    sin[p] = upload(sin_all);
-    qb[p] = upload(q_begin);
-    sl[p] = upload(seq_all);
-    bt[p] = upload(block_table);
-    slots[p] = upload(slot_all);
-    sf[p] = upload(first_all);
+    CallBuffers& in = owned->inputs;
+    cos[p].ptr = in.put(cos_all);
+    sin[p].ptr = in.put(sin_all);
+    qb[p].ptr = in.put(q_begin);
+    sl[p].ptr = in.put(seq_all);
+    bt[p].ptr = in.put(block_table);
+    slots[p].ptr = in.put(slot_all);
+    sf[p].ptr = in.put(first_all);
   }
   for (int64_t j = 0; j < count; ++j) {
     const std::array<size_t, 2> mark = marks();
@@ -343,7 +340,7 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
     }
     const int64_t total = totals[static_cast<size_t>(j)];
     uint16_t* embedding = draft_alloc(m, H);
-    kernels::embedding_gather_bf16(table, static_cast<const int64_t*>(j == 0 ? first.data() : drafted[static_cast<size_t>(j - 1)].data()), embedding, m, H);
+    kernels::embedding_gather_bf16(table, j == 0 ? static_cast<const int64_t*>(first.data()) : drafted + (j - 1) * m, embedding, m, H);
     const uint16_t* state = prev;
     if (j == 0) {
       uint16_t* rows_state = draft_alloc(m, H);
@@ -410,7 +407,7 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
     if (P > 1) draft_join(own[static_cast<size_t>(j)][1], down, m * H, true);
     kernels::add_bf16(y[0], down[0], y[0], m * H);
     rms_norm(*lead.draft_arena, y[0], w("mtp.norm.weight"), prev, c.norm_eps, m, H);
-    int64_t* out = static_cast<int64_t*>(drafted[static_cast<size_t>(j)].data());
+    int64_t* out = drafted + j * m;
     void* scratch = lead.draft_arena->alloc(static_cast<size_t>(kernels::sample_scratch_bytes(m)));
     if (draft_list_count_ > 0) {
       const int64_t* list = static_cast<const int64_t*>(draft_list_ids_.data());
@@ -443,12 +440,11 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
     release(mark);
   }
   std::vector<std::vector<int64_t>> result(static_cast<size_t>(m), std::vector<int64_t>(static_cast<size_t>(count)));
-  std::vector<int64_t> column(static_cast<size_t>(m));
-  for (int64_t j = 0; j < count; ++j) {
-    copy_device_to_host(column.data(), drafted[static_cast<size_t>(j)].data(), column.size() * 8);
-    for (int64_t i = 0; i < m; ++i) result[static_cast<size_t>(i)][static_cast<size_t>(j)] = column[static_cast<size_t>(i)];
-  }
-  sync();  // the other share's queue too: the tables uploaded for it are freed on return
+  std::vector<int64_t> columns(static_cast<size_t>(count * m));
+  copy_device_to_host(columns.data(), drafted, columns.size() * 8);
+  for (int64_t j = 0; j < count; ++j)
+    for (int64_t i = 0; i < m; ++i) result[static_cast<size_t>(i)][static_cast<size_t>(j)] = columns[static_cast<size_t>(j * m + i)];
+  // (the other share's queue may still hold the last draft's keys and values: the next call waits for both)
   lap("drafts: the draft head");
   return result;
 }

@@ -50,8 +50,9 @@ void bytes_of(std::vector<uint8_t>& all, const std::vector<T>& v) {
 
 // What a decoder gives over the script, as bytes: every call's logits, final states, log-probabilities and draws.
 struct Trace {
-  std::vector<uint8_t> logits, finals, log_probs, draws;
+  std::vector<uint8_t> logits, finals, log_probs, draws, draw_log_probs;
   std::vector<float> logit_values, log_prob_values;
+  size_t draw_rows = 0, draw_differ = 0;  // the draws' log-probabilities computed with the draws, against on their own
 };
 
 }  // namespace
@@ -85,15 +86,10 @@ int main(int argc, char** argv) {
     };
     // the script: session 0 takes the sequence in one call; session 1 in growing pieces, each next to a piece of
     // session 2 that is cut elsewhere; then session 0 again with rows that are not kept
-    auto run = [&](qwen3_5::Rollout& r) {
+    // ask: the draws are asked for with the call (queued behind it) instead of after it
+    auto run = [&](qwen3_5::Rollout& r, bool ask = false) {
       Trace t;
       auto take = [&](const std::vector<qwen3_5::SessionRows>& rows) {
-        r.append(rows);
-        const std::vector<uint8_t> logits = r.logits_bytes();
-        t.logits.insert(t.logits.end(), logits.begin(), logits.end());
-        std::vector<uint16_t> final(static_cast<size_t>(r.rows() * r.config().hidden));
-        copy_device_to_host(final.data(), r.final(), final.size() * 2);
-        bytes_of(t.finals, final);
         std::vector<int64_t> targets, at;
         std::vector<uint64_t> seeds;
         for (const qwen3_5::SessionRows& s : rows) {
@@ -103,10 +99,29 @@ int main(int argc, char** argv) {
             at.push_back(s.pos[i] + 1);
           }
         }
+        const qwen3_5::Rollout::Draws draws{&seeds, &at, 0.9f};
+        r.append(rows, ask ? &draws : nullptr);
+        const std::vector<uint8_t> logits = r.logits_bytes();
+        t.logits.insert(t.logits.end(), logits.begin(), logits.end());
+        std::vector<uint16_t> final(static_cast<size_t>(r.rows() * r.config().hidden));
+        copy_device_to_host(final.data(), r.final(), final.size() * 2);
+        bytes_of(t.finals, final);
         const std::vector<float> lp = r.log_probs(targets);
         bytes_of(t.log_probs, lp);
         t.log_prob_values.insert(t.log_prob_values.end(), lp.begin(), lp.end());
-        bytes_of(t.draws, r.sample(seeds, at, 0.9f));
+        const std::vector<int64_t> drawn = r.sample(seeds, at, 0.9f);
+        bytes_of(t.draws, drawn);
+        // the draws' log-probabilities come with the draws; of other targets they are computed on their own: a row's
+        // must be the same either way
+        const std::vector<float> with = r.log_probs(drawn);
+        bytes_of(t.draw_log_probs, with);
+        std::vector<int64_t> other = drawn;
+        other[0] = (other[0] + 1) % r.config().vocab;
+        const std::vector<float> alone = r.log_probs(other);
+        for (size_t i = 1; i < drawn.size(); ++i) {
+          ++t.draw_rows;
+          t.draw_differ += std::memcmp(&with[i], &alone[i], 4) != 0;
+        }
         const size_t elem = dtype_size(r.logits_dtype());
         for (size_t i = 0; i < logits.size() / elem; ++i) {
           if (elem == 4) {
@@ -156,6 +171,16 @@ int main(int argc, char** argv) {
                     t1.logits.size() / width, t1.finals.size() / 2, t1.log_probs.size() / 4, t1.draws.size() / 8, d);
       report(d == 0 && !t1.logits.empty(), text);
     }
+    {
+      const Trace asked1 = run(*one, true), asked2 = run(*two, true);
+      const size_t alone = t1.draw_differ + t2.draw_differ;
+      const size_t d = differ(t1.draws, asked1.draws, 8) + differ(t1.draw_log_probs, asked1.draw_log_probs, 4) + differ(t2.draws, asked2.draws, 8) +
+                       differ(t2.draw_log_probs, asked2.draw_log_probs, 4) + differ(t1.draw_log_probs, t2.draw_log_probs, 4);
+      char text[240];
+      std::snprintf(text, sizeof text, "draws: their log-probabilities computed with them == on their own (%zu rows, %zu differ); asked with the call == after it (%zu differ)",
+                    t1.draw_rows + t2.draw_rows, alone, d);
+      report(alone == 0 && d == 0 && t1.draw_rows > 0, text);
+    }
     if (one->has_draft_head()) {
       std::vector<int64_t> every;
       for (int64_t t = 0; t < one->config().vocab; ++t) every.push_back(t);
@@ -198,6 +223,14 @@ int main(int argc, char** argv) {
     {
       qwen3_5::Rollout whole(dir, 3, 1024, layers, profile, std::vector<int>{first});
       const Trace t0 = run(whole);
+      {
+        const Trace asked = run(whole, true);
+        const size_t d = differ(t0.draws, asked.draws, 8) + differ(t0.draw_log_probs, asked.draw_log_probs, 4);
+        char text[200];
+        std::snprintf(text, sizeof text, "draws of the uncut model: log-probabilities with them == on their own (%zu rows, %zu differ); asked with the call == after it (%zu differ)",
+                      t0.draw_rows, t0.draw_differ, d);
+        report(t0.draw_differ == 0 && d == 0 && t0.draw_rows > 0, text);
+      }
       double num = 0.0, den = 0.0, lp = 0.0;
       for (size_t i = 0; i < t0.logit_values.size(); ++i) {
         num += (static_cast<double>(t1.logit_values[i]) - t0.logit_values[i]) * (static_cast<double>(t1.logit_values[i]) - t0.logit_values[i]);
