@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <tuple>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -262,7 +263,8 @@ class Rollout {
     const float* first = nullptr;
     const float* second = nullptr;
     const int* flag = nullptr;
-    int sequence = 0;
+    int sequence = 0;     // counted from the call's first (base)
+    const int* base = nullptr;  // the cell of this share's device that holds the call's first sequence
     int* mark = nullptr;  // the share's own flag, left for its reader to write (exchange(true))
   };
   // reader_marks: the kernel that reads the results writes its share's mark itself (direct exchange only)
@@ -307,6 +309,59 @@ class Rollout {
   bool direct_ = false;
   bool push_marks_ = false;
   int* mark_cell(Part& writer);
+  // Sequences are passed to the kernels counted from a base each device holds in a cell of its own ([3] of marks),
+  // so a call's launches take the same arguments every time; rebase() makes the next sequence the base.
+  int base_ = 0;
+  const int* base_cell(Part& part) const;
+  void rebase();
+  // A call's device work from the embedding to the head as a graph a device (FRT_TRAIN_LM_GRAPH=1), captured the
+  // second time a call of a shape comes and replayed from then on: a launch in a graph follows the one before it
+  // sooner than one queued by itself. What a graph's launches take by value is the shape (StepKey); everything
+  // else they read from device arrays filled before the graph is launched, at places that are part of the key.
+  struct StepKey {
+    int64_t rows = 0, sessions = 0, pieces = 0, piece_tokens = 0, key_bound = 0;
+    uint64_t places = 0;  // the call's device arrays, the arenas and the attention's scratch: what may be replaced
+    bool operator<(const StepKey& o) const {
+      return std::tie(rows, sessions, pieces, piece_tokens, key_bound, places) < std::tie(o.rows, o.sessions, o.pieces, o.piece_tokens, o.key_bound, o.places);
+    }
+  };
+  struct StepGraphs {
+    void* graph[2] = {nullptr, nullptr};
+    void* exec[2] = {nullptr, nullptr};
+    // what the work leaves on the host: the buffers it allocated, the sequences it used
+    struct Left {
+      uint16_t* x = nullptr;
+      float* xf = nullptr;
+      float* inv = nullptr;
+      uint16_t* h = nullptr;
+      uint16_t* mix = nullptr;
+      float* own = nullptr;
+      float* peer = nullptr;
+      float* spare = nullptr;
+      void* logits = nullptr;
+      uint16_t* final = nullptr;
+      size_t top = 0;
+    } left[2];
+    uint16_t* embed = nullptr;
+    int sequences = 0;
+    uint64_t used = 0;
+  };
+  bool step_graphs_on_ = false;
+  void* step_stream_[2] = {nullptr, nullptr};
+  std::map<StepKey, StepGraphs> step_graphs_;
+  std::map<StepKey, int> step_seen_;
+  uint64_t step_clock_ = 0;
+  StepKey step_key(int64_t key_bound);
+  void capture_step(const StepKey& key, const std::function<void()>& work);
+  void replay_step(StepGraphs& graphs);
+  void keep_step(StepGraphs& graphs, int sequences_before);
+  void put_step(const StepGraphs& graphs);
+  int64_t attention_bound() const;  // the bound of keys an attention launch of this call is given
+
+ public:
+  int64_t step_captures = 0, step_replays = 0, step_refused = 0;  // calls captured as graphs; replayed from one; not capturable
+
+ private:
   int sequence_ = 0;
   void check_marks();
   std::vector<int64_t> lengths_;

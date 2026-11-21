@@ -333,9 +333,12 @@ __global__ void sum_round_kernel(const float* a, const float* b, uint16_t* out, 
 // Two devices ordering themselves without the host (peer access: a kernel reads the other device's memory). A share
 // marks a sequence number behind a result; the other waits for it, on the device, before the kernels that read the
 // result where it lies. Sequence numbers only grow; the difference is taken modulo 2^32.
-__global__ void mark_kernel(int* flag, int sequence) { *flag = sequence; }
+// With `base`: the sequence is counted from the number in that cell of this device (a call's first sequence), so
+// the launch's own arguments are the same from one call to the next.
+__global__ void mark_kernel(int* flag, int sequence, const int* base) { *flag = sequence + (base != nullptr ? *base : 0); }
 
-__global__ void wait_kernel(const volatile int* flag, int sequence, int* late) {
+__global__ void wait_kernel(const volatile int* flag, int sequence, int* late, const int* base) {
+  if (base != nullptr) sequence += *base;
   int spins = 0;
   while (static_cast<int>(static_cast<unsigned>(*flag) - static_cast<unsigned>(sequence)) < 0 && spins < (1 << 26)) ++spins;
   if (static_cast<int>(static_cast<unsigned>(*flag) - static_cast<unsigned>(sequence)) < 0) *late = sequence;
@@ -349,12 +352,13 @@ __global__ void wait_kernel(const volatile int* flag, int sequence, int* late) {
 constexpr int kNormChunk = static_cast<int>(kReduceChunk);
 
 __global__ void add_norm_kernel(const float* a, const float* b, const uint16_t* y, float* x, const float* weight, uint16_t* out, const volatile int* flag,
-                                int sequence, int* late, int* own, int dim, float eps) {
+                                int sequence, int* late, int* own, int dim, float eps, const int* counted_from) {
   extern __shared__ float parts[];  // a sum per chunk, then the row's scale at [chunks]
   const int64_t row = blockIdx.x;
   const int c = threadIdx.x, chunks = dim / kNormChunk;
   if (flag != nullptr) {
     if (c == 0) {
+      if (counted_from != nullptr) sequence += *counted_from;
       if (own != nullptr && row == 0) *own = sequence;
       int spins = 0;
       while (static_cast<int>(static_cast<unsigned>(*flag) - static_cast<unsigned>(sequence)) < 0 && spins < (1 << 26)) ++spins;
@@ -566,20 +570,20 @@ void sum_f32_to_bf16(const float* a, const float* b, uint16_t* out, int64_t n) {
   check_launch("sum_f32_to_bf16");
 }
 
-void mark_sequence(int* flag, int sequence) {
-  mark_kernel<<<1, 1, 0, static_cast<cudaStream_t>(compute_stream())>>>(flag, sequence);
+void mark_sequence(int* flag, int sequence, const int* base) {
+  mark_kernel<<<1, 1, 0, static_cast<cudaStream_t>(compute_stream())>>>(flag, sequence, base);
   check_launch("mark_sequence");
 }
 
-void wait_sequence(const int* peer_flag, int sequence, int* late) {
-  wait_kernel<<<1, 1, 0, static_cast<cudaStream_t>(compute_stream())>>>(peer_flag, sequence, late);
+void wait_sequence(const int* peer_flag, int sequence, int* late, const int* base) {
+  wait_kernel<<<1, 1, 0, static_cast<cudaStream_t>(compute_stream())>>>(peer_flag, sequence, late, base);
   check_launch("wait_sequence");
 }
 
 bool add_norm_fits(int64_t dim) { return dim % kNormChunk == 0 && dim / kNormChunk <= 1024; }
 
 void add_norm_f32_stream(const float* a, const float* b, const uint16_t* y, float* x, const float* weight, uint16_t* out, int64_t rows, int64_t dim,
-                         float eps, const int* peer_flag, int sequence, int* late, int* own_flag) {
+                         float eps, const int* peer_flag, int sequence, int* late, int* own_flag, const int* base) {
   if (rows <= 0) return;
   if (own_flag != nullptr && peer_flag == nullptr) throw std::runtime_error("add_norm_f32_stream: a mark to write without a peer to wait for");
   if (!add_norm_fits(dim)) throw std::runtime_error("add_norm_f32_stream: the row is not a whole number of chunks, or has too many");
@@ -588,7 +592,7 @@ void add_norm_f32_stream(const float* a, const float* b, const uint16_t* y, floa
     if (reinterpret_cast<uintptr_t>(p) % 16 != 0) throw std::runtime_error("add_norm_f32_stream: operands are read by 16 bytes: unaligned base");
   const int chunks = static_cast<int>(dim / kNormChunk);
   add_norm_kernel<<<static_cast<unsigned>(rows), chunks, (static_cast<size_t>(chunks) + 1) * sizeof(float), static_cast<cudaStream_t>(compute_stream())>>>(
-      a, b, y, x, weight, out, peer_flag, sequence, late, own_flag, static_cast<int>(dim), eps);
+      a, b, y, x, weight, out, peer_flag, sequence, late, own_flag, static_cast<int>(dim), eps, base);
   check_launch("add_norm_f32_stream");
 }
 

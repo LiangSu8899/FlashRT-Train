@@ -120,7 +120,7 @@ void Rollout::draft_join(const std::array<float*, 2>& own, const std::array<uint
     if (first_only && part.index != 0) continue;
     const Operands& o = ops[static_cast<size_t>(part.index)];
     DeviceScope scope(part.device);
-    if (o.flag != nullptr) kernels::wait_sequence(o.flag, o.sequence, static_cast<int*>(part.marks.data()) + 1);
+    if (o.flag != nullptr) kernels::wait_sequence(o.flag, o.sequence, static_cast<int*>(part.marks.data()) + 1, o.base);
     kernels::sum_f32_to_bf16(o.first, o.second, mixed[static_cast<size_t>(part.index)], n);
   }
 }

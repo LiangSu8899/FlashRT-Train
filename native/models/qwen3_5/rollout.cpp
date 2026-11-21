@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -104,6 +105,10 @@ Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, 
     part->copied = event_create();
     parts_.push_back(std::move(part));
   }
+  {
+    const char* graphs = std::getenv("FRT_TRAIN_LM_GRAPH");
+    step_graphs_on_ = graphs != nullptr && std::string(graphs) == "1";
+  }
   if (P == 2 && where[0] != where[1]) {
     const bool peers = enable_peer_access(where[0], where[1]);  // without it the driver stages the copies
     const char* how = std::getenv("FRT_TRAIN_LM_EXCHANGE");
@@ -165,6 +170,9 @@ Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, 
 }
 
 Rollout::~Rollout() {
+  if (step_graphs_on_ && std::getenv("FRT_TRAIN_LM_GRAPH_REPORT") != nullptr)
+    std::fprintf(stderr, "rollout: calls captured as graphs %lld, calls replayed from one %lld, captures given up %lld\n",
+                 static_cast<long long>(step_captures), static_cast<long long>(step_replays), static_cast<long long>(step_refused));
   for (auto& part : parts_) {
     int now = 0;
     try {
@@ -174,6 +182,8 @@ Rollout::~Rollout() {
       continue;
     }
     cudaDeviceSynchronize();
+    for (auto& entry : step_graphs_) graph_destroy(entry.second.graph[part->index], entry.second.exec[part->index]);
+    if (step_stream_[part->index] != nullptr) cudaStreamDestroy(static_cast<cudaStream_t>(step_stream_[part->index]));
     event_destroy(part->done);
     event_destroy(part->copied);
     part->blas.reset();
@@ -545,6 +555,171 @@ int* Rollout::mark_cell(Part& writer) {
   return static_cast<int*>(parts_[static_cast<size_t>(1 - writer.index)]->marks.data()) + 2;
 }
 
+// With graphs the bound is the next of a ladder of whole numbers of 8192 keys, each an eighth above the one before:
+// a graph's launches keep their bound, and the calls of many steps share one (the blocks past the keys there are
+// return at once).
+int64_t Rollout::attention_bound() const {
+  if (!step_graphs_on_) return total_keys_;
+  constexpr int64_t kQuantum = 8192;
+  int64_t bound = kQuantum;
+  while (bound < total_keys_) bound = (bound + bound / 8 + kQuantum - 1) / kQuantum * kQuantum;
+  return bound;
+}
+
+Rollout::StepKey Rollout::step_key(int64_t key_bound) {
+  StepKey key;
+  key.rows = rows_;
+  key.sessions = sessions_;
+  key.pieces = pieces_;
+  key.piece_tokens = piece_tokens_max_;
+  key.key_bound = key_bound;
+  uint64_t h = 1469598103934665603ull;
+  const auto add = [&](const void* p) { h = (h ^ reinterpret_cast<uintptr_t>(p)) * 1099511628211ull; };
+  for (auto& owned : parts_) {
+    Part& part = *owned;
+    add(part.arena->base());
+    for (const Placed* placed : {&part.apply, &part.slot, &part.row_session, &part.row_begin, &part.commit, &part.block_table, &part.cache_at, &part.q_begin,
+                                 &part.seq_len, &part.cos, &part.sin})
+      add(placed->data());
+    add(part.scratch.data());
+  }
+  add(ids_.data());
+  add(has_draft_ ? this : nullptr);
+  key.places = h;
+  return key;
+}
+
+// What the device work leaves on the host (the buffers it allocated), taken and put back.
+void Rollout::keep_step(StepGraphs& graphs, int sequences_before) {
+  for (auto& owned : parts_) {
+    Part& part = *owned;
+    StepGraphs::Left& left = graphs.left[part.index];
+    left.x = part.x;
+    left.xf = part.xf;
+    left.inv = part.inv;
+    left.h = part.h;
+    left.mix = part.mix;
+    left.own = part.own;
+    left.peer = part.peer;
+    left.spare = part.spare;
+    left.logits = part.logits;
+    left.final = part.final;
+    left.top = part.arena->mark();
+  }
+  graphs.embed = embed_;
+  graphs.sequences = sequence_ - sequences_before;
+}
+
+void Rollout::put_step(const StepGraphs& graphs) {
+  for (auto& owned : parts_) {
+    Part& part = *owned;
+    const StepGraphs::Left& left = graphs.left[part.index];
+    part.x = left.x;
+    part.xf = left.xf;
+    part.inv = left.inv;
+    part.h = left.h;
+    part.mix = left.mix;
+    part.own = left.own;
+    part.peer = left.peer;
+    part.spare = left.spare;
+    part.logits = left.logits;
+    part.final = left.final;
+    part.arena->seek(left.top);
+  }
+  embed_ = graphs.embed;
+}
+
+void Rollout::capture_step(const StepKey& key, const std::function<void()>& work) {
+  StepGraphs graphs, start;
+  const int before = sequence_;
+  keep_step(start, before);  // the host as it is now: put back if the work cannot be captured
+  const auto t0 = std::chrono::steady_clock::now();
+  for (auto& part : parts_) {
+    DeviceScope scope(part->device);
+    void*& stream = step_stream_[part->index];
+    if (stream == nullptr) stream = stream_create();
+    set_compute_stream(stream);
+    capture_begin(stream);
+  }
+  std::exception_ptr error;
+  try {
+    work();  // queued on the capturing streams: recorded, not run
+  } catch (...) {
+    error = std::current_exception();
+  }
+  bool whole = true;
+  for (auto& part : parts_) {
+    DeviceScope scope(part->device);
+    graphs.graph[part->index] = capture_end(step_stream_[part->index]);
+    set_compute_stream(nullptr);
+    whole = whole && graphs.graph[part->index] != nullptr;
+  }
+  // a buffer the work reads replaced while it was queued (the first launches name the old one), or something in it
+  // that cannot be captured: the work is queued again the usual way, and the shape is left alone from here on
+  if (error || !whole || step_key(key.key_bound).places != key.places) {
+    for (int p = 0; p < 2; ++p) graph_destroy(graphs.graph[p], nullptr);
+    put_step(start);
+    sequence_ = before;
+    step_seen_[key] = -(1 << 20);
+    ++step_refused;
+    work();
+    return;
+  }
+  const auto t1 = std::chrono::steady_clock::now();
+  for (auto& part : parts_) {
+    DeviceScope scope(part->device);
+    graphs.exec[part->index] = graph_instantiate(graphs.graph[part->index]);
+  }
+  const auto t2 = std::chrono::steady_clock::now();
+  static const bool report = std::getenv("FRT_TRAIN_LM_GRAPH_REPORT") != nullptr && std::string(std::getenv("FRT_TRAIN_LM_GRAPH_REPORT")) == "2";
+  if (report)
+    std::fprintf(stderr, "rollout: graph of %lld rows, %lld sessions, bound %lld, places %016llx: queued in %.1f ms, made in %.1f ms\n",
+                 static_cast<long long>(key.rows), static_cast<long long>(key.sessions), static_cast<long long>(key.key_bound),
+                 static_cast<unsigned long long>(key.places), std::chrono::duration<double, std::milli>(t1 - t0).count(),
+                 std::chrono::duration<double, std::milli>(t2 - t1).count());
+  keep_step(graphs, before);
+  for (auto& part : parts_) {
+    DeviceScope scope(part->device);
+    graph_launch(graphs.exec[part->index], step_stream_[part->index]);
+  }
+  graphs.used = ++step_clock_;
+  if (step_graphs_.size() >= 24) {  // the one replayed longest ago makes room
+    auto oldest = step_graphs_.begin();
+    for (auto it = step_graphs_.begin(); it != step_graphs_.end(); ++it)
+      if (it->second.used < oldest->second.used) oldest = it;
+    sync();  // nothing of it may still be running
+    for (auto& part : parts_) {
+      DeviceScope scope(part->device);
+      graph_destroy(oldest->second.graph[part->index], oldest->second.exec[part->index]);
+    }
+    step_graphs_.erase(oldest);
+  }
+  step_graphs_[key] = graphs;
+  ++step_captures;
+}
+
+void Rollout::replay_step(StepGraphs& graphs) {
+  for (auto& part : parts_) {
+    DeviceScope scope(part->device);
+    graph_launch(graphs.exec[part->index], step_stream_[part->index]);
+  }
+  put_step(graphs);  // the host as the work leaves it
+  sequence_ += graphs.sequences;
+  graphs.used = ++step_clock_;
+  ++step_replays;
+}
+
+const int* Rollout::base_cell(Part& part) const { return static_cast<const int*>(part.marks.data()) + 3; }
+
+void Rollout::rebase() {
+  if (!direct_) return;
+  base_ = sequence_;
+  for (auto& part : parts_) {
+    DeviceScope scope(part->device);
+    kernels::mark_sequence(static_cast<int*>(part->marks.data()) + 3, base_);
+  }
+}
+
 void Rollout::check_marks() {
   if (!direct_) return;
   for (auto& part : parts_) {
@@ -564,13 +739,13 @@ void Rollout::transfer(Part& from, const void* src, Part& to, void* dst, size_t 
   if (direct_) {
     // the source stays as it is until the destination's queue has passed this copy: the source's next write to it
     // follows a join, which waits for a mark the destination makes after the copy
-    const int sequence = ++sequence_;
+    const int sequence = ++sequence_ - base_;
     {
       DeviceScope scope(from.device);
-      kernels::mark_sequence(mark_cell(from), sequence);
+      kernels::mark_sequence(mark_cell(from), sequence, base_cell(from));
     }
     DeviceScope scope(to.device);
-    kernels::wait_sequence(mark_cell(from), sequence, static_cast<int*>(to.marks.data()) + 1);
+    kernels::wait_sequence(mark_cell(from), sequence, static_cast<int*>(to.marks.data()) + 1, base_cell(to));
     kernels::copy_rows(dst, static_cast<int64_t>(nbytes), src, static_cast<int64_t>(nbytes), static_cast<int64_t>(nbytes), 1);
     return;
   }
@@ -602,14 +777,16 @@ std::array<Rollout::Operands, 2> Rollout::exchange(bool reader_marks) {
   ops[0].first = ops[1].first = a.own;
   ops[0].second = ops[1].second = b.own;
   if (direct_) {
-    const int sequence = ++sequence_;
+    const int sequence = ++sequence_ - base_;
+    ops[0].base = base_cell(a);
+    ops[1].base = base_cell(b);
     if (reader_marks) {
       ops[0].mark = mark_cell(a);
       ops[1].mark = mark_cell(b);
     } else {
       for (Part* part : {&a, &b}) {
         DeviceScope scope(part->device);
-        kernels::mark_sequence(mark_cell(*part), sequence);
+        kernels::mark_sequence(mark_cell(*part), sequence, base_cell(*part));
       }
     }
     ops[0].flag = mark_cell(b);
@@ -658,7 +835,7 @@ void Rollout::join() {
     Part& part = *owned;
     const Operands& o = ops[static_cast<size_t>(part.index)];
     DeviceScope scope(part.device);
-    if (o.flag != nullptr) kernels::wait_sequence(o.flag, o.sequence, static_cast<int*>(part.marks.data()) + 1);
+    if (o.flag != nullptr) kernels::wait_sequence(o.flag, o.sequence, static_cast<int*>(part.marks.data()) + 1, o.base);
     kernels::sum_f32_to_bf16(o.first, o.second, part.mix, n);
   }
   rotate();
@@ -727,7 +904,7 @@ void Rollout::attention_layer(Part& part, int64_t layer) {
   lap("attention: norms, rotary, cache write");
   uint16_t* attended = part.alloc(R, part.heads * hd);
   attend(part, part.heads, part.kv_heads, q, keys, values, static_cast<const int32_t*>(part.block_table.data()), static_cast<const int32_t*>(part.q_begin.data()),
-         static_cast<const int32_t*>(part.seq_len.data()), pieces_, piece_tokens_max_, total_keys_, attended, nullptr, gate, gate_pitch);
+         static_cast<const int32_t*>(part.seq_len.data()), pieces_, piece_tokens_max_, attention_bound(), attended, nullptr, gate, gate_pitch);
   lap("attention: kernel");  // the gate is the attention's last step
   output_projection(part, attended, layer_name(layer, "self_attn.o_proj.weight"));
   lap("attention: gate and output projection");
@@ -881,6 +1058,7 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
   const Config& c = config_;
   const auto queue_start = std::chrono::steady_clock::now();
   lap(nullptr);
+  rebase();  // the call's sequences are counted from here: its launches take the same arguments as the last call's
   sessions_ = static_cast<int64_t>(rows.size());
   rows_ = 0;
   row_begin_host_.assign(1, 0);
@@ -984,6 +1162,9 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
   }
   lap("call: host arrays and uploads");
 
+  // The device work from the embedding to the head: queued launch by launch, or, for a call of a shape that has come
+  // before, replayed from the graphs the devices captured of it.
+  const auto device_work = [&]() {
   // the residual stream x: bf16, or fp32 with the embedding widened. The first share looks the rows up; the other
   // takes its copy of the stream from it.
   {
@@ -1080,7 +1261,7 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
       uint16_t* out = last ? part.final : part.h;
       if (cut) {
         kernels::add_norm_f32_stream(o.first, o.second, nullptr, part.xf, weight, out, R, c.hidden, c.norm_eps, o.flag, o.sequence,
-                                     o.flag != nullptr ? static_cast<int*>(part.marks.data()) + 1 : nullptr, o.mark);
+                                     o.flag != nullptr ? static_cast<int*>(part.marks.data()) + 1 : nullptr, o.mark, o.base);
       } else {
         kernels::add_norm_f32_stream(nullptr, nullptr, part.mix, part.xf, weight, out, R, c.hidden, c.norm_eps);
       }
@@ -1149,6 +1330,32 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
     if (tap && !cut) tap("logits", part.logits, logits_dtype(), R, c.vocab);
   });
   lap("call: final norm and head");
+  };
+  const bool graphable = step_graphs_on_ && stream && !tap && !time_phases && kernels::add_norm_fits(c.hidden) && (!cut || direct_) && given_rows.empty() &&
+                         R <= 64 && parts_.size() <= 2;
+  if (!graphable) {
+    device_work();
+  } else {
+    // the attention's scratch for this call's launches, before any of them is captured (a new one waits for the device)
+    each([&](Part& part) {
+      const int64_t need = kernels::paged_attention_scratch_bytes(pieces_, part.kv_heads, part.heads / part.kv_heads, piece_tokens_max_, attention_bound(), kChunk);
+      if (static_cast<int64_t>(part.scratch.nbytes()) < need) {
+        cuda_synchronize();
+        part.scratch = DeviceBuffer(static_cast<size_t>(need));
+      }
+    });
+    const StepKey key = step_key(attention_bound());
+    const auto found = step_graphs_.find(key);
+    if (found != step_graphs_.end()) {
+      replay_step(found->second);
+    } else if (++step_seen_[key] < 2) {
+      if (step_seen_.size() > 256) step_seen_.clear();  // shapes that came once
+      device_work();
+    } else {
+      step_seen_.erase(key);
+      capture_step(key, device_work);
+    }
+  }
   drawn_.queued = false;
   if (draws != nullptr) queue_draws(*draws->seeds, *draws->positions, draws->temperature);
   queue_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - queue_start).count();  // the draft head's fill waits

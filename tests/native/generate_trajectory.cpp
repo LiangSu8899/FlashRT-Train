@@ -183,6 +183,9 @@ int main(int argc, char** argv) {
                   static_cast<double>(right[static_cast<size_t>(j)]) / std::max<int64_t>(tried[static_cast<size_t>(j)], 1), static_cast<long long>(tried[static_cast<size_t>(j)]));
     std::printf("\n");
     std::printf("stream 0's tokens and log-probabilities: digest %016llx\n", static_cast<unsigned long long>(digest));
+    if (rollout.step_captures + rollout.step_replays > 0)
+      std::printf("calls captured as graphs %lld, calls replayed from one %lld\n", static_cast<long long>(rollout.step_captures),
+                  static_cast<long long>(rollout.step_replays));
     std::printf("the host queueing the decoder's calls: %.1f ms per step of %.1f\n", 1e3 * queue_all / std::max<int64_t>(steps, 1), 1e3 * seconds / std::max<int64_t>(steps, 1));
     if (phases) {
       double all = 0.0;
