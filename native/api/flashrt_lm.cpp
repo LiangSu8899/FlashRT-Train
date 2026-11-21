@@ -208,4 +208,13 @@ int frt_lm_times(frt_lm* lm, double* queue_seconds, double* step_seconds, double
   });
 }
 
+int frt_lm_graphs(frt_lm* lm, int64_t* captured, int64_t* replayed, int64_t* given_up) {
+  return guarded([&] {
+    need(lm != nullptr, "frt_lm_graphs: null decoder");
+    if (captured != nullptr) *captured = lm->rollout->step_captures;
+    if (replayed != nullptr) *replayed = lm->rollout->step_replays;
+    if (given_up != nullptr) *given_up = lm->rollout->step_refused;
+  });
+}
+
 }  // extern "C"

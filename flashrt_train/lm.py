@@ -247,4 +247,10 @@ class Decoder:
     def times(self) -> dict[str, float]:
         q, s, p = ctypes.c_double(), ctypes.c_double(), ctypes.c_double()
         _check(self._lib.frt_lm_times(self._handle, ctypes.byref(q), ctypes.byref(s), ctypes.byref(p)))
-        return {"queue": q.value, "step": s.value, "propose": p.value}
+        times = {"queue": q.value, "step": s.value, "propose": p.value}
+        if hasattr(self._lib, "frt_lm_graphs"):  # calls captured as graphs, replayed from them, captures given up
+            counts = [ctypes.c_int64() for _ in range(3)]
+            self._lib.frt_lm_graphs.argtypes = [ctypes.c_void_p] + [ctypes.POINTER(ctypes.c_int64)] * 3
+            _check(self._lib.frt_lm_graphs(self._handle, *[ctypes.byref(c) for c in counts]))
+            times.update(graphs_captured=counts[0].value, graphs_replayed=counts[1].value, graphs_given_up=counts[2].value)
+        return times

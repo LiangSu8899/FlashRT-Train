@@ -104,6 +104,10 @@ int frt_lm_propose(frt_lm* lm, frt_lm_stream* streams, int32_t count, int32_t dr
 /* Seconds the decoder has spent queueing its calls and in all, since it was made (the host's accounting). */
 int frt_lm_times(frt_lm* lm, double* queue_seconds, double* step_seconds, double* propose_seconds);
 
+/* Calls whose device work was captured as graphs, calls replayed from them, captures given up (FRT_TRAIN_LM_GRAPH=1;
+ * all zero without it), since the decoder was made. */
+int frt_lm_graphs(frt_lm* lm, int64_t* captured, int64_t* replayed, int64_t* given_up);
+
 #ifdef __cplusplus
 }
 #endif
