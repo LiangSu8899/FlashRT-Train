@@ -224,6 +224,7 @@ struct CausalConv {
   const int32_t* commit = nullptr;
   uint16_t* out = nullptr;
   int64_t sessions = 0, rows = 0, channels = 0, width = 0;
+  int64_t x_pitch = 0;             // the values from a row of x to the next (0: channels): x may be columns of a wider array
   uint16_t* staged = nullptr;      // [slots, stage_rows, channels] bf16; null: nothing staged, nothing applied
   const int32_t* apply = nullptr;  // [sessions]; null: none
   int64_t stage_rows = 0;
@@ -249,6 +250,7 @@ struct GatedDeltaScan {
   const int32_t* commit = nullptr;
   uint16_t* out = nullptr;
   int64_t sessions = 0, key_heads = 0, value_heads = 0, head_dim = 128;
+  int64_t z_pitch = 0, gate_pitch = 0;  // the values from a row to the next of z, and of a and b (0: their own widths)
   float norm_eps = 1e-6f;
   bool plain = false;  // the rule written one element at a time: the same codes, slower (the reference of the default)
   float* stage = nullptr;          // staged rows (CausalConv): null: nothing staged, nothing applied

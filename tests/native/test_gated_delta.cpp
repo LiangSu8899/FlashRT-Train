@@ -133,6 +133,22 @@ Packed pack(const std::vector<Rows>& sessions) {
   return p;
 }
 
+// With `stacked` set the kernels get their inputs the way the model hands them: x | z | b | a side by side in one array,
+// each read by its row pitch.
+bool stacked = false;
+std::vector<uint16_t> side_by_side(const Packed& p) {
+  const size_t wide = static_cast<size_t>(kChannels) + kValueDim + 2 * kValueHeads, rows = static_cast<size_t>(p.rows);
+  std::vector<uint16_t> all(rows * wide);
+  for (size_t r = 0; r < rows; ++r) {
+    std::copy(p.x.begin() + r * kChannels, p.x.begin() + (r + 1) * kChannels, all.begin() + r * wide);
+    std::copy(p.z.begin() + r * kValueDim, p.z.begin() + (r + 1) * kValueDim, all.begin() + r * wide + kChannels);
+    std::copy(p.b.begin() + r * kValueHeads, p.b.begin() + (r + 1) * kValueHeads, all.begin() + r * wide + kChannels + kValueDim);
+    std::copy(p.a.begin() + r * kValueHeads, p.a.begin() + (r + 1) * kValueHeads, all.begin() + r * wide + kChannels + kValueDim + kValueHeads);
+  }
+  return all;
+}
+constexpr int64_t kWide = static_cast<int64_t>(kChannels) + kValueDim + 2 * kValueHeads;
+
 // The convolution on the device: outputs per session, `carried` updated in place.
 // With `staged` ([slots, kStageRows, channels]): the rows after the committed ones are staged, and the first `kept`
 // staged rows of every session precede the call's rows.
@@ -141,9 +157,16 @@ std::vector<std::vector<uint16_t>> run_conv(const Params& pm, const std::vector<
   const Packed p = pack(sessions);
   Device<uint16_t> x(p.x), weight(pm.conv_weight), carry(carried), out(std::vector<uint16_t>(p.x.size(), 0x7fc0));
   Device<int32_t> slot(p.slot), row_session(p.row_session), row_begin(p.row_begin), commit(p.commit);
-  if (staged == nullptr) {
+  Device<uint16_t> wide(stacked ? side_by_side(p) : std::vector<uint16_t>(1, 0));
+  if (staged == nullptr && !stacked) {
     flashrt_train::kernels::causal_conv_silu_bf16(x.p, weight.p, carry.p, slot.p, row_session.p, row_begin.p, commit.p, out.p,
                                                   static_cast<int64_t>(sessions.size()), p.rows, kChannels, kWidth);
+  } else if (staged == nullptr) {
+    flashrt_train::kernels::CausalConv c;
+    c.x = wide.p; c.x_pitch = kWide; c.weight = weight.p; c.carried = carry.p; c.slot = slot.p; c.row_session = row_session.p;
+    c.row_begin = row_begin.p; c.commit = commit.p; c.out = out.p; c.sessions = static_cast<int64_t>(sessions.size()); c.rows = p.rows;
+    c.channels = kChannels; c.width = kWidth;
+    flashrt_train::kernels::causal_conv_silu_bf16(c);
   } else {
     Device<uint16_t> st(*staged);
     Device<int32_t> apply(std::vector<int32_t>(sessions.size(), kept));
@@ -151,6 +174,10 @@ std::vector<std::vector<uint16_t>> run_conv(const Params& pm, const std::vector<
     c.x = x.p; c.weight = weight.p; c.carried = carry.p; c.slot = slot.p; c.row_session = row_session.p; c.row_begin = row_begin.p;
     c.commit = commit.p; c.out = out.p; c.sessions = static_cast<int64_t>(sessions.size()); c.rows = p.rows; c.channels = kChannels;
     c.width = kWidth; c.staged = st.p; c.apply = apply.p; c.stage_rows = kStageRows;
+    if (stacked) {
+      c.x = wide.p;
+      c.x_pitch = kWide;
+    }
     flashrt_train::kernels::causal_conv_silu_bf16(c);
     check(cudaDeviceSynchronize(), "conv");
     *staged = st.download();
@@ -177,6 +204,11 @@ std::vector<std::vector<uint16_t>> run_scan(const Params& pm, const std::vector<
   g.state = st.p; g.slot = slot.p; g.row_begin = row_begin.p; g.commit = commit.p; g.out = out.p;
   g.sessions = static_cast<int64_t>(sessions.size()); g.key_heads = kKeyHeads; g.value_heads = kValueHeads; g.norm_eps = kEps;
   g.plain = plain;
+  Device<uint16_t> wide(stacked ? side_by_side(p) : std::vector<uint16_t>(1, 0));
+  if (stacked) {  // qkv is the convolution's output, an array of its own; z, b and a are columns of the wide one
+    g.z = wide.p + kChannels; g.b = wide.p + kChannels + kValueDim; g.a = wide.p + kChannels + kValueDim + kValueHeads;
+    g.z_pitch = kWide; g.gate_pitch = kWide;
+  }
   Device<float> stage_dev(stage != nullptr ? *stage : std::vector<float>(1, 0.0f));
   Device<int32_t> apply(std::vector<int32_t>(sessions.size(), kept));
   if (stage != nullptr) {
@@ -381,6 +413,20 @@ int main() {
     std::vector<uint16_t> carried = fresh_carry(true);
     const std::vector<uint16_t> before = carried;
     const auto got = run_conv(pm, batch, carried);
+    {  // the inputs as columns of a wider array: the batch (rows kernel), a session of a few rows (one-pass kernel), staged rows
+      std::vector<uint16_t> again = before, few = before, few_own = before;
+      std::vector<uint16_t> staged(static_cast<size_t>(kSlots) * kStageRows * kChannels, 0x7fc0), staged_own = staged;
+      stacked = true;
+      const auto wide = run_conv(pm, batch, again);
+      const auto some = run_conv(pm, {slice(batch[3], 0, 5, 2)}, few);
+      const auto kept = run_conv(pm, {slice(batch[3], 3, 9, 4)}, few, &staged, 0);
+      stacked = false;
+      const auto some_own = run_conv(pm, {slice(batch[3], 0, 5, 2)}, few_own);
+      const auto kept_own = run_conv(pm, {slice(batch[3], 3, 9, 4)}, few_own, &staged_own, 0);
+      size_t sd = differing(again, carried) + differing(some[0], some_own[0]) + differing(kept[0], kept_own[0]) + differing(few, few_own);
+      for (size_t i = 0; i < batch.size(); ++i) sd += differing(wide[i], got[i]);
+      report(sd == 0, "conv inputs side by side in a wider array == in their own (" + std::to_string(sd) + " codes differ)");
+    }
     double worst = 0.0;
     size_t carry_diff = 0;
     for (size_t s = 0; s < batch.size(); ++s) {
@@ -550,6 +596,18 @@ int main() {
     const auto fast_verify = run_scan(pm, {slice(r, 0, 5, 1)}, f1), plain_verify = run_scan(pm, {slice(r, 0, 5, 1)}, p1, true);
     pd += differing(fast_verify[0], plain_verify[0]) + differing(f1, p1);
     report(pd == 0, "rule kernel == the rule one element at a time (" + std::to_string(pd) + " codes or state words differ)");
+    {  // z, b and a as columns of a wider array, the kernel and the plain one
+      size_t sd = 0;
+      stacked = true;
+      for (bool plain_one : {false, true}) {
+        std::vector<float> again = before;
+        const auto wide = run_scan(pm, batch, again, plain_one);
+        sd += differing(again, state);
+        for (size_t i = 0; i < batch.size(); ++i) sd += differing(wide[i], got[i]);
+      }
+      stacked = false;
+      report(sd == 0, "rule inputs side by side in a wider array == in their own (" + std::to_string(sd) + " codes or state words differ)");
+    }
 
     {  // the convolution of a decode step: sessions of four rows after three kept ones (microseconds, median of 31)
       std::vector<Rows> some;
