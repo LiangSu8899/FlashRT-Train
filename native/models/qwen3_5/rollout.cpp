@@ -671,42 +671,65 @@ void Rollout::attention_layer(Part& part, int64_t layer) {
   // queries, gates, keys and values: one product over the stacked projections, cut into its four readers' arrays
   const int64_t q_row = part.heads * hd;
   const uint16_t* stacked = linear(part, h, layer_name(layer, "self_attn.in_proj"), R);
+  const int64_t pitch = 2 * q_row + 2 * kv_row;  // the product's columns: queries, gates, keys, values
+  uint16_t* keys = static_cast<uint16_t*>(part.keys[static_cast<size_t>(layer)].data());
+  uint16_t* values = static_cast<uint16_t*>(part.values[static_cast<size_t>(layer)].data());
+  const int32_t* at = static_cast<const int32_t*>(part.cache_at.data());
   uint16_t* q = part.alloc(R, q_row);
-  uint16_t* gate = part.alloc(R, q_row);
-  uint16_t* k = part.alloc(R, kv_row);
-  uint16_t* v = part.alloc(R, kv_row);
-  {
-    uint16_t* const pieces[4] = {q, gate, k, v};
-    const int64_t widths[4] = {q_row, q_row, kv_row, kv_row};
-    kernels::split_columns_bf16(stacked, R, pieces, widths);
-  }
+  const uint16_t* gate = stacked + q_row;
+  int64_t gate_pitch = pitch;
   lap("attention: projections");
-  rms_norm(*part.arena, q, part.w(layer_name(layer, "self_attn.q_norm.weight")), q, c.norm_eps, R * part.heads, hd);
-  rms_norm(*part.arena, k, part.w(layer_name(layer, "self_attn.k_norm.weight")), k, c.norm_eps, R * part.kv_heads, hd);
   if (profile_ == Profile::fp32_stream) {
-    const float* cos = static_cast<const float*>(part.cos.data());
-    const float* sin = static_cast<const float*>(part.sin.data());
-    kernels::partial_rotary_f32_bf16(q, cos, sin, R, part.heads, hd, c.rotary_dim());
-    kernels::partial_rotary_f32_bf16(k, cos, sin, R, part.kv_heads, hd, c.rotary_dim());
+    // the rows' queries normalized and rotated, their keys and values into their sessions' caches, in one launch
+    // that reads the product where it lies
+    kernels::AttentionRows rows;
+    rows.stacked = stacked;
+    rows.pitch = pitch;
+    rows.q_offset = 0;
+    rows.k_offset = 2 * q_row;
+    rows.v_offset = 2 * q_row + kv_row;
+    rows.rows = R;
+    rows.heads = part.heads;
+    rows.kv_heads = part.kv_heads;
+    rows.head_dim = hd;
+    rows.rot = c.rotary_dim();
+    rows.q_weight = part.w(layer_name(layer, "self_attn.q_norm.weight"));
+    rows.k_weight = part.w(layer_name(layer, "self_attn.k_norm.weight"));
+    rows.cos = static_cast<const float*>(part.cos.data());
+    rows.sin = static_cast<const float*>(part.sin.data());
+    rows.eps = c.norm_eps;
+    rows.q_out = q;
+    rows.keys = keys;
+    rows.values = values;
+    rows.cache_at = at;
+    kernels::attention_rows_bf16(rows);
   } else {
+    uint16_t* own_gate = part.alloc(R, q_row);
+    uint16_t* k = part.alloc(R, kv_row);
+    uint16_t* v = part.alloc(R, kv_row);
+    {
+      uint16_t* const pieces[4] = {q, own_gate, k, v};
+      const int64_t widths[4] = {q_row, q_row, kv_row, kv_row};
+      kernels::split_columns_bf16(stacked, R, pieces, widths);
+    }
+    gate = own_gate;
+    gate_pitch = q_row;
+    rms_norm(*part.arena, q, part.w(layer_name(layer, "self_attn.q_norm.weight")), q, c.norm_eps, R * part.heads, hd);
+    rms_norm(*part.arena, k, part.w(layer_name(layer, "self_attn.k_norm.weight")), k, c.norm_eps, R * part.kv_heads, hd);
     const uint16_t* cos = static_cast<const uint16_t*>(part.cos.data());
     const uint16_t* sin = static_cast<const uint16_t*>(part.sin.data());
     kernels::partial_rotary_bf16(q, cos, sin, R, part.heads, hd, c.rotary_dim());
     kernels::partial_rotary_bf16(k, cos, sin, R, part.kv_heads, hd, c.rotary_dim());
+    // the rows' keys and values into their sessions' caches, then every row attends below its own limit
+    kernels::scatter_rows_bf16(keys, at, k, R, kv_row);
+    kernels::scatter_rows_bf16(values, at, v, R, kv_row);
   }
-
-  // the rows' keys and values into their sessions' caches, then every row attends below its own limit
-  uint16_t* keys = static_cast<uint16_t*>(part.keys[static_cast<size_t>(layer)].data());
-  uint16_t* values = static_cast<uint16_t*>(part.values[static_cast<size_t>(layer)].data());
-  const int32_t* at = static_cast<const int32_t*>(part.cache_at.data());
-  kernels::scatter_rows_bf16(keys, at, k, R, kv_row);
-  kernels::scatter_rows_bf16(values, at, v, R, kv_row);
   lap("attention: norms, rotary, cache write");
   uint16_t* attended = part.alloc(R, part.heads * hd);
   attend(part, part.heads, part.kv_heads, q, keys, values, static_cast<const int32_t*>(part.block_table.data()), static_cast<const int32_t*>(part.q_begin.data()),
          static_cast<const int32_t*>(part.seq_len.data()), pieces_, piece_tokens_max_, total_keys_, attended);
   lap("attention: kernel");
-  kernels::mul_sigmoid_bf16(attended, gate, attended, R * part.heads * hd);
+  kernels::mul_sigmoid_rows_bf16(attended, gate, gate_pitch, attended, R, q_row);
   output_projection(part, attended, layer_name(layer, "self_attn.o_proj.weight"));
   lap("attention: gate and output projection");
 }

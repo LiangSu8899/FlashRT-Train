@@ -271,6 +271,28 @@ void partial_rotary_f32_bf16(uint16_t* x, const float* cos_table, const float* s
                              int64_t rot);
 // out = bf16(a * bf16(sigmoid(gate))); out may alias a or gate.
 void mul_sigmoid_bf16(const uint16_t* a, const uint16_t* gate, uint16_t* out, int64_t n);
+// The same with the gates read as `width` columns of a wider array (gate_pitch elements a row).
+void mul_sigmoid_rows_bf16(const uint16_t* a, const uint16_t* gate, int64_t gate_pitch, uint16_t* out, int64_t rows, int64_t width);
+// The attention sublayer's rows in one launch, read from the stacked product of its projections ([rows, pitch] bf16:
+// the queries' heads at q_offset, the keys' at k_offset, the values' at v_offset): queries and keys normalized
+// (row_inv_rms, rms_norm_from_inv_bf16 over head_dim under q_weight / k_weight) and rotated (partial_rotary_f32_bf16
+// with cos / sin [rows, rot]), the queries to q_out [rows, heads, head_dim], the keys and the values to row
+// cache_at[i] of keys / values [.., kv_heads, head_dim] (scatter_rows_bf16). Element for element those kernels.
+struct AttentionRows {
+  const uint16_t* stacked = nullptr;
+  int64_t pitch = 0, q_offset = 0, k_offset = 0, v_offset = 0;
+  int64_t rows = 0, heads = 0, kv_heads = 0, head_dim = 0, rot = 0;
+  const uint16_t* q_weight = nullptr;
+  const uint16_t* k_weight = nullptr;
+  const float* cos = nullptr;
+  const float* sin = nullptr;
+  float eps = 0.0f;
+  uint16_t* q_out = nullptr;
+  uint16_t* keys = nullptr;
+  uint16_t* values = nullptr;
+  const int32_t* cache_at = nullptr;
+};
+void attention_rows_bf16(const AttentionRows& p);
 // dst[index[i], :] = src[i, :] for `rows` rows of `dim` bf16 elements (rows of the stream given as embeddings).
 void scatter_rows_bf16(uint16_t* dst, const int32_t* index, const uint16_t* src, int64_t rows, int64_t dim);
 void scatter_rows_f32(float* dst, const int32_t* index, const float* src, int64_t rows, int64_t dim);

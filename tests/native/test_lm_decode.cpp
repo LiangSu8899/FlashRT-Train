@@ -95,6 +95,96 @@ void sampler_checks() {
     report(d == 0, "close: sum, residual add and norm in one launch == the four kernels, from partial results and from a given term (" + std::to_string(d) +
                        " of " + std::to_string(4 * a.size()) + " values differ)");
   }
+  // the attention sublayer's rows in one launch against the kernels it stands for, and the gate read in place
+  for (const int64_t rot : {int64_t{64}, int64_t{128}, int64_t{256}}) {
+    const int64_t rows = 5, heads = 6, kv_heads = 2, hd = 256, q_row = heads * hd, kv_row = kv_heads * hd, pitch = 2 * q_row + 2 * kv_row, slots = 9;
+    uint32_t state = 4242u + static_cast<uint32_t>(rot);
+    auto next = [&](float scale) {
+      state = state * 1664525u + 1013904223u;
+      return (static_cast<float>(state >> 8) / 16777216.0f - 0.5f) * scale;
+    };
+    std::vector<uint16_t> stacked(static_cast<size_t>(rows * pitch)), qw(static_cast<size_t>(hd)), kw(qw.size()), attended(static_cast<size_t>(rows * q_row));
+    for (size_t i = 0; i < stacked.size(); ++i) stacked[i] = f32_to_bf16(next(i % 13 == 0 ? 40.0f : 4.0f));
+    for (auto& v : qw) v = f32_to_bf16(next(0.5f));
+    for (auto& v : kw) v = f32_to_bf16(next(0.5f));
+    for (auto& v : attended) v = f32_to_bf16(next(6.0f));
+    std::vector<float> cos(static_cast<size_t>(rows * rot)), sin(cos.size());
+    for (size_t i = 0; i < cos.size(); ++i) {
+      cos[i] = next(2.0f);
+      sin[i] = next(2.0f);
+    }
+    const std::vector<int32_t> at = {7, 0, 3, 8, 2};
+    DeviceBuffer ds(stacked.size() * 2), dqw(qw.size() * 2), dkw(kw.size() * 2), dcos(cos.size() * 4), dsin(sin.size() * 4), dat(at.size() * 4),
+        datt(attended.size() * 2);
+    copy_host_to_device(ds.data(), stacked.data(), stacked.size() * 2);
+    copy_host_to_device(dqw.data(), qw.data(), qw.size() * 2);
+    copy_host_to_device(dkw.data(), kw.data(), kw.size() * 2);
+    copy_host_to_device(dcos.data(), cos.data(), cos.size() * 4);
+    copy_host_to_device(dsin.data(), sin.data(), sin.size() * 4);
+    copy_host_to_device(dat.data(), at.data(), at.size() * 4);
+    copy_host_to_device(datt.data(), attended.data(), attended.size() * 2);
+    const size_t q_bytes = static_cast<size_t>(rows * q_row) * 2, kv_bytes = static_cast<size_t>(rows * kv_row) * 2, cache_bytes = static_cast<size_t>(slots * kv_row) * 2;
+    // the kernels one after the other
+    DeviceBuffer q1(q_bytes), g1(q_bytes), k1(kv_bytes), v1(kv_bytes), keys1(cache_bytes), values1(cache_bytes), inv_q(static_cast<size_t>(rows * heads) * 4),
+        inv_k(static_cast<size_t>(rows * kv_heads) * 4), gated1(q_bytes);
+    zero_device(keys1.data(), cache_bytes);
+    zero_device(values1.data(), cache_bytes);
+    {
+      uint16_t* const pieces[4] = {static_cast<uint16_t*>(q1.data()), static_cast<uint16_t*>(g1.data()), static_cast<uint16_t*>(k1.data()),
+                                   static_cast<uint16_t*>(v1.data())};
+      const int64_t widths[4] = {q_row, q_row, kv_row, kv_row};
+      kernels::split_columns_bf16(static_cast<const uint16_t*>(ds.data()), rows, pieces, widths);
+      kernels::row_inv_rms(pieces[0], static_cast<float*>(inv_q.data()), 1e-6f, rows * heads, hd);
+      kernels::rms_norm_from_inv_bf16(pieces[0], static_cast<const float*>(inv_q.data()), static_cast<const uint16_t*>(dqw.data()), pieces[0], rows * heads, hd);
+      kernels::row_inv_rms(pieces[2], static_cast<float*>(inv_k.data()), 1e-6f, rows * kv_heads, hd);
+      kernels::rms_norm_from_inv_bf16(pieces[2], static_cast<const float*>(inv_k.data()), static_cast<const uint16_t*>(dkw.data()), pieces[2], rows * kv_heads, hd);
+      kernels::partial_rotary_f32_bf16(pieces[0], static_cast<const float*>(dcos.data()), static_cast<const float*>(dsin.data()), rows, heads, hd, rot);
+      kernels::partial_rotary_f32_bf16(pieces[2], static_cast<const float*>(dcos.data()), static_cast<const float*>(dsin.data()), rows, kv_heads, hd, rot);
+      kernels::scatter_rows_bf16(static_cast<uint16_t*>(keys1.data()), static_cast<const int32_t*>(dat.data()), pieces[2], rows, kv_row);
+      kernels::scatter_rows_bf16(static_cast<uint16_t*>(values1.data()), static_cast<const int32_t*>(dat.data()), pieces[3], rows, kv_row);
+      kernels::mul_sigmoid_bf16(static_cast<const uint16_t*>(datt.data()), pieces[1], static_cast<uint16_t*>(gated1.data()), rows * q_row);
+    }
+    // in one launch, the gate where it lies
+    DeviceBuffer q2(q_bytes), keys2(cache_bytes), values2(cache_bytes), gated2(q_bytes);
+    zero_device(keys2.data(), cache_bytes);
+    zero_device(values2.data(), cache_bytes);
+    kernels::AttentionRows r;
+    r.stacked = static_cast<const uint16_t*>(ds.data());
+    r.pitch = pitch;
+    r.q_offset = 0;
+    r.k_offset = 2 * q_row;
+    r.v_offset = 2 * q_row + kv_row;
+    r.rows = rows;
+    r.heads = heads;
+    r.kv_heads = kv_heads;
+    r.head_dim = hd;
+    r.rot = rot;
+    r.q_weight = static_cast<const uint16_t*>(dqw.data());
+    r.k_weight = static_cast<const uint16_t*>(dkw.data());
+    r.cos = static_cast<const float*>(dcos.data());
+    r.sin = static_cast<const float*>(dsin.data());
+    r.eps = 1e-6f;
+    r.q_out = static_cast<uint16_t*>(q2.data());
+    r.keys = static_cast<uint16_t*>(keys2.data());
+    r.values = static_cast<uint16_t*>(values2.data());
+    r.cache_at = static_cast<const int32_t*>(dat.data());
+    kernels::attention_rows_bf16(r);
+    kernels::mul_sigmoid_rows_bf16(static_cast<const uint16_t*>(datt.data()), static_cast<const uint16_t*>(ds.data()) + q_row, pitch,
+                                   static_cast<uint16_t*>(gated2.data()), rows, q_row);
+    size_t differ = 0;
+    const auto compare = [&](const DeviceBuffer& one, const DeviceBuffer& two, size_t bytes) {
+      std::vector<uint16_t> h1(bytes / 2), h2(bytes / 2);
+      copy_device_to_host(h1.data(), one.data(), bytes);
+      copy_device_to_host(h2.data(), two.data(), bytes);
+      for (size_t i = 0; i < h1.size(); ++i) differ += h1[i] != h2[i];
+    };
+    compare(q1, q2, q_bytes);
+    compare(keys1, keys2, cache_bytes);
+    compare(values1, values2, cache_bytes);
+    compare(gated1, gated2, q_bytes);
+    report(differ == 0, "attention rows: norm, rotation and cache write in one launch == the kernels one after the other, rotated width " + std::to_string(rot) + " (" +
+                            std::to_string(differ) + " values differ)");
+  }
   // the fused activation: silu then the product, each rounded, in one pass
   {
     const int64_t count = 200000;

@@ -625,6 +625,129 @@ void partial_rotary_f32_bf16(uint16_t* x, const float* cos_table, const float* s
   check_launch("partial_rotary_f32_bf16");
 }
 
+// The attention sublayer's rows in one pass, from the stacked product of its projections to what the paged attention
+// reads: one block per row, eight threads per vector of 256 (a thread a chunk of 32 elements: the chunk of
+// kernels::row_inv_rms). Queries and keys: inv = 1 / sqrt(mean x^2 + eps) with the chunks' sums by fused
+// multiply-adds in element order and added in chunk order, n = bf16(x inv (1 + weight)), then the rotation of
+// rotary_f32_kernel over the first `rot` elements of n, rounded once; the queries to q_out, the keys to their rows of
+// the cache; the values copied to theirs. The arithmetic of row_inv_rms, rms_norm_from_inv_bf16,
+// partial_rotary_f32_bf16 and scatter_rows_bf16 element for element.
+constexpr int kVector = 256, kVectorChunks = kVector / kNormChunk;
+
+__global__ void attention_rows_kernel(const kernels::AttentionRows p) {
+  extern __shared__ float shared[];  // [units][kVector] the normalized vectors; [units][kVectorChunks] sums; [units] scales
+  const int units = static_cast<int>(p.heads + p.kv_heads);
+  float* normed = shared;
+  float* sums = normed + units * kVector;
+  float* scale = sums + units * kVectorChunks;
+  const int64_t row = blockIdx.x;
+  const int u = threadIdx.x / kVectorChunks, c = threadIdx.x % kVectorChunks;
+  const bool query = u < p.heads;
+  const int head = query ? u : u - static_cast<int>(p.heads);
+  const uint16_t* src = p.stacked + row * p.pitch + (query ? p.q_offset : p.k_offset) + static_cast<int64_t>(head) * kVector + c * kNormChunk;
+  const uint16_t* weight = (query ? p.q_weight : p.k_weight) + c * kNormChunk;
+  uint4 packed[kNormChunk / 8], wpacked[kNormChunk / 8], vpacked[kNormChunk / 8];
+#pragma unroll
+  for (int j = 0; j < kNormChunk / 8; ++j) {
+    packed[j] = reinterpret_cast<const uint4*>(src)[j];
+    wpacked[j] = reinterpret_cast<const uint4*>(weight)[j];
+  }
+  const int64_t at = static_cast<int64_t>(p.cache_at[row]) * p.kv_heads * kVector + static_cast<int64_t>(head) * kVector + c * kNormChunk;
+  if (!query) {  // the values: copied to the cache as they are
+    const uint4* v4 = reinterpret_cast<const uint4*>(p.stacked + row * p.pitch + p.v_offset + static_cast<int64_t>(head) * kVector + c * kNormChunk);
+#pragma unroll
+    for (int j = 0; j < kNormChunk / 8; ++j) vpacked[j] = v4[j];
+    uint4* dst = reinterpret_cast<uint4*>(p.values + at);
+#pragma unroll
+    for (int j = 0; j < kNormChunk / 8; ++j) dst[j] = vpacked[j];
+  }
+  float x[kNormChunk], w[kNormChunk];
+#pragma unroll
+  for (int j = 0; j < kNormChunk / 8; ++j) {
+    const uint32_t words[4] = {packed[j].x, packed[j].y, packed[j].z, packed[j].w};
+    const uint32_t wwords[4] = {wpacked[j].x, wpacked[j].y, wpacked[j].z, wpacked[j].w};
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      x[j * 8 + 2 * k] = load_bf16(static_cast<uint16_t>(words[k] & 0xffffu));
+      x[j * 8 + 2 * k + 1] = load_bf16(static_cast<uint16_t>(words[k] >> 16));
+      w[j * 8 + 2 * k] = load_bf16(static_cast<uint16_t>(wwords[k] & 0xffffu));
+      w[j * 8 + 2 * k + 1] = load_bf16(static_cast<uint16_t>(wwords[k] >> 16));
+    }
+  }
+  float acc = 0.0f;
+#pragma unroll
+  for (int i = 0; i < kNormChunk; ++i) acc = fmaf(x[i], x[i], acc);
+  sums[u * kVectorChunks + c] = acc;
+  __syncthreads();
+  if (c == 0) {
+    float sum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kVectorChunks; ++k) sum = __fadd_rn(sum, sums[u * kVectorChunks + k]);
+    scale[u] = 1.0f / sqrtf(__fadd_rn(sum / static_cast<float>(kVector), p.eps));
+  }
+  __syncthreads();
+  const float inv = scale[u];
+  float n[kNormChunk];
+#pragma unroll
+  for (int i = 0; i < kNormChunk; ++i) {
+    n[i] = round_bf16(__fmul_rn(__fmul_rn(x[i], inv), __fadd_rn(1.0f, w[i])));
+    normed[u * kVector + c * kNormChunk + i] = n[i];
+  }
+  __syncthreads();
+  const int rot = static_cast<int>(p.rot), half = rot / 2;
+  const float* cos_row = p.cos + row * rot;
+  const float* sin_row = p.sin + row * rot;
+  uint32_t out[kNormChunk / 2];
+#pragma unroll
+  for (int i = 0; i < kNormChunk; i += 2) {
+    uint32_t pair[2];
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+      const int d = c * kNormChunk + i + e;  // the element of the vector
+      float value = n[i + e];
+      if (d < half) {
+        value = __fadd_rn(__fmul_rn(value, cos_row[d]), __fmul_rn(-normed[u * kVector + d + half], sin_row[d]));
+      } else if (d < rot) {
+        value = __fadd_rn(__fmul_rn(value, cos_row[d]), __fmul_rn(normed[u * kVector + d - half], sin_row[d]));
+      }
+      pair[e] = store_bf16(value);
+    }
+    out[i / 2] = pair[0] | (pair[1] << 16);
+  }
+  uint4* dst = reinterpret_cast<uint4*>(query ? p.q_out + (row * p.heads + head) * kVector + c * kNormChunk : p.keys + at);
+#pragma unroll
+  for (int j = 0; j < kNormChunk / 8; ++j) dst[j] = make_uint4(out[4 * j], out[4 * j + 1], out[4 * j + 2], out[4 * j + 3]);
+}
+
+void attention_rows_bf16(const AttentionRows& p) {
+  if (p.rows <= 0) return;
+  const int64_t units = p.heads + p.kv_heads;
+  if (p.head_dim != kVector) throw std::runtime_error("attention_rows_bf16: head_dim must be 256");
+  if (p.rot <= 0 || p.rot % 2 != 0 || p.rot > kVector) throw std::runtime_error("attention_rows_bf16: the rotated width must be even and within the head");
+  if (units <= 0 || units * kVectorChunks > 1024) throw std::runtime_error("attention_rows_bf16: too many heads for a block");
+  for (const void* q : {static_cast<const void*>(p.stacked), static_cast<const void*>(p.q_weight), static_cast<const void*>(p.k_weight),
+                        static_cast<const void*>(p.q_out), static_cast<const void*>(p.keys), static_cast<const void*>(p.values)})
+    if (reinterpret_cast<uintptr_t>(q) % 16 != 0) throw std::runtime_error("attention_rows_bf16: operands are read by 16 bytes: unaligned base");
+  if ((p.pitch | p.q_offset | p.k_offset | p.v_offset) % 8 != 0) throw std::runtime_error("attention_rows_bf16: the stacked columns must be 16-byte aligned");
+  const size_t shared = static_cast<size_t>(units) * (kVector + kVectorChunks + 1) * sizeof(float);
+  attention_rows_kernel<<<static_cast<unsigned>(p.rows), static_cast<unsigned>(units * kVectorChunks), shared, static_cast<cudaStream_t>(compute_stream())>>>(p);
+  check_launch("attention_rows_bf16");
+}
+
+__global__ void mul_sigmoid_rows_kernel(const uint16_t* a, const uint16_t* gate, uint16_t* out, int width, int64_t gate_pitch, int64_t count) {
+  const int64_t i = (static_cast<int64_t>(blockIdx.y) * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  const int64_t row = i / width;
+  out[i] = store_bf16(load_bf16(a[i]) * round_bf16(1.0f / (1.0f + expf(-load_bf16(gate[row * gate_pitch + (i - row * width)])))));
+}
+
+void mul_sigmoid_rows_bf16(const uint16_t* a, const uint16_t* gate, int64_t gate_pitch, uint16_t* out, int64_t rows, int64_t width) {
+  if (rows <= 0) return;
+  mul_sigmoid_rows_kernel<<<grid_for(rows * width), kThreads, 0, static_cast<cudaStream_t>(compute_stream())>>>(a, gate, out, static_cast<int>(width), gate_pitch,
+                                                                                                             rows * width);
+  check_launch("mul_sigmoid_rows_bf16");
+}
+
 void mul_sigmoid_bf16(const uint16_t* a, const uint16_t* gate, uint16_t* out, int64_t n) {
   if (n <= 0) return;
   mul_sigmoid_kernel<<<grid_for(n), kThreads, 0, static_cast<cudaStream_t>(compute_stream())>>>(a, gate, out, n);
