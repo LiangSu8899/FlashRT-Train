@@ -120,6 +120,7 @@ struct Run {
   int max_q = 0;            // 0: the batch's own maximum
   int64_t max_total_keys = 0;
   int block_rows = 0, buffers = 0;  // 0: the launch's pick
+  int group_warps = 0;
 };
 
 // The batch through the kernel: out [query tokens of the batch, q_heads, 256].
@@ -193,6 +194,7 @@ std::vector<uint16_t> run(const Geometry& g, const std::vector<const Seq*>& batc
   p.scratch = scratch.p;
   p.block_rows = r.block_rows;
   p.buffers = r.buffers;
+  p.group_warps = r.group_warps;
   flashrt_train::kernels::paged_attention_bf16(p);
   check(cudaDeviceSynchronize(), "paged attention");
   return d_out.download();
@@ -343,23 +345,28 @@ void checks() {
       }
 
       {  // every shape of the work a launch can take: the rows of a block, one or two tiles of K and V
-        const std::vector<const Seq*> upto[3] = {{&seqs[1], &seqs[2]}, {&seqs[0], &seqs[1], &seqs[2], &seqs[3]}, batch};  // 12, 30, 60 rows
+        const std::vector<const Seq*> upto[4] = {{&seqs[1], &seqs[2]}, {&seqs[0], &seqs[1], &seqs[2]}, {&seqs[0], &seqs[1], &seqs[2], &seqs[3]}, batch};
+        const int most[4] = {12, 24, 30, 60};  // the most rows of a sequence
         size_t differ = 0;
         int shapes = 0;
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < 4; ++i) {
           const std::vector<uint16_t> picked = run(g, upto[i], r, scale);
-          for (const int rows : {16, 32, 64}) {
-            if (rows < (i == 0 ? 12 : (i == 1 ? 30 : 60))) continue;
+          for (const int rows : {16, 24, 32, 64}) {
+            if (rows < most[i]) continue;
             for (const int buffers : {1, 2}) {
-              Run shaped = r;
-              shaped.block_rows = rows;
-              shaped.buffers = buffers;
-              differ += differing(run(g, upto[i], shaped, scale).data(), picked.data(), picked.size());
-              ++shapes;
+              for (const int group_warps : {1, 2}) {
+                if (rows == 24 && group_warps == 1) continue;  // the 24-row block: on two warps a group only
+                Run shaped = r;
+                shaped.block_rows = rows;
+                shaped.buffers = buffers;
+                shaped.group_warps = group_warps;
+                differ += differing(run(g, upto[i], shaped, scale).data(), picked.data(), picked.size());
+                ++shapes;
+              }
             }
           }
         }
-        expect(differ == 0, "block rows 16 / 32 / 64 and one or two tiles: " + std::to_string(shapes) + " shapes == the launch's pick" + tag);
+        expect(differ == 0, "block rows 16 / 24 / 32 / 64, one or two tiles, a group on one or two warps: " + std::to_string(shapes) + " shapes == the launch's pick" + tag);
       }
 
       if (chunk == 1024) {
