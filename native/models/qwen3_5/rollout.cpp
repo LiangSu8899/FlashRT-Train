@@ -52,8 +52,11 @@ Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, 
   if (pool_rows <= 0) pool_rows = max_sessions_ * max_len_;
   if (const char* rows = std::getenv("FRT_TRAIN_LM_DRAFT_WINDOW")) set_draft_window(std::atoll(rows));
   if (const char* how = std::getenv("FRT_TRAIN_LM_LINEAR")) {
-    if (std::string(how) != "stream" && std::string(how) != "blas") throw std::runtime_error("FRT_TRAIN_LM_LINEAR: stream or blas");
+    if (std::string(how) != "stream" && std::string(how) != "stream_sums" && std::string(how) != "blas") {
+      throw std::runtime_error("FRT_TRAIN_LM_LINEAR: stream, stream_sums or blas");
+    }
     stream_linear_ = std::string(how) == "stream";
+    stream_sums_ = std::string(how) == "stream_sums";
   }
   pool_blocks_ = (pool_rows + block_size_ - 1) / block_size_;
   blocks_.assign(static_cast<size_t>(max_sessions_), {});
@@ -141,16 +144,20 @@ Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, 
     }
   }
   has_draft_ = lead_part().params.count("mtp.fc.weight") != 0;
-  {
-    DeviceScope scope(lead_part().device);
-    draft_arena_ = std::make_unique<Arena>(1 << 20);
+  for (auto& owned : parts_) {
+    Part& part = *owned;
+    DeviceScope scope(part.device);
+    part.draft_arena = std::make_unique<Arena>(1 << 20);
     if (has_draft_) {
-      const size_t nbytes = static_cast<size_t>(pool_blocks_ * block_size_ * c.kv_heads * c.head_dim) * 2;
-      draft_keys_ = DeviceBuffer(nbytes);
-      draft_values_ = DeviceBuffer(nbytes);
-      last_final_ = DeviceBuffer(static_cast<size_t>(max_sessions_ * c.hidden) * 2);
-      zero_device(last_final_.data(), last_final_.nbytes());
+      const size_t nbytes = static_cast<size_t>(pool_blocks_ * block_size_ * part.kv_heads * c.head_dim) * 2;
+      part.draft_keys = DeviceBuffer(nbytes);
+      part.draft_values = DeviceBuffer(nbytes);
     }
+  }
+  if (has_draft_) {
+    DeviceScope scope(lead_part().device);
+    last_final_ = DeviceBuffer(static_cast<size_t>(max_sessions_ * c.hidden) * 2);
+    zero_device(last_final_.data(), last_final_.nbytes());
   }
   last_pos_.assign(static_cast<size_t>(max_sessions_), Pos{0, 0, 0});
   for (int32_t s = 0; s < max_sessions_; ++s) reset(s);
@@ -211,7 +218,9 @@ void Rollout::load(const std::string& dir) {
   // on the first; a projection's rows (its outputs) or columns (an output projection's inner dimension) by the heads
   // or channels of each share; what every head reads, to both.
   auto place = [&](const std::string& name, const std::vector<uint8_t>& host, const std::vector<int64_t>& shape, DType dtype) {
-    if (P == 1 || name.starts_with("mtp.") || name == "embed_tokens.weight") {
+    // (the draft head's layer is cut as a layer of the model; the projection that fuses its inputs and the norms
+    // before it are not)
+    if (P == 1 || name == "mtp.fc.weight" || name.starts_with("mtp.pre_fc_norm") || name == "embed_tokens.weight") {
       put(lead_part(), name, host.data(), host.size(), shape, dtype);
       return;
     }
@@ -461,10 +470,14 @@ void Rollout::fork(int32_t from, int32_t to) {
     }
   }
   if (has_draft_) {
+    for (auto& owned : parts_) {
+      Part& part = *owned;
+      DeviceScope scope(part.device);
+      const int64_t kv_row = part.kv_heads * c.head_dim;
+      copy_cache(part.draft_keys, kv_row);
+      copy_cache(part.draft_values, kv_row);
+    }
     DeviceScope scope(lead_part().device);
-    const int64_t kv_row = c.kv_heads * c.head_dim;
-    copy_cache(draft_keys_, kv_row);
-    copy_cache(draft_values_, kv_row);
     copy(last_final_, c.hidden, c.hidden);
   }
   sync();
@@ -486,7 +499,7 @@ int64_t Rollout::stream_segments(int64_t in, int64_t out) {
 
 void Rollout::product(Part& part, const uint16_t* x, const void* w, void* y, int64_t rows, int64_t in, int64_t out, bool f32_out) {
   const int64_t segments = stream_segments(in, out);
-  if (stream_linear_ && kernels::stream_linear_fits(in, out, segments)) {
+  if ((stream_linear_ || (stream_sums_ && f32_out)) && kernels::stream_linear_fits(in, out, segments)) {
     kernels::stream_linear_bf16(x, static_cast<const uint16_t*>(w), y, rows, in, out, segments, f32_out, compute_stream());
   } else if (f32_out) {
     part.blas->matmul(DType::BF16, DType::F32, false, x, rows, in, in, rows * in, true, w, out, in, in, out * in, y, out, rows * out, 1);

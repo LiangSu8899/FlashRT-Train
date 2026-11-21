@@ -207,6 +207,9 @@ class Rollout {
     uint16_t* final = nullptr;
     void* done = nullptr;    // events: the share's queue has reached the point marked; its copy from the peer is over
     void* copied = nullptr;
+    // the draft head's share: its heads' keys and values per session, laid out as an attention layer's, and its scratch
+    std::unique_ptr<Arena> draft_arena;
+    DeviceBuffer draft_keys, draft_values;
     const Param& param(const std::string& name) const;
     const uint16_t* w(const std::string& name) const { return static_cast<const uint16_t*>(param(name).data.data()); }
     uint16_t* alloc(int64_t rows, int64_t dim) { return static_cast<uint16_t*>(arena->alloc(static_cast<size_t>(rows * dim) * 2)); }
@@ -257,12 +260,22 @@ class Rollout {
   };
   void rotary_tables(const std::vector<Pos>& pos, std::vector<uint16_t>* cos16, std::vector<uint16_t>* sin16, std::vector<float>* cos32,
                      std::vector<float>* sin32) const;
-  // the draft head lives whole on the first share's device
-  void draft_fuse(const uint16_t* embedding, const uint16_t* state, const std::vector<DraftItem>& items, uint16_t** fused, uint16_t** normed);
-  void draft_fuse_at(const uint16_t* embedding, const uint16_t* state, int64_t m, const uint16_t* cos, const uint16_t* sin, const int32_t* at,
-                     uint16_t** fused, uint16_t** normed);
+  // The draft head. One share: whole on its device. Two: its layer is cut as the model's layers are (queries, keys
+  // and values by heads, the MLP by channels, the output projections by their inner dimension, the partial results
+  // joined); the projection that fuses its inputs and the head over the list stay on the first share. A draft is a
+  // guess: the cut changes its bits, never what is generated.
+  struct DraftRows {
+    std::array<uint16_t*, 2> fused{}, normed{};  // per share
+  };
+  void draft_fuse(const uint16_t* embedding, const uint16_t* state, const std::vector<DraftItem>& items, DraftRows* out);
+  void draft_fuse_at(const uint16_t* embedding, const uint16_t* state, int64_t m, const std::array<const uint16_t*, 2>& cos,
+                     const std::array<const uint16_t*, 2>& sin, const std::array<const int32_t*, 2>& at, DraftRows* out);
+  // mixed[p] = bf16(own[0] + own[1]) on every share, or on the first only: the shares' fp32 partial results of one of
+  // the draft layer's output projections (each rows_ * hidden floats long at least: what exchange() may copy)
+  void draft_join(const std::array<float*, 2>& own, const std::array<uint16_t*, 2>& mixed, int64_t n, bool first_only);
   void draft_fill_call(const std::vector<SessionRows>& rows, const std::vector<int64_t>& before);
-  uint16_t* draft_alloc(int64_t rows, int64_t dim) { return static_cast<uint16_t*>(draft_arena_->alloc(static_cast<size_t>(rows * dim) * 2)); }
+  uint16_t* draft_alloc(int64_t rows, int64_t dim) { return draft_alloc(lead_part(), rows, dim); }
+  static uint16_t* draft_alloc(Part& part, int64_t rows, int64_t dim) { return static_cast<uint16_t*>(part.draft_arena->alloc(static_cast<size_t>(rows * dim) * 2)); }
 
   Config config_;
   Profile profile_;
@@ -292,12 +305,12 @@ class Rollout {
   // the draft head: its keys and values per session, laid out as an attention layer's; the final state and the
   // rotary position of every session's last committed row (what the next row's token is fused with)
   bool has_draft_ = false;
-  std::unique_ptr<Arena> draft_arena_;
-  DeviceBuffer draft_keys_, draft_values_, last_final_;
+  DeviceBuffer last_final_;
   DeviceBuffer draft_list_ids_, draft_list_head_;  // the list's token ids [count] and its rows of lm_head [count, hidden]
   int64_t draft_list_count_ = 0;
   int64_t draft_window_ = 0;
   bool stream_linear_ = false;  // FRT_TRAIN_LM_LINEAR=stream
+  bool stream_sums_ = false;    // FRT_TRAIN_LM_LINEAR=stream_sums: only the products kept as fp32 sums (output projections, the head)
   std::vector<Pos> last_pos_;
 
   // the call in progress
