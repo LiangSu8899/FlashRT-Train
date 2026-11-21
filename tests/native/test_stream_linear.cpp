@@ -149,7 +149,7 @@ void bench(int64_t in, int64_t out, int64_t segments, int reps) {
   const double gigabytes = static_cast<double>(in * out) * 2 / 1e9;
   std::printf("in %lld, out %lld (%.1f MB of weights), segments %lld\n%6s %12s %10s %14s %10s %8s\n", static_cast<long long>(in), static_cast<long long>(out), gigabytes * 1e3,
               static_cast<long long>(segments), "rows", "stream ms", "GB/s", "cuBLASLt ms", "GB/s", "ratio");
-  for (const int64_t rows : {1, 4, 8, 16, 24, 32, 48, 64, 128, 256}) {
+  for (const int64_t rows : {1, 4, 8, 12, 16, 20, 24, 32, 48, 64, 128, 256}) {
     const double a = median_ms([&] { kernels::stream_linear_bf16(static_cast<const uint16_t*>(x.data()), static_cast<const uint16_t*>(w.data()), y.data(), rows, in, out, segments, false); }, reps);
     const double b = median_ms([&] { blas.linear_bf16(x.data(), w.data(), nullptr, y2.data(), rows, in, out); }, reps);
     std::printf("%6lld %12.3f %10.0f %14.3f %10.0f %8.2f\n", static_cast<long long>(rows), a, gigabytes / (a * 1e-3), b, gigabytes / (b * 1e-3), b / a);

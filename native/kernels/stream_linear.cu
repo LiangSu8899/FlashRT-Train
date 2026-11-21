@@ -196,6 +196,134 @@ __global__ void k_stream_linear(const Args a, int row0) {
   }
 }
 
+// The same products with the operands' roles exchanged: the weights are the product's 16-row operand (a warp owns a
+// slab of 16 output columns, two weight rows a lane) and the call's rows its 8-column operand, kRows tiles of 8 rows a
+// pass. A step's two products take the same 16 inputs each, in the same slots, as above: an element's terms and
+// their order are the same. A pass of 24 rows is then three products a slab and step where two 16-row tiles take
+// four, and 8 rows take half of what a 16-row tile takes.
+template <int kRows, int kDepth>
+__global__ void k_stream_linear_across(const Args a, int row0) {
+  constexpr int kColumns = 16, kFloats = kRows * 4;
+  extern __shared__ float partial[];  // with segments > 1: [turn parity, when a block takes several][team][segment][lane][row tile][4]
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  const int segment = warp % a.segments, team = warp / a.segments, teams = (blockDim.x >> 5) / a.segments;
+  const int64_t slabs = (a.out + kColumns - 1) / kColumns;
+  const int64_t lo = slabs * blockIdx.x / gridDim.x, hi = slabs * (blockIdx.x + 1) / gridDim.x;
+  const int turns = static_cast<int>((hi - lo + teams - 1) / teams);
+  const int64_t seg_len = a.in / a.segments;
+  const int groups = static_cast<int>(seg_len / (32 * kDepth));
+  for (int turn = 0; turn < turns; ++turn) {
+    const int64_t n0 = (lo + static_cast<int64_t>(turn) * teams + team) * kColumns;
+    const bool live = n0 < hi * kColumns;
+    float acc[kRows][4];
+#pragma unroll
+    for (int r = 0; r < kRows; ++r)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) acc[r][i] = 0.0f;
+    if (live) {
+      // the lane's two weight rows (columns g and g + 8 of the slab) and its row of every row tile; past the end: the
+      // last one, unused
+      const uint4* wp[2];
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int64_t n = min(n0 + 8 * h + g, a.out - 1);
+        wp[h] = reinterpret_cast<const uint4*>(a.w + n * a.in + segment * seg_len) + t;
+      }
+      const uint4* xp[kRows];
+#pragma unroll
+      for (int r = 0; r < kRows; ++r) {
+        const int64_t row = min(static_cast<int64_t>(row0 + 8 * r + g), static_cast<int64_t>(a.rows - 1));
+        xp[r] = reinterpret_cast<const uint4*>(a.x + row * a.in + segment * seg_len) + t;
+      }
+      uint4 wv[kDepth][2], xv[kDepth][kRows];
+#pragma unroll
+      for (int d = 0; d < kDepth; ++d) {
+        wv[d][0] = wp[0][4 * d];
+        wv[d][1] = wp[1][4 * d];
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) xv[d][r] = xp[r][4 * d];
+      }
+      for (int step = 0; step < groups; ++step) {
+        uint4 wn[kDepth][2], xn[kDepth][kRows];
+        const int next = 4 * kDepth * min(step + 1, groups - 1);  // the last group reads its own words again
+#pragma unroll
+        for (int d = 0; d < kDepth; ++d) {
+          wn[d][0] = wp[0][next + 4 * d];
+          wn[d][1] = wp[1][next + 4 * d];
+#pragma unroll
+          for (int r = 0; r < kRows; ++r) xn[d][r] = xp[r][next + 4 * d];
+        }
+#pragma unroll
+        for (int d = 0; d < kDepth; ++d) {
+#pragma unroll
+          for (int r = 0; r < kRows; ++r) {
+            mma_bf16(acc[r], wv[d][0].x, wv[d][1].x, wv[d][0].y, wv[d][1].y, xv[d][r].x, xv[d][r].y);
+            mma_bf16(acc[r], wv[d][0].z, wv[d][1].z, wv[d][0].w, wv[d][1].w, xv[d][r].z, xv[d][r].w);
+          }
+        }
+#pragma unroll
+        for (int d = 0; d < kDepth; ++d) {
+          wv[d][0] = wn[d][0];
+          wv[d][1] = wn[d][1];
+#pragma unroll
+          for (int r = 0; r < kRows; ++r) xv[d][r] = xn[d][r];
+        }
+      }
+    }
+
+    if (a.segments > 1) {  // the segments' sums, added in order by the warp of the team's first segment
+      float* base = partial + (a.alternate ? static_cast<size_t>(turn & 1) * blockDim.x * kFloats : 0);
+      float* mine = base + ((static_cast<size_t>(team) * a.segments + segment) * 32 + lane) * kFloats;
+      if (live) {
+#pragma unroll
+        for (int r = 0; r < kRows; ++r)
+#pragma unroll
+          for (int i = 0; i < 4; ++i) mine[r * 4 + i] = acc[r][i];
+      }
+      __syncthreads();
+      if (segment != 0 || !live) continue;
+      for (int other_segment = 1; other_segment < a.segments; ++other_segment) {
+        const float* other = base + ((static_cast<size_t>(team) * a.segments + other_segment) * 32 + lane) * kFloats;
+#pragma unroll
+        for (int r = 0; r < kRows; ++r)
+#pragma unroll
+          for (int i = 0; i < 4; ++i) acc[r][i] += other[r * 4 + i];
+      }
+    }
+    if (!live) continue;
+    // the lane holds rows 2t, 2t + 1 of every row tile for its two columns
+#pragma unroll
+    for (int r = 0; r < kRows; ++r)
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int64_t n = n0 + 8 * h + g;
+        if (n >= a.out) continue;
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          const int64_t row = row0 + 8 * r + 2 * t + e;
+          if (row >= a.rows) continue;
+          const float v = acc[r][2 * h + e];
+          if (a.f32_out) {
+            static_cast<float*>(a.y)[row * a.out + n] = v;
+          } else {
+            static_cast<uint16_t*>(a.y)[row * a.out + n] = __bfloat16_as_ushort(__float2bfloat16_rn(v));
+          }
+        }
+      }
+  }
+}
+
+// A kernel of the two layouts: its slab of output columns, the fp32 sums a lane keeps, and the function.
+template <int kRowTiles, int kTiles, int kDepth>
+struct Down {
+  static constexpr int kColumns = 8 * kTiles, kFloats = kRowTiles * kTiles * 4;
+  static auto kernel() { return k_stream_linear<kRowTiles, kTiles, kDepth>; }
+};
+template <int kRows, int kDepth>
+struct Across {
+  static constexpr int kColumns = 16, kFloats = kRows * 4;
+  static auto kernel() { return k_stream_linear_across<kRows, kDepth>; }
+};
 
 int env_int(const char* name, int fallback) {
   const char* v = std::getenv(name);
@@ -228,14 +356,14 @@ Device device_shape() {
 // `spread` blocks per multiprocessor (as far as there are slabs), each with a team per slab of its even share, as far
 // as the registers of a multiprocessor's blocks fit it: then every multiprocessor reads for the whole launch. With 0:
 // blocks of `warps` warps, a team a slab.
-template <int kRowTiles, int kTiles, int kDepth>
+template <typename Kernel>
 void launch(const Args& given, int row0, int warps, int spread, cudaStream_t stream) {
   Args a = given;
-  const int64_t slabs = (a.out + 8 * kTiles - 1) / (8 * kTiles);
+  const int64_t slabs = (a.out + Kernel::kColumns - 1) / Kernel::kColumns;
   // the warps a multiprocessor holds of this kernel: by its registers, and lowered when a launch is refused
   static int most = [] {
     cudaFuncAttributes attributes;
-    const int count = cudaFuncGetAttributes(&attributes, k_stream_linear<kRowTiles, kTiles, kDepth>) == cudaSuccess ? std::max(1, attributes.numRegs) : 255;
+    const int count = cudaFuncGetAttributes(&attributes, Kernel::kernel()) == cudaSuccess ? std::max(1, attributes.numRegs) : 255;
     return std::max(1, std::min(32, 65536 / (32 * ((count + 7) / 8 * 8))));
   }();
   for (;;) {
@@ -245,7 +373,7 @@ void launch(const Args& given, int row0, int warps, int spread, cudaStream_t str
       const Device device = device_shape();
       int64_t fit = std::max<int64_t>(1, most / spread / a.segments);  // teams of one block
       if (a.segments > 1) {  // and the two turns' sums of the block within its shared memory
-        const size_t team_sums = static_cast<size_t>(a.segments) * 32 * kRowTiles * kTiles * 4 * sizeof(float) * 2;
+        const size_t team_sums = static_cast<size_t>(a.segments) * 32 * Kernel::kFloats * sizeof(float) * 2;
         fit = std::max<int64_t>(1, std::min<int64_t>(fit, static_cast<int64_t>(device.shared / spread / team_sums)));
       }
       blocks = std::min<int64_t>(slabs, static_cast<int64_t>(device.multiprocessors) * spread);
@@ -253,18 +381,18 @@ void launch(const Args& given, int row0, int warps, int spread, cudaStream_t str
     }
     const int block_warps = static_cast<int>(teams) * a.segments;
     a.alternate = (slabs + blocks - 1) / blocks > teams ? 1 : 0;
-    const size_t smem = a.segments > 1 ? static_cast<size_t>(block_warps) * 32 * kRowTiles * kTiles * 4 * sizeof(float) * (a.alternate ? 2 : 1) : 0;
+    const size_t smem = a.segments > 1 ? static_cast<size_t>(block_warps) * 32 * Kernel::kFloats * sizeof(float) * (a.alternate ? 2 : 1) : 0;
     if (smem > (48u << 10)) {
       static size_t reserved[64] = {};  // the attribute belongs to a device's context: per device, the most asked so far
       int device = 0;
       cudaGetDevice(&device);
       if (device < 0 || device >= 64 || reserved[device] < smem) {
-        if (cudaFuncSetAttribute(k_stream_linear<kRowTiles, kTiles, kDepth>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)) != cudaSuccess)
+        if (cudaFuncSetAttribute(Kernel::kernel(), cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)) != cudaSuccess)
           throw std::runtime_error("stream linear: cannot reserve " + std::to_string(smem) + " bytes of shared memory");
         if (device >= 0 && device < 64) reserved[device] = smem;
       }
     }
-    k_stream_linear<kRowTiles, kTiles, kDepth><<<static_cast<unsigned>(blocks), block_warps * 32, smem, stream>>>(a, row0);
+    Kernel::kernel()<<<static_cast<unsigned>(blocks), block_warps * 32, smem, stream>>>(a, row0);
     if (spread > 0 && block_warps > a.segments && cudaPeekAtLastError() == cudaErrorLaunchOutOfResources) {
       cudaGetLastError();
       most = (block_warps - a.segments) * spread;
@@ -278,15 +406,25 @@ template <int kRowTiles>
 void launch_shape(const Args& a, int row0, int warps, int tiles, int depth, int spread, cudaStream_t stream) {
   const int key = tiles * 10 + depth;
   switch (key) {
-    case 11: return launch<kRowTiles, 1, 1>(a, row0, warps, spread, stream);
-    case 12: return launch<kRowTiles, 1, 2>(a, row0, warps, spread, stream);
-    case 14: return launch<kRowTiles, 1, 4>(a, row0, warps, spread, stream);
-    case 21: return launch<kRowTiles, 2, 1>(a, row0, warps, spread, stream);
-    case 22: return launch<kRowTiles, 2, 2>(a, row0, warps, spread, stream);
-    case 24: return launch<kRowTiles, 2, 4>(a, row0, warps, spread, stream);
-    case 41: return launch<kRowTiles, 4, 1>(a, row0, warps, spread, stream);
-    case 42: return launch<kRowTiles, 4, 2>(a, row0, warps, spread, stream);
+    case 11: return launch<Down<kRowTiles, 1, 1>>(a, row0, warps, spread, stream);
+    case 12: return launch<Down<kRowTiles, 1, 2>>(a, row0, warps, spread, stream);
+    case 14: return launch<Down<kRowTiles, 1, 4>>(a, row0, warps, spread, stream);
+    case 21: return launch<Down<kRowTiles, 2, 1>>(a, row0, warps, spread, stream);
+    case 22: return launch<Down<kRowTiles, 2, 2>>(a, row0, warps, spread, stream);
+    case 24: return launch<Down<kRowTiles, 2, 4>>(a, row0, warps, spread, stream);
+    case 41: return launch<Down<kRowTiles, 4, 1>>(a, row0, warps, spread, stream);
+    case 42: return launch<Down<kRowTiles, 4, 2>>(a, row0, warps, spread, stream);
     default: throw std::runtime_error("stream linear: no kernel of " + std::to_string(tiles) + " column tiles and depth " + std::to_string(depth));
+  }
+}
+
+template <int kRows>
+void launch_across(const Args& a, int row0, int warps, int depth, int spread, cudaStream_t stream) {
+  switch (depth) {
+    case 1: return launch<Across<kRows, 1>>(a, row0, warps, spread, stream);
+    case 2: return launch<Across<kRows, 2>>(a, row0, warps, spread, stream);
+    case 4: return launch<Across<kRows, 4>>(a, row0, warps, spread, stream);
+    default: throw std::runtime_error("stream linear: no kernel of depth " + std::to_string(depth));
   }
 }
 
@@ -317,11 +455,38 @@ void stream_linear_bf16(const uint16_t* x, const uint16_t* w, void* y, int64_t r
   static const int forced_warps = env_int("FRT_STREAM_LINEAR_WARPS", 0), forced_rows = env_int("FRT_STREAM_LINEAR_ROWS", 0);
   static const int forced_tiles = env_int("FRT_STREAM_LINEAR_TILES", 0), forced_depth = env_int("FRT_STREAM_LINEAR_DEPTH", 0);
   static const int spread = env_int("FRT_STREAM_LINEAR_SPREAD", 1);  // blocks per multiprocessor; 0: blocks of `warps` warps
+  // The weights as the products' 16-row operand ("across") for calls of up to 16 rows, as their 8-column operand
+  // ("down") for more: the same products of the same operands either way. FRT_STREAM_LINEAR_LAYOUT=across|down forces one.
+  static const int forced_layout = [] {
+    const char* v = std::getenv("FRT_STREAM_LINEAR_LAYOUT");
+    if (v == nullptr) return 0;
+    return std::string(v) == "across" ? 1 : (std::string(v) == "down" ? 2 : 0);
+  }();
+  const bool across = forced_layout != 0 ? forced_layout == 1 : rows <= 16;
   int warps = forced_warps > 0 ? forced_warps : 8;
   warps = std::max(static_cast<int>(segments), warps / static_cast<int>(segments) * static_cast<int>(segments));
   const int64_t steps = in / segments / 32;
   const cudaStream_t s = static_cast<cudaStream_t>(stream);
-  for (int64_t row0 = 0; row0 < rows;) {
+  for (int64_t row0 = 0; across && row0 < rows;) {
+    const int64_t left = rows - row0;
+    int tiles = static_cast<int>(std::min<int64_t>(8, (left + 7) / 8));  // of 8 rows: 1, 2, 3, 4, 6 or 8 a pass
+    if (forced_rows > 0) tiles = std::max(tiles, std::min(8, (forced_rows + 7) / 8));
+    if (tiles == 5) tiles = 6;
+    if (tiles == 7) tiles = 8;
+    int depth = forced_depth > 0 ? forced_depth : (tiles == 1 || tiles == 3 || tiles == 4 ? 4 : 2);
+    while (depth > 1 && steps % depth != 0) depth /= 2;
+    const int at = static_cast<int>(row0);
+    switch (tiles) {
+      case 1: launch_across<1>(a, at, warps, depth, spread, s); break;
+      case 2: launch_across<2>(a, at, warps, depth, spread, s); break;
+      case 3: launch_across<3>(a, at, warps, depth, spread, s); break;
+      case 4: launch_across<4>(a, at, warps, depth, spread, s); break;
+      case 6: launch_across<6>(a, at, warps, depth, spread, s); break;
+      default: launch_across<8>(a, at, warps, depth, spread, s); break;
+    }
+    row0 += 8 * tiles;
+  }
+  for (int64_t row0 = 0; !across && row0 < rows;) {
     const int64_t left = rows - row0;
     int pass = left > 32 ? 64 : (left > 16 ? 32 : 16);
     if (forced_rows > 0) pass = std::max(pass, forced_rows);
