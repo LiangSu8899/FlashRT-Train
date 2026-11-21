@@ -165,6 +165,39 @@ void sampler_checks() {
     return host;
   };
   const std::vector<int64_t> tokens = draw(logits, seed, position);
+  {  // a row's columns cut over several blocks (a call of few rows, with scratch): the same draws
+    size_t differ = 0;
+    for (int64_t n : {int64_t{1}, int64_t{4}, int64_t{24}, int64_t{40}, static_cast<int64_t>(rows)}) {
+      n = std::min<int64_t>(n, rows);
+      const std::vector<float> l(logits.begin(), logits.begin() + static_cast<size_t>(n) * vocab);
+      const std::vector<uint64_t> s(seed.begin(), seed.begin() + n);
+      const std::vector<int64_t> p(position.begin(), position.begin() + n);
+      const DeviceBuffer dl = upload(l), ds = upload(s), dp = upload(p), dt = upload(std::vector<float>(p.size(), 1.0f));
+      DeviceBuffer out(p.size() * 8), scratch(static_cast<size_t>(kernels::sample_scratch_bytes(n)));
+      kernels::sample_gumbel_rows_f32(static_cast<const float*>(dl.data()), static_cast<const uint64_t*>(ds.data()), static_cast<const int64_t*>(dp.data()),
+                                      static_cast<const float*>(dt.data()), static_cast<int64_t*>(out.data()), n, vocab, scratch.data());
+      std::vector<int64_t> host(p.size());
+      copy_device_to_host(host.data(), out.data(), host.size() * 8);
+      for (int64_t r = 0; r < n; ++r) differ += host[static_cast<size_t>(r)] != tokens[static_cast<size_t>(r)];
+    }
+    // and over a vocabulary of many columns a thread
+    const int wide = 70001, few = 5;
+    std::vector<float> l(static_cast<size_t>(few) * wide);
+    for (float& v : l) v = normal(rng);
+    const std::vector<uint64_t> s(few, 7);
+    const std::vector<int64_t> p = {3, 99, 1000, 77777, 5};
+    const DeviceBuffer dl = upload(l), ds = upload(s), dp = upload(p), dt = upload(std::vector<float>(p.size(), 0.7f));
+    DeviceBuffer plain(p.size() * 8), cut(p.size() * 8), scratch(static_cast<size_t>(kernels::sample_scratch_bytes(few)));
+    kernels::sample_gumbel_rows_f32(static_cast<const float*>(dl.data()), static_cast<const uint64_t*>(ds.data()), static_cast<const int64_t*>(dp.data()),
+                                    static_cast<const float*>(dt.data()), static_cast<int64_t*>(plain.data()), few, wide);
+    kernels::sample_gumbel_rows_f32(static_cast<const float*>(dl.data()), static_cast<const uint64_t*>(ds.data()), static_cast<const int64_t*>(dp.data()),
+                                    static_cast<const float*>(dt.data()), static_cast<int64_t*>(cut.data()), few, wide, scratch.data());
+    std::vector<int64_t> a(p.size()), b(p.size());
+    copy_device_to_host(a.data(), plain.data(), a.size() * 8);
+    copy_device_to_host(b.data(), cut.data(), b.size() * 8);
+    for (size_t r = 0; r < a.size(); ++r) differ += a[r] != b[r];
+    report(differ == 0, "draws: a row's columns over several blocks == one block a row (" + std::to_string(differ) + " draws differ)");
+  }
   auto z_score = [&](double temperature) {
     std::vector<double> p(vocab);
     double m = z[0], sum = 0.0;

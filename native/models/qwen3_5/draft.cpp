@@ -411,13 +411,14 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
     kernels::add_bf16(y[0], down[0], y[0], m * H);
     rms_norm(*lead.draft_arena, y[0], w("mtp.norm.weight"), prev, c.norm_eps, m, H);
     int64_t* out = static_cast<int64_t*>(drafted[static_cast<size_t>(j)].data());
+    void* scratch = lead.draft_arena->alloc(static_cast<size_t>(kernels::sample_scratch_bytes(m)));
     if (draft_list_count_ > 0) {
       const int64_t* list = static_cast<const int64_t*>(draft_list_ids_.data());
       uint16_t* logits = draft_alloc(m, draft_list_count_);
       product(lead, prev, draft_list_head_.data(), logits, m, H, draft_list_count_, false);
       if (sampled) {
         kernels::sample_gumbel_listed_bf16(logits, list, static_cast<const uint64_t*>(seed.data()), static_cast<const int64_t*>(where.data()) + j * m,
-                                           static_cast<const float*>(temp.data()), out, m, draft_list_count_);
+                                           static_cast<const float*>(temp.data()), out, m, draft_list_count_, scratch);
       } else {
         kernels::argmax_listed_bf16(logits, list, out, m, draft_list_count_);
       }
@@ -427,7 +428,7 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
       product(lead, prev, head.data.data(), logits, m, head.shape[1], head.shape[0], false);
       if (sampled) {
         kernels::sample_gumbel_rows_bf16(logits, static_cast<const uint64_t*>(seed.data()), static_cast<const int64_t*>(where.data()) + j * m,
-                                         static_cast<const float*>(temp.data()), out, m, c.vocab);
+                                         static_cast<const float*>(temp.data()), out, m, c.vocab, scratch);
       } else {
         kernels::argmax_rows_bf16(logits, out, m, c.vocab);
       }

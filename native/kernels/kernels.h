@@ -279,17 +279,20 @@ void log_prob_rows_bf16(const uint16_t* logits, const int64_t* ids, float* log_p
 // (z_i / T + G_i), G_i a standard Gumbel variate from Philox4x32-10 at counter (i, position[row]) under key
 // seed[row], the lowest index on ties. The draw depends on the row's logits, its seed and its position: the same
 // token whatever batch, call or step the row is computed in.
+// `scratch` (sample_scratch_bytes(rows) of this device's memory, or null), here and in the draws below: with it a
+// call of few rows cuts each row's columns over several blocks and merges their winners; the token is the same.
+int64_t sample_scratch_bytes(int64_t rows);
 void sample_gumbel_rows_f32(const float* logits, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token, int64_t rows,
-                            int64_t vocab);
+                            int64_t vocab, void* scratch = nullptr);
 void sample_gumbel_rows_bf16(const uint16_t* logits, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token, int64_t rows,
-                             int64_t vocab);
+                             int64_t vocab, void* scratch = nullptr);
 // token[row] = the index of the row's largest logit, the lowest on ties.
 void argmax_rows_bf16(const uint16_t* logits, int64_t* token, int64_t rows, int64_t vocab);
 // The two over a list of the vocabulary: logits [rows, count], column i the token ids[i] (ascending). A token's noise
 // is its noise in the draw over the whole vocabulary, so the listed draw is that draw whenever its token is on the
 // list and the list holds every token the full draw could have preferred to it.
 void sample_gumbel_listed_bf16(const uint16_t* logits, const int64_t* ids, const uint64_t* seed, const int64_t* position, const float* temperature,
-                               int64_t* token, int64_t rows, int64_t count);
+                               int64_t* token, int64_t rows, int64_t count, void* scratch = nullptr);
 void argmax_listed_bf16(const uint16_t* logits, const int64_t* ids, int64_t* token, int64_t rows, int64_t count);
 // The pieces of a draw and of a log-probability when a row's logits are held in shares of the vocabulary (a model cut
 // over devices): logits [rows, count] of the tokens first .. first + count - 1.
@@ -299,9 +302,9 @@ void argmax_listed_bf16(const uint16_t* logits, const int64_t* ids, int64_t* tok
 //                        log sum exp over the row = M + log(sum over shares of s exp(m - M)), M the largest m.
 //   pick_rows            out[row] = logits[row, index[row]] in fp32, for the rows whose index is not negative.
 void sample_gumbel_share_f32(const float* logits, int64_t first, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token,
-                             float* score, int64_t rows, int64_t count);
+                             float* score, int64_t rows, int64_t count, void* scratch = nullptr);
 void sample_gumbel_share_bf16(const uint16_t* logits, int64_t first, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token,
-                              float* score, int64_t rows, int64_t count);
+                              float* score, int64_t rows, int64_t count, void* scratch = nullptr);
 void max_sum_exp_rows_f32(const float* logits, float* max_out, float* sum_out, int64_t rows, int64_t count);
 void max_sum_exp_rows_bf16(const uint16_t* logits, float* max_out, float* sum_out, int64_t rows, int64_t count);
 void pick_rows_f32(const float* logits, const int64_t* index, float* out, int64_t rows, int64_t count);
@@ -315,11 +318,13 @@ void wait_sequence(const int* peer_flag, int sequence, int* late);
 // A sublayer's close over an fp32 residual stream in one launch, with the rounding points and the orders of the
 // kernels it stands for: y = bf16(a + b) (sum_f32_to_bf16; a and b null: the bf16 y given), x += y (add_f32_bf16),
 // out = the norm of x under `weight` in bf16 (row_inv_rms_f32, rms_norm_from_inv_f32_to_bf16). With peer_flag: every
-// row first waits, on the device, for the peer's mark of `sequence` (wait_sequence), so a and b may lie on the peer.
+// row first waits, on the device, for the peer's mark of `sequence` (wait_sequence), so a and b may lie on the peer;
+// with own_flag the kernel writes this device's mark of `sequence` itself before it waits (mark_sequence, without its
+// launch: the kernel is queued behind this device's result).
 // add_norm_fits: whether a row of `dim` elements is one this kernel takes.
 bool add_norm_fits(int64_t dim);
 void add_norm_f32_stream(const float* a, const float* b, const uint16_t* y, float* x, const float* weight, uint16_t* out, int64_t rows, int64_t dim,
-                         float eps, const int* peer_flag = nullptr, int sequence = 0, int* late = nullptr);
+                         float eps, const int* peer_flag = nullptr, int sequence = 0, int* late = nullptr, int* own_flag = nullptr);
 // out = bf16(a + b): two fp32 partial results of one product (its inner dimension cut in two) summed and rounded once.
 void sum_f32_to_bf16(const float* a, const float* b, uint16_t* out, int64_t n);
 // The Philox words behind the noise of indices 0 .. count - 1 at (seed, position), on the device and on the host.

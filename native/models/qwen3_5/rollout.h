@@ -193,7 +193,7 @@ class Rollout {
     DeviceBuffer apply;  // the call in progress: per session, how many staged rows precede its rows
     DeviceBuffer scratch;
     // the call in progress
-    DeviceBuffer slot, row_session, row_begin, commit, block_table, q_begin, seq_len, cos, sin;
+    DeviceBuffer slot, row_session, row_begin, commit, block_table, cache_at, q_begin, seq_len, cos, sin;
     uint16_t* x = nullptr;   // the residual stream, bf16 (under fp32_stream: the rows' input embeddings rounded)
     float* xf = nullptr;     // the residual stream in fp32 (fp32_stream)
     float* inv = nullptr;
@@ -245,8 +245,10 @@ class Rollout {
     const float* second = nullptr;
     const int* flag = nullptr;
     int sequence = 0;
+    int* mark = nullptr;  // the share's own flag, left for its reader to write (exchange(true))
   };
-  std::array<Operands, 2> exchange();
+  // reader_marks: the kernel that reads the results writes its share's mark itself (direct exchange only)
+  std::array<Operands, 2> exchange(bool reader_marks = false);
   void rotate();
   // `nbytes` of `from`'s memory, as its queue leaves them, into `to`'s
   void transfer(Part& from, const void* src, Part& to, void* dst, size_t nbytes);

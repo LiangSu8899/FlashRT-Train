@@ -576,7 +576,7 @@ void Rollout::transfer(Part& from, const void* src, Part& to, void* dst, size_t 
 // again only two sublayers on (own alternates, rotate()), after it has seen that mark: no copy, no event, nothing the
 // host waits for. Two devices without it: events and peer copies order the two queues. One device: the other
 // share's buffer is read as it is.
-std::array<Rollout::Operands, 2> Rollout::exchange() {
+std::array<Rollout::Operands, 2> Rollout::exchange(bool reader_marks) {
   Part& a = *parts_[0];
   Part& b = *parts_[1];
   const size_t nbytes = static_cast<size_t>(rows_ * config_.hidden) * 4;
@@ -585,9 +585,14 @@ std::array<Rollout::Operands, 2> Rollout::exchange() {
   ops[0].second = ops[1].second = b.own;
   if (direct_) {
     const int sequence = ++sequence_;
-    for (Part* part : {&a, &b}) {
-      DeviceScope scope(part->device);
-      kernels::mark_sequence(static_cast<int*>(part->marks.data()), sequence);
+    if (reader_marks) {
+      ops[0].mark = static_cast<int*>(a.marks.data());
+      ops[1].mark = static_cast<int*>(b.marks.data());
+    } else {
+      for (Part* part : {&a, &b}) {
+        DeviceScope scope(part->device);
+        kernels::mark_sequence(static_cast<int*>(part->marks.data()), sequence);
+      }
     }
     ops[0].flag = static_cast<const int*>(b.marks.data());
     ops[1].flag = static_cast<const int*>(a.marks.data());
@@ -675,18 +680,9 @@ void Rollout::attention_layer(Part& part, int64_t layer) {
   // the rows' keys and values into their sessions' caches, then every row attends below its own limit
   uint16_t* keys = static_cast<uint16_t*>(part.keys[static_cast<size_t>(layer)].data());
   uint16_t* values = static_cast<uint16_t*>(part.values[static_cast<size_t>(layer)].data());
-  for (int64_t s = 0; s < sessions_; ++s) {
-    const int64_t first = row_begin_host_[static_cast<size_t>(s)], count = row_begin_host_[static_cast<size_t>(s) + 1] - first;
-    const int32_t session = slot_host_[static_cast<size_t>(s)];
-    const int64_t length = lengths_[static_cast<size_t>(session)];
-    for (int64_t t = 0; t < count;) {  // the rows' runs within a cache block
-      const int64_t n = std::min(count - t, block_size_ - (length + t) % block_size_);
-      const int64_t at = cache_row(session, length + t) * kv_row;
-      kernels::copy_rows(keys + at, kv_row * 2, k + (first + t) * kv_row, kv_row * 2, kv_row * 2, n);
-      kernels::copy_rows(values + at, kv_row * 2, v + (first + t) * kv_row, kv_row * 2, kv_row * 2, n);
-      t += n;
-    }
-  }
+  const int32_t* at = static_cast<const int32_t*>(part.cache_at.data());
+  kernels::scatter_rows_bf16(keys, at, k, R, kv_row);
+  kernels::scatter_rows_bf16(values, at, v, R, kv_row);
   lap("attention: norms, rotary, cache write");
   uint16_t* attended = part.alloc(R, part.heads * hd);
   attend(part, part.heads, part.kv_heads, q, keys, values, static_cast<const int32_t*>(part.block_table.data()), static_cast<const int32_t*>(part.q_begin.data()),
@@ -862,6 +858,7 @@ void Rollout::append(const std::vector<SessionRows>& rows) {
   std::vector<uint16_t> cos_host, sin_host;
   std::vector<float> cos_wide, sin_wide;
   std::vector<int64_t> before;
+  std::vector<int32_t> cache_at;  // where each row lies in the attention caches
   row_seq_host_.clear();
   row_pos_host_.clear();
   row_slot_host_.clear();
@@ -888,6 +885,7 @@ void Rollout::append(const std::vector<SessionRows>& rows) {
       row_seq_host_.push_back(length + t);
       row_pos_host_.push_back(Pos{r.pos[t], r.pos[r.count + t], r.pos[2 * r.count + t]});
       row_slot_host_.push_back(r.session);
+      cache_at.push_back(static_cast<int32_t>(cache_row(r.session, length + t)));
     }
     // the attention takes a few query tokens per sequence: a session's rows go in as consecutive pieces over the
     // same cache, each seeing the keys up to its last token
@@ -925,6 +923,7 @@ void Rollout::append(const std::vector<SessionRows>& rows) {
     part.q_begin = upload(q_begin);
     part.seq_len = upload(seq_len);
     part.block_table = upload(block_table);
+    part.cache_at = upload(cache_at);
     part.cos = stream ? upload(cos_wide) : upload(cos_host);
     part.sin = stream ? upload(sin_wide) : upload(sin_host);
     // activations of the call: a bump arena sized for it (a layer's buffers are released when the layer is done)
@@ -1031,14 +1030,14 @@ void Rollout::append(const std::vector<SessionRows>& rows) {
   const bool fused = stream && !tap && kernels::add_norm_fits(c.hidden);
   auto close = [&](const std::string& next_norm, bool last) {
     std::array<Operands, 2> ops;
-    if (cut) ops = exchange();
+    if (cut) ops = exchange(true);
     each([&](Part& part) {
       const Operands& o = ops[static_cast<size_t>(part.index)];
       const float* weight = static_cast<const float*>(part.param(next_norm + ".f32").data.data());
       uint16_t* out = last ? part.final : part.h;
       if (cut) {
         kernels::add_norm_f32_stream(o.first, o.second, nullptr, part.xf, weight, out, R, c.hidden, c.norm_eps, o.flag, o.sequence,
-                                     o.flag != nullptr ? static_cast<int*>(part.marks.data()) + 1 : nullptr);
+                                     o.flag != nullptr ? static_cast<int*>(part.marks.data()) + 1 : nullptr, o.mark);
       } else {
         kernels::add_norm_f32_stream(nullptr, nullptr, part.mix, part.xf, weight, out, R, c.hidden, c.norm_eps);
       }
@@ -1181,13 +1180,13 @@ std::vector<int64_t> Rollout::sample(const std::vector<uint64_t>& seeds, const s
   if (shares() == 1) {
     Part& part = lead_part();
     const DeviceBuffer seed = upload(seeds), position = upload(positions), temp = upload(temps);
-    DeviceBuffer out(static_cast<size_t>(rows_) * 8);
+    DeviceBuffer out(static_cast<size_t>(rows_) * 8), scratch(static_cast<size_t>(kernels::sample_scratch_bytes(rows_)));
     if (logits_dtype() == DType::F32) {
       kernels::sample_gumbel_rows_f32(static_cast<const float*>(part.logits), static_cast<const uint64_t*>(seed.data()), static_cast<const int64_t*>(position.data()),
-                                      static_cast<const float*>(temp.data()), static_cast<int64_t*>(out.data()), rows_, config_.vocab);
+                                      static_cast<const float*>(temp.data()), static_cast<int64_t*>(out.data()), rows_, config_.vocab, scratch.data());
     } else {
       kernels::sample_gumbel_rows_bf16(static_cast<const uint16_t*>(part.logits), static_cast<const uint64_t*>(seed.data()), static_cast<const int64_t*>(position.data()),
-                                       static_cast<const float*>(temp.data()), static_cast<int64_t*>(out.data()), rows_, config_.vocab);
+                                       static_cast<const float*>(temp.data()), static_cast<int64_t*>(out.data()), rows_, config_.vocab, scratch.data());
     }
     copy_device_to_host(host.data(), out.data(), host.size() * 8);
     lap("sampling: draws");
@@ -1196,7 +1195,7 @@ std::vector<int64_t> Rollout::sample(const std::vector<uint64_t>& seeds, const s
   // every share's winner under the same rule and noise, then the larger sum (the lower token on a tie): the draw over
   // the whole row
   struct Work {
-    DeviceBuffer seed, position, temp, token, score;
+    DeviceBuffer seed, position, temp, token, score, scratch;
   };
   std::vector<Work> work(parts_.size());
   for (auto& owned : parts_) {
@@ -1208,14 +1207,15 @@ std::vector<int64_t> Rollout::sample(const std::vector<uint64_t>& seeds, const s
     k.temp = upload(temps);
     k.token = DeviceBuffer(static_cast<size_t>(rows_) * 8);
     k.score = DeviceBuffer(static_cast<size_t>(rows_) * 4);
+    k.scratch = DeviceBuffer(static_cast<size_t>(kernels::sample_scratch_bytes(rows_)));
     if (logits_dtype() == DType::F32) {
       kernels::sample_gumbel_share_f32(static_cast<const float*>(part.logits), part.vocab_first, static_cast<const uint64_t*>(k.seed.data()),
                                        static_cast<const int64_t*>(k.position.data()), static_cast<const float*>(k.temp.data()),
-                                       static_cast<int64_t*>(k.token.data()), static_cast<float*>(k.score.data()), rows_, part.vocab);
+                                       static_cast<int64_t*>(k.token.data()), static_cast<float*>(k.score.data()), rows_, part.vocab, k.scratch.data());
     } else {
       kernels::sample_gumbel_share_bf16(static_cast<const uint16_t*>(part.logits), part.vocab_first, static_cast<const uint64_t*>(k.seed.data()),
                                         static_cast<const int64_t*>(k.position.data()), static_cast<const float*>(k.temp.data()),
-                                        static_cast<int64_t*>(k.token.data()), static_cast<float*>(k.score.data()), rows_, part.vocab);
+                                        static_cast<int64_t*>(k.token.data()), static_cast<float*>(k.score.data()), rows_, part.vocab, k.scratch.data());
     }
   }
   std::vector<float> best(static_cast<size_t>(rows_));

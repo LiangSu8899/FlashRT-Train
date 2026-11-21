@@ -5,6 +5,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime_api.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -164,12 +165,22 @@ constexpr int kDrawThreads = 1024;
 // With `ids` (ascending), column i is the token ids[i]: its noise is that token's, and the token is what is written.
 // With `first`, column i is the token first + i (a share of the vocabulary): the noise is that token's. `score` (may be
 // null) takes the winning sum, so the shares' winners can be compared.
+// With `parts` > 1 a row is `parts` blocks, block p over the columns i with (i / kDrawThreads) % parts == p, each
+// leaving its winner in `stage`; draw_merge_kernel then picks the row's under the same rule. The winner of a set of
+// columns under "the largest sum, the lowest column on ties" does not depend on how the set was cut.
+struct DrawStage {
+  float best;
+  int at;
+};
+constexpr int kDrawParts = 16;
+
 template <typename T>
 __global__ void sample_kernel(const T* logits, const int64_t* ids, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token,
-                              float* score, int first, int vocab) {
+                              float* score, int first, int vocab, int parts, DrawStage* stage) {
   __shared__ float best[kDrawThreads];
   __shared__ int at[kDrawThreads];
-  const int64_t row = blockIdx.x;
+  const int64_t row = blockIdx.x / parts;
+  const int part = blockIdx.x % parts;
   const T* z = logits + row * vocab;
   const int t = threadIdx.x;
   const uint64_t key = seed[row];
@@ -177,11 +188,11 @@ __global__ void sample_kernel(const T* logits, const int64_t* ids, const uint64_
   const float temp = temperature[row];
   float top = -INFINITY;
   int arg = 0x7fffffff;
-  for (int i = t; i < vocab; i += kDrawThreads) {
-    const float s = __fadd_rn(__fdiv_rn(logit(z, i), temp), gumbel(key, pos, ids != nullptr ? static_cast<int>(ids[i]) : first + i));
+  for (int64_t i = t + static_cast<int64_t>(part) * kDrawThreads; i < vocab; i += static_cast<int64_t>(parts) * kDrawThreads) {
+    const float s = __fadd_rn(__fdiv_rn(logit(z, i), temp), gumbel(key, pos, ids != nullptr ? static_cast<int>(ids[i]) : first + static_cast<int>(i)));
     if (s > top) {
       top = s;
-      arg = i;
+      arg = static_cast<int>(i);
     }
   }
   best[t] = top;
@@ -194,9 +205,30 @@ __global__ void sample_kernel(const T* logits, const int64_t* ids, const uint64_
         arg = at[i];
       }
     }
-    token[row] = ids != nullptr ? ids[arg] : first + arg;
-    if (score != nullptr) score[row] = top;
+    if (parts > 1) {
+      stage[row * parts + part] = DrawStage{top, arg};
+    } else {
+      token[row] = ids != nullptr ? ids[arg] : first + arg;
+      if (score != nullptr) score[row] = top;
+    }
   }
+}
+
+// One thread per row: the row's winner among its parts' (sample_kernel).
+__global__ void draw_merge_kernel(const DrawStage* stage, const int64_t* ids, int64_t* token, float* score, int first, int parts, int rows) {
+  const int row = blockIdx.x * blockDim.x + threadIdx.x;
+  if (row >= rows) return;
+  float top = stage[row * parts].best;
+  int arg = stage[row * parts].at;
+  for (int p = 1; p < parts; ++p) {
+    const DrawStage s = stage[row * parts + p];
+    if (s.best > top || (s.best == top && s.at < arg)) {
+      top = s.best;
+      arg = s.at;
+    }
+  }
+  token[row] = ids != nullptr ? ids[arg] : first + arg;
+  if (score != nullptr) score[row] = top;
 }
 
 // One block per row: the largest logit's index, the lowest index on ties.
@@ -296,16 +328,18 @@ __global__ void wait_kernel(const volatile int* flag, int sequence, int* late) {
 // A sublayer's close in one pass, one block per row and one thread per chunk of 32 elements (the chunk of
 // kernels::row_inv_rms, whose order this keeps): y = bf16(a + b) or the y given; x += y; inv = 1 / sqrt(mean x^2 +
 // eps), the chunks' sums of squares by fused multiply-adds in element order, the chunks added in order;
-// out = bf16(x inv (1 + weight)). With a flag: the block first waits for the peer's mark (wait_kernel).
+// out = bf16(x inv (1 + weight)). With a flag: the block first waits for the peer's mark (wait_kernel); with `own`,
+// the first block writes this device's mark before that (mark_kernel: the kernel runs behind what the mark stands for).
 constexpr int kNormChunk = static_cast<int>(kReduceChunk);
 
 __global__ void add_norm_kernel(const float* a, const float* b, const uint16_t* y, float* x, const float* weight, uint16_t* out, const volatile int* flag,
-                                int sequence, int* late, int dim, float eps) {
+                                int sequence, int* late, int* own, int dim, float eps) {
   extern __shared__ float parts[];  // a sum per chunk, then the row's scale at [chunks]
   const int64_t row = blockIdx.x;
   const int c = threadIdx.x, chunks = dim / kNormChunk;
   if (flag != nullptr) {
     if (c == 0) {
+      if (own != nullptr && row == 0) *own = sequence;
       int spins = 0;
       while (static_cast<int>(static_cast<unsigned>(*flag) - static_cast<unsigned>(sequence)) < 0 && spins < (1 << 26)) ++spins;
       if (static_cast<int>(static_cast<unsigned>(*flag) - static_cast<unsigned>(sequence)) < 0) *late = sequence;
@@ -395,10 +429,16 @@ __global__ void add_norm_kernel(const float* a, const float* b, const uint16_t* 
 
 template <typename T>
 void sample_rows(const T* logits, const int64_t* ids, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token, int64_t rows,
-                 int64_t vocab, const char* name, float* score = nullptr, int64_t first = 0) {
+                 int64_t vocab, const char* name, void* scratch, float* score = nullptr, int64_t first = 0) {
   if (rows <= 0) return;
-  sample_kernel<T><<<static_cast<unsigned>(rows), kDrawThreads, 0, static_cast<cudaStream_t>(compute_stream())>>>(
-      logits, ids, seed, position, temperature, token, score, static_cast<int>(first), static_cast<int>(vocab));
+  // a few rows are a few blocks, each a row's whole draw on one multiprocessor: with scratch a row is cut over more
+  const int parts = scratch != nullptr ? static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(kDrawParts, 96 / rows))) : 1;
+  DrawStage* stage = static_cast<DrawStage*>(scratch);
+  const cudaStream_t stream = static_cast<cudaStream_t>(compute_stream());
+  sample_kernel<T><<<static_cast<unsigned>(rows * parts), kDrawThreads, 0, stream>>>(logits, ids, seed, position, temperature, token, score,
+                                                                                    static_cast<int>(first), static_cast<int>(vocab), parts, stage);
+  if (parts > 1) draw_merge_kernel<<<static_cast<unsigned>((rows + 127) / 128), 128, 0, stream>>>(stage, ids, token, score, static_cast<int>(first), parts,
+                                                                                               static_cast<int>(rows));
   check_launch(name);
 }
 
@@ -434,19 +474,21 @@ void log_prob_rows_bf16(const uint16_t* logits, const int64_t* ids, float* log_p
   log_prob_rows(logits, ids, log_prob, lse, rows, vocab, "log_prob_rows_bf16");
 }
 
+int64_t sample_scratch_bytes(int64_t rows) { return rows * kDrawParts * static_cast<int64_t>(sizeof(DrawStage)); }
+
 void sample_gumbel_rows_f32(const float* logits, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token, int64_t rows,
-                            int64_t vocab) {
-  sample_rows(logits, static_cast<const int64_t*>(nullptr), seed, position, temperature, token, rows, vocab, "sample_gumbel_rows_f32");
+                            int64_t vocab, void* scratch) {
+  sample_rows(logits, static_cast<const int64_t*>(nullptr), seed, position, temperature, token, rows, vocab, "sample_gumbel_rows_f32", scratch);
 }
 
 void sample_gumbel_rows_bf16(const uint16_t* logits, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token, int64_t rows,
-                             int64_t vocab) {
-  sample_rows(logits, static_cast<const int64_t*>(nullptr), seed, position, temperature, token, rows, vocab, "sample_gumbel_rows_bf16");
+                             int64_t vocab, void* scratch) {
+  sample_rows(logits, static_cast<const int64_t*>(nullptr), seed, position, temperature, token, rows, vocab, "sample_gumbel_rows_bf16", scratch);
 }
 
 void sample_gumbel_listed_bf16(const uint16_t* logits, const int64_t* ids, const uint64_t* seed, const int64_t* position, const float* temperature,
-                               int64_t* token, int64_t rows, int64_t count) {
-  sample_rows(logits, ids, seed, position, temperature, token, rows, count, "sample_gumbel_listed_bf16");
+                               int64_t* token, int64_t rows, int64_t count, void* scratch) {
+  sample_rows(logits, ids, seed, position, temperature, token, rows, count, "sample_gumbel_listed_bf16", scratch);
 }
 
 void argmax_rows_bf16(const uint16_t* logits, int64_t* token, int64_t rows, int64_t vocab) {
@@ -464,13 +506,13 @@ void argmax_listed_bf16(const uint16_t* logits, const int64_t* ids, int64_t* tok
 }
 
 void sample_gumbel_share_f32(const float* logits, int64_t first, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token,
-                             float* score, int64_t rows, int64_t count) {
-  sample_rows(logits, static_cast<const int64_t*>(nullptr), seed, position, temperature, token, rows, count, "sample_gumbel_share_f32", score, first);
+                             float* score, int64_t rows, int64_t count, void* scratch) {
+  sample_rows(logits, static_cast<const int64_t*>(nullptr), seed, position, temperature, token, rows, count, "sample_gumbel_share_f32", scratch, score, first);
 }
 
 void sample_gumbel_share_bf16(const uint16_t* logits, int64_t first, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token,
-                              float* score, int64_t rows, int64_t count) {
-  sample_rows(logits, static_cast<const int64_t*>(nullptr), seed, position, temperature, token, rows, count, "sample_gumbel_share_bf16", score, first);
+                              float* score, int64_t rows, int64_t count, void* scratch) {
+  sample_rows(logits, static_cast<const int64_t*>(nullptr), seed, position, temperature, token, rows, count, "sample_gumbel_share_bf16", scratch, score, first);
 }
 
 void max_sum_exp_rows_f32(const float* logits, float* max_out, float* sum_out, int64_t rows, int64_t count) {
@@ -520,15 +562,16 @@ void wait_sequence(const int* peer_flag, int sequence, int* late) {
 bool add_norm_fits(int64_t dim) { return dim % kNormChunk == 0 && dim / kNormChunk <= 1024; }
 
 void add_norm_f32_stream(const float* a, const float* b, const uint16_t* y, float* x, const float* weight, uint16_t* out, int64_t rows, int64_t dim,
-                         float eps, const int* peer_flag, int sequence, int* late) {
+                         float eps, const int* peer_flag, int sequence, int* late, int* own_flag) {
   if (rows <= 0) return;
+  if (own_flag != nullptr && peer_flag == nullptr) throw std::runtime_error("add_norm_f32_stream: a mark to write without a peer to wait for");
   if (!add_norm_fits(dim)) throw std::runtime_error("add_norm_f32_stream: the row is not a whole number of chunks, or has too many");
   for (const void* p : {static_cast<const void*>(a), static_cast<const void*>(b), static_cast<const void*>(y), static_cast<const void*>(x),
                         static_cast<const void*>(weight), static_cast<const void*>(out)})
     if (reinterpret_cast<uintptr_t>(p) % 16 != 0) throw std::runtime_error("add_norm_f32_stream: operands are read by 16 bytes: unaligned base");
   const int chunks = static_cast<int>(dim / kNormChunk);
   add_norm_kernel<<<static_cast<unsigned>(rows), chunks, (static_cast<size_t>(chunks) + 1) * sizeof(float), static_cast<cudaStream_t>(compute_stream())>>>(
-      a, b, y, x, weight, out, peer_flag, sequence, late, static_cast<int>(dim), eps);
+      a, b, y, x, weight, out, peer_flag, sequence, late, own_flag, static_cast<int>(dim), eps);
   check_launch("add_norm_f32_stream");
 }
 
