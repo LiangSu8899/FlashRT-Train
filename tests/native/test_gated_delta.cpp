@@ -27,7 +27,7 @@ namespace {
 
 constexpr int kD = 128, kKeyHeads = 16, kValueHeads = 48, kWidth = 4;
 constexpr int kKeyDim = kKeyHeads * kD, kValueDim = kValueHeads * kD, kChannels = 2 * kKeyDim + kValueDim;
-constexpr int kSlots = 6, kStageRows = 4;
+constexpr int kSlots = 6, kStageRows = 6;
 constexpr float kEps = 1e-6f;
 int failures = 0;
 
@@ -468,6 +468,12 @@ int main() {
       const auto verify = run_scan(pm, {slice(r, 4, 6, 0)}, state2, plain, nullptr, &stage, 3);
       e += differing(verify[0], std::vector<uint16_t>(want[0].begin() + 4 * kValueDim, want[0].begin() + 6 * kValueDim));
       e += differing(slot_of(state2, r.slot), slot_of(direct2, r.slot));
+      // more kept rows than the kernel prepares together
+      std::vector<float> state3 = fresh_state(true);
+      run_scan(pm, {slice(r, 0, 7, 1)}, state3, plain, nullptr, &stage, 0);
+      const auto many = run_scan(pm, {slice(r, 6, 12, 6)}, state3, plain, nullptr, &stage, 5);
+      e += differing(many[0], std::vector<uint16_t>(want[0].begin() + 6 * kValueDim, want[0].begin() + 12 * kValueDim));
+      e += differing(slot_of(state3, r.slot), slot_of(direct, r.slot));
     }
     report(e == 0, "rule kept: staged rows applied == the rows given again, the kernel and the plain one (" + std::to_string(e) + " codes or state words differ)");
   }
@@ -545,10 +551,39 @@ int main() {
     pd += differing(fast_verify[0], plain_verify[0]) + differing(f1, p1);
     report(pd == 0, "rule kernel == the rule one element at a time (" + std::to_string(pd) + " codes or state words differ)");
 
+    {  // the convolution of a decode step: sessions of four rows after three kept ones (microseconds, median of 31)
+      std::vector<Rows> some;
+      for (size_t i = 0; i < batch.size(); ++i) some.push_back(slice(batch[2 + i % 2], 0, 4, 1));
+      for (size_t i = 0; i < some.size(); ++i) some[i].slot = static_cast<int>(i);
+      const Packed p = pack(some);
+      Device<uint16_t> x(p.x), weight(pm.conv_weight), carry(fresh_carry(true)), out(std::vector<uint16_t>(p.x.size(), 0x7fc0));
+      Device<uint16_t> st(std::vector<uint16_t>(static_cast<size_t>(kSlots) * kStageRows * kChannels, 0x3c00));
+      Device<int32_t> slot(p.slot), row_session(p.row_session), row_begin(p.row_begin), commit(p.commit), apply(std::vector<int32_t>(some.size(), 3));
+      flashrt_train::kernels::CausalConv c;
+      c.x = x.p; c.weight = weight.p; c.carried = carry.p; c.slot = slot.p; c.row_session = row_session.p; c.row_begin = row_begin.p;
+      c.commit = commit.p; c.out = out.p; c.sessions = static_cast<int64_t>(some.size()); c.rows = p.rows; c.channels = kChannels;
+      c.width = kWidth; c.staged = st.p; c.apply = apply.p; c.stage_rows = kStageRows;
+      cudaEvent_t e0 = nullptr, e1 = nullptr;
+      cudaEventCreate(&e0);
+      cudaEventCreate(&e1);
+      std::vector<float> times(31);
+      for (float& t : times) {
+        cudaEventRecord(e0);
+        flashrt_train::kernels::causal_conv_silu_bf16(c);
+        cudaEventRecord(e1);
+        cudaEventSynchronize(e1);
+        cudaEventElapsedTime(&t, e0, e1);
+      }
+      std::sort(times.begin(), times.end());
+      std::printf("conv launch, %zu sessions of 4 rows: %.1f microseconds\n", some.size(), 1e3f * times[times.size() / 2]);
+      cudaEventDestroy(e0);
+      cudaEventDestroy(e1);
+    }
     // what a launch costs, by rows a session and sessions (microseconds, median of 31): the kernel, then the plain one
     std::printf("rule launch, microseconds (kernel / plain):");
     for (int sessions : {1, 2}) {
-      for (int rows : {1, 4, 7}) {
+      for (int rows : {1, 4, 7, 32, 128}) {
+        if (sessions > 1 && rows > 32) continue;
         std::vector<Rows> some;  // the two long sessions of the batch, their first rows
         for (int i = 0; i < sessions; ++i) some.push_back(slice(batch[static_cast<size_t>(3 - i)], 0, rows, 1));
         std::vector<float> ts = before;
