@@ -198,6 +198,36 @@ void sampler_checks() {
     for (size_t r = 0; r < a.size(); ++r) differ += a[r] != b[r];
     report(differ == 0, "draws: a row's columns over several blocks == one block a row (" + std::to_string(differ) + " draws differ)");
   }
+  {  // the winner of a row on the device against the host's: the largest value, the lowest column among equals
+    const int64_t wide = 5003, n = 9;
+    std::vector<uint16_t> l(static_cast<size_t>(n * wide));
+    std::vector<int64_t> want(static_cast<size_t>(n)), list(static_cast<size_t>(wide));
+    for (int64_t i = 0; i < wide; ++i) list[static_cast<size_t>(i)] = 3 * i + 1;
+    uint32_t state = 77u;
+    for (int64_t r = 0; r < n; ++r) {
+      // a few distinct values, so the largest is held by many columns of many threads; rows 0 and 1: every column equal
+      float top = -INFINITY;
+      for (int64_t i = 0; i < wide; ++i) {
+        state = state * 1664525u + 1013904223u;
+        const float v = r < 2 ? 1.5f : static_cast<float>((state >> 16) % (r < 5 ? 3u : 400u)) * 0.25f - 2.0f;
+        l[static_cast<size_t>(r * wide + i)] = f32_to_bf16(v);
+        if (v > top) {
+          top = v;
+          want[static_cast<size_t>(r)] = i;
+        }
+      }
+    }
+    const DeviceBuffer dl = upload(l), dlist = upload(list);
+    DeviceBuffer plain(static_cast<size_t>(n) * 8), listed(static_cast<size_t>(n) * 8);
+    kernels::argmax_rows_bf16(static_cast<const uint16_t*>(dl.data()), static_cast<int64_t*>(plain.data()), n, wide);
+    kernels::argmax_listed_bf16(static_cast<const uint16_t*>(dl.data()), static_cast<const int64_t*>(dlist.data()), static_cast<int64_t*>(listed.data()), n, wide);
+    std::vector<int64_t> a(static_cast<size_t>(n)), b(static_cast<size_t>(n));
+    copy_device_to_host(a.data(), plain.data(), a.size() * 8);
+    copy_device_to_host(b.data(), listed.data(), b.size() * 8);
+    size_t differ = 0;
+    for (int64_t r = 0; r < n; ++r) differ += (a[static_cast<size_t>(r)] != want[static_cast<size_t>(r)]) + (b[static_cast<size_t>(r)] != 3 * want[static_cast<size_t>(r)] + 1);
+    report(differ == 0, "winners: the largest logit's column, the lowest among equals, as the host finds it (" + std::to_string(differ) + " of " + std::to_string(2 * n) + " differ)");
+  }
   auto z_score = [&](double temperature) {
     std::vector<double> p(vocab);
     double m = z[0], sum = 0.0;

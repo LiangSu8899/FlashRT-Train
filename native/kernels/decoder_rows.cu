@@ -174,11 +174,45 @@ struct DrawStage {
 };
 constexpr int kDrawParts = 16;
 
+// The winner among a block's threads under "the largest value, the lowest column on ties": within each warp, then
+// among the warps' winners (shared: one entry a warp). Valid in thread 0 on return. The rule is a total order, so
+// the winner does not depend on the order it is searched in.
+__device__ __forceinline__ void block_winner(float& top, int& arg, float* best, int* at) {
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    const float other = __shfl_xor_sync(0xffffffffu, top, offset);
+    const int other_at = __shfl_xor_sync(0xffffffffu, arg, offset);
+    if (other > top || (other == top && other_at < arg)) {
+      top = other;
+      arg = other_at;
+    }
+  }
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  if (lane == 0) {
+    best[warp] = top;
+    at[warp] = arg;
+  }
+  __syncthreads();
+  if (warp != 0) return;
+  const int warps = blockDim.x >> 5;
+  top = lane < warps ? best[lane] : -INFINITY;
+  arg = lane < warps ? at[lane] : 0x7fffffff;
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    const float other = __shfl_xor_sync(0xffffffffu, top, offset);
+    const int other_at = __shfl_xor_sync(0xffffffffu, arg, offset);
+    if (other > top || (other == top && other_at < arg)) {
+      top = other;
+      arg = other_at;
+    }
+  }
+}
+
 template <typename T>
 __global__ void sample_kernel(const T* logits, const int64_t* ids, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token,
                               float* score, int first, int vocab, int parts, DrawStage* stage) {
-  __shared__ float best[kDrawThreads];
-  __shared__ int at[kDrawThreads];
+  __shared__ float best[kDrawThreads / 32];
+  __shared__ int at[kDrawThreads / 32];
   const int64_t row = blockIdx.x / parts;
   const int part = blockIdx.x % parts;
   const T* z = logits + row * vocab;
@@ -195,16 +229,8 @@ __global__ void sample_kernel(const T* logits, const int64_t* ids, const uint64_
       arg = static_cast<int>(i);
     }
   }
-  best[t] = top;
-  at[t] = arg;
-  __syncthreads();
+  block_winner(top, arg, best, at);
   if (t == 0) {
-    for (int i = 1; i < kDrawThreads; ++i) {
-      if (best[i] > top || (best[i] == top && at[i] < arg)) {
-        top = best[i];
-        arg = at[i];
-      }
-    }
     if (parts > 1) {
       stage[row * parts + part] = DrawStage{top, arg};
     } else {
@@ -234,8 +260,8 @@ __global__ void draw_merge_kernel(const DrawStage* stage, const int64_t* ids, in
 // One block per row: the largest logit's index, the lowest index on ties.
 template <typename T>
 __global__ void argmax_kernel(const T* logits, const int64_t* ids, int64_t* token, int vocab) {
-  __shared__ float best[kDrawThreads];
-  __shared__ int at[kDrawThreads];
+  __shared__ float best[kDrawThreads / 32];
+  __shared__ int at[kDrawThreads / 32];
   const int64_t row = blockIdx.x;
   const T* z = logits + row * vocab;
   const int t = threadIdx.x;
@@ -248,18 +274,8 @@ __global__ void argmax_kernel(const T* logits, const int64_t* ids, int64_t* toke
       arg = i;
     }
   }
-  best[t] = top;
-  at[t] = arg;
-  __syncthreads();
-  if (t == 0) {
-    for (int i = 1; i < kDrawThreads; ++i) {
-      if (best[i] > top || (best[i] == top && at[i] < arg)) {
-        top = best[i];
-        arg = at[i];
-      }
-    }
-    token[row] = ids != nullptr ? ids[arg] : arg;
-  }
+  block_winner(top, arg, best, at);
+  if (t == 0) token[row] = ids != nullptr ? ids[arg] : arg;
 }
 
 __global__ void philox_kernel(uint64_t seed, int64_t position, uint32_t* out, int64_t count) {
@@ -406,7 +422,8 @@ __global__ void add_norm_kernel(const float* a, const float* b, const uint16_t* 
   parts[c] = acc;
   __syncthreads();
   if (c == 0) {
-    float sum = 0.0f;
+    float sum = 0.0f;  // in chunk order: one thread, one add after the other (unrolled: nothing else in the loop)
+#pragma unroll 16
     for (int k = 0; k < chunks; ++k) sum = __fadd_rn(sum, parts[k]);
     parts[chunks] = 1.0f / sqrtf(__fadd_rn(sum / static_cast<float>(dim), eps));
   }
