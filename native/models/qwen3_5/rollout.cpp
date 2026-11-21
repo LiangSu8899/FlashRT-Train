@@ -53,6 +53,10 @@ Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, 
     stream_linear_ = std::string(how) == "stream";
     stream_sums_ = std::string(how) == "stream_sums";
   }
+  if (const char* how = std::getenv("FRT_TRAIN_LM_DRAFT_LINEAR")) {
+    if (std::string(how) != "stream" && std::string(how) != "blas") throw std::runtime_error("FRT_TRAIN_LM_DRAFT_LINEAR: stream or blas");
+    draft_stream_ = std::string(how) == "stream";
+  }
   pool_blocks_ = (pool_rows + block_size_ - 1) / block_size_;
   blocks_.assign(static_cast<size_t>(max_sessions_), {});
   for (int64_t b = pool_blocks_ - 1; b >= 0; --b) free_blocks_.push_back(static_cast<int32_t>(b));  // block 0 is taken first
@@ -500,6 +504,15 @@ void Rollout::product(Part& part, const uint16_t* x, const void* w, void* y, int
     part.blas->matmul(DType::BF16, DType::F32, false, x, rows, in, in, rows * in, true, w, out, in, in, out * in, y, out, rows * out, 1);
   } else {
     part.blas->linear_bf16(x, w, nullptr, y, rows, in, out);
+  }
+}
+
+void Rollout::draft_product(Part& part, const uint16_t* x, const void* w, void* y, int64_t rows, int64_t in, int64_t out, bool f32_out) {
+  const int64_t segments = stream_segments(in, out);
+  if (draft_stream_ && kernels::stream_linear_fits(in, out, segments)) {
+    kernels::stream_linear_bf16(x, static_cast<const uint16_t*>(w), y, rows, in, out, segments, f32_out, compute_stream());
+  } else {
+    product(part, x, w, y, rows, in, out, f32_out);
   }
 }
 

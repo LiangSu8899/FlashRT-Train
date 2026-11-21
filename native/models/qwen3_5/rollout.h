@@ -242,6 +242,9 @@ class Rollout {
   // model's choice (stream_linear_): cuBLASLt's algorithm of the reference rows, or the linear that only reads its
   // weights (kernels/stream_linear.cu) where the shape fits it. Either computes a row from the row alone.
   void product(Part& part, const uint16_t* x, const void* w, void* y, int64_t rows, int64_t in, int64_t out, bool f32_out);
+  // A product of the draft head: a draft is a guess, so the kernel is chosen for the few rows a draft has
+  // (FRT_TRAIN_LM_DRAFT_LINEAR=stream: the streaming linear where the shape fits; blas: as product()).
+  void draft_product(Part& part, const uint16_t* x, const void* w, void* y, int64_t rows, int64_t in, int64_t out, bool f32_out);
   // The cut of a product's `in` whose sums the streaming linear adds in order: from the shape alone.
   static int64_t stream_segments(int64_t in, int64_t out);
   // The sublayer's output in part.mix: the layer's own bf16 product (one share), or the shares' partial results in
@@ -326,6 +329,7 @@ class Rollout {
   int64_t draft_list_count_ = 0;
   int64_t draft_window_ = 0;
   bool stream_linear_ = false;  // FRT_TRAIN_LM_LINEAR=stream
+  bool draft_stream_ = true;    // the draft head's products by the stream kernel (guesses: their bits are free); FRT_TRAIN_LM_DRAFT_LINEAR=blas for the pinned GEMM
   bool stream_sums_ = false;    // FRT_TRAIN_LM_LINEAR=stream_sums: only the products kept as fp32 sums (output projections, the head)
   std::vector<Pos> last_pos_;
 

@@ -50,7 +50,7 @@ void Rollout::draft_fuse_at(const uint16_t* embedding, const uint16_t* state, in
     kernels::copy_rows(cat + H, 2 * H * 2, part2, H * 2, H * 2, m);
     const Param& fc = param("mtp.fc.weight");
     f = draft_alloc(m, H);
-    product(lead, cat, fc.data.data(), f, m, fc.shape[1], fc.shape[0], false);
+    draft_product(lead, cat, fc.data.data(), f, m, fc.shape[1], fc.shape[0], false);
   }
   for (auto& owned : parts_) {
     Part& part = *owned;
@@ -65,7 +65,7 @@ void Rollout::draft_fuse_at(const uint16_t* embedding, const uint16_t* state, in
     auto lin = [&](const uint16_t* x, const std::string& name) {
       const Param& w = part.param(name);
       uint16_t* y = draft_alloc(part, m, w.shape[0]);
-      product(part, x, w.data.data(), y, m, w.shape[1], w.shape[0], false);
+      draft_product(part, x, w.data.data(), y, m, w.shape[1], w.shape[0], false);
       return y;
     };
     uint16_t* hl = draft_alloc(part, m, H);
@@ -358,7 +358,7 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
       auto lin = [&](const uint16_t* x, const std::string& name) {
         const Param& w = part.param(name);
         uint16_t* out = draft_alloc(part, m, w.shape[0]);
-        product(part, x, w.data.data(), out, m, w.shape[1], w.shape[0], false);
+        draft_product(part, x, w.data.data(), out, m, w.shape[1], w.shape[0], false);
         return out;
       };
       uint16_t* q = lin(fused.normed[p], layer + "self_attn.q_proj.query");
@@ -374,7 +374,7 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
         mixed[p] = lin(attended, layer + "self_attn.o_proj.weight");
       } else {
         const Param& o = part.param(layer + "self_attn.o_proj.weight");
-        product(part, attended, o.data.data(), own[static_cast<size_t>(j)][0][p], m, o.shape[1], o.shape[0], true);
+        draft_product(part, attended, o.data.data(), own[static_cast<size_t>(j)][0][p], m, o.shape[1], o.shape[0], true);
         mixed[p] = draft_alloc(part, m, H);
       }
     }
@@ -386,7 +386,7 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
       auto lin = [&](const uint16_t* x, const std::string& name) {
         const Param& w = part.param(name);
         uint16_t* out = draft_alloc(part, m, w.shape[0]);
-        product(part, x, w.data.data(), out, m, w.shape[1], w.shape[0], false);
+        draft_product(part, x, w.data.data(), out, m, w.shape[1], w.shape[0], false);
         return out;
       };
       y[p] = draft_alloc(part, m, H);
@@ -400,7 +400,7 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
         down[p] = lin(g, layer + "mlp.down_proj.weight");
       } else {
         const Param& d = part.param(layer + "mlp.down_proj.weight");
-        product(part, g, d.data.data(), own[static_cast<size_t>(j)][1][p], m, d.shape[1], d.shape[0], true);
+        draft_product(part, g, d.data.data(), own[static_cast<size_t>(j)][1][p], m, d.shape[1], d.shape[0], true);
         down[p] = draft_alloc(part, m, H);
       }
     }
@@ -412,7 +412,7 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
     if (draft_list_count_ > 0) {
       const int64_t* list = static_cast<const int64_t*>(draft_list_ids_.data());
       uint16_t* logits = draft_alloc(m, draft_list_count_);
-      product(lead, prev, draft_list_head_.data(), logits, m, H, draft_list_count_, false);
+      draft_product(lead, prev, draft_list_head_.data(), logits, m, H, draft_list_count_, false);
       if (sampled) {
         kernels::sample_gumbel_listed_bf16(logits, list, static_cast<const uint64_t*>(seed.data()), static_cast<const int64_t*>(where.data()) + j * m,
                                            static_cast<const float*>(temp.data()), out, m, draft_list_count_, scratch);
@@ -422,7 +422,7 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
     } else {
       const Param& head = param("lm_head.weight");
       uint16_t* logits = draft_alloc(m, head.shape[0]);
-      product(lead, prev, head.data.data(), logits, m, head.shape[1], head.shape[0], false);
+      draft_product(lead, prev, head.data.data(), logits, m, head.shape[1], head.shape[0], false);
       if (sampled) {
         kernels::sample_gumbel_rows_bf16(logits, static_cast<const uint64_t*>(seed.data()), static_cast<const int64_t*>(where.data()) + j * m,
                                          static_cast<const float*>(temp.data()), out, m, c.vocab, scratch);
