@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstdint>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -99,6 +100,13 @@ int main(int argc, char** argv) {
         es.push_back(static_cast<double>(engine[i]) - sampler[i]);
       }
     }
+    uint64_t digest = 1469598103934665603ull;
+    for (const float lp : engine) {
+      uint32_t bits;
+      std::memcpy(&bits, &lp, 4);
+      digest = (digest ^ bits) * 1099511628211ull;
+    }
+    std::printf("the engine's log-probabilities: digest %016llx\n", static_cast<unsigned long long>(digest));
     stats("engine - trainer", et);
     stats("rollout - trainer", st);
     stats("engine - rollout", es);

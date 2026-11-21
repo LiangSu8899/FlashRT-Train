@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstdint>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -134,6 +135,7 @@ int main(int argc, char** argv) {
       return r;
     };
     int64_t given_to = 0, tokens = 0, steps = 0;
+    uint64_t digest = 1469598103934665603ull;  // of stream 0's tokens and log-probabilities, every turn: the same whatever the drafts
     double seconds = 0.0, queue_all = 0.0;
     std::vector<int64_t> tried(static_cast<size_t>(k), 0), right(static_cast<size_t>(k), 0);
     for (size_t turn = 0; turn < starts.size() && static_cast<int64_t>(turn) < max_turns; ++turn) {
@@ -145,6 +147,12 @@ int main(int argc, char** argv) {
                   1e3 * given_seconds / static_cast<double>(std::max<int64_t>(1, start - given_to)));
       given_to = start;
       const Run r = run(start, mode, per_turn);
+      for (const int64_t token : r.tokens) digest = (digest ^ static_cast<uint64_t>(token)) * 1099511628211ull;
+      for (const float lp : r.log_probs) {
+        uint32_t bits;
+        std::memcpy(&bits, &lp, 4);
+        digest = (digest ^ bits) * 1099511628211ull;
+      }
       tokens += r.all_tokens;
       steps += r.steps;
       seconds += r.seconds;
@@ -174,6 +182,7 @@ int main(int argc, char** argv) {
       std::printf(" draft %lld right %.3f (%lld)", static_cast<long long>(j + 1),
                   static_cast<double>(right[static_cast<size_t>(j)]) / std::max<int64_t>(tried[static_cast<size_t>(j)], 1), static_cast<long long>(tried[static_cast<size_t>(j)]));
     std::printf("\n");
+    std::printf("stream 0's tokens and log-probabilities: digest %016llx\n", static_cast<unsigned long long>(digest));
     std::printf("the host queueing the decoder's calls: %.1f ms per step of %.1f\n", 1e3 * queue_all / std::max<int64_t>(steps, 1), 1e3 * seconds / std::max<int64_t>(steps, 1));
     if (phases) {
       double all = 0.0;
