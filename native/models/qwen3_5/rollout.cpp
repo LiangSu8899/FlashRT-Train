@@ -694,7 +694,7 @@ void Rollout::attention_layer(Part& part, int64_t layer) {
   lap("attention: norms, rotary, cache write");
   uint16_t* attended = part.alloc(R, part.heads * hd);
   attend(part, part.heads, part.kv_heads, q, keys, values, static_cast<const int32_t*>(part.block_table.data()), static_cast<const int32_t*>(part.q_begin.data()),
-         static_cast<const int32_t*>(part.seq_len.data()), pieces_, piece_tokens_, total_keys_, attended);
+         static_cast<const int32_t*>(part.seq_len.data()), pieces_, piece_tokens_max_, total_keys_, attended);
   lap("attention: kernel");
   kernels::mul_sigmoid_bf16(attended, gate, attended, R * part.heads * hd);
   output_projection(part, attended, layer_name(layer, "self_attn.o_proj.weight"));
@@ -859,6 +859,7 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
   const int64_t group = c.heads / c.kv_heads;
   piece_tokens_ = std::max<int64_t>(1, 64 / group);  // rows of an attention block: tokens x the group's heads <= 64
   pieces_ = 0;
+  piece_tokens_max_ = 1;
   total_keys_ = 0;
   const bool stream = profile_ == Profile::fp32_stream;
   std::vector<uint16_t> cos_host, sin_host;
@@ -899,6 +900,7 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
       const int64_t to = std::min(r.count, from + piece_tokens_);
       q_begin.push_back(q_begin.back() + static_cast<int32_t>(to - from));
       seq_len.push_back(static_cast<int32_t>(length + to));
+      piece_tokens_max_ = std::max(piece_tokens_max_, to - from);
       total_keys_ += length + to;
       const std::vector<int32_t>& held = blocks_[static_cast<size_t>(r.session)];
       for (int64_t j = 0; j < table_width_; ++j) block_table.push_back(j < static_cast<int64_t>(held.size()) ? held[static_cast<size_t>(j)] : 0);

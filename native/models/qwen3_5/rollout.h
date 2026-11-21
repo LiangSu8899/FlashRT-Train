@@ -335,6 +335,7 @@ class Rollout {
 
   // the call in progress
   int64_t rows_ = 0, sessions_ = 0, pieces_ = 0, piece_tokens_ = 0, total_keys_ = 0;
+  int64_t piece_tokens_max_ = 1;  // the most tokens of a piece of this call: the attention's block holds no more rows than that needs
   std::vector<int32_t> row_begin_host_, slot_host_;
   Placed ids_;
   // the call's draws, queued by append() or by sample(): per share a block of token [rows] int64 and four fp32 arrays
