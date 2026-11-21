@@ -770,17 +770,12 @@ void Rollout::delta_layer(Part& part, int64_t layer) {
   const Config& c = config_;
   const int64_t R = rows_;
   const uint16_t* h = part.h;
-  // q | k | v, z, b and a: one product over the stacked projections, cut into its readers' arrays
+  // q | k | v, z, b and a: one product over the stacked projections, read by the convolution and the rule where it is
   const uint16_t* stacked = linear(part, h, layer_name(layer, "linear_attn.in_proj"), R);
-  uint16_t* qkv = part.alloc(R, part.conv_channels());
-  uint16_t* z = part.alloc(R, part.value_dim());
-  uint16_t* b = part.alloc(R, part.value_heads);
-  uint16_t* a = part.alloc(R, part.value_heads);
-  {
-    uint16_t* const pieces[4] = {qkv, z, b, a};
-    const int64_t widths[4] = {part.conv_channels(), part.value_dim(), part.value_heads, part.value_heads};
-    kernels::split_columns_bf16(stacked, R, pieces, widths);
-  }
+  const int64_t pitch = part.conv_channels() + part.value_dim() + 2 * part.value_heads;
+  const uint16_t* z = stacked + part.conv_channels();
+  const uint16_t* b = z + part.value_dim();
+  const uint16_t* a = b + part.value_heads;
   const int32_t* slot = static_cast<const int32_t*>(part.slot.data());
   const int32_t* row_begin = static_cast<const int32_t*>(part.row_begin.data());
   const int32_t* commit = static_cast<const int32_t*>(part.commit.data());
@@ -788,7 +783,8 @@ void Rollout::delta_layer(Part& part, int64_t layer) {
   uint16_t* mixed = part.alloc(R, part.conv_channels());
   const int32_t* apply = static_cast<const int32_t*>(part.apply.data());
   kernels::CausalConv conv;
-  conv.x = qkv;
+  conv.x = stacked;
+  conv.x_pitch = pitch;
   conv.weight = part.w(layer_name(layer, "linear_attn.conv1d.weight"));
   conv.carried = static_cast<uint16_t*>(part.carried[static_cast<size_t>(layer)].data());
   conv.slot = slot;
@@ -811,6 +807,8 @@ void Rollout::delta_layer(Part& part, int64_t layer) {
   g.a = a;
   g.b = b;
   g.z = z;
+  g.z_pitch = pitch;
+  g.gate_pitch = pitch;
   g.a_log = static_cast<const float*>(part.param(layer_name(layer, "linear_attn.A_log")).data.data());
   g.dt_bias = static_cast<const float*>(part.param(layer_name(layer, "linear_attn.dt_bias")).data.data());
   g.norm_weight = part.w(layer_name(layer, "linear_attn.norm.weight"));
