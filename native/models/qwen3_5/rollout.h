@@ -216,7 +216,8 @@ class Rollout {
     float* own = nullptr;    // two shares: this share's partial result of the sublayer's output projection, and the
     float* peer = nullptr;   // other share's
     float* spare = nullptr;  // direct exchange: own alternates between two buffers (the peer reads the last one in place)
-    DeviceBuffer marks;      // direct exchange: [0] the sequence this share has reached, [1] a wait that ran out
+    DeviceBuffer marks;      // direct exchange: [1] a wait that ran out, [2] the sequence the other share has reached, written by it
+                             // ([0] the sequence this share has reached, with FRT_TRAIN_LM_MARKS=own)
     void* logits = nullptr;
     uint16_t* final = nullptr;
     void* done = nullptr;    // events: the share's queue has reached the point marked; its copy from the peer is over
@@ -304,6 +305,8 @@ class Rollout {
   // and the other waits for it on the device, then reads the result where it lies (kernels::mark_sequence). Otherwise
   // events and peer copies order the two queues. FRT_TRAIN_LM_EXCHANGE=events forces the latter.
   bool direct_ = false;
+  bool push_marks_ = false;
+  int* mark_cell(Part& writer);
   int sequence_ = 0;
   void check_marks();
   std::vector<int64_t> lengths_;

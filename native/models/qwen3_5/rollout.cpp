@@ -108,6 +108,8 @@ Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, 
     const bool peers = enable_peer_access(where[0], where[1]);  // without it the driver stages the copies
     const char* how = std::getenv("FRT_TRAIN_LM_EXCHANGE");
     direct_ = peers && !(how != nullptr && std::string(how) == "events");
+    const char* marks = std::getenv("FRT_TRAIN_LM_MARKS");
+    push_marks_ = direct_ && !(marks != nullptr && std::string(marks) == "own");
     for (auto& part : parts_) {
       DeviceScope scope(part->device);
       part->marks = DeviceBuffer(64);
@@ -535,6 +537,14 @@ void Rollout::output_projection(Part& part, const uint16_t* x, const std::string
   }
 }
 
+// The cell a share's mark lies in: in the other share's memory ([2] of its marks), so the share's store crosses to
+// the other device as soon as it marks and the other waits on a cell of its own, with no read across the devices
+// before the ones of the result. FRT_TRAIN_LM_MARKS=own: in the share's own memory ([0]), read across.
+int* Rollout::mark_cell(Part& writer) {
+  if (!push_marks_) return static_cast<int*>(writer.marks.data());
+  return static_cast<int*>(parts_[static_cast<size_t>(1 - writer.index)]->marks.data()) + 2;
+}
+
 void Rollout::check_marks() {
   if (!direct_) return;
   for (auto& part : parts_) {
@@ -557,10 +567,10 @@ void Rollout::transfer(Part& from, const void* src, Part& to, void* dst, size_t 
     const int sequence = ++sequence_;
     {
       DeviceScope scope(from.device);
-      kernels::mark_sequence(static_cast<int*>(from.marks.data()), sequence);
+      kernels::mark_sequence(mark_cell(from), sequence);
     }
     DeviceScope scope(to.device);
-    kernels::wait_sequence(static_cast<const int*>(from.marks.data()), sequence, static_cast<int*>(to.marks.data()) + 1);
+    kernels::wait_sequence(mark_cell(from), sequence, static_cast<int*>(to.marks.data()) + 1);
     kernels::copy_rows(dst, static_cast<int64_t>(nbytes), src, static_cast<int64_t>(nbytes), static_cast<int64_t>(nbytes), 1);
     return;
   }
@@ -594,16 +604,16 @@ std::array<Rollout::Operands, 2> Rollout::exchange(bool reader_marks) {
   if (direct_) {
     const int sequence = ++sequence_;
     if (reader_marks) {
-      ops[0].mark = static_cast<int*>(a.marks.data());
-      ops[1].mark = static_cast<int*>(b.marks.data());
+      ops[0].mark = mark_cell(a);
+      ops[1].mark = mark_cell(b);
     } else {
       for (Part* part : {&a, &b}) {
         DeviceScope scope(part->device);
-        kernels::mark_sequence(static_cast<int*>(part->marks.data()), sequence);
+        kernels::mark_sequence(mark_cell(*part), sequence);
       }
     }
-    ops[0].flag = static_cast<const int*>(b.marks.data());
-    ops[1].flag = static_cast<const int*>(a.marks.data());
+    ops[0].flag = mark_cell(b);
+    ops[1].flag = mark_cell(a);
     ops[0].sequence = ops[1].sequence = sequence;
   } else if (a.device != b.device) {
     {
