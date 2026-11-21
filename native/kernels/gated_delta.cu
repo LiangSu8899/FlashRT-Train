@@ -359,26 +359,35 @@ constexpr int kOwn = kDim / kSplit;       // state values of a thread
 constexpr int kColumnRun = 8;             // values whose operands are read together             // values whose operands are read together             // values whose operands are read together             // values whose operands are read together
 constexpr int kAhead = 4;                 // rows prepared together: kAhead * kDim threads, one per (row, element)
 constexpr int kColumnThreads = kSplit * kDim;
-constexpr size_t kColumnShared = (4 * kAhead * kDim + kAhead * 16 + kAhead * 4 + kAhead * 2) * sizeof(float);
 
-__device__ __forceinline__ float combine_column(float low, float high, int lane0) {
-  float p[8];
-#pragma unroll
-  for (int m = 0; m < kSplit; ++m) {
-    p[m] = __shfl_sync(0xffffffffu, low, lane0 + m);
-    p[kSplit + m] = __shfl_sync(0xffffffffu, high, lane0 + m);
-  }
-  return combine8(p);
+// combine8 over a column's four threads, thread j holding partial sums j (`low`) and j + 4 (`high`): the pairs
+// (0 + 1), (2 + 3), then their sum, the same for 4..7, then the two halves. A thread adds its neighbour's value to its
+// own, which for the odd one of a pair is the pair's sum with its operands exchanged: the same value.
+__device__ __forceinline__ float combine_column(float low, float high) {
+  low = __fadd_rn(low, __shfl_xor_sync(0xffffffffu, low, 1));
+  high = __fadd_rn(high, __shfl_xor_sync(0xffffffffu, high, 1));
+  low = __fadd_rn(low, __shfl_xor_sync(0xffffffffu, low, 2));
+  high = __fadd_rn(high, __shfl_xor_sync(0xffffffffu, high, 2));
+  return __fadd_rn(low, high);
 }
+
+// Where element k of a row's q' or k' sits in shared memory: the 32 elements of thread j (k = 4i + j) next to each
+// other, so the thread reads them 16 bytes at a time; the four threads' runs start 36 words apart, so the four reads
+// of a warp fall in different banks.
+constexpr int kOwnPitch = kOwn + 4;
+constexpr int kRowWords = kSplit * kOwnPitch;
+__device__ __forceinline__ int column_place(int k) { return (k % kSplit) * kOwnPitch + k / kSplit; }
+
+constexpr size_t kColumnShared = (2 * kAhead * kRowWords + 2 * kAhead * kDim + kAhead * 16 + kAhead * 4 + kAhead * 2) * sizeof(float);
 
 __global__ void __launch_bounds__(kColumnThreads) scan_columns_kernel(
     const uint16_t* qkv, const uint16_t* a, const uint16_t* b, const uint16_t* z, const float* a_log, const float* dt_bias,
     const uint16_t* norm_weight, float* state, const int32_t* slot, const int32_t* row_begin, const int32_t* commit, uint16_t* out,
     float* stage, const int32_t* apply, int stage_rows, int key_heads, int value_heads, float norm_eps) {
-  extern __shared__ float smem[];
-  float* qs = smem;                       // [kAhead][kDim]: a row's q, then q'
-  float* ks = qs + kAhead * kDim;         // [kAhead][kDim]: a row's k, then k' (a staged row's k' while those are applied)
-  float* sq = ks + kAhead * kDim;         // [kAhead][kDim]: the rounded squares of q, then the row's outputs for the norm
+  extern __shared__ __align__(16) float smem[];
+  float* qs = smem;                       // [kAhead][kRowWords], element k at column_place(k): a row's q, then q'
+  float* ks = qs + kAhead * kRowWords;    // the same for k, then k' (a staged row's k' while those are applied)
+  float* sq = ks + kAhead * kRowWords;    // [kAhead][kDim]: the rounded squares of q, then the row's outputs for the norm
   float* sk = sq + kAhead * kDim;         // [kAhead][kDim]: the rounded squares of k
   float* lanes = sk + kAhead * kDim;      // [kAhead][2][8]: the eight partial sums of each
   float* scalars = lanes + kAhead * 16;   // [kAhead][4]: 1/|q| * scale, 1/|k|, rsqrt(mean c^2 + eps)
@@ -389,8 +398,8 @@ __global__ void __launch_bounds__(kColumnThreads) scan_columns_kernel(
   const int tid = threadIdx.x;
   const int v = tid / kSplit, j = tid % kSplit;  // in a column's pass: the column, the thread's place in it
   const int pr = tid / kDim, pv = tid % kDim;    // in what is prepared for rows together: the row of the group, the element
+  const int pp = column_place(pv);
   const bool lead = j == 0;                      // the column's thread for what a column does once
-  const int lane0 = (tid & 31) & ~(kSplit - 1);
   const int kh = h / (value_heads / key_heads);
   const int first = row_begin[s], rows = row_begin[s + 1] - first, keep = commit[s];
   if (rows <= 0) return;
@@ -410,7 +419,7 @@ __global__ void __launch_bounds__(kColumnThreads) scan_columns_kernel(
     const int n = min(kAhead, kept - u0);
     const float* st0 = stage + ((static_cast<int64_t>(slot[s]) * stage_rows + u0) * value_heads + h) * kStageWidth;
     const int64_t pitch = static_cast<int64_t>(value_heads) * kStageWidth;  // from a staged row of the head to the next
-    if (pr < n) ks[pr * kDim + pv] = st0[pr * pitch + pv];
+    if (pr < n) ks[pr * kRowWords + pp] = st0[pr * pitch + pv];
     float delta[kAhead], decay[kAhead];
 #pragma unroll
     for (int u = 0; u < kAhead; ++u) {
@@ -419,11 +428,15 @@ __global__ void __launch_bounds__(kColumnThreads) scan_columns_kernel(
     }
     __syncthreads();
     for (int u = 0; u < n; ++u) {
+      const float4* k4 = reinterpret_cast<const float4*>(ks + u * kRowWords + j * kOwnPitch);
 #pragma unroll
       for (int i0 = 0; i0 < kOwn; i0 += kColumnRun) {
         float kk[kColumnRun];
 #pragma unroll
-        for (int i = 0; i < kColumnRun; ++i) kk[i] = ks[u * kDim + kSplit * (i0 + i) + j];
+        for (int i = 0; i < kColumnRun; i += 4) {
+          const float4 f = k4[(i0 + i) / 4];
+          kk[i] = f.x; kk[i + 1] = f.y; kk[i + 2] = f.z; kk[i + 3] = f.w;
+        }
 #pragma unroll
         for (int i = 0; i < kColumnRun; ++i) {
           e[i0 + i] = __fmul_rn(e[i0 + i], decay[u]);
@@ -445,8 +458,8 @@ __global__ void __launch_bounds__(kColumnThreads) scan_columns_kernel(
       const int64_t row = first + t0 + pr;
       const uint16_t* x = qkv + row * channels;
       const float q_in = load_bf16(x[kh * kDim + pv]), k_in = load_bf16(x[key_dim + kh * kDim + pv]);
-      qs[pr * kDim + pv] = q_in;
-      ks[pr * kDim + pv] = k_in;
+      qs[pr * kRowWords + pp] = q_in;
+      ks[pr * kRowWords + pp] = k_in;
       sq[pr * kDim + pv] = load_bf16(store_bf16(q_in * q_in));
       sk[pr * kDim + pv] = load_bf16(store_bf16(k_in * k_in));
     }
@@ -487,10 +500,10 @@ __global__ void __launch_bounds__(kColumnThreads) scan_columns_kernel(
     }
     __syncthreads();
     if (pr < n) {
-      const float qv = load_bf16(store_bf16(qs[pr * kDim + pv] * scalars[pr * 4])) * scale;
-      const float kv = load_bf16(store_bf16(ks[pr * kDim + pv] * scalars[pr * 4 + 1]));
-      qs[pr * kDim + pv] = qv;
-      ks[pr * kDim + pv] = kv;
+      const float qv = load_bf16(store_bf16(qs[pr * kRowWords + pp] * scalars[pr * 4])) * scale;
+      const float kv = load_bf16(store_bf16(ks[pr * kRowWords + pp] * scalars[pr * 4 + 1]));
+      qs[pr * kRowWords + pp] = qv;
+      ks[pr * kRowWords + pp] = kv;
     }
     __syncthreads();
 
@@ -498,14 +511,17 @@ __global__ void __launch_bounds__(kColumnThreads) scan_columns_kernel(
     for (int r = 0; r < n; ++r) {
       const int t = t0 + r;
       const float beta = gates[r * 2], decay = gates[r * 2 + 1];
-      const float* kr = ks + r * kDim;
-      const float* qr = qs + r * kDim;
+      const float4* k4 = reinterpret_cast<const float4*>(ks + r * kRowWords + j * kOwnPitch);
+      const float4* q4 = reinterpret_cast<const float4*>(qs + r * kRowWords + j * kOwnPitch);
       float low = 0.0f, high = 0.0f;
 #pragma unroll
       for (int i0 = 0; i0 < kOwn; i0 += kColumnRun) {
         float kk[kColumnRun];
 #pragma unroll
-        for (int i = 0; i < kColumnRun; ++i) kk[i] = kr[kSplit * (i0 + i) + j];
+        for (int i = 0; i < kColumnRun; i += 4) {
+          const float4 f = k4[(i0 + i) / 4];
+          kk[i] = f.x; kk[i + 1] = f.y; kk[i + 2] = f.z; kk[i + 3] = f.w;
+        }
 #pragma unroll
         for (int i = 0; i < kColumnRun; i += 2) {
           e[i0 + i] = __fmul_rn(e[i0 + i], decay);
@@ -514,11 +530,11 @@ __global__ void __launch_bounds__(kColumnThreads) scan_columns_kernel(
           high = __fmaf_rn(e[i0 + i + 1], kk[i + 1], high);
         }
       }
-      const float memory = combine_column(low, high, lane0);
+      const float memory = combine_column(low, high);
       const float delta = (value[r] - memory) * beta;
       if (lead && stage != nullptr && t >= keep && t - keep < stage_rows) {  // a row after the committed ones: its update, for a later call to apply
         float* st = stage + ((static_cast<int64_t>(slot[s]) * stage_rows + (t - keep)) * value_heads + h) * kStageWidth;
-        st[v] = kr[v];
+        st[v] = ks[r * kRowWords + column_place(v)];
         st[kDim + v] = delta;
         if (v == 0) st[2 * kDim] = decay;
       }
@@ -528,9 +544,10 @@ __global__ void __launch_bounds__(kColumnThreads) scan_columns_kernel(
       for (int i0 = 0; i0 < kOwn; i0 += kColumnRun) {
         float kk[kColumnRun], qq[kColumnRun];
 #pragma unroll
-        for (int i = 0; i < kColumnRun; ++i) {
-          kk[i] = kr[kSplit * (i0 + i) + j];
-          qq[i] = qr[kSplit * (i0 + i) + j];
+        for (int i = 0; i < kColumnRun; i += 4) {
+          const float4 f = k4[(i0 + i) / 4], g = q4[(i0 + i) / 4];
+          kk[i] = f.x; kk[i + 1] = f.y; kk[i + 2] = f.z; kk[i + 3] = f.w;
+          qq[i] = g.x; qq[i + 1] = g.y; qq[i + 2] = g.z; qq[i + 3] = g.w;
         }
 #pragma unroll
         for (int i = 0; i < kColumnRun; i += 2) {
@@ -540,7 +557,7 @@ __global__ void __launch_bounds__(kColumnThreads) scan_columns_kernel(
           high = __fmaf_rn(e[i0 + i + 1], qq[i + 1], high);
         }
       }
-      const float o = combine_column(low, high, lane0);
+      const float o = combine_column(low, high);
       if (lead) sq[r * kDim + v] = load_bf16(store_bf16(o));  // the squares of q are done with: the row's outputs
       if (t + 1 == keep) {
 #pragma unroll
