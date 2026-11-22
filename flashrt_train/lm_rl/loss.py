@@ -51,6 +51,8 @@ class HeadTerms:
     sampler_mass: np.ndarray  # [rows] sum q
     scored_mass: np.ndarray   # [rows] sum p
     kl: float                 # mean of (sampler's - scored) log-probability of the drawn tokens
+    scale: np.ndarray         # [rows] A / N
+    residual: np.ndarray      # [rows, k] q - rho p, the gradient's constant
 
 
 def head_terms(log_probs: np.ndarray, head_log_probs: np.ndarray, sampler_log_probs: np.ndarray, sampler_head_log_probs: np.ndarray, tokens: np.ndarray,
@@ -82,7 +84,16 @@ def head_terms(log_probs: np.ndarray, head_log_probs: np.ndarray, sampler_log_pr
     keep = places >= 0  # a head shorter than k is padded with -1
     return HeadTerms(loss=float((scale * (-lp + centering)).sum()), dense=dense.astype(np.float32), rows=rows[keep].astype(np.int32), tokens=places[keep],
                      values=values[keep].astype(np.float32), centering=centering, sampler_mass=q_mass, scored_mass=p_mass,
-                     kl=float((np.asarray(sampler_log_probs, dtype=np.float64) - lp).mean()) if n else 0.0)
+                     kl=float((np.asarray(sampler_log_probs, dtype=np.float64) - lp).mean()) if n else 0.0, scale=scale, residual=residual)
+
+
+def frozen_loss(terms: HeadTerms, log_probs: np.ndarray, head_log_probs: np.ndarray) -> float:
+    """The rows' part of the loss the terms are the gradient of, at other log-probabilities of the same tokens (a
+    forward after a step): the residuals and the advantages as they were, so that its change is the one the gradient
+    predicts to first order."""
+    lp = np.asarray(log_probs, dtype=np.float64)
+    lph = np.where(terms.residual != 0.0, np.asarray(head_log_probs, dtype=np.float64), 0.0)  # a padded place's -inf times 0
+    return float((terms.scale * (-lp + (terms.residual * lph).sum(-1))).sum())
 
 
 def logits_gradient(terms: HeadTerms, probabilities: np.ndarray) -> np.ndarray:

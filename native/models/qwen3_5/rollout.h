@@ -113,6 +113,10 @@ class Rollout {
           const std::vector<int>& devices = {}, int64_t pool_rows = 0);
   int64_t free_rows() const { return static_cast<int64_t>(free_blocks_.size()) * block_size_; }
   int64_t pool_rows() const { return pool_blocks_ * block_size_; }
+  // The attention caches made again for `rows` rows over all sessions (every session must be empty): an update that
+  // takes one session for a long trajectory gives the rollout's caches back for the time it runs. The calls' graphs
+  // name the caches' memory: they are dropped and captured again as calls come.
+  void resize_pool(int64_t rows);
   ~Rollout();
   int64_t shares() const { return static_cast<int64_t>(parts_.size()); }
 

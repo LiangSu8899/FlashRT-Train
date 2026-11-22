@@ -115,6 +115,13 @@ int frt_lm_length(frt_lm* lm, int32_t session, int64_t* length) {
   });
 }
 
+int frt_lm_resize_pool(frt_lm* lm, int64_t rows) {
+  return guarded([&] {
+    need(lm != nullptr && rows > 0, "frt_lm_resize_pool: null argument or no rows");
+    lm->rollout->resize_pool(rows);
+  });
+}
+
 int frt_lm_free_rows(frt_lm* lm, int64_t* rows) {
   return guarded([&] {
     need(lm != nullptr && rows != nullptr, "frt_lm_free_rows: null argument");
@@ -334,6 +341,27 @@ int frt_lm_update_adjoint(frt_lm_update* update, float* out, int64_t capacity) {
   });
 }
 
+int frt_lm_update_set_stride(frt_lm_update* update, int64_t stride) {
+  return guarded([&] {
+    need(update != nullptr, "frt_lm_update_set_stride: null update");
+    update->update->set_stride(stride);
+  });
+}
+
+int frt_lm_update_set_boundary_dir(frt_lm_update* update, const char* dir) {
+  return guarded([&] {
+    need(update != nullptr, "frt_lm_update_set_boundary_dir: null update");
+    update->update->set_boundary_dir(dir != nullptr ? dir : "");
+  });
+}
+
+int frt_lm_update_adjoint_rows(frt_lm_update* update, const int64_t* rows, int64_t count, float* out) {
+  return guarded([&] {
+    need(update != nullptr && count >= 0 && (count == 0 || (rows != nullptr && out != nullptr)), "frt_lm_update_adjoint_rows: null argument");
+    update->update->adjoint_rows(rows, count, out);
+  });
+}
+
 int frt_lm_update_gradient(frt_lm_update* update, int32_t share, const char* name, float* out, int64_t capacity, int64_t* count) {
   return guarded([&] {
     need(update != nullptr && name != nullptr && count != nullptr, "frt_lm_update_gradient: null argument");
@@ -352,6 +380,7 @@ int frt_lm_optimizer_create(frt_lm* lm, const frt_lm_optimizer_config* config, f
     need(lm != nullptr && config != nullptr && out != nullptr, "frt_lm_optimizer_create: null argument");
     qwen3_5::Optimizer::Config c;
     c.beta1 = config->beta1, c.beta2 = config->beta2, c.eps = config->eps, c.weight_decay = config->weight_decay, c.max_grad_norm = config->max_grad_norm;
+    if (config->state_dir != nullptr) c.state_dir = config->state_dir;
     auto o = std::make_unique<frt_lm_optimizer>();
     o->rollout = lm->rollout;
     o->optimizer = std::make_unique<qwen3_5::Optimizer>(*lm->rollout, c);
@@ -377,7 +406,7 @@ int frt_lm_optimizer_step(frt_lm_optimizer* optimizer, double lr, frt_lm_optimiz
   return guarded([&] {
     need(optimizer != nullptr && result != nullptr, "frt_lm_optimizer_step: null argument");
     const qwen3_5::Optimizer::Result r = optimizer->optimizer->step(lr);
-    *result = frt_lm_optimizer_result{r.norm, r.coefficient, r.skipped ? 1 : 0, r.parameters};
+    *result = frt_lm_optimizer_result{r.norm, r.coefficient, r.skipped ? 1 : 0, r.parameters, r.predicted, r.changed};
   });
 }
 
@@ -411,6 +440,40 @@ int frt_lm_vision_encode(frt_lm_vision* tower, const float* pixels, const int64_
   return guarded([&] {
     need(tower != nullptr && images >= 0 && (images == 0 || (pixels != nullptr && grid_thw != nullptr && out != nullptr)), "frt_lm_vision_encode: null argument");
     tower->tower->encode(pixels, grid_thw, images, out);
+  });
+}
+
+int frt_lm_vision_backward(frt_lm_vision* tower, const float* pixels, const int64_t* grid_thw, int32_t images, const float* d_out) {
+  return guarded([&] {
+    need(tower != nullptr && images >= 0 && (images == 0 || (pixels != nullptr && grid_thw != nullptr && d_out != nullptr)), "frt_lm_vision_backward: null argument");
+    tower->tower->backward(pixels, grid_thw, images, d_out);
+  });
+}
+
+void frt_lm_vision_zero(frt_lm_vision* tower) {
+  if (tower != nullptr) tower->tower->zero_grads();
+}
+
+int frt_lm_vision_gradient(frt_lm_vision* tower, const char* name, float* out, int64_t capacity, int64_t* count) {
+  return guarded([&] {
+    need(tower != nullptr && name != nullptr && count != nullptr, "frt_lm_vision_gradient: null argument");
+    const float* g = tower->tower->grad(name);
+    *count = 0;
+    if (g == nullptr) return;
+    for (const auto& [n, c] : tower->tower->parameters())
+      if (n == name) *count = c;
+    if (out != nullptr && capacity >= *count) {
+      DeviceScope scope(tower->tower->device());
+      cuda_synchronize();
+      copy_device_to_host(out, g, static_cast<size_t>(*count) * 4);
+    }
+  });
+}
+
+int frt_lm_optimizer_add_vision(frt_lm_optimizer* optimizer, frt_lm_vision* tower) {
+  return guarded([&] {
+    need(optimizer != nullptr && tower != nullptr, "frt_lm_optimizer_add_vision: null argument");
+    optimizer->optimizer->add_tower(*tower->tower);
   });
 }
 

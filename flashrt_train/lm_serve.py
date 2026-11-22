@@ -170,6 +170,15 @@ class Server:
     def idle(self) -> bool:
         return not (self.waiting or self.filling or self.decoding)
 
+    def forget(self) -> None:
+        """Every session given up, in the decoder and here: what the sessions hold is no longer what a request would be
+        given (the decoder's weights changed, or its sessions served something else, an update's forward)."""
+        if not self.idle():
+            raise RuntimeError("forget() with requests in flight")
+        for s in self.sessions:
+            self.decoder.reset(s.slot)
+            s.length, s.position, s.images, s.busy = 0, 0, 0, False
+
     def abort(self, request: Request) -> None:
         """Ends a request where it is. Its session keeps what it was given: a later prompt that extends it goes on."""
         if request.done:

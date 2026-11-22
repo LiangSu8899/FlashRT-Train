@@ -93,3 +93,14 @@ class Tower:
             images.append(Image(np.ascontiguousarray(rows[at : at + hh * ww]), (hh, ww)))
             at += hh * ww
         return images
+
+    def backward(self, frames: Sequence[np.ndarray], d_rows: np.ndarray, pixel_dtype: str = "fp32") -> None:
+        """encode's backward: d_rows [the frames' rows, hidden] fp32, the adjoint of the rows encode gave (as the
+        decoder took them, bf16 codes or not); the tower's gradients are added to."""
+        if not frames:
+            return
+        pixels = np.concatenate([self.processor.patches(np.asarray(f)) for f in frames])
+        if pixel_dtype == "bf16":
+            pixels = round_bf16(pixels)
+        grids = [self.processor.grid(*np.asarray(f).shape[:2]) for f in frames]
+        self.vision.backward(pixels, np.asarray([[1, gh, gw] for gh, gw in grids], dtype=np.int64), d_rows)

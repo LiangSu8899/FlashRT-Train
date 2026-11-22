@@ -94,6 +94,10 @@ void copy_host_to_device_async(void* dst, const void* src, size_t nbytes) {
   if (nbytes) check_cuda(cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyHostToDevice, static_cast<cudaStream_t>(compute_stream())), "cudaMemcpyAsync H2D");
 }
 
+void copy_device_to_host_async(void* dst, const void* src, size_t nbytes) {
+  if (nbytes) check_cuda(cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyDeviceToHost, static_cast<cudaStream_t>(compute_stream())), "cudaMemcpyAsync D2H");
+}
+
 void zero_device(void* dst, size_t nbytes) {
   if (nbytes) check_cuda(cudaMemset(dst, 0, nbytes), "cudaMemset");
 }
@@ -169,6 +173,8 @@ void event_destroy(void* event) {
 void event_record(void* event) { check_cuda(cudaEventRecord(static_cast<cudaEvent_t>(event), static_cast<cudaStream_t>(compute_stream())), "cudaEventRecord"); }
 
 void stream_wait_event(void* event) { check_cuda(cudaStreamWaitEvent(static_cast<cudaStream_t>(compute_stream()), static_cast<cudaEvent_t>(event), 0), "cudaStreamWaitEvent"); }
+
+void event_synchronize(void* event) { check_cuda(cudaEventSynchronize(static_cast<cudaEvent_t>(event)), "cudaEventSynchronize"); }
 
 void copy_peer_async(void* dst, int dst_device, const void* src, int src_device, size_t nbytes) {
   if (nbytes) check_cuda(cudaMemcpyPeerAsync(dst, dst_device, src, src_device, nbytes, static_cast<cudaStream_t>(compute_stream())), "cudaMemcpyPeerAsync");

@@ -3,7 +3,8 @@ against what the rollout recorded, and how long each takes.
 
   lm_update_check.py --model DIR --run DIR [--devices 0,1] [--profile fp32_stream] [--chunk 256] [--stride 8]
                      [--limit 1] [--max-tokens 12000] [--min-tokens 0] [--vision native|host] [--pixel-dtype bf16] [--keep]
-                     [--twice]
+                     [--twice] [--step [--lr 1e-6] [--state-dir DIR] [--group-by all|index] [--rewards 1,0,...]]
+                     [--long-rows 40000 --long-stride 2 --boundary-dir DIR]
 
 A trajectory of the loop (flashrt_train.lm_rl.rollout --heads k --save-frames) is given to lm.Update's forward
 `--chunk` rows a call: the log-probabilities of its generated tokens and of the recorded heads' tokens are compared
@@ -13,10 +14,18 @@ with the trajectory alone in its batch and an advantage of one, and the backward
 do not fit its devices). FRT_TRAIN_LM_UPDATE_REPORT=1 makes the library print the backward's time by kind of piece.
 
 --stride k keeps the input of every k-th layer in host memory and computes each span of k layers again in the
-backward (0: every boundary kept on the first device, which bounds --max-tokens by its memory).
+backward (0: every boundary kept on the first device, which bounds --max-tokens by its memory). A trajectory of more
+than --long-rows rows takes --long-stride instead, and with --boundary-dir its kept boundaries go to a file there.
 
 --twice runs each trajectory's forward and backward a second time: the scores and the gradient's squares must be the
 same bits (the devices run the shares at once; a race between them shows here first).
+
+--step makes the chosen trajectories one batch of an update step instead (flashrt_train.lm_rl.update: advantages
+within groups of --group-by, every trajectory one group with all, the episode's with index; the optimizer's step,
+its states in --state-dir or host memory), scores the batch again after the step and prints the loss's change next
+to the step's first-order prediction. --rewards gives the chosen trajectories (in their order, shortest first) other
+rewards than their success: a check of the step's arithmetic on trajectories whose groups would have no variance.
+With the native tower the step trains it too (its backward from the image rows' adjoint), unless --frozen-tower.
 """
 import argparse
 import glob
@@ -28,7 +37,7 @@ import time
 import numpy as np
 
 from flashrt_train import lm, lm_serve, lm_vision
-from flashrt_train.lm_rl import loss
+from flashrt_train.lm_rl import loss, update as update_step
 
 
 def main():
@@ -46,6 +55,15 @@ def main():
     ap.add_argument("--pixel-dtype", default="bf16", choices=["bf16", "fp32"])
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--twice", action="store_true")
+    ap.add_argument("--step", action="store_true")
+    ap.add_argument("--lr", type=float, default=1e-6)
+    ap.add_argument("--state-dir", default=None)
+    ap.add_argument("--group-by", default="all", choices=["all", "index"])
+    ap.add_argument("--rewards", default=None)
+    ap.add_argument("--frozen-tower", action="store_true")
+    ap.add_argument("--long-rows", type=int, default=40000)
+    ap.add_argument("--long-stride", type=int, default=2)
+    ap.add_argument("--boundary-dir", default=None)
     a = ap.parse_args()
     devices = [int(d) for d in a.devices.split(",")] if a.devices else []
     with open(os.path.join(a.model, "config.json")) as f:
@@ -80,12 +98,46 @@ def main():
         def encode(frames):
             return tower.encode(list(frames), decoder.embed_dtype, a.pixel_dtype)
 
+    if a.step:
+        t0 = time.time()
+        optimizer = lm.Optimizer(decoder, state_dir=a.state_dir)
+        trained_tower = tower if a.vision == "native" and not a.frozen_tower else None
+        if trained_tower is not None:
+            optimizer.add_vision(trained_tower.vision)
+        print(f"profile {a.profile}, shares {decoder.shares}, tower {a.vision}, chunks of {a.chunk} rows, stride {a.stride}; optimizer ready after "
+              f"{time.time() - t0:.0f} s, states {'in ' + a.state_dir if a.state_dir else 'in host memory'}", flush=True)
+        samples = []
+        given = [float(x) for x in a.rewards.split(",")] if a.rewards else None
+        if given is not None and len(given) != len(chosen):
+            sys.exit(f"--rewards gives {len(given)} rewards for {len(chosen)} trajectories")
+        for k, path in enumerate(chosen):
+            t = np.load(path)
+            images = encode(t["frames"])
+            name = os.path.basename(path)
+            samples.append(update_step.Sample(ids=t["ids"].astype(np.int64), prompt=int(t["prompt"]), mask=t["mask"].astype(bool), log_probs=t["log_probs"],
+                                              head_ids=t["head_ids"].astype(np.int64), head_log_probs=t["head_log_probs"],
+                                              reward=given[k] if given is not None else float(t["success"]),
+                                              group=0 if a.group_by == "all" else int(name.split("_")[0]), image=lambda i, e=images: e[i], name=name,
+                                              frames=list(t["frames"])))
+        out = update_step.update_step(decoder, optimizer, samples, a.lr, image_token, a.chunk, a.stride, check=True, log=lambda text: print(text, flush=True),
+                                      tower=trained_tower, pixel_dtype=a.pixel_dtype, long_rows=a.long_rows, long_stride=a.long_stride, boundary_dir=a.boundary_dir)
+        print("STEP " + json.dumps(out), flush=True)
+        if "measured" in out:
+            print(f"the batch's loss {out['loss']:+.6e} -> {out['loss_after']:+.6e}: change {out['measured']:+.4e}, the step's first-order prediction "
+                  f"{out['predicted']:+.4e} (ratio {out['measured'] / out['predicted'] if out['predicted'] else float('nan'):.3f}); {out['changed']} weights changed; "
+                  f"the sampler's bits {out['same_bits']} of {out['compared']}, heads {out['head_same_bits']} of {out['head_compared']}", flush=True)
+        return
     update = lm.Update(decoder, a.chunk, a.stride)
     print(f"profile {a.profile}, shares {decoder.shares}, tower {a.vision}, chunks of {a.chunk} rows, stride {a.stride}, "
           f"gradients {'kept' if a.keep else 'freed as settled'}")
     for path in chosen:
         t = np.load(path)
         ids, prompt, mask = t["ids"].astype(np.int64), int(t["prompt"]), t["mask"].astype(bool)
+        long = ids.size > a.long_rows
+        if (a.long_stride if long else a.stride) != update.stride:
+            update.set_stride(a.long_stride if long else a.stride)
+        if (a.boundary_dir if long and a.boundary_dir else "") != update._where:
+            update.set_boundary_dir(a.boundary_dir if long and a.boundary_dir else "")
         images = encode(t["frames"])
         rows, _, _ = lm_serve.prompt_rows(0, ids, 0, 0, image_token, decoder.hidden, lambda i: images[i])
         generated = prompt + np.flatnonzero(mask)  # indices into ids; token j is scored by row j - 1
@@ -109,7 +161,8 @@ def main():
         squares = update.squares()  # (and cleared)
         norm = float(np.sqrt(squares))
         given = np.abs(update.adjoint()[ids == image_token]).mean() if (ids == image_token).any() else 0.0
-        print(f"{os.path.basename(path)}: {ids.size} rows, {len(images)} frames, {generated.size} generated; forward {forward:.1f} s ({ids.size / forward:.0f} rows/s): "
+        print(f"{os.path.basename(path)}: {ids.size} rows, stride {update.stride}{', boundaries in a file' if update._where else ''}, {len(images)} frames, "
+              f"{generated.size} generated; forward {forward:.1f} s ({ids.size / forward:.0f} rows/s): "
               f"log-probabilities {same} of {generated.size} the same bits, heads {head_same} of {recorded_heads.size}; loss {terms.loss:+.5f}; backward {backward:.1f} s "
               f"({ids.size / backward:.0f} rows/s); gradient norm {norm:.4f}; image rows' adjoint mean |.| {given:.3e}", flush=True)
         if a.keep:

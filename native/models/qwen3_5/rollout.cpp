@@ -197,6 +197,46 @@ Rollout::~Rollout() {
   }
 }
 
+void Rollout::resize_pool(int64_t rows) {
+  const Config& c = config_;
+  for (int32_t s = 0; s < max_sessions_; ++s)
+    if (lengths_[static_cast<size_t>(s)] != 0 || pending_[static_cast<size_t>(s)] != 0 || !blocks_[static_cast<size_t>(s)].empty())
+      throw std::runtime_error("rollout: resize_pool while session " + std::to_string(s) + " holds rows (reset every session first)");
+  const int64_t blocks = std::max<int64_t>(1, (rows + block_size_ - 1) / block_size_);
+  if (blocks == pool_blocks_) return;
+  for (auto& part : parts_) {
+    DeviceScope scope(part->device);
+    synchronize_device(part->device);
+    for (auto& entry : step_graphs_) graph_destroy(entry.second.graph[part->index], entry.second.exec[part->index]);
+    for (auto& entry : draft_graphs_) graph_destroy(entry.second.graph[part->index], entry.second.exec[part->index]);
+    for (int64_t i = 0; i < c.layers; ++i) {
+      if (!c.full_attention[static_cast<size_t>(i)]) continue;
+      part->keys[static_cast<size_t>(i)].reset();
+      part->values[static_cast<size_t>(i)].reset();
+    }
+    part->draft_keys.reset();
+    part->draft_values.reset();
+  }
+  step_graphs_.clear();
+  draft_graphs_.clear();
+  pool_blocks_ = blocks;
+  free_blocks_.clear();
+  for (int64_t b = pool_blocks_ - 1; b >= 0; --b) free_blocks_.push_back(static_cast<int32_t>(b));  // block 0 is taken first
+  for (auto& part : parts_) {
+    DeviceScope scope(part->device);
+    const size_t nbytes = static_cast<size_t>(pool_blocks_ * block_size_ * part->kv_heads * c.head_dim) * 2;
+    for (int64_t i = 0; i < c.layers; ++i) {
+      if (!c.full_attention[static_cast<size_t>(i)]) continue;
+      part->keys[static_cast<size_t>(i)] = DeviceBuffer(nbytes);
+      part->values[static_cast<size_t>(i)] = DeviceBuffer(nbytes);
+    }
+    if (has_draft_) {
+      part->draft_keys = DeviceBuffer(nbytes);
+      part->draft_values = DeviceBuffer(nbytes);
+    }
+  }
+}
+
 const Param& Rollout::Part::param(const std::string& name) const {
   const auto it = params.find(name);
   if (it == params.end()) throw std::runtime_error("rollout: the checkpoint has no " + name);

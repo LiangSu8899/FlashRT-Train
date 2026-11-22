@@ -586,6 +586,28 @@ void heads_to_rows_f32(const float* in, float* out, int64_t images, int64_t toke
 // x [rows, len] = softmax(x * scale) by row, in place.
 void softmax_rows_f32(float* x, float scale, int64_t rows, int64_t len);
 
+// ---- their backward (rows_f32_backward.cu) ------------------------------------------------------------------
+// The layer norm's backward from the forward's statistics, with the reductions' partial sums in the caller's scratch
+// (layer_norm_backward_scratch_floats(rows, dim) floats of the current device): grad_x written, or added to when
+// add_x; grad_weight and grad_bias added to (sums over the rows in groups of 64 in order, the groups in order).
+int64_t layer_norm_backward_scratch_floats(int64_t rows, int64_t dim);
+void layer_norm_backward_f32(const float* x, const float* mean, const float* inv, const float* weight, const float* grad_out, float* grad_x, float* grad_weight,
+                             float* grad_bias, int64_t rows, int64_t dim, bool add_x, float* scratch);
+// out[c] += sum over rows of x[r, c] (a bias's gradient), in the same fixed order; scratch: column_sums_scratch_floats.
+int64_t column_sums_scratch_floats(int64_t rows, int64_t cols);
+void column_sums_f32(const float* x, float* out, int64_t rows, int64_t cols, float* scratch);
+// grad_in = grad_out * gelu'(in), in the forward's input; grad_in may alias grad_out.
+void gelu_tanh_backward_f32(const float* in, const float* grad_out, float* grad_in, int64_t n);
+void gelu_erf_backward_f32(const float* in, const float* grad_out, float* grad_in, int64_t n);
+// The transpose of rotary_heads_f32: the head-major adjoints of q, k (rotated) and v to the adjoint of the projection's
+// rows [images * tokens, 3 * heads * head_dim].
+void rotary_heads_backward_f32(const float* d_q, const float* d_k, const float* d_v, const float* cos_table, const float* sin_table, float* d_qkv, int64_t images,
+                               int64_t tokens, int64_t heads, int64_t head_dim);
+// Rows [images * tokens, heads * head_dim] to head-major [images * heads, tokens, head_dim] (heads_to_rows_f32's inverse).
+void rows_to_heads_f32(const float* in, float* out, int64_t images, int64_t tokens, int64_t heads, int64_t head_dim);
+// out[i] = sum over k of x[k * count + i], k in order: the images of a group summed.
+void images_sum_f32(const float* x, float* out, int64_t images, int64_t count);
+
 // ---- the head of an update (update_head.cu) ----------------------------------------------------------------
 // out[r, v] = bf16(coef[r] * exp(z[r, v] - lse[r])): a multiple of every row's distribution (a share's columns of
 // it: lse is the row's over all of them), the dense part of a policy-gradient loss's gradient at the logits.

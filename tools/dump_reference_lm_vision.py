@@ -3,7 +3,7 @@ from the checkpoint's weights: the family's forward written out (patch embedding
 to the grid, 2D rotary attention blocks, the merger), no host framework involved.
 
   dump_reference_lm_vision.py --model DIR --out REF.safetensors [--grids 32x32,32x32] [--pixels FILE.safetensors]
-  dump_reference_lm_vision.py --make-tiny DIR --out REF.safetensors [--grids 8x8,8x8,4x6]
+  dump_reference_lm_vision.py --make-tiny DIR --out REF.safetensors [--grids 8x8,8x8,4x6] [--gradients]
 
 --make-tiny writes a small random tower (config.json with a vision_config, model.safetensors with model.visual.*)
 first. --pixels takes `pixel_values` [patches, inputs] and `grid_thw` from a file (a host's processor output) instead
@@ -11,6 +11,12 @@ of random pixels; when that file also holds a host's `merged`, the two reference
 
 The file: pixel_values (fp32), grid_thw, patch_embed, block00.., merged (fp32 of the fp64 results).
 tests/native/test_lm_vision reads it.
+
+--gradients adds the tower's backward: an adjoint of the merged rows `d_merged` (random, fp32) and every
+parameter's gradient of sum(merged * d_merged), `grad.<name>` (fp32 of fp64), by torch's autograd in fp64 on the
+CPU over the same forward written in torch (checked against the numpy one first). --host-fp32 adds the same
+gradients computed in fp32 (`grad32.<name>`, on a GPU when there is one): what an fp32 host leaves against fp64,
+the reading an engine's own distance from fp64 is put next to.
 """
 from __future__ import annotations
 
@@ -27,10 +33,10 @@ from safetensors.numpy import save_file
 PREFIX = "model.visual."
 
 
-def make_tiny(path: str, seed: int = 0) -> None:
+def make_tiny(path: str, seed: int = 0, out_hidden: int = 96) -> None:
     rng = np.random.default_rng(seed)
     c = dict(depth=3, hidden_size=64, num_heads=4, intermediate_size=152, patch_size=4, temporal_patch_size=2, spatial_merge_size=2,
-             in_channels=3, num_position_embeddings=36, out_hidden_size=96, hidden_act="gelu_pytorch_tanh")
+             in_channels=3, num_position_embeddings=36, out_hidden_size=out_hidden, hidden_act="gelu_pytorch_tanh")
     d, inputs = c["hidden_size"], 3 * 2 * 4 * 4
     joined = d * 4
 
@@ -157,6 +163,79 @@ def forward(c, t, pixels: np.ndarray, grids):
     return out
 
 
+def gradients(c, t, pixels: np.ndarray, grids, d_merged: np.ndarray, expect: np.ndarray, dtype: str = "float64", device: str = "cpu"):
+    """The forward above in torch (fp64 on the CPU, or the dtype and device given) and every parameter's gradient of
+    sum(merged * d_merged)."""
+    import torch
+
+    dt = getattr(torch, dtype)
+    if dtype == "float32":  # true fp32 products
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+    d, heads, m = c["hidden_size"], c["num_heads"], c["spatial_merge_size"]
+    hd, side = d // heads, int(round(math.sqrt(c["num_position_embeddings"])))
+
+    def tensor(v):
+        return torch.tensor(np.asarray(v), dtype=dt, device=device)
+
+    p = {k: tensor(v).requires_grad_(True) for k, v in t.items()}
+    x = tensor(pixels) @ p["patch_embed.proj.weight"].reshape(d, -1).T + p["patch_embed.proj.bias"]
+    inv_freq = (1.0 / (np.float32(10000.0) ** (np.arange(0, hd // 2, 2, dtype=np.float32) / np.float32(hd // 2)))).astype(np.float32)
+    position, cos, sin, spans = [], [], [], []
+    at = 0
+    for _, h, w in grids:
+        rows, cols = order(h, w, m)
+        hg, wg = linspace32(side - 1, h), linspace32(side - 1, w)
+        hf, wf = hg.astype(np.int64), wg.astype(np.int64)
+        hc, wc = np.minimum(hf + 1, side - 1), np.minimum(wf + 1, side - 1)
+        hfrac, wfrac = (hg - hf.astype(np.float32)).astype(np.float32), (wg - wf.astype(np.float32)).astype(np.float32)
+        q = 0.0
+        for hi, wi, hw, ww in ((hf, wf, 1 - hfrac, 1 - wfrac), (hf, wc, 1 - hfrac, wfrac), (hc, wf, hfrac, 1 - wfrac), (hc, wc, hfrac, wfrac)):
+            weight = tensor((hw[rows].astype(np.float32) * ww[cols].astype(np.float32)).astype(np.float64))
+            q = q + p["pos_embed.weight"][torch.tensor(hi[rows] * side + wi[cols], device=device)] * weight[:, None]
+        position.append(q)
+        angles = np.concatenate([(rows[:, None].astype(np.float32) * inv_freq), (cols[:, None].astype(np.float32) * inv_freq)], axis=1).astype(np.float64)
+        angles = np.concatenate([angles, angles], axis=1)
+        cos.append(tensor(np.cos(angles))), sin.append(tensor(np.sin(angles)))
+        spans.append((at, at + h * w))
+        at += h * w
+    x = x + torch.cat(position)
+
+    def norm(v, weight, bias, eps=1e-6):
+        mean = v.mean(-1, keepdim=True)
+        var = ((v - mean) ** 2).mean(-1, keepdim=True)
+        return (v - mean) / torch.sqrt(var + eps) * weight + bias
+
+    def rotate(v, cs, sn):
+        half = hd // 2
+        turned = torch.cat([-v[..., half:], v[..., :half]], dim=-1)
+        return v * cs[:, None, :] + turned * sn[:, None, :]
+
+    for i in range(c["depth"]):
+        b = f"blocks.{i}."
+        n = norm(x, p[b + "norm1.weight"], p[b + "norm1.bias"])
+        qkv = (n @ p[b + "attn.qkv.weight"].T + p[b + "attn.qkv.bias"]).reshape(-1, 3, heads, hd)
+        mixed = []
+        for (lo, hi), cs, sn in zip(spans, cos, sin):
+            q, k, v = rotate(qkv[lo:hi, 0], cs, sn), rotate(qkv[lo:hi, 1], cs, sn), qkv[lo:hi, 2]
+            probs = torch.softmax(q.transpose(0, 1) @ k.permute(1, 2, 0) / math.sqrt(hd), dim=-1)
+            mixed.append((probs @ v.transpose(0, 1)).transpose(0, 1))
+        x = x + torch.cat(mixed).reshape(-1, d) @ p[b + "attn.proj.weight"].T + p[b + "attn.proj.bias"]
+        n = norm(x, p[b + "norm2.weight"], p[b + "norm2.bias"])
+        a = n @ p[b + "mlp.linear_fc1.weight"].T + p[b + "mlp.linear_fc1.bias"]
+        a = 0.5 * a * (1.0 + torch.tanh(math.sqrt(2.0 / math.pi) * (a + 0.044715 * a ** 3)))
+        x = x + a @ p[b + "mlp.linear_fc2.weight"].T + p[b + "mlp.linear_fc2.bias"]
+    n = norm(x, p["merger.norm.weight"], p["merger.norm.bias"]).reshape(-1, d * m * m)
+    a = n @ p["merger.linear_fc1.weight"].T + p["merger.linear_fc1.bias"]
+    a = 0.5 * a * (1.0 + torch.erf(a / math.sqrt(2.0)))
+    merged = a @ p["merger.linear_fc2.weight"].T + p["merger.linear_fc2.bias"]
+    gap = float((merged.detach().double().cpu().numpy() - expect).__abs__().max())
+    if dtype == "float64" and gap > 1e-10 * max(1.0, float(np.abs(expect).max())):
+        raise RuntimeError(f"the torch forward is {gap:.3e} from the numpy one")
+    (merged * tensor(d_merged)).sum().backward()
+    return {k: v.grad.double().cpu().numpy() for k, v in p.items()}, gap
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model")
@@ -166,9 +245,12 @@ def main() -> None:
     ap.add_argument("--pixels")
     ap.add_argument("--pixels-key", default="pixel_values")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--gradients", action="store_true")
+    ap.add_argument("--host-fp32", action="store_true", help="with --gradients: the same gradients in fp32 too (grad32.*)")
+    ap.add_argument("--out-hidden", type=int, default=96, help="--make-tiny: the decoder's width the tower's rows have")
     args = ap.parse_args()
     if args.make_tiny:
-        make_tiny(args.make_tiny, args.seed)
+        make_tiny(args.make_tiny, args.seed, args.out_hidden)
     model = args.make_tiny or args.model
     c, t = load(model)
     host = None
@@ -183,6 +265,24 @@ def main() -> None:
     out = forward(c, t, pixels, grids)
     arrays = {"pixel_values": pixels.astype(np.float32), "grid_thw": np.asarray(grids, np.int64)}
     arrays.update({k: v.astype(np.float32) for k, v in out.items()})
+    if args.gradients:
+        d_merged = np.random.default_rng(args.seed + 2).standard_normal(out["merged"].shape).astype(np.float32)
+        grads, gap = gradients(c, t, pixels, grids, d_merged, out["merged"])
+        arrays["d_merged"] = d_merged
+        arrays.update({"grad." + k: v.astype(np.float32) for k, v in grads.items()})
+        print(f"gradients of {len(grads)} parameters (the torch forward {gap:.1e} from the numpy one)")
+        if args.host_fp32:
+            import torch
+
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            grads32, gap32 = gradients(c, t, pixels, grids, d_merged, out["merged"], "float32", device)
+            arrays.update({"grad32." + k: v.astype(np.float32) for k, v in grads32.items()})
+
+            def rel(a, b):
+                return math.sqrt(((a - b) ** 2).sum() / (b ** 2).sum())
+
+            worst = max(grads, key=lambda k: rel(grads32[k], grads[k]))
+            print(f"fp32 on {device}: the forward {gap32:.1e} from fp64; gradients against fp64, worst rel-L2 {rel(grads32[worst], grads[worst]):.3e} ({worst})")
     save_file(arrays, args.out)
     print(f"{len(grids)} images, {pixels.shape[0]} patches -> merged {out['merged'].shape}, rms {math.sqrt((out['merged'] ** 2).mean()):.4f}")
     if host is not None:

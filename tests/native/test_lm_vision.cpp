@@ -5,6 +5,10 @@
 //            tower's fp32 arithmetic leaves about 1e-6 a product; a bound of 1e-3 on the merged rows catches a
 //            wrong formula, the printed numbers are the reading);
 // rows       an image alone, the images in pairs and in the reverse order == in the call of all, as bits;
+// backward   with a reference that has gradients (dump_reference_lm_vision.py --gradients): every parameter's
+//            gradient of sum(merged * d_merged) against the reference's (fp64 autograd), rel-L2 (bound 1e-3, the
+//            numbers are the reading); the same call twice: the same bits; the images in calls of one (their
+//            gradients summed in another order) within 1e-5 of the call of all;
 // reps > 0   ms an image for calls of 1, 2 and 4 images (the reference's first image repeated).
 #include <algorithm>
 #include <chrono>
@@ -121,6 +125,62 @@ int main(int argc, char** argv) {
       for (int64_t i = images - 1; i >= 0; --i) reversed.push_back(i);
       same(reversed, "the images in the reverse order");
       same({0, images - 1}, "the first and the last together");
+    }
+
+    if (ref.find("d_merged") != nullptr) {
+      const std::vector<float> d_merged = floats(ref, "d_merged");
+      auto grads = [&]() {
+        std::vector<std::vector<float>> out;
+        cuda_synchronize();
+        for (const auto& [name, count] : tower.parameters()) {
+          std::vector<float> g(static_cast<size_t>(count), 0.0f);
+          if (const float* d = tower.grad(name)) copy_device_to_host(g.data(), d, g.size() * 4);
+          out.push_back(std::move(g));
+        }
+        return out;
+      };
+      tower.zero_grads();
+      tower.backward(pixels.data(), grid.data(), images, d_merged.data());
+      const std::vector<std::vector<float>> all_grads = grads();
+      double worst_grad = 0.0;
+      std::string worst_name;
+      size_t k = 0;
+      const bool host = ref.find("grad32.pos_embed.weight") != nullptr;  // an fp32 host's gradients: the reading's other side
+      double worst_ratio = 0.0;
+      for (const auto& [name, count] : tower.parameters()) {
+        const std::vector<float> want = floats(ref, "grad." + name);
+        const double r = rel_l2(all_grads[k++], want);
+        if (r > worst_grad) worst_grad = r, worst_name = name;
+        const double h = host ? rel_l2(floats(ref, "grad32." + name), want) : 0.0;
+        if (host) worst_ratio = std::max(worst_ratio, r / std::max(h, 1e-30));
+        if (name.starts_with("blocks.0.") || name.starts_with("merger.") || name.starts_with("p")) {
+          if (host) {
+            std::printf("  grad %-28s %.3e   (an fp32 host %.3e)\n", name.c_str(), r, h);
+          } else {
+            std::printf("  grad %-28s %.3e\n", name.c_str(), r);
+          }
+        }
+      }
+      if (host) std::printf("  the engine's distance from fp64 over the fp32 host's, worst over the parameters: %.2f\n", worst_ratio);
+      std::snprintf(buf, sizeof buf, "backward: every parameter's gradient against the reference's, rel-L2 worst %.3e (%s; bound 1e-3), %zu parameters", worst_grad,
+                    worst_name.c_str(), all_grads.size());
+      expect(worst_grad < 1e-3, buf);
+      tower.zero_grads();
+      tower.backward(pixels.data(), grid.data(), images, d_merged.data());
+      const std::vector<std::vector<float>> again = grads();
+      size_t differ = 0;
+      for (size_t i = 0; i < again.size(); ++i) differ += std::memcmp(again[i].data(), all_grads[i].data(), again[i].size() * 4) != 0;
+      std::snprintf(buf, sizeof buf, "backward: the same call twice, %zu of %zu gradients differ in a bit", differ, again.size());
+      expect(differ == 0, buf);
+      tower.zero_grads();
+      for (int64_t i = 0; i < images; ++i)
+        tower.backward(pixels.data() + patch_at[static_cast<size_t>(i)] * P, grid.data() + 3 * i, 1, d_merged.data() + row_at[static_cast<size_t>(i)] * O);
+      const std::vector<std::vector<float>> split = grads();
+      double worst_split = 0.0;
+      for (size_t i = 0; i < split.size(); ++i) worst_split = std::max(worst_split, rel_l2(split[i], all_grads[i]));
+      std::snprintf(buf, sizeof buf, "backward: the images a call each, against the call of all: rel-L2 worst %.3e (bound 1e-5)", worst_split);
+      expect(worst_split < 1e-5, buf);
+      tower.zero_grads();
     }
 
     if (reps > 0) {

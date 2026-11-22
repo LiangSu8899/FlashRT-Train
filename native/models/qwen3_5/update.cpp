@@ -1,5 +1,12 @@
 #include "models/qwen3_5/update.h"
 
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstring>
+#include <filesystem>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -63,7 +70,69 @@ Update::Update(Rollout& rollout, int64_t chunk, int64_t stride) : rollout_(rollo
   }
 }
 
+void Update::set_stride(int64_t stride) {
+  if (stride < 0) throw std::runtime_error("update: a negative stride");
+  stride_ = stride;
+  span_first_ = span_last_ = -1;
+}
+
+void Update::set_boundary_dir(const std::string& dir) {
+  if (boundary_fd_ >= 0) ::close(std::exchange(boundary_fd_, -1));
+  boundary_dir_ = dir;
+  if (dir.empty()) return;
+  std::filesystem::create_directories(dir);
+  const std::string path = dir + "/update_boundaries.f32";
+  boundary_fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_DIRECT, 0644);
+  boundary_direct_ = boundary_fd_ >= 0;
+  if (boundary_fd_ < 0 && errno == EINVAL) boundary_fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+  if (boundary_fd_ < 0) throw std::runtime_error("update: cannot open " + path + ": " + std::strerror(errno));
+}
+
+namespace {
+constexpr int64_t kAlign = 4096;
+int64_t aligned(int64_t bytes) { return (bytes + kAlign - 1) / kAlign * kAlign; }
+void transfer(bool writing, int fd, void* buffer, int64_t bytes, int64_t offset) {
+  char* at = static_cast<char*>(buffer);
+  while (bytes > 0) {
+    const ssize_t done = writing ? ::pwrite(fd, at, static_cast<size_t>(bytes), offset) : ::pread(fd, at, static_cast<size_t>(bytes), offset);
+    if (done < 0) {
+      if (errno == EINTR) continue;
+      throw std::runtime_error(std::string("update: ") + (writing ? "writing" : "reading") + " the kept boundaries: " + std::strerror(errno));
+    }
+    if (done == 0) throw std::runtime_error("update: reading the kept boundaries: the file ends early");
+    at += done;
+    bytes -= done;
+    offset += done;
+  }
+}
+constexpr int64_t kBoundaryStage = int64_t{64} << 20;  // bytes of a boundary between the device and the file at a time
+}  // namespace
+
+// a chunk's rows of a kept boundary into its place in the file, through the page-locked stage (the rows' offset is a
+// multiple of the chunk's bytes; the tail of a write past the rows lands in the boundary's padding)
+void Update::boundary_write(int64_t boundary, int64_t first_row, const void* device, int64_t rows) {
+  const int64_t H = rollout_.config().hidden, row_bytes = H * 4;
+  const char* src = static_cast<const char*>(device);
+  for (int64_t done = 0; done < rows;) {
+    const int64_t n = std::min(rows - done, kBoundaryStage / row_bytes);
+    copy_bytes(boundary_stage_.data(), src + done * row_bytes, static_cast<size_t>(n * row_bytes));
+    transfer(true, boundary_fd_, boundary_stage_.data(), aligned(n * row_bytes), boundary_at_[static_cast<size_t>(boundary)] + (first_row + done) * row_bytes);
+    done += n;
+  }
+}
+
+void Update::boundary_read(int64_t boundary, void* device) {
+  const int64_t H = rollout_.config().hidden, row_bytes = H * 4, total = rows_ * row_bytes;
+  for (int64_t done = 0; done < total;) {
+    const int64_t n = std::min(total - done, kBoundaryStage / row_bytes * row_bytes);
+    transfer(false, boundary_fd_, boundary_stage_.data(), aligned(n), boundary_at_[static_cast<size_t>(boundary)] + done);
+    copy_host_to_device(static_cast<char*>(device) + done, boundary_stage_.data(), static_cast<size_t>(n));
+    done += n;
+  }
+}
+
 Update::~Update() {
+  if (boundary_fd_ >= 0) ::close(boundary_fd_);
   {
     DeviceScope scope(rollout_.lead_part().device);
     tape_.clear();
@@ -170,6 +239,19 @@ std::vector<float> Update::adjoint() const {
   return host;
 }
 
+void Update::adjoint_rows(const int64_t* rows, int64_t n, float* out) const {
+  const int64_t H = rollout_.config().hidden;
+  DeviceScope scope(rollout_.lead_part().device);
+  cuda_synchronize();
+  for (int64_t i = 0; i < n;) {  // a run of consecutive rows a copy
+    int64_t j = i + 1;
+    while (j < n && rows[j] == rows[j - 1] + 1) ++j;
+    if (rows[i] < 0 || rows[j - 1] >= rows_ || (i > 0 && rows[i] <= rows[i - 1])) throw std::runtime_error("update: adjoint_rows takes ascending rows of the trajectory");
+    copy_device_to_host(out + i * H, static_cast<const float*>(adjoint_.data()) + rows[i] * H, static_cast<size_t>((j - i) * H) * 4);
+    i = j;
+  }
+}
+
 void Update::set_adjoint(const std::vector<float>& host) {
   if (host.size() * 4 != adjoint_.nbytes()) throw std::runtime_error("update: an adjoint of another size than the trajectory's");
   DeviceScope scope(rollout_.lead_part().device);
@@ -220,8 +302,18 @@ void Update::forward(const SessionRows& rows, const std::vector<int64_t>& target
     host_tape_.clear();
     host_tape_.resize(static_cast<size_t>(2 * L + 1));
     span_first_ = span_last_ = -1;
+    boundary_at_.assign(static_cast<size_t>(2 * L + 1), -1);
     if (stride_ == 0) {
       for (int64_t b = 0; b < 2 * L + 1; ++b) hold(b);
+    } else if (boundary_fd_ >= 0) {  // a place in the file for every kept boundary, each padded to 4 KiB
+      int64_t at = 0;
+      for (int64_t b = 0; b < 2 * L + 1; ++b)
+        if (kept(b)) {
+          boundary_at_[static_cast<size_t>(b)] = at;
+          at += aligned(T * H * 4) + kAlign;  // the room a write of a chunk's rows may take past the rows
+        }
+      if (::ftruncate(boundary_fd_, at) != 0) throw std::runtime_error(std::string("update: cannot size the boundaries' file: ") + std::strerror(errno));
+      if (boundary_stage_.data() == nullptr) boundary_stage_ = PinnedBuffer(static_cast<size_t>(kBoundaryStage + kAlign));
     } else {
       for (int64_t b = 0; b < 2 * L + 1; ++b)
         if (kept(b)) host_tape_[static_cast<size_t>(b)].reset(new float[static_cast<size_t>(T * H)]);
@@ -240,6 +332,8 @@ void Update::forward(const SessionRows& rows, const std::vector<int64_t>& target
     const size_t at = static_cast<size_t>(first * H), bytes = static_cast<size_t>(count * H) * 4;
     if (stride_ == 0) {
       copy_device_to_device(tape(boundary) + at, data, bytes);
+    } else if (kept(boundary) && boundary_fd_ >= 0) {
+      boundary_write(boundary, first, data, count);
     } else if (kept(boundary)) {
       copy_device_to_host(host_tape_[static_cast<size_t>(boundary)].get() + at, data, bytes);
     }
@@ -314,7 +408,11 @@ void Update::span(int64_t first, int64_t last) {
   span_first_ = span_last_ = -1;
   const int64_t in = first == 0 ? 0 : 2 * first;
   hold(in);
-  copy_host_to_device(tape(in), host_tape_[static_cast<size_t>(in)].get(), static_cast<size_t>(T * H) * 4);
+  if (boundary_fd_ >= 0) {
+    boundary_read(in, tape(in));
+  } else {
+    copy_host_to_device(tape(in), host_tape_[static_cast<size_t>(in)].get(), static_cast<size_t>(T * H) * 4);
+  }
   for (int64_t i = first; i < last; ++i) {
     hold(1 + 2 * i);
     if (i + 1 < last || last == L) hold(2 + 2 * i);  // the next layer's input in the span, or the model's output

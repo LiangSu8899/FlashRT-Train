@@ -1,0 +1,106 @@
+"""Training a robot-use policy on its own rollouts with PEAR's recipe (GRPO groups, DAPO's filter of the groups
+without variance, REINFORCE on the sampled tokens with score centering over the sampler's head, AdamW with the
+global norm clipped), as one loop on one decoder:
+
+    collect   groups of --n trajectories of the step's --groups episodes (rollout.Collector, the sampler's heads
+              kept, the image rows kept for the update)
+    update    the batch's loss and its gradient through the decoder, the optimizer's step (update.update_step),
+              which rewrites the decoder's weights
+    and again: the next step's rollouts run the updated policy.
+
+The rollouts and the update compute with the same decoder: the update's forward gives the sampled tokens the
+sampler's own bits, so the score centering's residuals are zero and nothing is scored twice for an "old" policy.
+
+    python -m flashrt_train.lm_rl.train <the loop's options, rollout.py> --heads 32 --n 8 --groups 8 --steps 1 \\
+        [--lr 1e-6] [--state-dir DIR] [--check] [--save DIR]
+
+A step writes one line to <run>/train.jsonl (and prints it after STEP). The episodes of a step are the file's next
+--groups, from the first, around.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import time
+
+import numpy as np
+
+from flashrt_train import lm
+from flashrt_train.lm_rl import rollout, update
+
+
+def sample_of(t: rollout.Trajectory) -> update.Sample:
+    return update.Sample(ids=np.asarray(t.ids, dtype=np.int64), prompt=t.prompt, mask=np.asarray(t.mask, dtype=bool), log_probs=np.asarray(t.log_probs, dtype=np.float32),
+                         head_ids=np.concatenate(t.head_ids).astype(np.int64), head_log_probs=np.concatenate(t.head_log_probs).astype(np.float32),
+                         reward=float(t.success), group=t.group, image=lambda i, e=t.embeds: e[i], name=f"{t.index}/{t.uid[:8]}",
+                         frames=[np.frombuffer(data, dtype=np.uint8).reshape(h, w, 3) for h, w, data in t.frames])
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    rollout.add_arguments(p)
+    p.add_argument("--groups", type=int, default=8, help="episodes a step, a group of --n trajectories each")
+    p.add_argument("--steps", type=int, default=1)
+    p.add_argument("--lr", type=float, default=1e-6)
+    p.add_argument("--state-dir", default=None, help="the optimizer's masters and moments in files there (a local disk) instead of host memory")
+    p.add_argument("--chunk", type=int, default=256, help="rows of an update call")
+    p.add_argument("--stride", type=int, default=8, help="layers of a span the update computes again (the stream kept at every k-th layer, in host memory)")
+    p.add_argument("--check", action="store_true", help="after a step, score its batch again: the loss's change against the step's first-order prediction")
+    p.add_argument("--save", default=None, help="a directory: the masters as a checkpoint there after the last step")
+    p.add_argument("--frozen-tower", action="store_true", help="the image tower not trained (it is with --vision native otherwise, as the recipe trains it)")
+    p.add_argument("--long-rows", type=int, default=40000, help="a trajectory of more rows takes --long-stride and, with --boundary-dir, a file for its kept boundaries")
+    p.add_argument("--long-stride", type=int, default=2)
+    p.add_argument("--boundary-dir", default=None, help="a directory on a local disk for long trajectories' kept boundaries")
+    a = p.parse_args()
+    if a.heads <= 0:
+        p.error("the update centers its scores over the sampler's head: --heads k")
+    if a.n < 2:
+        p.error("a group of one has no variance: --n 2 or more")
+    collector = rollout.Collector(a, keep_images=True)
+    decoder = collector.decoder
+    t0 = time.time()
+    optimizer = lm.Optimizer(decoder, state_dir=a.state_dir)
+    tower = None if a.frozen_tower else collector.tower
+    if tower is not None:
+        optimizer.add_vision(tower.vision)
+    elif not a.frozen_tower:
+        print("note: the host's tower (--vision host) is not trained", flush=True)
+    print(f"optimizer ready after {time.time() - t0:.0f} s (states {'in ' + a.state_dir if a.state_dir else 'in host memory'}; the tower "
+          f"{'trained' if tower is not None else 'frozen'})", flush=True)
+    log = open(os.path.join(a.run, "train.jsonl"), "a")
+    at = 0
+    try:
+        for step in range(1, a.steps + 1):
+            episodes = [(at + g) % len(collector.episodes) for g in range(a.groups)]
+            at += a.groups
+            t0 = time.time()
+            collector.started = t0
+            trajectories = collector.collect(collector.trajectories(episodes, tag=step))
+            collected = time.time() - t0
+            samples = [sample_of(t) for t in trajectories if t.end_reason != "lost" and t.head_ids]
+            collector.server.forget()  # the update takes the sessions
+            print(f"step {step}: {len(trajectories)} trajectories in {collected:.0f} s, {sum(int(t.success) for t in trajectories)} succeeded; the update of {len(samples)}", flush=True)
+            stats = update.update_step(decoder, optimizer, samples, a.lr, collector.chat.image_pad, a.chunk, a.stride, check=a.check,
+                                       log=lambda text: print(text, flush=True), tower=tower, pixel_dtype=a.pixel_dtype, long_rows=a.long_rows,
+                                       long_stride=a.long_stride, boundary_dir=a.boundary_dir)
+            collector.server.forget()  # the weights changed
+            for t in trajectories:
+                t.frames, t.embeds = [], {}
+            record = {"step": step, "episodes": episodes, "trajectories": len(trajectories), "success": sum(int(t.success) for t in trajectories),
+                      "end_reasons": {r: sum(1 for t in trajectories if t.end_reason == r) for r in ("env", "parse", "budget", "lost")},
+                      "collect_seconds": round(collected, 1), "generated": int(sum(sum(t.mask) for t in trajectories)), **stats}
+            log.write(json.dumps(record) + "\n")
+            log.flush()
+            print("STEP " + json.dumps(record), flush=True)
+        if a.save:
+            t0 = time.time()
+            optimizer.save(a.save)
+            print(f"saved the masters to {a.save} in {time.time() - t0:.0f} s", flush=True)
+    finally:
+        collector.close()
+        log.close()
+
+
+if __name__ == "__main__":
+    main()

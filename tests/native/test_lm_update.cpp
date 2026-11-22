@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <string>
@@ -120,16 +121,24 @@ int main(int argc, char** argv) {
     // the chunkings with every boundary of the stream kept, then the strides of the stream kept every k layers
     struct Run {
       int64_t chunk, stride;
+      bool file = false;  // the kept boundaries in a file (the stride set after the update is made)
     };
     std::vector<Run> runs = {{n, 0}, {32, 0}, {40, 0}};
     for (const int64_t stride : {int64_t{1}, int64_t{2}, int64_t{3}, L}) runs.push_back({32, stride});
+    runs.push_back({32, 1, true});
+    runs.push_back({32, 3, true});
+    const std::string boundary_dir = (std::filesystem::temp_directory_path() / ("frt_update_boundaries_" + std::to_string(shares))).string();
     Named chain32;  // the chain's gradients and the embeddings' adjoint with chunks of 32 rows and every boundary kept
     std::vector<float> embed32;
     for (const Run& run : runs) {
       const int64_t chunk = run.chunk, stride = run.stride;
       const bool first_run = chunk == n && stride == 0;
-      std::printf("-- chunks of %lld rows, stride %lld\n", static_cast<long long>(chunk), static_cast<long long>(stride));
-      auto update = std::make_unique<qwen3_5::Update>(rollout, chunk, stride);
+      std::printf("-- chunks of %lld rows, stride %lld%s\n", static_cast<long long>(chunk), static_cast<long long>(stride), run.file ? ", the kept boundaries in a file" : "");
+      auto update = std::make_unique<qwen3_5::Update>(rollout, chunk, run.file ? 0 : stride);
+      if (run.file) {
+        update->set_boundary_dir(boundary_dir);
+        update->set_stride(stride);
+      }
       std::vector<float> lp, lph;
       update->forward(trajectory, targets, &lp, &head_ids, k, &lph);
 
@@ -351,10 +360,13 @@ int main(int argc, char** argv) {
         const std::vector<float> adjoint = update->adjoint();
         size_t adjoint_differ = 0;
         for (size_t j = 0; j < adjoint.size(); ++j) adjoint_differ += std::memcmp(&adjoint[j], &embed32[j], 4) != 0;
-        std::snprintf(text, sizeof text, "stride %lld: the chain's gradients == with every boundary kept (%zu of %zu differ), the embeddings' adjoint (%zu of %zu differ)",
-                      static_cast<long long>(stride), differ, compared, adjoint_differ, adjoint.size());
+        std::snprintf(text, sizeof text, "stride %lld%s: the chain's gradients == with every boundary kept (%zu of %zu differ), the embeddings' adjoint (%zu of %zu differ)",
+                      static_cast<long long>(stride), run.file ? " (boundaries in a file)" : "", differ, compared, adjoint_differ, adjoint.size());
         expect(differ == 0 && adjoint_differ == 0, text);
-        if (stride == 2) {  // the gradients handed over as settled, their memory back to the pool: the same squares, twice
+        if (run.file) {
+          update.reset();
+          std::filesystem::remove_all(boundary_dir);
+        } else if (stride == 2) {  // the gradients handed over as settled, their memory back to the pool: the same squares, twice
           const double kept_squares = update->squares();
           update->zero();  // the kept gradients would take the next trajectory's on top of them
           update->keep = false;

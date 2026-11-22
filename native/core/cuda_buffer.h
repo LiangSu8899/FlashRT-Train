@@ -32,6 +32,9 @@ void copy_device_to_device_2d(void* dst, size_t dst_pitch, const void* src, size
 // Queued host-to-device copy from page-locked memory (PinnedBuffer): the host does not wait for the device, so `src`
 // must stay valid and unmodified until the device has executed the copy.
 void copy_host_to_device_async(void* dst, const void* src, size_t nbytes);
+// Queued device-to-host copy into page-locked memory, behind the work queued before it on the compute stream: the
+// host reads `dst` only after the copy has run (an event recorded after it, waited for with event_synchronize).
+void copy_device_to_host_async(void* dst, const void* src, size_t nbytes);
 void zero_device(void* dst, size_t nbytes);
 size_t cuda_free_bytes();
 
@@ -59,6 +62,7 @@ void* event_create();
 void event_destroy(void* event);
 void event_record(void* event);
 void stream_wait_event(void* event);
+void event_synchronize(void* event);  // the host waits for the event's last mark (from any thread)
 // Device memory to device memory across devices, queued on the current device's compute stream (the destination's,
 // by convention); copy_peer is complete on return. enable_peer_access lets the two devices copy directly when the
 // machine allows it (otherwise the driver stages the copy).

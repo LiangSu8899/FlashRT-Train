@@ -166,6 +166,11 @@ class Decoder:
         _check(self._lib.frt_lm_free_rows(self._handle, ctypes.byref(out)))
         return out.value
 
+    def resize_pool(self, rows: int) -> None:
+        """The attention caches made again for ``rows`` rows over all sessions (every session reset first): an update
+        of a long trajectory takes the memory of the rollout's caches for the time it runs."""
+        _check(self._lib.frt_lm_resize_pool(self._handle, ctypes.c_int64(rows)))
+
     def fork(self, source: int, target: int) -> None:
         _check(self._lib.frt_lm_fork(self._handle, ctypes.c_int32(source), ctypes.c_int32(target)))
 
@@ -292,7 +297,7 @@ class Update:
     fp32_stream profile. The decoder's sessions are the update's to use. stride 0: the stream at every boundary kept
     on the device; k: the input of every k-th layer kept in host memory and each span of k layers computed again."""
 
-    def __init__(self, decoder: Decoder, chunk: int = 256, stride: int = 0) -> None:
+    def __init__(self, decoder: Decoder, chunk: int = 256, stride: int = 0, boundary_dir: Optional[str] = None) -> None:
         lib = decoder._lib
         lib.frt_lm_update_destroy.argtypes = [ctypes.c_void_p]
         lib.frt_lm_update_destroy.restype = None
@@ -302,6 +307,20 @@ class Update:
         _check(lib.frt_lm_update_create(decoder._handle, ctypes.c_int64(chunk), ctypes.c_int64(stride), ctypes.byref(handle)))
         self._lib, self._handle, self._decoder = lib, handle, decoder
         self.rows = 0
+        self.stride = stride
+        self._where = ""
+        if boundary_dir:
+            self.set_boundary_dir(boundary_dir)
+
+    def set_boundary_dir(self, directory: str) -> None:
+        """The kept boundaries in a file of the directory (empty: host memory), for the trajectories that follow."""
+        _check(self._lib.frt_lm_update_set_boundary_dir(self._handle, directory.encode()))
+        self._where = directory
+
+    def set_stride(self, stride: int) -> None:
+        """The stride for the trajectories that follow (a long trajectory's boundaries need a short one)."""
+        _check(self._lib.frt_lm_update_set_stride(self._handle, ctypes.c_int64(stride)))
+        self.stride = stride
 
     def close(self) -> None:
         if self._handle:
@@ -358,6 +377,13 @@ class Update:
         _check(self._lib.frt_lm_update_adjoint(self._handle, out.ctypes.data_as(ctypes.c_void_p), ctypes.c_int64(out.size)))
         return out
 
+    def adjoint_rows(self, rows: np.ndarray) -> np.ndarray:
+        """The adjoint of the given input rows only (ascending), [len(rows), hidden] fp32: the image rows."""
+        r = np.ascontiguousarray(rows, dtype=np.int64)
+        out = np.empty((r.size, self._decoder.hidden), dtype=np.float32)
+        _check(self._lib.frt_lm_update_adjoint_rows(self._handle, r.ctypes.data_as(ctypes.c_void_p), ctypes.c_int64(r.size), out.ctypes.data_as(ctypes.c_void_p)))
+        return out
+
     def gradient(self, share: int, name: str) -> Optional[np.ndarray]:
         count = ctypes.c_int64()
         _check(self._lib.frt_lm_update_gradient(self._handle, ctypes.c_int32(share), name.encode(), None, ctypes.c_int64(0), ctypes.byref(count)))
@@ -377,24 +403,26 @@ class Update:
 
 
 class _OptimizerConfig(ctypes.Structure):
-    _fields_ = [(name, ctypes.c_double) for name in ("beta1", "beta2", "eps", "weight_decay", "max_grad_norm")]
+    _fields_ = [(name, ctypes.c_double) for name in ("beta1", "beta2", "eps", "weight_decay", "max_grad_norm")] + [("state_dir", ctypes.c_char_p)]
 
 
 class _OptimizerResult(ctypes.Structure):
-    _fields_ = [("norm", ctypes.c_double), ("coefficient", ctypes.c_float), ("skipped", ctypes.c_int32), ("parameters", ctypes.c_int64)]
+    _fields_ = [("norm", ctypes.c_double), ("coefficient", ctypes.c_float), ("skipped", ctypes.c_int32), ("parameters", ctypes.c_int64),
+                ("predicted", ctypes.c_double), ("changed", ctypes.c_int64)]
 
 
 class Optimizer:
     """The update's optimizer (native/models/qwen3_5/optimizer.h): torch.optim.AdamW's foreach step on fp32 masters of
     the decoder's parameters after the global norm is clipped; a step rewrites the decoder's weights. Defaults: the
-    recipe's (verl's actor optimizer as PEAR runs it)."""
+    recipe's (verl's actor optimizer as PEAR runs it). state_dir: the masters and the moments in files there (a local
+    disk) instead of host memory, for a model whose states do not fit it; the gradients accumulate in host memory."""
 
     def __init__(self, decoder: Decoder, beta1: float = 0.9, beta2: float = 0.999, eps: float = 1e-8, weight_decay: float = 0.01,
-                 max_grad_norm: float = 1.0) -> None:
+                 max_grad_norm: float = 1.0, state_dir: Optional[str] = None) -> None:
         lib = decoder._lib
         lib.frt_lm_optimizer_destroy.argtypes = [ctypes.c_void_p]
         lib.frt_lm_optimizer_destroy.restype = None
-        config = _OptimizerConfig(beta1, beta2, eps, weight_decay, max_grad_norm)
+        config = _OptimizerConfig(beta1, beta2, eps, weight_decay, max_grad_norm, state_dir.encode() if state_dir else None)
         handle = ctypes.c_void_p()
         _check(lib.frt_lm_optimizer_create(decoder._handle, ctypes.byref(config), ctypes.byref(handle)))
         self._lib, self._handle, self._decoder = lib, handle, decoder
@@ -413,10 +441,15 @@ class Optimizer:
     def step(self, lr: float) -> dict:
         r = _OptimizerResult()
         _check(self._lib.frt_lm_optimizer_step(self._handle, ctypes.c_double(lr), ctypes.byref(r)))
-        return {"norm": r.norm, "coefficient": r.coefficient, "skipped": bool(r.skipped), "parameters": r.parameters}
+        return {"norm": r.norm, "coefficient": r.coefficient, "skipped": bool(r.skipped), "parameters": r.parameters, "predicted": r.predicted, "changed": r.changed}
 
     def save(self, directory: str) -> None:
         _check(self._lib.frt_lm_optimizer_save(self._handle, directory.encode()))
+
+    def add_vision(self, vision: "Vision") -> None:
+        """The image tower's parameters trained too: a step takes the gradients its backward accumulated."""
+        _check(self._lib.frt_lm_optimizer_add_vision(self._handle, vision._handle))
+        self._vision = vision  # the optimizer holds the tower: kept alive with it
 
 
 class _VisionInfo(ctypes.Structure):
@@ -460,4 +493,30 @@ class Vision:
         out = np.empty((patches // (self.merge * self.merge), self.hidden), dtype=np.float32)
         _check(self._lib.frt_lm_vision_encode(self._handle, px.ctypes.data_as(ctypes.c_void_p), grid.ctypes.data_as(ctypes.c_void_p), ctypes.c_int32(len(grid)),
                                               out.ctypes.data_as(ctypes.c_void_p)))
+        return out
+
+    def backward(self, pixels: np.ndarray, grid_thw: np.ndarray, d_out: np.ndarray) -> None:
+        """encode's backward for the same images: d_out [rows, hidden] fp32 the adjoint of its rows; the tower's
+        gradients are added to (on its device)."""
+        px = np.ascontiguousarray(pixels, dtype=np.float32)
+        grid = np.ascontiguousarray(grid_thw, dtype=np.int64).reshape(-1, 3)
+        patches = int((grid[:, 1] * grid[:, 2]).sum())
+        d = np.ascontiguousarray(d_out, dtype=np.float32)
+        if px.shape != (patches, self.inputs) or d.shape != (patches // (self.merge * self.merge), self.hidden):
+            raise ValueError("pixels [patches, inputs] and d_out [rows, hidden] of the grids expected")
+        _check(self._lib.frt_lm_vision_backward(self._handle, px.ctypes.data_as(ctypes.c_void_p), grid.ctypes.data_as(ctypes.c_void_p), ctypes.c_int32(len(grid)),
+                                                d.ctypes.data_as(ctypes.c_void_p)))
+
+    def zero(self) -> None:
+        self._lib.frt_lm_vision_zero.argtypes = [ctypes.c_void_p]
+        self._lib.frt_lm_vision_zero.restype = None
+        self._lib.frt_lm_vision_zero(self._handle)
+
+    def gradient(self, name: str) -> Optional[np.ndarray]:
+        count = ctypes.c_int64()
+        _check(self._lib.frt_lm_vision_gradient(self._handle, name.encode(), None, ctypes.c_int64(0), ctypes.byref(count)))
+        if count.value == 0:
+            return None
+        out = np.empty(count.value, dtype=np.float32)
+        _check(self._lib.frt_lm_vision_gradient(self._handle, name.encode(), out.ctypes.data_as(ctypes.c_void_p), count, ctypes.byref(count)))
         return out

@@ -58,6 +58,7 @@ add_library(flashrt_train_native STATIC
   kernels/stream_linear.cu
   kernels/decoder_rows.cu
   kernels/rows_f32.cu
+  kernels/rows_f32_backward.cu
   kernels/update_head.cu
   kernels/backward_f32.cu
   kernels/gated_delta_backward.cu

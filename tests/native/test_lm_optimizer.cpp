@@ -1,17 +1,21 @@
 // The update's optimizer (models/qwen3_5/optimizer.h) on a small checkpoint, the model whole and cut in two on the
-// current device.
+// current device, with the states in host memory and in files.
 //   test_lm_optimizer <checkpoint dir> <scratch dir>
 // Checks:
 //   masters    the masters are the checkpoint's values: every bf16 parameter's master == its device values widened;
 //              an fp32 one (A_log, dt_bias) == the checkpoint's fp32 values
 //   steps      two steps of synthetic gradients (a whole parameter's from every share that holds it): the masters
 //              against torch's AdamW written out on the host in fp64 (the foreach kernel rounds every operation to
-//              fp32: within 2 ulp of the master), the moments likewise (relative 1e-6), the clip coefficient
+//              fp32: within 2 ulp of the master), the moments likewise (relative 1e-6), the clip coefficient; the
+//              step's predicted change (the gradients times the change of the weights on the device) and its count
+//              of changed weights against the same counted from the devices' values
 //   weights    every share's device values of a trained parameter == the masters rounded (the norms' widened copies
 //              with them), as bits
 //   hand-over  the masters saved as a checkpoint, a rollout made from it: every parameter of every share (trained,
 //              derived and the draft head's) the same bits as the updated rollout's, and the logits of the same rows
 //              the same bits
+//   files      the same run with the states in files (Config::state_dir): every step's result, every state and the
+//              saved checkpoint the same bits as with the states in host memory
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -57,15 +61,41 @@ std::vector<float> logits_of(qwen3_5::Rollout& r, const std::vector<int64_t>& id
   return out;
 }
 
-void run(const std::string& dir, const std::string& scratch, int shares) {
+// A trained parameter's values on a share's device, as fp32.
+std::vector<float> weights_of(qwen3_5::Rollout& rollout, int64_t share, const std::string& name) {
+  const qwen3_5::Param& p = rollout.parts_for_tests()[static_cast<size_t>(share)]->params.at(name);
+  const std::vector<uint8_t> dev = device_bytes(p.data);
+  std::vector<float> out(dev.size() / (p.dtype == DType::BF16 ? 2 : 4));
+  for (size_t i = 0; i < out.size(); ++i) {
+    if (p.dtype == DType::BF16) {
+      uint16_t h;
+      std::memcpy(&h, dev.data() + i * 2, 2);
+      out[i] = bf16_to_f32(h);
+    } else {
+      std::memcpy(&out[i], dev.data() + i * 4, 4);
+    }
+  }
+  return out;
+}
+
+// What a run leaves: every step's result, every state's arrays, the saved checkpoint's bytes.
+struct Outcome {
+  std::vector<qwen3_5::Optimizer::Result> results;
+  std::vector<float> states;
+  std::vector<uint8_t> saved;
+};
+
+Outcome run(const std::string& dir, const std::string& scratch, int shares, const std::string& state_dir) {
   const int device = current_device();
   const std::vector<int> devices = shares == 2 ? std::vector<int>{device, device} : std::vector<int>{};
   qwen3_5::Rollout rollout(dir, 1, 512, 0, qwen3_5::Profile::fp32_stream, devices);
   qwen3_5::Optimizer::Config config;
+  config.state_dir = state_dir;
   qwen3_5::Optimizer opt(rollout, config);
   const auto params = opt.parameters();
+  Outcome outcome;
   char text[320];
-  std::printf("-- shares %d: %zu trained states\n", shares, params.size());
+  std::printf("-- shares %d, states %s: %zu trained states\n", shares, state_dir.empty() ? "in host memory" : (opt.direct_io() ? "in files (direct I/O)" : "in files"), params.size());
 
   // masters
   {
@@ -78,16 +108,16 @@ void run(const std::string& dir, const std::string& scratch, int shares) {
       const std::vector<uint8_t> dev = device_bytes(p.data);
       if (p.dtype == DType::BF16) {
         const uint16_t* d = reinterpret_cast<const uint16_t*>(dev.data());
-        for (size_t i = 0; i < v.master->size(); ++i) bf16_differ += bf16_to_f32(d[i]) != (*v.master)[i];
+        for (size_t i = 0; i < v.master.size(); ++i) bf16_differ += bf16_to_f32(d[i]) != v.master[i];
       } else {
         // the checkpoint's fp32 values (a cut parameter's rows of them)
         for (const qwen3_5::Piece& piece : p.pieces) {
           const SafetensorsEntry* e = ckpt.find(piece.source);
           const float* src = reinterpret_cast<const float*>(ckpt.data(*e));
-          for (int64_t r = 0; r < piece.rows; ++r) f32_differ += std::memcmp(&src[piece.source_row + r], &(*v.master)[static_cast<size_t>(piece.row + r)], 4) != 0;
+          for (int64_t r = 0; r < piece.rows; ++r) f32_differ += std::memcmp(&src[piece.source_row + r], &v.master[static_cast<size_t>(piece.row + r)], 4) != 0;
         }
       }
-      compared += v.master->size();
+      compared += v.master.size();
     }
     std::snprintf(text, sizeof text, "masters: bf16 parameters' == their values widened (%zu differ), fp32 ones == the checkpoint's (%zu differ), %zu values", bf16_differ,
                   f32_differ, compared);
@@ -102,9 +132,9 @@ void run(const std::string& dir, const std::string& scratch, int shares) {
   for (const auto& [share, name] : params) {
     const auto v = opt.view(share, name);
     const std::string key = std::to_string(share) + "/" + name;
-    ref_master[key].assign(v.master->begin(), v.master->end());
-    ref_m[key].assign(v.master->size(), 0.0);
-    ref_v[key].assign(v.master->size(), 0.0);
+    ref_master[key].assign(v.master.begin(), v.master.end());
+    ref_m[key].assign(v.master.size(), 0.0);
+    ref_v[key].assign(v.master.size(), 0.0);
   }
   for (int step = 1; step <= 2; ++step) {
     std::map<std::string, std::vector<float>> total;  // the gradient each state gets, as the optimizer adds them (fp32)
@@ -114,7 +144,7 @@ void run(const std::string& dir, const std::string& scratch, int shares) {
       // every share that holds the parameter gives a gradient
       std::vector<int64_t> holders;
       for (int64_t s = 0; s < shares; ++s)
-        if (opt.view(s, name).master == opt.view(share, name).master) holders.push_back(s);
+        if (const auto w = opt.view(s, name); w.found && w.state == opt.view(share, name).state) holders.push_back(s);
       std::vector<float>& sum = total[key];
       for (const int64_t s : holders) {
         std::vector<float> g(n);
@@ -130,7 +160,28 @@ void run(const std::string& dir, const std::string& scratch, int shares) {
     double squares = 0.0;
     for (const auto& [key, g] : total)
       for (const float x : g) squares += static_cast<double>(x) * x;
+    std::map<std::string, std::vector<float>> before;  // the weights the rollout computes with, on the first holder
+    for (const auto& [share, name] : params) before[std::to_string(share) + "/" + name] = weights_of(rollout, share, name);
     const qwen3_5::Optimizer::Result r = opt.step(lr);
+    outcome.results.push_back(r);
+    {
+      double predicted = 0.0;
+      int64_t changed = 0;
+      for (const auto& [share, name] : params) {
+        const std::string key = std::to_string(share) + "/" + name;
+        const std::vector<float> after = weights_of(rollout, share, name);
+        const std::vector<float>& was = before[key];
+        const std::vector<float>& g = total[key];
+        for (size_t i = 0; i < after.size(); ++i)
+          if (after[i] != was[i]) {
+            ++changed;
+            predicted += static_cast<double>(g[i]) * (static_cast<double>(after[i]) - static_cast<double>(was[i]));
+          }
+      }
+      std::snprintf(text, sizeof text, "step %d: predicted change %.9g (from the devices' weights %.9g), %lld weights changed (%lld)", step, r.predicted, predicted,
+                    static_cast<long long>(r.changed), static_cast<long long>(changed));
+      expect(r.changed == changed && changed > 0 && std::fabs(r.predicted - predicted) <= 1e-9 * std::fabs(predicted), text);
+    }
     const float coef = std::min(static_cast<float>(config.max_grad_norm) / (static_cast<float>(std::sqrt(squares)) + 1e-6f), 1.0f);
     // torch's AdamW in fp64 from the reference state, the gradient clipped in fp32 first
     const double bc1 = 1.0 - std::pow(config.beta1, step), bc2 = 1.0 - std::pow(config.beta2, step);
@@ -151,13 +202,13 @@ void run(const std::string& dir, const std::string& scratch, int shares) {
         m[i] = config.beta1 * m[i] + (1.0 - config.beta1) * gi;
         s2[i] = config.beta2 * s2[i] + (1.0 - config.beta2) * gi * gi;
         p[i] -= (lr / bc1) * m[i] / (std::sqrt(s2[i]) / std::sqrt(bc2) + config.eps);
-        worst_ulp = std::max(worst_ulp, std::fabs((*v.master)[i] - p[i]) / ulp_of(std::max(std::fabs(p[i]), lr)));
-        worst_m = std::max(worst_m, std::fabs((*v.exp_avg)[i] - m[i]) / std::max(m_scale, 1e-30));
-        worst_v = std::max(worst_v, std::fabs((*v.exp_avg_sq)[i] - s2[i]) / std::max(v_scale, 1e-30));
+        worst_ulp = std::max(worst_ulp, std::fabs(v.master[i] - p[i]) / ulp_of(std::max(std::fabs(p[i]), lr)));
+        worst_m = std::max(worst_m, std::fabs(v.exp_avg[i] - m[i]) / std::max(m_scale, 1e-30));
+        worst_v = std::max(worst_v, std::fabs(v.exp_avg_sq[i] - s2[i]) / std::max(v_scale, 1e-30));
         // the next step goes on from the optimizer's own state (fp32), as torch does
-        p[i] = (*v.master)[i];
-        m[i] = (*v.exp_avg)[i];
-        s2[i] = (*v.exp_avg_sq)[i];
+        p[i] = v.master[i];
+        m[i] = v.exp_avg[i];
+        s2[i] = v.exp_avg_sq[i];
       }
     }
     std::snprintf(text, sizeof text,
@@ -174,12 +225,12 @@ void run(const std::string& dir, const std::string& scratch, int shares) {
     for (const auto& [share0, name] : params) {
       const auto v = opt.view(share0, name);
       for (int64_t s = 0; s < shares; ++s) {
-        if (opt.view(s, name).master != v.master) continue;
+        if (const auto w = opt.view(s, name); !w.found || w.state != v.state) continue;
         auto& part = *rollout.parts_for_tests()[static_cast<size_t>(s)];
         const qwen3_5::Param& p = part.params.at(name);
         const std::vector<uint8_t> dev = device_bytes(p.data);
-        for (size_t i = 0; i < v.master->size(); ++i) {
-          const uint16_t want = f32_to_bf16((*v.master)[i]);
+        for (size_t i = 0; i < v.master.size(); ++i) {
+          const uint16_t want = f32_to_bf16(v.master[i]);
           if (p.dtype == DType::BF16) {
             uint16_t got;
             std::memcpy(&got, dev.data() + i * 2, 2);
@@ -192,12 +243,12 @@ void run(const std::string& dir, const std::string& scratch, int shares) {
         const auto wide = part.params.find(name + ".f32");
         if (wide != part.params.end()) {
           const std::vector<uint8_t> w = device_bytes(wide->second.data);
-          for (size_t i = 0; i < v.master->size(); ++i) {
-            const float want = bf16_to_f32(f32_to_bf16((*v.master)[i]));
+          for (size_t i = 0; i < v.master.size(); ++i) {
+            const float want = bf16_to_f32(f32_to_bf16(v.master[i]));
             wide_differ += std::memcmp(w.data() + i * 4, &want, 4) != 0;
           }
         }
-        compared += v.master->size();
+        compared += v.master.size();
       }
     }
     std::snprintf(text, sizeof text, "weights: every share's values == the masters rounded (%zu differ), the norms' widened copies (%zu differ), %zu values", differ,
@@ -205,8 +256,13 @@ void run(const std::string& dir, const std::string& scratch, int shares) {
     expect(differ == 0 && wide_differ == 0, text);
   }
 
+  for (const auto& [share, name] : params) {
+    const auto v = opt.view(share, name);
+    for (const auto* a : {&v.master, &v.exp_avg, &v.exp_avg_sq}) outcome.states.insert(outcome.states.end(), a->begin(), a->end());
+  }
+
   // hand-over
-  const std::string out = scratch + "/saved_" + std::to_string(shares);
+  const std::string out = scratch + "/saved_" + std::to_string(shares) + (state_dir.empty() ? "" : "_files");
   std::filesystem::remove_all(out);
   opt.save(out);
   qwen3_5::Rollout fresh(out, 1, 512, 0, qwen3_5::Profile::fp32_stream, devices);
@@ -240,6 +296,22 @@ void run(const std::string& dir, const std::string& scratch, int shares) {
   std::snprintf(text, sizeof text, "hand-over: a rollout of the saved masters == the updated one: %zu of %zu parameters differ (%zu bytes), logits %zu of %zu differ",
                 params_differ, params_compared, bytes_differ, logits_differ, la.size());
   expect(params_differ == 0 && logits_differ == 0, text);
+  {
+    FILE* f = std::fopen((out + "/model.safetensors").c_str(), "rb");
+    if (f != nullptr) {
+      std::fseek(f, 0, SEEK_END);
+      outcome.saved.resize(static_cast<size_t>(std::ftell(f)));
+      std::fseek(f, 0, SEEK_SET);
+      if (std::fread(outcome.saved.data(), 1, outcome.saved.size(), f) != outcome.saved.size()) outcome.saved.clear();
+      std::fclose(f);
+    }
+  }
+  return outcome;
+}
+
+bool same_result(const qwen3_5::Optimizer::Result& a, const qwen3_5::Optimizer::Result& b) {
+  return std::memcmp(&a.norm, &b.norm, 8) == 0 && std::memcmp(&a.coefficient, &b.coefficient, 4) == 0 && a.skipped == b.skipped && a.parameters == b.parameters &&
+         std::memcmp(&a.predicted, &b.predicted, 8) == 0 && a.changed == b.changed;
 }
 
 }  // namespace
@@ -250,7 +322,21 @@ int main(int argc, char** argv) {
     return 2;
   }
   try {
-    for (const int shares : {1, 2}) run(argv[1], argv[2], shares);
+    for (const int shares : {1, 2}) {
+      const Outcome memory = run(argv[1], argv[2], shares, "");
+      const std::string states = std::string(argv[2]) + "/states_" + std::to_string(shares);
+      std::filesystem::remove_all(states);
+      const Outcome files = run(argv[1], argv[2], shares, states);
+      bool results = memory.results.size() == files.results.size();
+      for (size_t i = 0; results && i < memory.results.size(); ++i) results = same_result(memory.results[i], files.results[i]);
+      const bool arrays = memory.states.size() == files.states.size() && std::memcmp(memory.states.data(), files.states.data(), memory.states.size() * 4) == 0;
+      const bool saved = !memory.saved.empty() && memory.saved == files.saved;
+      char text[256];
+      std::snprintf(text, sizeof text, "files (shares %d): the steps' results %s, %zu state values %s, the saved checkpoint (%zu bytes) %s", shares, results ? "the same" : "DIFFER",
+                    memory.states.size(), arrays ? "the same bits" : "DIFFER", memory.saved.size(), saved ? "the same bytes" : "DIFFERS");
+      expect(results && arrays && saved, text);
+      std::filesystem::remove_all(states);
+    }
   } catch (const std::exception& e) {
     std::fprintf(stderr, "error: %s\n", e.what());
     return 2;

@@ -57,6 +57,14 @@ class Update {
   // stream at every boundary kept on the device).
   explicit Update(Rollout& rollout, int64_t chunk = 256, int64_t stride = 0);
   int64_t stride() const { return stride_; }
+  // The stride for the trajectories that follow (between one backward and the next forward): a short trajectory's
+  // boundaries fit with a long stride, a long one's need a short one (the device holds 2 stride + 1 of them).
+  void set_stride(int64_t stride);
+  // With a stride: where the kept boundaries live. Empty: host memory, an array each. A directory: one file there,
+  // the kept boundaries one after another, written by the forward a chunk at a time and read back a boundary at a
+  // time by each span's recompute, with direct I/O (a 161k-row trajectory's boundaries are 3.3 GB each and do not fit
+  // host memory next to an optimizer's gradients). The bits are the same either way.
+  void set_boundary_dir(const std::string& dir);
   ~Update();
   Update(const Update&) = delete;
   Update& operator=(const Update&) = delete;
@@ -90,6 +98,9 @@ class Update {
   // embedding was given, an image row, has the adjoint its giver takes on). set_adjoint: a piece from a given one.
   std::vector<float> adjoint() const;
   void set_adjoint(const std::vector<float>& host);
+  // The adjoint of the given input rows only (ascending), into out [n, hidden] on the host: an image's rows, what its
+  // tower takes on.
+  void adjoint_rows(const int64_t* rows, int64_t n, float* out) const;
 
   // What backward() does with a group of gradients once the trajectory's part of them is whole (lm_head and the
   // final norm after the head, a layer's after its two halves, the token embeddings' at the end): their sum of
@@ -177,6 +188,15 @@ class Update {
   std::vector<Lanes> lanes_;
   std::vector<DeviceBuffer> tape_;            // [2 layers + 1]; with a stride only the span's are held
   std::vector<std::unique_ptr<float[]>> host_tape_;  // [2 layers + 1]; with a stride the kept boundaries
+  // the kept boundaries in a file (set_boundary_dir): its descriptor, each kept boundary's byte offset, a page-locked
+  // stage for the copies between the device and the file
+  std::string boundary_dir_;
+  int boundary_fd_ = -1;
+  bool boundary_direct_ = false;
+  std::vector<int64_t> boundary_at_;  // [2 layers + 1]: -1 for a boundary not kept
+  PinnedBuffer boundary_stage_;
+  void boundary_write(int64_t boundary, int64_t first_row, const void* device, int64_t rows);
+  void boundary_read(int64_t boundary, void* device);
   int64_t span_first_ = -1, span_last_ = -1;  // the span whose boundaries the device holds
   DeviceBuffer adjoint_, spare_;              // [rows, hidden] fp32, the first share's device
   double squares_ = 0.0;

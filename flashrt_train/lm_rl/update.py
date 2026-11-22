@@ -1,0 +1,166 @@
+"""A step's update, on the decoder the trajectories were sampled with: the loss of the step's batch (loss.py), its
+gradient through the decoder trajectory by trajectory (lm.Update: the rollout's own forward, then the backward layer
+by layer), every gradient handed to the optimizer as it is settled, then the optimizer's step, which rewrites the
+weights the decoder computes with.
+
+    samples -> advantages within their groups, the groups without variance dropped
+            -> per trajectory: forward (its log-probabilities and the sampler's head's, scored again), the loss's
+               terms, backward; with a tower, the adjoint of the image rows back through it (its gradients
+               accumulate on its device)
+            -> optimizer step
+            [-> check: the kept trajectories scored again after the step; the loss's change against the step's
+                first-order prediction, which the optimizer counts (the gradients times the change of the weights)]
+
+The update takes the decoder's sessions: every one is reset first, and whoever serves requests on the decoder forgets
+what its sessions held (lm_serve.Server.forget) before and after. For its time the attention caches are made for the
+longest trajectory alone (the rollout's are made again after it): a long trajectory's update needs that memory. A
+trajectory longer than long_rows is given a stride of long_stride (the device holds 2 stride + 1 of its stream's
+boundaries) and, with a boundary_dir, its kept boundaries go to a file there instead of host memory.
+"""
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from typing import Any, Callable, Optional, Sequence
+
+import numpy as np
+
+from flashrt_train import lm, lm_serve
+from flashrt_train.lm_rl import loss
+
+
+@dataclass
+class Sample:
+    """What the update needs of a trajectory. ids: every token; mask: of the tokens after the first prompt, whether the
+    model generated them; log_probs: the sampler's log-probabilities of those tokens (generated ones' read); head_ids /
+    head_log_probs [generated, k]: the sampler's heads; image(i): the rows of the trajectory's i-th image as the rollout
+    gave them; frames: the images themselves [h, w, 3] uint8, for the tower's backward."""
+
+    ids: np.ndarray
+    prompt: int
+    mask: np.ndarray
+    log_probs: np.ndarray
+    head_ids: np.ndarray
+    head_log_probs: np.ndarray
+    reward: float
+    group: Any
+    image: Optional[Callable[[int], np.ndarray]] = None
+    name: str = ""
+    frames: Optional[Sequence[np.ndarray]] = None
+
+    @property
+    def generated(self) -> np.ndarray:  # indices into ids
+        return self.prompt + np.flatnonzero(self.mask)
+
+
+def _rows_of(decoder: lm.Decoder, s: Sample, image_token: int):
+    rows, _, _ = lm_serve.prompt_rows(0, s.ids, 0, 0, image_token, decoder.hidden, s.image)
+    generated = s.generated
+    scoring = generated - 1  # token j is scored by row j - 1
+    at_ids = np.full((s.ids.size, s.head_ids.shape[1]), -1, dtype=np.int64)
+    at_ids[scoring] = s.head_ids
+    targets = np.append(s.ids[1:], s.ids[-1])
+    return rows, targets, at_ids, generated, scoring
+
+
+def update_step(decoder: lm.Decoder, optimizer: lm.Optimizer, samples: Sequence[Sample], lr: float, image_token: int, chunk: int = 256, stride: int = 8,
+                check: bool = False, log: Callable[[str], None] = print, tower=None, pixel_dtype: str = "bf16", long_rows: int = 40000, long_stride: int = 2,
+                boundary_dir: Optional[str] = None) -> dict:
+    """One update with the batch of samples. tower: the image tower (lm_vision.Tower) whose parameters the optimizer
+    trains too (Optimizer.add_vision), given its samples' frames as the rollout gave them (pixel_dtype). Returns what
+    it measured (see the keys)."""
+    began = time.time()
+    rewards = np.asarray([s.reward for s in samples], dtype=np.float64)
+    index = {g: k for k, g in enumerate(dict.fromkeys(s.group for s in samples))}
+    groups = np.asarray([index[s.group] for s in samples], dtype=np.int64)
+    advantages = loss.advantages(rewards, groups)
+    kept_groups = set(loss.groups_with_variance(rewards, groups).tolist())
+    kept = [i for i in range(len(samples)) if groups[i] in kept_groups]
+    tokens = int(sum(samples[i].generated.size for i in kept))  # N: the batch's generated tokens
+    out: dict = {"samples": len(samples), "groups": int(np.unique(groups).size), "kept_groups": len(kept_groups), "kept": len(kept), "tokens": tokens,
+                 "rows": int(sum(samples[i].ids.size for i in kept)), "reward_mean": float(rewards.mean()) if rewards.size else 0.0}
+    if not kept:
+        out.update(skipped="no group with variance", seconds=round(time.time() - began, 1))
+        return out
+    for session in range(decoder.max_sessions):
+        decoder.reset(session)
+    pool = decoder.free_rows()  # every session empty: the caches' size
+    need = (max(samples[i].ids.size for i in kept) + 16 + 255) // 256 * 256
+    resized = pool > 2 * need
+    if resized:
+        decoder.resize_pool(need)
+    update = lm.Update(decoder, chunk, stride)
+    update.set_optimizer(optimizer)
+
+    def fit(s: Sample) -> None:  # the stride and the boundaries' place for the trajectory's length
+        long = s.ids.size > long_rows
+        want = long_stride if long else stride
+        if want != update.stride:
+            update.set_stride(want)
+        where = boundary_dir if long and boundary_dir else ""
+        if where != update._where:
+            update.set_boundary_dir(where)
+
+    seconds = {"forward": 0.0, "backward": 0.0, "tower": 0.0}
+    loss_before, same, compared, head_same, head_compared, kl = 0.0, 0, 0, 0, 0, 0.0
+    terms_of = {}
+    for i in kept:
+        s = samples[i]
+        fit(s)
+        rows, targets, at_ids, generated, scoring = _rows_of(decoder, s, image_token)
+        t0 = time.time()
+        lp, lph = update.forward(rows, targets, at_ids)
+        t1 = time.time()
+        recorded = np.asarray(s.log_probs, dtype=np.float32)[np.flatnonzero(s.mask)]
+        same += int((lp[scoring].view(np.uint32) == recorded.view(np.uint32)).sum())
+        head_same += int((lph[scoring].view(np.uint32) == np.asarray(s.head_log_probs, dtype=np.float32).view(np.uint32)).sum())
+        compared += generated.size
+        head_compared += s.head_log_probs.size
+        terms = loss.head_terms(lp[scoring], lph[scoring], recorded, s.head_log_probs, s.ids[generated], s.head_ids, np.full(generated.size, advantages[i]), tokens)
+        terms_of[i] = terms
+        loss_before += terms.loss
+        kl += terms.kl * generated.size
+        dense = np.zeros(s.ids.size, dtype=np.float32)
+        dense[scoring] = terms.dense
+        t2 = time.time()
+        update.backward(dense, scoring[terms.rows], terms.tokens, terms.values, keep=False)
+        t3 = time.time()
+        if tower is not None and s.frames:
+            image_rows = np.flatnonzero(s.ids == image_token)
+            tower.backward(s.frames, update.adjoint_rows(image_rows), pixel_dtype)
+        t4 = time.time()
+        seconds["forward"] += t1 - t0
+        seconds["backward"] += t3 - t2
+        seconds["tower"] += t4 - t3
+        log(f"  {s.name or i}: {s.ids.size} rows, {generated.size} generated, advantage {advantages[i]:+.4f}; forward {t1 - t0:.1f} s, backward {t3 - t2:.1f} s; "
+            f"the sampler's log-probabilities {int((lp[scoring].view(np.uint32) == recorded.view(np.uint32)).sum())} of {generated.size} the same bits")
+    t0 = time.time()
+    result = optimizer.step(lr)
+    seconds["step"] = time.time() - t0
+    out.update(loss=loss_before, kl=kl / max(tokens, 1), norm=result["norm"], coefficient=result["coefficient"],
+               skipped=result["skipped"], parameters=result["parameters"], predicted=result["predicted"], changed=result["changed"],
+               same_bits=same, compared=compared, head_same_bits=head_same, head_compared=head_compared)
+    if check:
+        t0 = time.time()
+        loss_after = 0.0
+        for session in range(decoder.max_sessions):
+            decoder.reset(session)
+        for i in kept:
+            s = samples[i]
+            if tower is not None and s.frames:  # the image rows from the tower as the step left it
+                images = tower.encode(s.frames, decoder.embed_dtype, pixel_dtype)
+                s = Sample(**{**s.__dict__, "image": lambda k, e=images: e[k]})
+            fit(s)
+            rows, targets, at_ids, generated, scoring = _rows_of(decoder, s, image_token)
+            lp, lph = update.forward(rows, targets, at_ids)
+            loss_after += loss.frozen_loss(terms_of[i], lp[scoring], lph[scoring])
+        seconds["check"] = time.time() - t0
+        out.update(loss_after=loss_after, measured=loss_after - loss_before)
+    update.close()
+    for session in range(decoder.max_sessions):
+        decoder.reset(session)
+    if resized:
+        decoder.resize_pool(pool)
+    out["seconds"] = {k: round(v, 1) for k, v in seconds.items()}
+    out["seconds"]["total"] = round(time.time() - began, 1)
+    return out

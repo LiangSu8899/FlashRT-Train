@@ -78,6 +78,8 @@ int frt_lm_length(frt_lm* lm, int32_t session, int64_t* length);
 /* Rows the attention caches can still take, over all sessions (a session takes them in blocks of 256 and returns
  * them on reset). A call that needs more fails: the host frees sessions it no longer needs first. */
 int frt_lm_free_rows(frt_lm* lm, int64_t* rows);
+/* The attention caches made again for `rows` rows over all sessions; every session must be empty (reset). */
+int frt_lm_resize_pool(frt_lm* lm, int64_t rows);
 /* `to` becomes a copy of `from`. */
 int frt_lm_fork(frt_lm* lm, int32_t from, int32_t to);
 
@@ -142,6 +144,12 @@ int frt_lm_update_squares(frt_lm_update* update, double* squares, int32_t reset)
 /* The adjoint of the trajectory's input rows after the backward, [count][hidden] fp32: what the giver of a row's
  * embedding (the image tower) takes on. */
 int frt_lm_update_adjoint(frt_lm_update* update, float* out, int64_t capacity);
+/* The stride for the trajectories that follow; the kept boundaries in a file of the directory (null or empty: in host
+ * memory). Between one backward and the next forward. */
+int frt_lm_update_set_stride(frt_lm_update* update, int64_t stride);
+int frt_lm_update_set_boundary_dir(frt_lm_update* update, const char* dir);
+/* The adjoint of the given input rows only (ascending), out [count, hidden]: the image rows, what the tower takes on. */
+int frt_lm_update_adjoint_rows(frt_lm_update* update, const int64_t* rows, int64_t count, float* out);
 /* A share's gradient of a parameter (keep 1): its element count, and its values when out holds that many. */
 int frt_lm_update_gradient(frt_lm_update* update, int32_t share, const char* name, float* out, int64_t capacity, int64_t* count);
 void frt_lm_update_zero(frt_lm_update* update);
@@ -153,7 +161,8 @@ typedef struct frt_lm_optimizer frt_lm_optimizer;
 
 typedef struct frt_lm_optimizer_config {
   double beta1, beta2, eps, weight_decay;
-  double max_grad_norm; /* <= 0: no clipping */
+  double max_grad_norm;  /* <= 0: no clipping */
+  const char* state_dir; /* null or empty: the masters and moments in host memory; a directory: in files there */
 } frt_lm_optimizer_config;
 
 typedef struct frt_lm_optimizer_result {
@@ -161,6 +170,8 @@ typedef struct frt_lm_optimizer_result {
   float coefficient; /* the clip coefficient they were multiplied by */
   int32_t skipped;   /* a norm that is not finite: no update */
   int64_t parameters;
+  double predicted; /* the first-order change of the loss: the gradients times the change of the weights computed with */
+  int64_t changed;  /* the weights computed with that changed */
 } frt_lm_optimizer_result;
 
 int frt_lm_optimizer_create(frt_lm* lm, const frt_lm_optimizer_config* config, frt_lm_optimizer** out);
@@ -191,6 +202,14 @@ int frt_lm_vision_get_info(frt_lm_vision* tower, frt_lm_vision_info* info);
  * fp32 [sum of h * w, channels * temporal * patch * patch] with the patches of a merge block together; out fp32
  * [sum of h * w / merge^2, out_hidden]. An image's rows do not depend on the other images of the call. */
 int frt_lm_vision_encode(frt_lm_vision* tower, const float* pixels, const int64_t* grid_thw, int32_t images, float* out);
+/* The backward of encode for the same images: d_out [rows, out_hidden] the adjoint of what encode gave; the tower's
+ * gradients (on its device) are added to. zero clears them; gradient copies one out (count: its elements; out may be
+ * null to ask for the count, which is 0 for a parameter without a gradient). */
+int frt_lm_vision_backward(frt_lm_vision* tower, const float* pixels, const int64_t* grid_thw, int32_t images, const float* d_out);
+void frt_lm_vision_zero(frt_lm_vision* tower);
+int frt_lm_vision_gradient(frt_lm_vision* tower, const char* name, float* out, int64_t capacity, int64_t* count);
+/* The tower's parameters trained by the optimizer too (the tower must outlive it). */
+int frt_lm_optimizer_add_vision(frt_lm_optimizer* optimizer, frt_lm_vision* tower);
 
 #ifdef __cplusplus
 }

@@ -1,11 +1,20 @@
 #include "models/qwen3_5/optimizer.h"
 
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
+#include <condition_variable>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 
@@ -15,34 +24,39 @@
 namespace flashrt_train::qwen3_5 {
 namespace {
 
-// Runs f(first, last) over [0, n) in slices of a fixed size on a few threads; slices are independent.
+constexpr int64_t kGrain = int64_t{1} << 22;  // elements of a host thread's piece of work
+constexpr int64_t kAlign = 4096;              // the files' offsets and the sizes of their reads and writes
+constexpr int64_t kStage = int64_t{1} << 26;  // elements of a gradient brought from a device at a time
+constexpr size_t kStages = 4;                 // the stages of the ring
+
+int64_t aligned(int64_t bytes) { return (bytes + kAlign - 1) / kAlign * kAlign; }
+
+// Runs f(first, last) over [0, n) in pieces of `grain` on a few threads; pieces are independent.
 template <typename F>
-void parallel_slices(int64_t n, F&& f) {
-  constexpr int64_t kGrain = int64_t{1} << 22;
-  const int64_t slices = (n + kGrain - 1) / kGrain;
-  if (slices <= 1) {
-    f(int64_t{0}, n);
+void parallel_slices(int64_t n, F&& f, int64_t grain = kGrain) {
+  const int64_t pieces = (n + grain - 1) / grain;
+  if (pieces <= 1) {
+    if (n > 0) f(int64_t{0}, n);
     return;
   }
-  const int64_t threads = std::min<int64_t>(slices, std::max(1u, std::min(16u, std::thread::hardware_concurrency())));
+  const int64_t threads = std::min<int64_t>(pieces, std::max(1u, std::min(16u, std::thread::hardware_concurrency())));
   std::vector<std::thread> pool;
   for (int64_t t = 0; t < threads; ++t) {
     pool.emplace_back([&, t] {
-      for (int64_t s = t; s < slices; s += threads) f(s * kGrain, std::min(n, (s + 1) * kGrain));
+      for (int64_t s = t; s < pieces; s += threads) f(s * grain, std::min(n, (s + 1) * grain));
     });
   }
   for (auto& th : pool) th.join();
 }
 
-// The sum of squares of a host array in fp64: slices of a fixed size summed in order, the slices' sums in order
+// The sum of squares of a host array in fp64: pieces of a fixed size summed in order, the pieces' sums in order
 // (the same bits whatever the threads).
-double sum_squares(const std::vector<float>& x) {
-  constexpr int64_t kGrain = int64_t{1} << 22;
-  const int64_t n = static_cast<int64_t>(x.size()), slices = (n + kGrain - 1) / kGrain;
-  std::vector<double> part(static_cast<size_t>(std::max<int64_t>(slices, 1)), 0.0);
+double sum_squares(const float* x, int64_t n) {
+  const int64_t pieces = (n + kGrain - 1) / kGrain;
+  std::vector<double> part(static_cast<size_t>(std::max<int64_t>(pieces, 1)), 0.0);
   parallel_slices(n, [&](int64_t first, int64_t last) {
     double s = 0.0;
-    for (int64_t i = first; i < last; ++i) s += static_cast<double>(x[static_cast<size_t>(i)]) * x[static_cast<size_t>(i)];
+    for (int64_t i = first; i < last; ++i) s += static_cast<double>(x[i]) * x[i];
     part[static_cast<size_t>(first / kGrain)] = s;
   });
   double total = 0.0;
@@ -53,6 +67,35 @@ double sum_squares(const std::vector<float>& x) {
 bool trained(const std::string& name, const Param& p) { return !p.pieces.empty() && !name.starts_with("mtp."); }
 
 int64_t width_of(const Param& p) { return numel(p.shape) / p.shape.at(0); }
+
+// A host allocation aligned for direct I/O.
+struct Aligned {
+  float* data = nullptr;
+  explicit Aligned(int64_t bytes) {
+    data = static_cast<float*>(std::aligned_alloc(kAlign, static_cast<size_t>(aligned(std::max<int64_t>(bytes, 4)))));
+    if (data == nullptr) throw std::runtime_error("optimizer: out of host memory");
+  }
+  ~Aligned() { std::free(data); }
+  Aligned(const Aligned&) = delete;
+  Aligned& operator=(const Aligned&) = delete;
+};
+
+// Reads or writes all `bytes` at `offset` (a direct read or write of a multiple of 4 KiB is not cut short but for
+// the kernel's limit of a call, itself a multiple of 4 KiB).
+void transfer(bool writing, int fd, void* buffer, int64_t bytes, int64_t offset) {
+  char* at = static_cast<char*>(buffer);
+  while (bytes > 0) {
+    const ssize_t done = writing ? ::pwrite(fd, at, static_cast<size_t>(bytes), offset) : ::pread(fd, at, static_cast<size_t>(bytes), offset);
+    if (done < 0) {
+      if (errno == EINTR) continue;
+      throw std::runtime_error(std::string("optimizer: ") + (writing ? "writing" : "reading") + " the states: " + std::strerror(errno));
+    }
+    if (done == 0) throw std::runtime_error("optimizer: reading the states: the file ends early");
+    at += done;
+    bytes -= done;
+    offset += done;
+  }
+}
 
 // The checkpoint's tensors by name: the files' mappings and entries.
 struct Sources {
@@ -75,24 +118,48 @@ struct Sources {
       }
     }
   }
-  // element (row, col) of a tensor in fp32
-  float at(const std::pair<const SafetensorsFile*, const SafetensorsEntry*>& t, int64_t row, int64_t col) const {
+  // n elements of a tensor from element i (row-major) in fp32
+  static void run(const std::pair<const SafetensorsFile*, const SafetensorsEntry*>& t, int64_t i, int64_t n, float* out) {
     const SafetensorsEntry& e = *t.second;
-    const int64_t width = numel(e.shape) / e.shape.at(0), i = row * width + col;
     const uint8_t* data = t.first->data(e);
     if (e.dtype == DType::F32) {
-      float v;
-      std::memcpy(&v, data + i * 4, 4);
-      return v;
+      std::memcpy(out, data + i * 4, static_cast<size_t>(n) * 4);
+    } else if (e.dtype == DType::BF16) {
+      const uint16_t* v = reinterpret_cast<const uint16_t*>(data) + i;
+      for (int64_t j = 0; j < n; ++j) out[j] = bf16_to_f32(v[j]);
+    } else {
+      throw std::runtime_error("optimizer: " + e.name + " is neither bf16 nor fp32");
     }
-    if (e.dtype == DType::BF16) {
-      uint16_t v;
-      std::memcpy(&v, data + i * 2, 2);
-      return bf16_to_f32(v);
-    }
-    throw std::runtime_error("optimizer: " + e.name + " is neither bf16 nor fp32");
   }
 };
+
+// A state's masters from the checkpoint, through its pieces (every element of the parameter from one piece; a
+// piece is as wide as the parameter, `width`).
+void fill(const Sources& sources, const std::vector<Piece>& pieces, int64_t width, int64_t count, const std::string& name, float* out) {
+  int64_t filled = 0;
+  for (const Piece& piece : pieces) {
+    const auto found = sources.tensors.find(piece.source);
+    if (found == sources.tensors.end()) throw std::runtime_error("optimizer: the checkpoint has no " + piece.source);
+    if (piece.cols != width) throw std::runtime_error("optimizer: a piece of " + name + " is not as wide as the parameter");
+    const SafetensorsEntry& e = *found->second.second;
+    const int64_t source_width = numel(e.shape) / e.shape.at(0);
+    if (piece.source_col == 0 && piece.cols == source_width) {  // whole rows: one run
+      parallel_slices(piece.rows * piece.cols, [&](int64_t a, int64_t b) {
+        Sources::run(found->second, piece.source_row * source_width + a, b - a, out + piece.row * width + a);
+      });
+    } else {
+      parallel_slices(
+          piece.rows,
+          [&](int64_t a, int64_t b) {
+            for (int64_t r = a; r < b; ++r)
+              Sources::run(found->second, (piece.source_row + r) * source_width + piece.source_col, piece.cols, out + (piece.row + r) * width);
+          },
+          std::max<int64_t>(1, kGrain / std::max<int64_t>(piece.cols, 1)));
+    }
+    filled += piece.rows * piece.cols;
+  }
+  if (filled != count) throw std::runtime_error("optimizer: the pieces of " + name + " do not cover it");
+}
 
 }  // namespace
 
@@ -127,26 +194,158 @@ Optimizer::Optimizer(Rollout& rollout, const Config& config) : rollout_(rollout)
   }
   for (size_t i = 0; i < states_.size(); ++i)
     for (const int64_t share : states_[i].holders) index_[{states_[i].name, share}] = i;
-  // the masters from the checkpoint, through the pieces; every element of a parameter from one piece
+
+  if (!config_.state_dir.empty()) {
+    std::filesystem::create_directories(config_.state_dir);
+    int64_t bytes = 0;
+    for (State& s : states_) {
+      s.offset = bytes;
+      bytes += aligned(s.count * 4);
+    }
+    const char* names[3] = {"master.f32", "exp_avg.f32", "exp_avg_sq.f32"};
+    // direct I/O where the file system has it: a step reads and writes the states once, the page cache is no help
+    auto open_all = [&](int flags) {
+      for (int k = 0; k < 3; ++k) {
+        const std::string path = config_.state_dir + "/" + names[k];
+        files_[k] = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | flags, 0644);
+        if (files_[k] < 0) {
+          const int error = errno;
+          for (int j = 0; j < k; ++j) ::close(std::exchange(files_[j], -1));
+          if (flags != 0 && error == EINVAL) return false;
+          throw std::runtime_error("optimizer: cannot open " + path + ": " + std::strerror(error));
+        }
+      }
+      return true;
+    };
+    direct_ = open_all(O_DIRECT);
+    if (!direct_) open_all(0);
+    for (const int fd : files_)  // a file of holes: the moments start at zero
+      if (::ftruncate(fd, bytes) != 0) throw std::runtime_error(std::string("optimizer: cannot size the state files: ") + std::strerror(errno));
+    file_bytes_ = bytes;
+  }
+  // the masters from the checkpoint, through the pieces
   const Sources sources(rollout_.model_dir());
   for (State& s : states_) {
-    const Param& p = rollout_.parts_[static_cast<size_t>(s.holders[0])]->param(s.name);
-    const int64_t width = width_of(p);
-    s.master.assign(static_cast<size_t>(s.count), 0.0f);
-    int64_t filled = 0;
-    for (const Piece& piece : s.pieces) {
-      const auto found = sources.tensors.find(piece.source);
-      if (found == sources.tensors.end()) throw std::runtime_error("optimizer: the checkpoint has no " + piece.source);
-      if (piece.cols != width) throw std::runtime_error("optimizer: a piece of " + s.name + " is not as wide as the parameter");
-      for (int64_t r = 0; r < piece.rows; ++r)
-        for (int64_t col = 0; col < piece.cols; ++col)
-          s.master[static_cast<size_t>((piece.row + r) * width + col)] = sources.at(found->second, piece.source_row + r, piece.source_col + col);
-      filled += piece.rows * piece.cols;
+    const int64_t width = width_of(rollout_.parts_[static_cast<size_t>(s.holders[0])]->param(s.name));
+    if (files_[0] < 0) {
+      s.master.resize(static_cast<size_t>(s.count));
+      fill(sources, s.pieces, width, s.count, s.name, s.master.data());
+      s.exp_avg.assign(static_cast<size_t>(s.count), 0.0f);
+      s.exp_avg_sq.assign(static_cast<size_t>(s.count), 0.0f);
+    } else {
+      const Aligned master(s.count * 4);
+      fill(sources, s.pieces, width, s.count, s.name, master.data);
+      for (int64_t first = 0; first < s.count; first += kSlice) write(kMaster, s, first, std::min(kSlice, s.count - first), master.data + first);
     }
-    if (filled != s.count) throw std::runtime_error("optimizer: the pieces of " + s.name + " do not cover it");
-    s.exp_avg.assign(static_cast<size_t>(s.count), 0.0f);
-    s.exp_avg_sq.assign(static_cast<size_t>(s.count), 0.0f);
   }
+}
+
+Optimizer::~Optimizer() {
+  if (adder_.joinable()) {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      stop_ = true;
+    }
+    cv_.notify_all();
+    adder_.join();
+  }
+  for (Stage& stage : stages_) {
+    for (size_t share = 0; share < stage.events.size(); ++share) {
+      DeviceScope scope(rollout_.parts_[share]->device);
+      event_destroy(stage.events[share]);
+    }
+  }
+  for (const int fd : files_)
+    if (fd >= 0) ::close(fd);
+}
+
+void Optimizer::start_adder() {
+  if (adder_.joinable()) return;
+  stages_.resize(kStages);
+  for (Stage& stage : stages_) {
+    stage.buffer = PinnedBuffer(static_cast<size_t>(kStage) * 4);
+    for (auto& part : rollout_.parts_) {
+      DeviceScope scope(part->device);
+      stage.events.push_back(event_create());
+    }
+  }
+  adder_ = std::thread([this] { adder_loop(); });
+}
+
+void Optimizer::adder_loop() {
+  for (;;) {
+    Arrival a{};
+    {
+      std::unique_lock<std::mutex> lock(mu_);
+      cv_.wait(lock, [&] { return stop_ || !arrivals_.empty(); });
+      if (arrivals_.empty()) return;
+      a = arrivals_.front();
+      arrivals_.pop_front();
+    }
+    try {
+      Stage& stage = stages_[a.stage];
+      event_synchronize(stage.events[static_cast<size_t>(a.share)]);
+      add(*a.s, a.fresh, a.first, static_cast<const float*>(stage.buffer.data()), a.n);
+    } catch (...) {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (!adder_error_) adder_error_ = std::current_exception();
+    }
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      stages_[a.stage].busy = false;
+      --pending_;
+    }
+    cv_.notify_all();
+  }
+}
+
+size_t Optimizer::take_stage() {
+  std::unique_lock<std::mutex> lock(mu_);
+  cv_.wait(lock, [&] { return adder_error_ != nullptr || !stages_[next_stage_].busy; });
+  if (adder_error_) std::rethrow_exception(adder_error_);
+  const size_t k = next_stage_;
+  next_stage_ = (next_stage_ + 1) % stages_.size();
+  stages_[k].busy = true;
+  ++pending_;
+  return k;
+}
+
+void Optimizer::flush() {
+  std::unique_lock<std::mutex> lock(mu_);
+  cv_.wait(lock, [&] { return pending_ == 0 || adder_error_ != nullptr; });
+  if (adder_error_) std::rethrow_exception(adder_error_);
+}
+
+Optimizer::HostArray::~HostArray() { std::free(data_); }
+
+void Optimizer::HostArray::allocate(size_t n) {
+  if (n == size_) return;
+  std::free(std::exchange(data_, nullptr));
+  size_ = 0;
+  constexpr size_t kPage = size_t{2} << 20;
+  const size_t bytes = (std::max<size_t>(n, 1) * sizeof(float) + kPage - 1) / kPage * kPage;
+  data_ = static_cast<float*>(std::aligned_alloc(kPage, bytes));
+  if (data_ == nullptr) throw std::runtime_error("optimizer: out of host memory for the gradients");
+  ::madvise(data_, bytes, MADV_HUGEPAGE);  // a hint: without it (or without the kernel's support) small pages
+  size_ = n;
+}
+
+void Optimizer::read(Kind kind, const State& s, int64_t first, int64_t n, float* host) const {
+  if (files_[0] < 0) {
+    const std::vector<float>& v = kind == kMaster ? s.master : kind == kExpAvg ? s.exp_avg : s.exp_avg_sq;
+    std::memcpy(host, v.data() + first, static_cast<size_t>(n) * 4);
+    return;
+  }
+  transfer(false, files_[kind], host, aligned(n * 4), s.offset + first * 4);
+}
+
+void Optimizer::write(Kind kind, State& s, int64_t first, int64_t n, const float* host) {
+  if (files_[0] < 0) {
+    std::vector<float>& v = kind == kMaster ? s.master : kind == kExpAvg ? s.exp_avg : s.exp_avg_sq;
+    std::memcpy(v.data() + first, host, static_cast<size_t>(n) * 4);
+    return;
+  }
+  transfer(true, files_[kind], const_cast<float*>(host), aligned(n * 4), s.offset + first * 4);
 }
 
 Optimizer::State& Optimizer::state(int64_t share, const std::string& name) {
@@ -155,70 +354,187 @@ Optimizer::State& Optimizer::state(int64_t share, const std::string& name) {
   return states_[it->second];
 }
 
-void Optimizer::add(State& s, const float* host, int64_t count) {
-  if (count != s.count) throw std::runtime_error("optimizer: a gradient of " + s.name + " of another size than the parameter");
-  if (!s.has_grad) {
-    s.grad.assign(host, host + count);
-    s.has_grad = true;
-    return;
+void Optimizer::add(State& s, bool fresh, int64_t first, const float* host, int64_t n) {
+  float* g = s.grad.data() + first;
+  if (fresh) {
+    parallel_slices(n, [&](int64_t a, int64_t b) { std::memcpy(g + a, host + a, static_cast<size_t>(b - a) * 4); });
+  } else {
+    parallel_slices(n, [&](int64_t a, int64_t b) {
+      for (int64_t i = a; i < b; ++i) g[i] += host[i];
+    });
   }
-  float* g = s.grad.data();
-  parallel_slices(count, [&](int64_t first, int64_t last) {
-    for (int64_t i = first; i < last; ++i) g[i] += host[i];
-  });
 }
 
 void Optimizer::accumulate(int64_t share, const std::string& name, const float* gradient, int64_t count) {
   State& s = state(share, name);
-  std::vector<float> host(static_cast<size_t>(count));
+  if (count != s.count) throw std::runtime_error("optimizer: a gradient of " + s.name + " of another size than the parameter");
+  const bool fresh = !s.has_grad;
+  if (fresh) s.grad.allocate(static_cast<size_t>(count));  // here, before the adder writes it
+  s.has_grad = true;
   DeviceScope scope(rollout_.parts_.at(static_cast<size_t>(share))->device);
-  copy_device_to_host(host.data(), gradient, static_cast<size_t>(count) * 4);
-  add(s, host.data(), count);
+  start_adder();
+  for (int64_t first = 0; first < count; first += kStage) {
+    const int64_t n = std::min(kStage, count - first);
+    const size_t k = take_stage();
+    Stage& stage = stages_[k];
+    copy_device_to_host_async(stage.buffer.data(), gradient + first, static_cast<size_t>(n) * 4);  // behind the work that wrote it
+    event_record(stage.events[static_cast<size_t>(share)]);
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      arrivals_.push_back(Arrival{&s, fresh, first, n, k, share});
+    }
+    cv_.notify_all();
+  }
 }
 
-void Optimizer::accumulate_host(int64_t share, const std::string& name, const float* gradient, int64_t count) { add(state(share, name), gradient, count); }
+void Optimizer::accumulate_host(int64_t share, const std::string& name, const float* gradient, int64_t count) {
+  flush();  // after what is on its way
+  State& s = state(share, name);
+  if (count != s.count) throw std::runtime_error("optimizer: a gradient of " + s.name + " of another size than the parameter");
+  const bool fresh = !s.has_grad;
+  if (fresh) s.grad.allocate(static_cast<size_t>(count));
+  add(s, fresh, 0, gradient, count);
+  s.has_grad = true;
+}
 
-// The parameter's elements [first, first + n) in every share that holds it, from the updated masters (on `device`):
-// bf16 parameters the masters rounded; an fp32 one (A_log, dt_bias) the masters as the profile keeps it (under
-// fp32_stream rounded through bf16, as the rollout loads it); a norm's widened copy for the fp32 stream with them.
-void Optimizer::write_back(State& s, const float* master_device, int64_t first, int64_t n, int device) {
-  const bool through_bf16 = rollout_.profile() == Profile::fp32_stream;
-  std::vector<float> master(static_cast<size_t>(n));
-  {
-    DeviceScope scope(device);
-    copy_device_to_host(master.data(), master_device, static_cast<size_t>(n) * 4);
+void Optimizer::add_tower(Vision& tower) {
+  if (tower_ != nullptr) throw std::runtime_error("optimizer: a tower was added already");
+  flush();  // the states move as the list grows
+  const Sources sources(rollout_.model_dir());
+  const size_t first_new = states_.size();
+  for (const auto& [name, count] : tower.parameters()) {
+    State s;
+    s.name = "model.visual." + name;
+    s.tower_name = name;
+    s.count = count;
+    const auto found = sources.tensors.find(s.name);
+    if (found == sources.tensors.end()) throw std::runtime_error("optimizer: the checkpoint has no " + s.name);
+    const SafetensorsEntry& e = *found->second.second;
+    if (e.dtype != DType::F32 || numel(e.shape) != count) throw std::runtime_error("optimizer: " + s.name + " is not the tower's fp32 parameter");
+    const int64_t rows = e.shape.at(0);
+    s.pieces = {Piece{s.name, 0, 0, rows, count / rows, 0}};
+    states_.push_back(std::move(s));
   }
-  std::vector<uint16_t> rounded(static_cast<size_t>(n));
-  for (int64_t i = 0; i < n; ++i) rounded[static_cast<size_t>(i)] = f32_to_bf16(master[static_cast<size_t>(i)]);
+  for (size_t i = first_new; i < states_.size(); ++i) index_[{states_[i].name, -1}] = i;
+  if (files_[0] >= 0) {
+    for (size_t i = first_new; i < states_.size(); ++i) {
+      states_[i].offset = file_bytes_;
+      file_bytes_ += aligned(states_[i].count * 4);
+    }
+    for (const int fd : files_)
+      if (::ftruncate(fd, file_bytes_) != 0) throw std::runtime_error(std::string("optimizer: cannot size the state files: ") + std::strerror(errno));
+  }
+  for (size_t i = first_new; i < states_.size(); ++i) {
+    State& s = states_[i];
+    const int64_t width = s.pieces[0].cols;
+    if (files_[0] < 0) {
+      s.master.resize(static_cast<size_t>(s.count));
+      fill(sources, s.pieces, width, s.count, s.name, s.master.data());
+      s.exp_avg.assign(static_cast<size_t>(s.count), 0.0f);
+      s.exp_avg_sq.assign(static_cast<size_t>(s.count), 0.0f);
+    } else {
+      const Aligned master(s.count * 4);
+      fill(sources, s.pieces, width, s.count, s.name, master.data);
+      for (int64_t first = 0; first < s.count; first += kSlice) write(kMaster, s, first, std::min(kSlice, s.count - first), master.data + first);
+    }
+  }
+  tower_ = &tower;
+}
+
+// The tower's accumulated gradients into its states', from its device.
+void Optimizer::take_tower_gradients() {
+  if (tower_ == nullptr) return;
+  DeviceScope scope(tower_->device());
+  cuda_synchronize();
+  for (State& s : states_) {
+    if (s.tower_name.empty()) continue;
+    const float* g = tower_->grad(s.tower_name);
+    if (g == nullptr) continue;
+    s.grad.allocate(static_cast<size_t>(s.count));
+    copy_device_to_host(s.grad.data(), g, static_cast<size_t>(s.count) * 4);
+    s.has_grad = true;
+  }
+}
+
+void Optimizer::write_back(State& s, const float* before, const float* after, int64_t first, int64_t n, Result& r) {
+  if (!s.tower_name.empty()) {  // fp32, computed with as it is: the master is the value
+    const int64_t pieces = (n + kGrain - 1) / kGrain;
+    std::vector<double> predicted(static_cast<size_t>(std::max<int64_t>(pieces, 1)), 0.0);
+    std::vector<int64_t> changed(predicted.size(), 0);
+    const float* grad = s.grad.data() + first;
+    parallel_slices(n, [&](int64_t a, int64_t b) {
+      double sum = 0.0;
+      int64_t count = 0;
+      for (int64_t i = a; i < b; ++i)
+        if (after[i] != before[i]) {
+          ++count;
+          sum += static_cast<double>(grad[i]) * (static_cast<double>(after[i]) - static_cast<double>(before[i]));
+        }
+      predicted[static_cast<size_t>(a / kGrain)] = sum;
+      changed[static_cast<size_t>(a / kGrain)] = count;
+    });
+    for (size_t i = 0; i < predicted.size(); ++i) {
+      r.predicted += predicted[i];
+      r.changed += changed[i];
+    }
+    tower_->set_parameter(s.tower_name, after, first, n);
+    return;
+  }
+  const Param& p0 = rollout_.parts_[static_cast<size_t>(s.holders[0])]->param(s.name);
+  const bool bf16 = p0.dtype == DType::BF16;
+  if (!bf16 && p0.dtype != DType::F32) throw std::runtime_error("optimizer: " + s.name + " is neither bf16 nor fp32");
+  // the weight the rollout computes with: the master rounded (bf16 parameters, and fp32 ones under fp32_stream,
+  // which the rollout holds rounded through bf16), or the master
+  const bool rounded = bf16 || rollout_.profile() == Profile::fp32_stream;
+  std::vector<uint16_t> halves(static_cast<size_t>(n));
+  std::vector<float> values(static_cast<size_t>(n));  // the weights as fp32: an fp32 parameter's values, a norm's widened copy
+  const int64_t pieces = (n + kGrain - 1) / kGrain;
+  std::vector<double> predicted(static_cast<size_t>(std::max<int64_t>(pieces, 1)), 0.0);
+  std::vector<int64_t> changed(predicted.size(), 0);
+  const float* grad = s.grad.data() + first;
+  parallel_slices(n, [&](int64_t a, int64_t b) {
+    double sum = 0.0;
+    int64_t count = 0;
+    for (int64_t i = a; i < b; ++i) {
+      const uint16_t h = f32_to_bf16(after[i]);
+      halves[static_cast<size_t>(i)] = h;
+      const float now = rounded ? bf16_to_f32(h) : after[i];
+      const float was = rounded ? bf16_to_f32(f32_to_bf16(before[i])) : before[i];
+      values[static_cast<size_t>(i)] = now;
+      if (now != was) {
+        ++count;
+        sum += static_cast<double>(grad[i]) * (static_cast<double>(now) - static_cast<double>(was));
+      }
+    }
+    predicted[static_cast<size_t>(a / kGrain)] = sum;
+    changed[static_cast<size_t>(a / kGrain)] = count;
+  });
+  for (size_t i = 0; i < predicted.size(); ++i) {
+    r.predicted += predicted[i];
+    r.changed += changed[i];
+  }
   for (const int64_t share : s.holders) {
     auto& part = *rollout_.parts_[static_cast<size_t>(share)];
     DeviceScope scope(part.device);
     Param& p = part.params.at(s.name);
-    if (p.dtype == DType::BF16) {
-      copy_host_to_device(static_cast<uint16_t*>(p.data.data()) + first, rounded.data(), static_cast<size_t>(n) * 2);
+    if (bf16) {
+      copy_host_to_device(static_cast<uint16_t*>(p.data.data()) + first, halves.data(), static_cast<size_t>(n) * 2);
       const auto wide = part.params.find(s.name + ".f32");
-      if (wide != part.params.end()) {
-        std::vector<float> widened(static_cast<size_t>(n));
-        for (int64_t i = 0; i < n; ++i) widened[static_cast<size_t>(i)] = bf16_to_f32(rounded[static_cast<size_t>(i)]);
-        copy_host_to_device(static_cast<float*>(wide->second.data.data()) + first, widened.data(), static_cast<size_t>(n) * 4);
-      }
-    } else if (p.dtype == DType::F32) {
-      std::vector<float> value(master);
-      if (through_bf16)
-        for (int64_t i = 0; i < n; ++i) value[static_cast<size_t>(i)] = bf16_to_f32(rounded[static_cast<size_t>(i)]);
-      copy_host_to_device(static_cast<float*>(p.data.data()) + first, value.data(), static_cast<size_t>(n) * 4);
+      if (wide != part.params.end()) copy_host_to_device(static_cast<float*>(wide->second.data.data()) + first, values.data(), static_cast<size_t>(n) * 4);
     } else {
-      throw std::runtime_error("optimizer: " + s.name + " is neither bf16 nor fp32");
+      copy_host_to_device(static_cast<float*>(p.data.data()) + first, values.data(), static_cast<size_t>(n) * 4);
     }
   }
 }
 
 Optimizer::Result Optimizer::step(double lr) {
   Result r;
+  flush();
+  take_tower_gradients();
   // the global norm: a parameter's sum of squares in fp64, the parameters' in their order
   double squares = 0.0;
   for (const State& s : states_)
-    if (s.has_grad) squares += sum_squares(s.grad);
+    if (s.has_grad) squares += sum_squares(s.grad.data(), static_cast<int64_t>(s.grad.size()));
   r.norm = std::sqrt(squares);
   if (!std::isfinite(r.norm)) {
     r.skipped = true;
@@ -229,36 +545,128 @@ Optimizer::Result Optimizer::step(double lr) {
   }
   if (!r.skipped) {
     ++steps_;
-    // the device buffers of a slice, per device
-    std::map<int, std::array<DeviceBuffer, 4>> slots;
+    // the slices, in the states' order; three stages at once: a thread reads slice j + 1's master and moments while
+    // this one computes slice j on its device and another writes slice j - 1's back, through three sets of a slice's
+    // page-locked arrays (master before, after, the two moments) taken in turn
+    struct Job {
+      State* s;
+      int64_t first, n;
+    };
+    std::vector<Job> jobs;
     for (State& s : states_) {
       if (!s.has_grad) continue;
       ++s.step;
       ++r.parameters;
-      const int device = rollout_.parts_[static_cast<size_t>(s.holders[0])]->device;
-      DeviceScope scope(device);
-      auto& b = slots[device];
-      if (b[0].data() == nullptr)
-        for (auto& buffer : b) buffer = DeviceBuffer(static_cast<size_t>(kSlice) * 4);
-      for (int64_t first = 0; first < s.count; first += kSlice) {
-        const int64_t n = std::min(kSlice, s.count - first);
-        const size_t bytes = static_cast<size_t>(n) * 4;
-        copy_host_to_device(b[0].data(), s.master.data() + first, bytes);
-        copy_host_to_device(b[1].data(), s.grad.data() + first, bytes);
-        copy_host_to_device(b[2].data(), s.exp_avg.data() + first, bytes);
-        copy_host_to_device(b[3].data(), s.exp_avg_sq.data() + first, bytes);
-        kernels::adamw_step_foreach(DType::F32, b[0].data(), b[1].data(), b[2].data(), b[3].data(), n, r.coefficient, lr, config_.beta1, config_.beta2, config_.eps,
-                                    config_.weight_decay, s.step);
-        copy_device_to_host(s.master.data() + first, b[0].data(), bytes);
-        copy_device_to_host(s.exp_avg.data() + first, b[2].data(), bytes);
-        copy_device_to_host(s.exp_avg_sq.data() + first, b[3].data(), bytes);
-        write_back(s, static_cast<const float*>(b[0].data()), first, n, device);
-      }
+      for (int64_t first = 0; first < s.count; first += kSlice) jobs.push_back({&s, first, std::min(kSlice, s.count - first)});
     }
+    constexpr size_t kSets = 3;
+    int64_t largest = 1;
+    for (const Job& job : jobs) largest = std::max(largest, job.n);
+    const size_t bytes_max = static_cast<size_t>(aligned(largest * 4));  // what a slice's direct read or write may take
+    std::array<std::array<PinnedBuffer, 4>, kSets> sets;
+    for (auto& set : sets)
+      for (auto& b : set) b = PinnedBuffer(bytes_max);
+    auto host = [&](size_t j, int k) { return static_cast<float*>(sets[j % kSets][static_cast<size_t>(k)].data()); };
+    std::mutex mu;
+    std::condition_variable cv;
+    size_t read_count = 0, computed = 0, written = 0;
+    std::exception_ptr error;
+    auto fail = [&](std::exception_ptr e) {
+      std::lock_guard<std::mutex> lock(mu);
+      if (!error) error = e;
+      cv.notify_all();
+    };
+    auto wait_for = [&](auto ready) {
+      std::unique_lock<std::mutex> lock(mu);
+      cv.wait(lock, [&] { return error != nullptr || ready(); });
+      return error == nullptr;
+    };
+    auto advance = [&](size_t& counter) {
+      {
+        std::lock_guard<std::mutex> lock(mu);
+        ++counter;
+      }
+      cv.notify_all();
+    };
+    std::thread reader([&] {
+      try {
+        for (size_t j = 0; j < jobs.size(); ++j) {
+          if (!wait_for([&] { return j < written + kSets; })) return;  // the set's last slice written back
+          const Job& job = jobs[j];
+          read(kMaster, *job.s, job.first, job.n, host(j, 0));
+          read(kExpAvg, *job.s, job.first, job.n, host(j, 2));
+          read(kExpAvgSq, *job.s, job.first, job.n, host(j, 3));
+          advance(read_count);
+        }
+      } catch (...) {
+        fail(std::current_exception());
+      }
+    });
+    std::thread writer([&] {
+      try {
+        for (size_t j = 0; j < jobs.size(); ++j) {
+          if (!wait_for([&] { return j < computed; })) return;
+          const Job& job = jobs[j];
+          write(kMaster, *job.s, job.first, job.n, host(j, 1));
+          write(kExpAvg, *job.s, job.first, job.n, host(j, 2));
+          write(kExpAvgSq, *job.s, job.first, job.n, host(j, 3));
+          advance(written);
+        }
+      } catch (...) {
+        fail(std::current_exception());
+      }
+    });
+    try {
+      std::map<int, std::array<DeviceBuffer, 4>> slots;  // a slice's arrays on each device
+      for (size_t j = 0; j < jobs.size(); ++j) {
+        if (!wait_for([&] { return j < read_count; })) break;
+        const Job& job = jobs[j];
+        State& s = *job.s;
+        const int device = s.tower_name.empty() ? rollout_.parts_[static_cast<size_t>(s.holders[0])]->device : tower_->device();
+        DeviceScope scope(device);
+        auto& b = slots[device];
+        if (b[0].data() == nullptr)
+          for (auto& buffer : b) buffer = DeviceBuffer(bytes_max);
+        const size_t bytes = static_cast<size_t>(job.n) * 4;
+        copy_host_to_device(b[0].data(), host(j, 0), bytes);
+        copy_host_to_device(b[1].data(), s.grad.data() + job.first, bytes);
+        copy_host_to_device(b[2].data(), host(j, 2), bytes);
+        copy_host_to_device(b[3].data(), host(j, 3), bytes);
+        kernels::adamw_step_foreach(DType::F32, b[0].data(), b[1].data(), b[2].data(), b[3].data(), job.n, r.coefficient, lr, config_.beta1, config_.beta2,
+                                    config_.eps, config_.weight_decay, s.step);
+        copy_device_to_host(host(j, 1), b[0].data(), bytes);
+        copy_device_to_host(host(j, 2), b[2].data(), bytes);
+        copy_device_to_host(host(j, 3), b[3].data(), bytes);
+        write_back(s, host(j, 0), host(j, 1), job.first, job.n, r);
+        advance(computed);
+      }
+    } catch (...) {
+      fail(std::current_exception());
+    }
+    reader.join();
+    writer.join();
+    if (error) std::rethrow_exception(error);
     if (!rollout_.draft_list_host_.empty()) rollout_.set_draft_list(std::vector<int64_t>(rollout_.draft_list_host_));  // its rows of lm_head
   }
   for (State& s : states_) s.has_grad = false;
+  if (tower_ != nullptr) tower_->zero_grads();
   return r;
+}
+
+std::vector<float> Optimizer::read_all(Kind kind, const State& s) const {
+  std::vector<float> out(static_cast<size_t>(s.count));
+  if (files_[0] < 0) {
+    const std::vector<float>& v = kind == kMaster ? s.master : kind == kExpAvg ? s.exp_avg : s.exp_avg_sq;
+    std::copy(v.begin(), v.end(), out.begin());
+    return out;
+  }
+  const Aligned buffer(std::min(kSlice, s.count) * 4);
+  for (int64_t first = 0; first < s.count; first += kSlice) {
+    const int64_t n = std::min(kSlice, s.count - first);
+    read(kind, s, first, n, buffer.data);
+    std::memcpy(out.data() + first, buffer.data, static_cast<size_t>(n) * 4);
+  }
+  return out;
 }
 
 void Optimizer::save(const std::string& dir) const {
@@ -281,6 +689,8 @@ void Optimizer::save(const std::string& dir) const {
     tensors.push_back(SafetensorsTensor{name, e.dtype, e.shape, nullptr});
   }
   std::vector<uint8_t> bytes;  // the tensor being written
+  const State* held = nullptr;  // the state whose master was read last (a stacked state covers several tensors)
+  std::vector<float> master;
   write_safetensors(dir + "/model.safetensors", tensors, {{"format", "pt"}}, [&](size_t i) {
     SafetensorsTensor& t = tensors[i];
     const auto& source = sources.tensors.at(t.name);
@@ -293,12 +703,16 @@ void Optimizer::save(const std::string& dir) const {
     std::vector<float> values(static_cast<size_t>(n), 0.0f);
     std::vector<uint8_t> covered(static_cast<size_t>(n), 0);
     for (const State* s : trained_here->second) {
+      if (s != held) {
+        master = read_all(kMaster, *s);
+        held = s;
+      }
       for (const Piece& piece : s->pieces) {  // a piece is as wide as its parameter (checked when the masters were read)
         if (piece.source != t.name) continue;
         for (int64_t r = 0; r < piece.rows; ++r)
           for (int64_t col = 0; col < piece.cols; ++col) {
             const int64_t at = (piece.source_row + r) * width + piece.source_col + col;
-            values[static_cast<size_t>(at)] = s->master[static_cast<size_t>((piece.row + r) * piece.cols + col)];
+            values[static_cast<size_t>(at)] = master[static_cast<size_t>((piece.row + r) * piece.cols + col)];
             covered[static_cast<size_t>(at)] = 1;
           }
       }
@@ -325,15 +739,25 @@ void Optimizer::save(const std::string& dir) const {
 }
 
 Optimizer::View Optimizer::view(int64_t share, const std::string& name) const {
+  const_cast<Optimizer*>(this)->flush();
   const auto it = index_.find({name, share});
   if (it == index_.end()) return {};
   const State& s = states_[it->second];
-  return View{&s.master, &s.exp_avg, &s.exp_avg_sq, &s.grad, s.step, s.has_grad};
+  View out;
+  out.found = true;
+  out.state = it->second;
+  out.master = read_all(kMaster, s);
+  out.exp_avg = read_all(kExpAvg, s);
+  out.exp_avg_sq = read_all(kExpAvgSq, s);
+  out.grad.assign(s.grad.data(), s.grad.data() + s.grad.size());
+  out.step = s.step;
+  out.has_grad = s.has_grad;
+  return out;
 }
 
 std::vector<std::pair<int64_t, std::string>> Optimizer::parameters() const {
   std::vector<std::pair<int64_t, std::string>> out;
-  for (const State& s : states_) out.emplace_back(s.holders[0], s.name);
+  for (const State& s : states_) out.emplace_back(s.holders.empty() ? int64_t{-1} : s.holders[0], s.name);
   return out;
 }
 

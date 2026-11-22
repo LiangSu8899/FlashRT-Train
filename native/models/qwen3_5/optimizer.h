@@ -1,12 +1,19 @@
 #pragma once
 
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
+#include <exception>
 #include <map>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
+#include "core/cuda_buffer.h"
 #include "models/qwen3_5/rollout.h"
+#include "models/qwen3_5/vision.h"
 
 // The update's optimizer: torch.optim.AdamW's step (the foreach implementation, decoupled weight decay) on fp32
 // master copies of the decoder's parameters, after the gradients' global norm is clipped as
@@ -22,7 +29,16 @@
 //
 // What a step does with a parameter: torch's sequence of foreach operations, each rounded to fp32
 // (kernels::adamw_step_foreach, compared with torch in tests/native/test_adamw_torch.cpp), on the device that holds the
-// parameter, a slice of at most kSlice elements at a time; the states and the gradients live in host memory.
+// parameter, a slice of at most kSlice elements at a time.
+//
+// Where the states live. The gradients accumulate in host memory (fp32, one array a state). The masters and the two
+// moments are in host memory too, or, for a model whose states do not fit there (a 27B model's are 324 GB), in three
+// files of a directory on a local disk (Config::state_dir), every state at an offset of a multiple of 4 KiB, read
+// and written a slice at a time with direct I/O. The arithmetic is the same either way: the same bits.
+//
+// The image tower (add_tower): its parameters are fp32 and computed with as they are, so each is its own master; a
+// step takes the tower's accumulated gradients (Vision::backward) with the decoder's into the global norm, and writes
+// the new values back unrounded (Vision::set_parameter), then clears the tower's gradients.
 namespace flashrt_train::qwen3_5 {
 
 class Optimizer {
@@ -30,27 +46,45 @@ class Optimizer {
   struct Config {
     double beta1 = 0.9, beta2 = 0.999, eps = 1e-8, weight_decay = 0.01;
     double max_grad_norm = 1.0;  // <= 0: no clipping
+    std::string state_dir;       // empty: the masters and moments in host memory; a directory: in files there
   };
   static constexpr int64_t kSlice = int64_t{1} << 25;  // elements of a parameter on the device at a time
 
   Optimizer(Rollout& rollout, const Config& config);
+  ~Optimizer();
+  Optimizer(const Optimizer&) = delete;
+  Optimizer& operator=(const Optimizer&) = delete;
 
-  // A share's gradient of a parameter (`count` fp32 on the share's device), added to the step's. A parameter the
-  // optimizer does not train (the draft head's) is an error.
+  // A share's gradient of a parameter (`count` fp32 on the share's device, written by work queued on its compute
+  // stream), added to the step's. A parameter the optimizer does not train (the draft head's) is an error. The call
+  // returns once the copy to the host is queued on the share's compute stream (into a page-locked stage, behind the
+  // work that wrote the gradient: the device memory may be written again by work queued after it): a host thread
+  // adds the stages into the states' gradients in the order they were queued, while the devices go on. step(),
+  // view() and flush() wait for every queued gradient.
   void accumulate(int64_t share, const std::string& name, const float* gradient, int64_t count);
+  void flush();
   // The same from host memory.
   void accumulate_host(int64_t share, const std::string& name, const float* gradient, int64_t count);
+  // The image tower's parameters trained too (named model.visual.<name>, share -1 in view() and parameters()); the
+  // tower must outlive the optimizer.
+  void add_tower(Vision& tower);
 
   struct Result {
     double norm = 0.0;         // the accumulated gradients' global norm (fp64)
     float coefficient = 1.0f;  // the clip coefficient the gradients were multiplied by
     bool skipped = false;      // a norm that is not finite: no update (verl's rule)
     int64_t parameters = 0;    // the states updated
+    // The step's first-order change of the loss the accumulated gradients are of: the sum over every element of its
+    // gradient (as accumulated, not clipped) times the change of the weight the rollout computes with (the master
+    // rounded as the rollout holds it), in fp64; and how many of those weights changed.
+    double predicted = 0.0;
+    int64_t changed = 0;
   };
   // One step with the learning rate over every parameter that has a gradient, then the accumulated gradients are
   // cleared (torch: a parameter without a gradient is not stepped).
   Result step(double lr);
   int64_t steps() const { return steps_; }
+  bool direct_io() const { return direct_; }  // the state files are read and written with direct I/O
 
   // The masters as a checkpoint: every tensor of the rollout's checkpoint files (model*.safetensors) into one
   // dir/model.safetensors, a trained one assembled from the masters and rounded to the tensor's dtype (bf16 to
@@ -58,12 +92,11 @@ class Optimizer {
   // it computes with the weights this one computes with after the step.
   void save(const std::string& dir) const;
 
-  // Tests: a parameter's master, moments and accumulated gradient (share: any share that holds it).
+  // Tests: a parameter's master, moments and accumulated gradient (share: any share that holds it), copied out.
   struct View {
-    const std::vector<float>* master = nullptr;
-    const std::vector<float>* exp_avg = nullptr;
-    const std::vector<float>* exp_avg_sq = nullptr;
-    const std::vector<float>* grad = nullptr;
+    bool found = false;
+    size_t state = 0;  // which state: the shares that hold a whole parameter see the same one
+    std::vector<float> master, exp_avg, exp_avg_sq, grad;
     int64_t step = 0;
     bool has_grad = false;
   };
@@ -71,24 +104,88 @@ class Optimizer {
   std::vector<std::pair<int64_t, std::string>> parameters() const;  // (first holder share, name) of every state, in order
 
  private:
+  // A large host array, not initialized: its pages are first touched by the threads that fill it, two-megabyte pages
+  // where the kernel gives them (a 27B model's gradients are 108 GB: four-kilobyte faults alone take a minute).
+  class HostArray {
+   public:
+    HostArray() = default;
+    ~HostArray();
+    HostArray(const HostArray&) = delete;
+    HostArray& operator=(const HostArray&) = delete;
+    HostArray(HostArray&& other) noexcept : data_(std::exchange(other.data_, nullptr)), size_(std::exchange(other.size_, 0)) {}
+    void allocate(size_t n);  // n floats (kept when it already holds n)
+    float* data() const { return data_; }
+    size_t size() const { return size_; }
+
+   private:
+    float* data_ = nullptr;
+    size_t size_ = 0;
+  };
   struct State {
     std::string name;
-    std::vector<int64_t> holders;  // the shares that hold the parameter (a cut one: its share)
+    std::vector<int64_t> holders;  // the shares that hold the parameter (a cut one: its share); a tower's: none
+    std::string tower_name;        // a tower's parameter: its name in the tower
     int64_t count = 0;
     std::vector<Piece> pieces;     // of the first holder's parameter
-    std::vector<float> master, exp_avg, exp_avg_sq, grad;
+    std::vector<float> master, exp_avg, exp_avg_sq;  // in host memory (no state_dir)
+    int64_t offset = 0;                              // in the files (state_dir): bytes
+    HostArray grad;
     bool has_grad = false;
     int64_t step = 0;
   };
+  enum Kind { kMaster = 0, kExpAvg = 1, kExpAvgSq = 2 };
   State& state(int64_t share, const std::string& name);
-  void add(State& s, const float* host, int64_t count);
-  void write_back(State& s, const float* master_device, int64_t first, int64_t n, int device);
+  // n elements of a state's array from element `first` into / out of `host` (a slice's buffer: page-locked, 4 KiB
+  // aligned, room for kSlice elements, which the files' direct I/O may read or write a little past n into)
+  void read(Kind kind, const State& s, int64_t first, int64_t n, float* host) const;
+  void write(Kind kind, State& s, int64_t first, int64_t n, const float* host);
+  std::vector<float> read_all(Kind kind, const State& s) const;
+  // a piece of a gradient arriving: the first of the step's gradients of the state is copied, the others added
+  void add(State& s, bool fresh, int64_t first, const float* host, int64_t n);
+  // The new values of the parameter's elements [first, first + n) in every share that holds it, from the masters
+  // after the step (host): bf16 parameters the masters rounded; an fp32 one (A_log, dt_bias) the masters as the
+  // profile keeps it (under fp32_stream rounded through bf16, as the rollout loads it); a norm's widened copy for the
+  // fp32 stream with them. Adds to the result's predicted change and count of changed weights (from the masters
+  // before the step and the gradient).
+  void write_back(State& s, const float* before, const float* after, int64_t first, int64_t n, Result& r);
 
   Rollout& rollout_;
   Config config_;
   std::vector<State> states_;                                // by name, then share
   std::map<std::pair<std::string, int64_t>, size_t> index_;  // (name, any holder share) -> state
   int64_t steps_ = 0;
+  int files_[3] = {-1, -1, -1};  // master, exp_avg, exp_avg_sq (state_dir)
+  bool direct_ = false;          // the files are opened for direct I/O
+  int64_t file_bytes_ = 0;       // the files' size
+  Vision* tower_ = nullptr;
+  void take_tower_gradients();
+
+  // the gradients on their way from the devices: a ring of stages, each with an event per share recorded after its
+  // copy; the pieces queued in order for the adder thread
+  struct Stage {
+    PinnedBuffer buffer;
+    std::vector<void*> events;  // by share
+    bool busy = false;
+  };
+  struct Arrival {
+    State* s;
+    bool fresh;
+    int64_t first, n;
+    size_t stage;
+    int64_t share;
+  };
+  std::vector<Stage> stages_;
+  size_t next_stage_ = 0;
+  std::deque<Arrival> arrivals_;
+  size_t pending_ = 0;  // stages queued or being added
+  bool stop_ = false;
+  std::exception_ptr adder_error_;
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::thread adder_;
+  void start_adder();
+  void adder_loop();
+  size_t take_stage();  // a free stage, marked busy (waits for one)
 };
 
 }  // namespace flashrt_train::qwen3_5
