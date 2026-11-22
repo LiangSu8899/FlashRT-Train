@@ -408,7 +408,7 @@ class _OptimizerConfig(ctypes.Structure):
 
 class _OptimizerResult(ctypes.Structure):
     _fields_ = [("norm", ctypes.c_double), ("coefficient", ctypes.c_float), ("skipped", ctypes.c_int32), ("parameters", ctypes.c_int64),
-                ("predicted", ctypes.c_double), ("changed", ctypes.c_int64)]
+                ("predicted", ctypes.c_double), ("changed", ctypes.c_int64), ("predicted_tower", ctypes.c_double), ("changed_tower", ctypes.c_int64)]
 
 
 class Optimizer:
@@ -441,7 +441,8 @@ class Optimizer:
     def step(self, lr: float) -> dict:
         r = _OptimizerResult()
         _check(self._lib.frt_lm_optimizer_step(self._handle, ctypes.c_double(lr), ctypes.byref(r)))
-        return {"norm": r.norm, "coefficient": r.coefficient, "skipped": bool(r.skipped), "parameters": r.parameters, "predicted": r.predicted, "changed": r.changed}
+        return {"norm": r.norm, "coefficient": r.coefficient, "skipped": bool(r.skipped), "parameters": r.parameters, "predicted": r.predicted, "changed": r.changed,
+                "predicted_tower": r.predicted_tower, "changed_tower": r.changed_tower}
 
     def save(self, directory: str) -> None:
         _check(self._lib.frt_lm_optimizer_save(self._handle, directory.encode()))

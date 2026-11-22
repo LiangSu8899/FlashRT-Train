@@ -406,7 +406,7 @@ int frt_lm_optimizer_step(frt_lm_optimizer* optimizer, double lr, frt_lm_optimiz
   return guarded([&] {
     need(optimizer != nullptr && result != nullptr, "frt_lm_optimizer_step: null argument");
     const qwen3_5::Optimizer::Result r = optimizer->optimizer->step(lr);
-    *result = frt_lm_optimizer_result{r.norm, r.coefficient, r.skipped ? 1 : 0, r.parameters, r.predicted, r.changed};
+    *result = frt_lm_optimizer_result{r.norm, r.coefficient, r.skipped ? 1 : 0, r.parameters, r.predicted, r.changed, r.predicted_tower, r.changed_tower};
   });
 }
 

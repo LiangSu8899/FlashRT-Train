@@ -172,6 +172,8 @@ typedef struct frt_lm_optimizer_result {
   int64_t parameters;
   double predicted; /* the first-order change of the loss: the gradients times the change of the weights computed with */
   int64_t changed;  /* the weights computed with that changed */
+  double predicted_tower; /* the image tower's parts of the two */
+  int64_t changed_tower;
 } frt_lm_optimizer_result;
 
 int frt_lm_optimizer_create(frt_lm* lm, const frt_lm_optimizer_config* config, frt_lm_optimizer** out);

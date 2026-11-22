@@ -142,6 +142,7 @@ def update_step(decoder: lm.Decoder, optimizer: lm.Optimizer, samples: Sequence[
         seconds["step"] = time.time() - t0
         out.update(loss=loss_before, kl=kl / max(tokens, 1), norm=result["norm"], coefficient=result["coefficient"],
                    skipped=result["skipped"], parameters=result["parameters"], predicted=result["predicted"], changed=result["changed"],
+                   predicted_tower=result["predicted_tower"], changed_tower=result["changed_tower"],
                    same_bits=same, compared=compared, head_same_bits=head_same, head_compared=head_compared)
         if check:
             t0 = time.time()

@@ -476,6 +476,8 @@ void Optimizer::write_back(State& s, const float* before, const float* after, in
     for (size_t i = 0; i < predicted.size(); ++i) {
       r.predicted += predicted[i];
       r.changed += changed[i];
+      r.predicted_tower += predicted[i];
+      r.changed_tower += changed[i];
     }
     tower_->set_parameter(s.tower_name, after, first, n);
     return;

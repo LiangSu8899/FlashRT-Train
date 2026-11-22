@@ -137,7 +137,7 @@ def main() -> int:
     ratio = out["measured"] / out["predicted"] if out["predicted"] else float("nan")
     text = (f"step: {out['kept']} of {out['samples']} trajectories in {out['kept_groups']} of {out['groups']} groups; lr {a.lr:g}, norm {out['norm']:.4f}, "
             f"{out['parameters']} states, {out['changed']} weights changed; the loss {out['loss']:+.6e} -> {out['loss_after']:+.6e}: change {out['measured']:+.4e}, "
-            f"predicted {out['predicted']:+.4e} (ratio {ratio:.3f})")
+            f"predicted {out['predicted']:+.4e} (ratio {ratio:.3f}; the tower's part {out['predicted_tower']:+.4e}, {out['changed_tower']} weights)")
     if a.lr >= 1e-4:
         expect(out["kept"] == 12 and out["kept_groups"] == 3 and out["measured"] < 0 and out["predicted"] < 0 and abs(ratio - 1.0) <= 0.2, text)
     else:

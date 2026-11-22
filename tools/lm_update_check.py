@@ -126,7 +126,8 @@ def main():
         print("STEP " + json.dumps(out), flush=True)
         if "measured" in out:
             print(f"the batch's loss {out['loss']:+.6e} -> {out['loss_after']:+.6e}: change {out['measured']:+.4e}, the step's first-order prediction "
-                  f"{out['predicted']:+.4e} (ratio {out['measured'] / out['predicted'] if out['predicted'] else float('nan'):.3f}); {out['changed']} weights changed; "
+                  f"{out['predicted']:+.4e} (ratio {out['measured'] / out['predicted'] if out['predicted'] else float('nan'):.3f}; the tower's part {out['predicted_tower']:+.4e}); "
+                  f"{out['changed']} weights changed; "
                   f"the sampler's bits {out['same_bits']} of {out['compared']}, heads {out['head_same_bits']} of {out['head_compared']}", flush=True)
         return
     update = lm.Update(decoder, a.chunk, a.stride)

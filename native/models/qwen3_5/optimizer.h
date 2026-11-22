@@ -79,6 +79,8 @@ class Optimizer {
     // rounded as the rollout holds it), in fp64; and how many of those weights changed.
     double predicted = 0.0;
     int64_t changed = 0;
+    double predicted_tower = 0.0;  // the image tower's part of predicted (and of changed)
+    int64_t changed_tower = 0;
   };
   // One step with the learning rate over every parameter that has a gradient, then the accumulated gradients are
   // cleared (torch: a parameter without a gradient is not stepped).
