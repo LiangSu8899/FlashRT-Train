@@ -35,7 +35,9 @@ class Sample:
     """What the update needs of a trajectory. ids: every token; mask: of the tokens after the first prompt, whether the
     model generated them; log_probs: the sampler's log-probabilities of those tokens (generated ones' read); head_ids /
     head_log_probs [generated, k]: the sampler's heads; image(i): the rows of the trajectory's i-th image as the rollout
-    gave them; frames: the images themselves [h, w, 3] uint8, for the tower's backward."""
+    gave them, or images(): all of them at once (the tower called again when the update needs them: the same bits, and
+    no image rows held between the rollout and the update); frames: the images themselves [h, w, 3] uint8, for the
+    tower's backward."""
 
     ids: np.ndarray
     prompt: int
@@ -48,6 +50,7 @@ class Sample:
     image: Optional[Callable[[int], np.ndarray]] = None
     name: str = ""
     frames: Optional[Sequence[np.ndarray]] = None
+    images: Optional[Callable[[], list]] = None
 
     @property
     def generated(self) -> np.ndarray:  # indices into ids
@@ -55,7 +58,11 @@ class Sample:
 
 
 def _rows_of(decoder: lm.Decoder, s: Sample, image_token: int):
-    rows, _, _ = lm_serve.prompt_rows(0, s.ids, 0, 0, image_token, decoder.hidden, s.image)
+    image = s.image
+    if image is None and s.images is not None:
+        encoded = s.images()
+        image = lambda i: encoded[i]  # noqa: E731
+    rows, _, _ = lm_serve.prompt_rows(0, s.ids, 0, 0, image_token, decoder.hidden, image)
     generated = s.generated
     scoring = generated - 1  # token j is scored by row j - 1
     at_ids = np.full((s.ids.size, s.head_ids.shape[1]), -1, dtype=np.int64)

@@ -30,10 +30,12 @@ from flashrt_train import lm
 from flashrt_train.lm_rl import rollout, update
 
 
-def sample_of(t: rollout.Trajectory) -> update.Sample:
+def sample_of(t: rollout.Trajectory, encode) -> update.Sample:
+    """The update's view of a trajectory; its image rows encoded again when the update reaches it (encode: the
+    collector's, the rollout's tower and pixels: the same bits)."""
     return update.Sample(ids=np.asarray(t.ids, dtype=np.int64), prompt=t.prompt, mask=np.asarray(t.mask, dtype=bool), log_probs=np.asarray(t.log_probs, dtype=np.float32),
                          head_ids=np.concatenate(t.head_ids).astype(np.int64), head_log_probs=np.concatenate(t.head_log_probs).astype(np.float32),
-                         reward=float(t.success), group=t.group, image=lambda i, e=t.embeds: e[i], name=f"{t.index}/{t.uid[:8]}",
+                         reward=float(t.success), group=t.group, images=lambda f=list(t.frames): encode(f), name=f"{t.index}/{t.uid[:8]}",
                          frames=[np.frombuffer(data, dtype=np.uint8).reshape(h, w, 3) for h, w, data in t.frames])
 
 
@@ -79,7 +81,7 @@ def main() -> None:
             collector.started = t0
             trajectories = collector.collect(collector.trajectories(episodes, tag=step))
             collected = time.time() - t0
-            samples = [sample_of(t) for t in trajectories if t.end_reason != "lost" and t.head_ids]
+            samples = [sample_of(t, collector.encode) for t in trajectories if t.end_reason != "lost" and t.head_ids]
             collector.server.forget()  # the update takes the sessions
             print(f"step {step}: {len(trajectories)} trajectories in {collected:.0f} s, {sum(int(t.success) for t in trajectories)} succeeded; the update of {len(samples)}", flush=True)
             stats = update.update_step(decoder, optimizer, samples, a.lr, collector.chat.image_pad, a.chunk, a.stride, check=a.check,
@@ -87,7 +89,7 @@ def main() -> None:
                                        long_stride=a.long_stride, boundary_dir=a.boundary_dir, short_rows=a.short_rows)
             collector.server.forget()  # the weights changed
             for t in trajectories:
-                t.frames, t.embeds = [], {}
+                t.frames = []
             record = {"step": step, "episodes": episodes, "trajectories": len(trajectories), "success": sum(int(t.success) for t in trajectories),
                       "end_reasons": {r: sum(1 for t in trajectories if t.end_reason == r) for r in ("env", "parse", "budget", "lost")},
                       "collect_seconds": round(collected, 1), "generated": int(sum(sum(t.mask) for t in trajectories)), **stats}

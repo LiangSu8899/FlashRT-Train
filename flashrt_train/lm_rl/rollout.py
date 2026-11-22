@@ -141,8 +141,8 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
 
 class Collector:
     """The simulators, the decoder and its server, and the loop that runs trajectories on them. ``keep_images``: a
-    finished trajectory keeps its frames and image rows (``frames``, ``embeds``: what an update gives the tower and
-    the decoder again)."""
+    finished trajectory keeps its frames (``frames``: what an update gives the tower, and the decoder encoded again);
+    its image rows are let go when it ends either way."""
 
     def __init__(self, a: argparse.Namespace, keep_images: bool = False) -> None:
         self.a = a
@@ -252,8 +252,9 @@ class Collector:
         if a.save_frames and t.frames:
             arrays["frames"] = np.stack([np.frombuffer(data, dtype=np.uint8).reshape(h, w, 3) for h, w, data in t.frames])
         np.savez(os.path.join(a.run, "trajectories", f"{t.index:05d}_{t.uid[:8]}.npz"), **arrays)
+        t.embeds = {}
         if not self.keep_images:
-            t.frames, t.embeds = [], {}
+            t.frames = []
         print(f"EPISODE_END {json.dumps(record)}", flush=True)
 
     def _lost(self, t: Trajectory, exc: BaseException) -> None:

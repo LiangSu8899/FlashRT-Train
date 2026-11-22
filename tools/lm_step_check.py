@@ -118,8 +118,9 @@ def main() -> int:
             hid = np.concatenate([np.concatenate(a1.head_ids)[: len(a1.tokens)], np.concatenate(a2.head_ids)[: len(a2.tokens)]])
             hlp = np.concatenate([np.concatenate(a1.head_log_probs)[: len(a1.tokens)], np.concatenate(a2.head_log_probs)[: len(a2.tokens)]])
             samples.append(update_mod.Sample(ids=ids, prompt=prompt.size, mask=mask, log_probs=lps, head_ids=hid.astype(np.int64), head_log_probs=hlp,
-                                             reward=float(rewards[j]), group=g, image=(lambda i, e=encoded: e[i]) if tower else None, name=f"g{g}t{j}",
-                                             frames=frames or None))
+                                             reward=float(rewards[j]), group=g, name=f"g{g}t{j}", frames=frames or None,
+                                             # the loop's form: the image rows encoded again when the update reaches the trajectory
+                                             images=(lambda f=frames: tower.encode(f, dec.embed_dtype, "fp32")) if tower else None))
     for j in range(2):  # a group without variance
         s0 = samples[0]
         samples.append(update_mod.Sample(**{**s0.__dict__, "reward": 1.0, "group": "same", "name": f"same{j}"}))
