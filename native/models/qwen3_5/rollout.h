@@ -239,7 +239,11 @@ class Rollout {
   void sync();  // every share's device
   // kernels::rms_norm_bf16 with the rows' scales in the caller's arena: the library's own scratch is one buffer for
   // the process, which two devices with peer access would both write
-  static void rms_norm(Arena& arena, const uint16_t* x, const uint16_t* weight, uint16_t* out, float eps, int64_t rows, int64_t dim);
+  // out rows lie out_pitch elements apart (0: dim)
+  static void rms_norm(Arena& arena, const uint16_t* x, const uint16_t* weight, uint16_t* out, float eps, int64_t rows, int64_t dim, int64_t out_pitch = 0);
+  // y = bf16(a + b) and its norm
+  static void add_rms_norm(Arena& arena, const uint16_t* a, const uint16_t* b, uint16_t* y, const uint16_t* weight, uint16_t* out, float eps, int64_t rows,
+                           int64_t dim);
   uint16_t* linear(Part& part, const uint16_t* x, const std::string& weight, int64_t rows);
   // y[rows, out] = x[rows, in] w[out, in]^T, bf16 operands; y bf16 or (f32_out) the fp32 sums. The kernel is the
   // model's choice (stream_linear_): cuBLASLt's algorithm of the reference rows, or the linear that only reads its

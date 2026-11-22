@@ -358,6 +358,13 @@ bool add_norm_fits(int64_t dim);
 void add_norm_f32_stream(const float* a, const float* b, const uint16_t* y, float* x, const float* weight, uint16_t* out, int64_t rows, int64_t dim,
                          float eps, const int* peer_flag = nullptr, int sequence = 0, int* late = nullptr, int* own_flag = nullptr,
                          const int* base = nullptr);
+// The norm of bf16 rows in one launch: out[row] = bf16(x inv (1 + weight)), inv = 1 / sqrt(mean x^2 + eps), the
+// values row_inv_rms and rms_norm_from_inv_bf16 give in two. With b: x = bf16(a + b) (add_bf16), stored at `sum` when
+// given; without: x = a. `out` rows lie out_pitch elements apart (0: dim); out may be a, sum may be a or b.
+// False, and nothing launched: rows this kernel does not take (dim not whole chunks of 32 or over 16384, operands
+// not on 16 bytes).
+bool rms_norm_rows_bf16(const uint16_t* a, const uint16_t* b, uint16_t* sum, const uint16_t* weight, uint16_t* out, float eps, int64_t rows, int64_t dim,
+                        int64_t out_pitch = 0);
 // out = bf16(a + b): two fp32 partial results of one product (its inner dimension cut in two) summed and rounded once.
 void sum_f32_to_bf16(const float* a, const float* b, uint16_t* out, int64_t n);
 // The Philox words behind the noise of indices 0 .. count - 1 at (seed, position), on the device and on the host.

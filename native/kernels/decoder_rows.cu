@@ -351,6 +351,69 @@ __global__ void wait_kernel(const volatile int* flag, int sequence, int* late, c
 // the first block writes this device's mark before that (mark_kernel: the kernel runs behind what the mark stands for).
 constexpr int kNormChunk = static_cast<int>(kReduceChunk);
 
+__device__ __forceinline__ void unpack_bf16(const uint4* p, float* v) {  // 32 values by four 16-byte loads
+  uint4 packed[kNormChunk / 8];
+#pragma unroll
+  for (int j = 0; j < kNormChunk / 8; ++j) packed[j] = p[j];
+#pragma unroll
+  for (int j = 0; j < kNormChunk / 8; ++j) {
+    const uint32_t words[4] = {packed[j].x, packed[j].y, packed[j].z, packed[j].w};
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      v[j * 8 + 2 * k] = load_bf16(static_cast<uint16_t>(words[k] & 0xffffu));
+      v[j * 8 + 2 * k + 1] = load_bf16(static_cast<uint16_t>(words[k] >> 16));
+    }
+  }
+}
+
+__device__ __forceinline__ void pack_bf16(uint4* p, const float* v) {  // 32 values rounded, by four 16-byte stores
+#pragma unroll
+  for (int j = 0; j < kNormChunk / 8; ++j) {
+    uint32_t words[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k)
+      words[k] = static_cast<uint32_t>(store_bf16(v[j * 8 + 2 * k])) | (static_cast<uint32_t>(store_bf16(v[j * 8 + 2 * k + 1])) << 16);
+    p[j] = make_uint4(words[0], words[1], words[2], words[3]);
+  }
+}
+
+// The norm of bf16 rows in one pass, one block per row and one thread per chunk of 32 elements: the rows as given or
+// bf16(a + b); inv = 1 / sqrt(mean x^2 + eps), a chunk's sum of squares by fused multiply-adds in element order, the
+// chunks added in order (kernels::row_inv_rms); out = bf16(x inv (1 + weight)) (kernels::rms_norm_from_inv_bf16).
+__global__ void norm_rows_kernel(const uint16_t* a, const uint16_t* b, uint16_t* sum, const uint16_t* weight, uint16_t* out, int dim, int out_pitch,
+                                 float eps) {
+  extern __shared__ float parts[];  // a sum per chunk, then the row's scale at [chunks]
+  const int64_t row = blockIdx.x;
+  const int c = threadIdx.x, chunks = dim / kNormChunk;
+  const int64_t base = row * dim + static_cast<int64_t>(c) * kNormChunk;
+  float v[kNormChunk], w[kNormChunk];
+  unpack_bf16(reinterpret_cast<const uint4*>(a + base), v);
+  unpack_bf16(reinterpret_cast<const uint4*>(weight + c * kNormChunk), w);
+  if (b != nullptr) {
+    float other[kNormChunk];
+    unpack_bf16(reinterpret_cast<const uint4*>(b + base), other);
+#pragma unroll
+    for (int i = 0; i < kNormChunk; ++i) v[i] = round_bf16(__fadd_rn(v[i], other[i]));
+    if (sum != nullptr) pack_bf16(reinterpret_cast<uint4*>(sum + base), v);
+  }
+  float acc = 0.0f;
+#pragma unroll
+  for (int i = 0; i < kNormChunk; ++i) acc = fmaf(v[i], v[i], acc);
+  parts[c] = acc;
+  __syncthreads();
+  if (c == 0) {
+    float total = 0.0f;  // in chunk order: one thread, one add after the other
+#pragma unroll 16
+    for (int k = 0; k < chunks; ++k) total = __fadd_rn(total, parts[k]);
+    parts[chunks] = 1.0f / sqrtf(__fadd_rn(total / static_cast<float>(dim), eps));
+  }
+  __syncthreads();
+  const float inv = parts[chunks];
+#pragma unroll
+  for (int i = 0; i < kNormChunk; ++i) v[i] = __fmul_rn(__fmul_rn(v[i], inv), __fadd_rn(1.0f, w[i]));
+  pack_bf16(reinterpret_cast<uint4*>(out + row * out_pitch + static_cast<int64_t>(c) * kNormChunk), v);
+}
+
 __global__ void add_norm_kernel(const float* a, const float* b, const uint16_t* y, float* x, const float* weight, uint16_t* out, const volatile int* flag,
                                 int sequence, int* late, int* own, int dim, float eps, const int* counted_from) {
   extern __shared__ float parts[];  // a sum per chunk, then the row's scale at [chunks]
@@ -581,6 +644,21 @@ void wait_sequence(const int* peer_flag, int sequence, int* late, const int* bas
 }
 
 bool add_norm_fits(int64_t dim) { return dim % kNormChunk == 0 && dim / kNormChunk <= 1024; }
+
+bool rms_norm_rows_bf16(const uint16_t* a, const uint16_t* b, uint16_t* sum, const uint16_t* weight, uint16_t* out, float eps, int64_t rows, int64_t dim,
+                        int64_t out_pitch) {
+  if (rows <= 0) return true;
+  if (out_pitch <= 0) out_pitch = dim;
+  if (dim % kNormChunk != 0 || dim / kNormChunk > 512 || out_pitch % 8 != 0) return false;  // a thread a chunk, as many as a block's registers allow
+  for (const void* p : {static_cast<const void*>(a), static_cast<const void*>(b), static_cast<const void*>(sum), static_cast<const void*>(weight),
+                        static_cast<const void*>(out)})
+    if (reinterpret_cast<uintptr_t>(p) % 16 != 0) return false;
+  const int chunks = static_cast<int>(dim / kNormChunk);
+  norm_rows_kernel<<<static_cast<unsigned>(rows), chunks, (static_cast<size_t>(chunks) + 1) * sizeof(float), static_cast<cudaStream_t>(compute_stream())>>>(
+      a, b, sum, weight, out, static_cast<int>(dim), static_cast<int>(out_pitch), eps);
+  check_launch("rms_norm_rows_bf16");
+  return true;
+}
 
 void add_norm_f32_stream(const float* a, const float* b, const uint16_t* y, float* x, const float* weight, uint16_t* out, int64_t rows, int64_t dim,
                          float eps, const int* peer_flag, int sequence, int* late, int* own_flag, const int* base) {

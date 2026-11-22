@@ -201,10 +201,33 @@ const Param& Rollout::Part::param(const std::string& name) const {
   return it->second;
 }
 
-void Rollout::rms_norm(Arena& arena, const uint16_t* x, const uint16_t* weight, uint16_t* out, float eps, int64_t rows, int64_t dim) {
+// One launch where the rows are ones the kernel of it takes (FRT_TRAIN_LM_NORM=apart: always the kernels of the two steps).
+static bool norm_in_one() {
+  static const bool one = [] {
+    const char* how = std::getenv("FRT_TRAIN_LM_NORM");
+    return !(how != nullptr && std::string(how) == "apart");
+  }();
+  return one;
+}
+
+void Rollout::rms_norm(Arena& arena, const uint16_t* x, const uint16_t* weight, uint16_t* out, float eps, int64_t rows, int64_t dim, int64_t out_pitch) {
+  if (norm_in_one() && kernels::rms_norm_rows_bf16(x, nullptr, nullptr, weight, out, eps, rows, dim, out_pitch)) return;
   float* inv = static_cast<float*>(arena.alloc(static_cast<size_t>(rows) * 4));
   kernels::row_inv_rms(x, inv, eps, rows, dim);
-  kernels::rms_norm_from_inv_bf16(x, inv, weight, out, rows, dim);
+  if (out_pitch <= 0 || out_pitch == dim) {
+    kernels::rms_norm_from_inv_bf16(x, inv, weight, out, rows, dim);
+  } else {
+    uint16_t* rows_out = static_cast<uint16_t*>(arena.alloc(static_cast<size_t>(rows * dim) * 2));
+    kernels::rms_norm_from_inv_bf16(x, inv, weight, rows_out, rows, dim);
+    kernels::copy_rows(out, out_pitch * 2, rows_out, dim * 2, dim * 2, rows);
+  }
+}
+
+void Rollout::add_rms_norm(Arena& arena, const uint16_t* a, const uint16_t* b, uint16_t* y, const uint16_t* weight, uint16_t* out, float eps, int64_t rows,
+                           int64_t dim) {
+  if (norm_in_one() && kernels::rms_norm_rows_bf16(a, b, y, weight, out, eps, rows, dim)) return;
+  kernels::add_bf16(a, b, y, rows * dim);
+  rms_norm(arena, y, weight, out, eps, rows, dim);
 }
 
 void Rollout::sync() {

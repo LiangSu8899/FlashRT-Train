@@ -41,13 +41,9 @@ void Rollout::draft_fuse_at(const uint16_t* embedding, const uint16_t* state, in
   uint16_t* f = nullptr;
   {
     DeviceScope scope(lead.device);
-    uint16_t* cat = draft_alloc(m, 2 * H);
-    uint16_t* part = draft_alloc(m, H);
-    rms_norm(*lead.draft_arena, embedding, w("mtp.pre_fc_norm_embedding.weight"), part, c.norm_eps, m, H);
-    kernels::copy_rows(cat, 2 * H * 2, part, H * 2, H * 2, m);
-    uint16_t* part2 = draft_alloc(m, H);
-    rms_norm(*lead.draft_arena, state, w("mtp.pre_fc_norm_hidden.weight"), part2, c.norm_eps, m, H);
-    kernels::copy_rows(cat + H, 2 * H * 2, part2, H * 2, H * 2, m);
+    uint16_t* cat = draft_alloc(m, 2 * H);  // the two norms side by side
+    rms_norm(*lead.draft_arena, embedding, w("mtp.pre_fc_norm_embedding.weight"), cat, c.norm_eps, m, H, 2 * H);
+    rms_norm(*lead.draft_arena, state, w("mtp.pre_fc_norm_hidden.weight"), cat + H, c.norm_eps, m, H, 2 * H);
     const Param& fc = param("mtp.fc.weight");
     f = draft_alloc(m, H);
     draft_product(lead, cat, fc.data.data(), f, m, fc.shape[1], fc.shape[0], false);
@@ -402,9 +398,8 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
         return out;
       };
       y[p] = draft_alloc(part, m, H);
-      kernels::add_bf16(fused.fused[p], mixed[p], y[p], m * H);
       uint16_t* h = draft_alloc(part, m, H);
-      rms_norm(*part.draft_arena, y[p], part.w(layer + "post_attention_layernorm.weight"), h, c.norm_eps, m, H);
+      add_rms_norm(*part.draft_arena, fused.fused[p], mixed[p], y[p], part.w(layer + "post_attention_layernorm.weight"), h, c.norm_eps, m, H);
       uint16_t* g = lin(h, layer + "mlp.gate_proj.weight");
       const uint16_t* up = lin(h, layer + "mlp.up_proj.weight");
       kernels::silu_mul_bf16(g, up, g, m * part.intermediate);
@@ -417,8 +412,7 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
       }
     }
     if (P > 1) draft_join(own[static_cast<size_t>(j)][1], down, m * H, true);
-    kernels::add_bf16(y[0], down[0], y[0], m * H);
-    rms_norm(*lead.draft_arena, y[0], w("mtp.norm.weight"), prev, c.norm_eps, m, H);
+    add_rms_norm(*lead.draft_arena, y[0], down[0], y[0], w("mtp.norm.weight"), prev, c.norm_eps, m, H);
     int64_t* out = drafted + j * m;
     void* scratch = lead.draft_arena->alloc(static_cast<size_t>(kernels::sample_scratch_bytes(m)));
     if (draft_list_count_ > 0) {

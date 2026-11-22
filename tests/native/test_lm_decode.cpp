@@ -12,6 +12,7 @@
 // Control: another seed generates another sequence.
 #include <algorithm>
 #include <cmath>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -184,6 +185,72 @@ void sampler_checks() {
     compare(gated1, gated2, q_bytes);
     report(differ == 0, "attention rows: norm, rotation and cache write in one launch == the kernels one after the other, rotated width " + std::to_string(rot) + " (" +
                             std::to_string(differ) + " values differ)");
+  }
+  // the norm of bf16 rows in one launch against the kernels of its steps: the rows as given and as a sum, out in place,
+  // in an array of its own and in a wider one
+  {
+    size_t differ = 0;
+    bool taken = true;
+    for (const auto& shape : {std::array<int64_t, 2>{6, 5120}, std::array<int64_t, 2>{96, 256}, std::array<int64_t, 2>{3, 64}, std::array<int64_t, 2>{2, 16384}}) {
+      const int64_t rows = shape[0], dim = shape[1], n = rows * dim;
+      uint32_t state = 99u + static_cast<uint32_t>(dim);
+      auto next = [&](float scale) {
+        state = state * 1664525u + 1013904223u;
+        return (static_cast<float>(state >> 8) / 16777216.0f - 0.5f) * scale;
+      };
+      std::vector<uint16_t> a(static_cast<size_t>(n)), b(a.size()), w(static_cast<size_t>(dim));
+      for (size_t i = 0; i < a.size(); ++i) {
+        a[i] = f32_to_bf16(next(i % 11 == 0 ? 50.0f : 5.0f));
+        b[i] = f32_to_bf16(next(i % 17 == 0 ? 0.01f : 5.0f));
+      }
+      for (auto& v : w) v = f32_to_bf16(next(0.6f));
+      const DeviceBuffer da = upload(a), db = upload(b), dw = upload(w);
+      const float eps = 1e-6f;
+      const auto codes = [&](const DeviceBuffer& buffer, size_t count) {
+        std::vector<uint16_t> host(count);
+        copy_device_to_host(host.data(), buffer.data(), count * 2);
+        return host;
+      };
+      const auto p16 = [](const DeviceBuffer& buffer) { return static_cast<uint16_t*>(buffer.data()); };
+      const auto c16 = [](const DeviceBuffer& buffer) { return static_cast<const uint16_t*>(buffer.data()); };
+      // the steps: [a + b], the rows' inv-rms, the norm, [the copy into the wider array]
+      DeviceBuffer inv(static_cast<size_t>(rows) * 4), y1(static_cast<size_t>(n) * 2), n1(static_cast<size_t>(n) * 2), s1(static_cast<size_t>(n) * 2),
+          wide1(static_cast<size_t>(n) * 4), wide2(static_cast<size_t>(n) * 4);
+      zero_device(wide1.data(), wide1.nbytes());
+      zero_device(wide2.data(), wide2.nbytes());
+      kernels::row_inv_rms(c16(da), static_cast<float*>(inv.data()), eps, rows, dim);
+      kernels::rms_norm_from_inv_bf16(c16(da), static_cast<const float*>(inv.data()), c16(dw), p16(n1), rows, dim);
+      kernels::copy_rows(p16(wide1) + dim, dim * 4, n1.data(), dim * 2, dim * 2, rows);
+      kernels::add_bf16(c16(da), c16(db), p16(y1), n);
+      kernels::row_inv_rms(c16(y1), static_cast<float*>(inv.data()), eps, rows, dim);
+      kernels::rms_norm_from_inv_bf16(c16(y1), static_cast<const float*>(inv.data()), c16(dw), p16(s1), rows, dim);
+      // one launch each
+      DeviceBuffer n2(static_cast<size_t>(n) * 2), y2(static_cast<size_t>(n) * 2), s2(static_cast<size_t>(n) * 2), place = upload(a), sum_place = upload(a),
+          s3(static_cast<size_t>(n) * 2);
+      taken = taken && kernels::rms_norm_rows_bf16(c16(da), nullptr, nullptr, c16(dw), p16(n2), eps, rows, dim);
+      taken = taken && kernels::rms_norm_rows_bf16(c16(da), nullptr, nullptr, c16(dw), p16(wide2) + dim, eps, rows, dim, 2 * dim);
+      taken = taken && kernels::rms_norm_rows_bf16(c16(place), nullptr, nullptr, c16(dw), p16(place), eps, rows, dim);
+      taken = taken && kernels::rms_norm_rows_bf16(c16(da), c16(db), p16(y2), c16(dw), p16(s2), eps, rows, dim);
+      taken = taken && kernels::rms_norm_rows_bf16(c16(sum_place), c16(db), p16(sum_place), c16(dw), p16(s3), eps, rows, dim);
+      cuda_synchronize();
+      const auto count = [&](const std::vector<uint16_t>& one, const std::vector<uint16_t>& two) {
+        for (size_t i = 0; i < one.size(); ++i) differ += one[i] != two[i];
+      };
+      const size_t all = static_cast<size_t>(n);
+      count(codes(n1, all), codes(n2, all));
+      count(codes(wide1, 2 * all), codes(wide2, 2 * all));
+      count(codes(n1, all), codes(place, all));
+      count(codes(y1, all), codes(y2, all));
+      count(codes(s1, all), codes(s2, all));
+      count(codes(y1, all), codes(sum_place, all));
+      count(codes(s1, all), codes(s3, all));
+    }
+    DeviceBuffer odd(40 * 2 * 2);
+    zero_device(odd.data(), odd.nbytes());
+    const bool refused = !kernels::rms_norm_rows_bf16(static_cast<const uint16_t*>(odd.data()), nullptr, nullptr, static_cast<const uint16_t*>(odd.data()),
+                                                     static_cast<uint16_t*>(odd.data()), 1e-6f, 2, 40);
+    report(taken && differ == 0 && refused, "norm rows: one launch == the sum, the rows' scale and the norm one after the other (" + std::to_string(differ) +
+                                                " codes differ; rows of 40 elements left to them: " + (refused ? "yes" : "no") + ")");
   }
   // the fused activation: silu then the product, each rounded, in one pass
   {
