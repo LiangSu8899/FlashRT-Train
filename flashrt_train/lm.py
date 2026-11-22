@@ -286,6 +286,90 @@ class Decoder:
         return times
 
 
+
+class Update:
+    """An update's forward and backward over a trajectory (native/models/qwen3_5/update.h) on a decoder with the
+    fp32_stream profile. The decoder's sessions are the update's to use."""
+
+    def __init__(self, decoder: Decoder, chunk: int = 256) -> None:
+        lib = decoder._lib
+        lib.frt_lm_update_destroy.argtypes = [ctypes.c_void_p]
+        lib.frt_lm_update_destroy.restype = None
+        lib.frt_lm_update_zero.argtypes = [ctypes.c_void_p]
+        lib.frt_lm_update_zero.restype = None
+        handle = ctypes.c_void_p()
+        _check(lib.frt_lm_update_create(decoder._handle, ctypes.c_int64(chunk), ctypes.byref(handle)))
+        self._lib, self._handle, self._decoder = lib, handle, decoder
+        self.rows = 0
+
+    def close(self) -> None:
+        if self._handle:
+            self._lib.frt_lm_update_destroy(self._handle)
+            self._handle = None
+
+    def __del__(self) -> None:  # pragma: no cover
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def forward(self, rows: Rows, targets: Sequence[int], at_ids: Optional[np.ndarray] = None):
+        """The trajectory given to its (reset) session and scored: log p(targets[row]) [rows], and with at_ids
+        [rows, k] (-1: none) the log-probabilities there too. Returns (log_probs, at_log_probs or None)."""
+        native, keep = self._decoder._rows([rows])
+        t = np.ascontiguousarray(targets, dtype=np.int64)
+        n = int(native[0].count)
+        if t.size != n:
+            raise ValueError("one target per row")
+        out = np.empty(n, dtype=np.float32)
+        at, at_out, per_row = None, None, 0
+        if at_ids is not None:
+            at = np.ascontiguousarray(at_ids, dtype=np.int64)
+            if at.ndim != 2 or at.shape[0] != n:
+                raise ValueError("at_ids [rows, k] expected")
+            per_row, at_out = at.shape[1], np.empty(at.shape, dtype=np.float32)
+        _check(self._lib.frt_lm_update_forward(self._handle, native, t.ctypes.data_as(ctypes.c_void_p), out.ctypes.data_as(ctypes.c_void_p),
+                                               at.ctypes.data_as(ctypes.c_void_p) if at is not None else None, ctypes.c_int32(per_row),
+                                               at_out.ctypes.data_as(ctypes.c_void_p) if at_out is not None else None))
+        self.rows = n
+        return out, at_out
+
+    def backward(self, dense: np.ndarray, rows: np.ndarray, tokens: np.ndarray, values: np.ndarray, keep: bool = True) -> None:
+        """The loss's gradient at a row's logits: dense[row] times the row's distribution, but for the listed
+        (row, token) places where it is values[i] (flashrt_train/lm_rl/loss.py makes them)."""
+        d = np.ascontiguousarray(dense, dtype=np.float32)
+        r = np.ascontiguousarray(rows, dtype=np.int32)
+        t = np.ascontiguousarray(tokens, dtype=np.int64)
+        v = np.ascontiguousarray(values, dtype=np.float32)
+        if d.size != self.rows or not (r.size == t.size == v.size):
+            raise ValueError("dense [rows] and places of one length expected")
+        _check(self._lib.frt_lm_update_backward(self._handle, d.ctypes.data_as(ctypes.c_void_p), r.ctypes.data_as(ctypes.c_void_p), t.ctypes.data_as(ctypes.c_void_p),
+                                                v.ctypes.data_as(ctypes.c_void_p), ctypes.c_int64(r.size), ctypes.c_int32(int(keep))))
+
+    def squares(self, reset: bool = True) -> float:
+        out = ctypes.c_double()
+        _check(self._lib.frt_lm_update_squares(self._handle, ctypes.byref(out), ctypes.c_int32(int(reset))))
+        return out.value
+
+    def adjoint(self) -> np.ndarray:
+        """The adjoint of the trajectory's input rows after the backward, [rows, hidden] fp32."""
+        out = np.empty((self.rows, self._decoder.hidden), dtype=np.float32)
+        _check(self._lib.frt_lm_update_adjoint(self._handle, out.ctypes.data_as(ctypes.c_void_p), ctypes.c_int64(out.size)))
+        return out
+
+    def gradient(self, share: int, name: str) -> Optional[np.ndarray]:
+        count = ctypes.c_int64()
+        _check(self._lib.frt_lm_update_gradient(self._handle, ctypes.c_int32(share), name.encode(), None, ctypes.c_int64(0), ctypes.byref(count)))
+        if count.value == 0:
+            return None
+        out = np.empty(count.value, dtype=np.float32)
+        _check(self._lib.frt_lm_update_gradient(self._handle, ctypes.c_int32(share), name.encode(), out.ctypes.data_as(ctypes.c_void_p), count, ctypes.byref(count)))
+        return out
+
+    def zero(self) -> None:
+        self._lib.frt_lm_update_zero(self._handle)
+
+
 class _VisionInfo(ctypes.Structure):
     _fields_ = [(name, ctypes.c_int64) for name in ("patch", "temporal", "merge", "channels", "out_hidden")]
 

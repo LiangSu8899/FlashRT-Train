@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -10,26 +12,44 @@
 #include "core/cuda_buffer.h"
 #include "models/qwen3_5/rollout.h"
 
-// The backward of the decoder's forward (rollout.h) for an update of its weights, sublayer by sublayer.
+// The backward of the decoder's forward (rollout.h) for an update of its weights: a trajectory at a time, layer by
+// layer from the last, a layer's rows a call (chunk) at a time.
 //
-// The forward is the rollout's own: a trajectory's rows given to a session and scored, with the residual stream kept
-// at the boundaries the backward starts from (Rollout::tap). A sublayer's backward computes the sublayer's values
-// again from its input with the forward's kernels (the same bits), then its gradients.
+// The forward is the rollout's own. forward() gives a trajectory's rows to an empty session chunk by chunk
+// (Rollout::append) and keeps the residual stream at every boundary (Rollout::tap): after the embeddings, between a
+// layer's two halves, after every layer. What the rows score is read there too, with the rollout's arithmetic.
 //
-// Arithmetic (the fp32_stream profile): the stream's adjoint is fp32. A sublayer's output is bf16, so the adjoint it
+// The backward holds one adjoint of the stream for the whole trajectory and takes it back a half layer at a time:
+// head (the loss's gradient at the logits to the last layer's output), then for every layer from the last its MLP
+// half and its token mixer's half, then the token embeddings. A half's backward computes the half's values again
+// from the kept stream with the forward's kernels, then its gradients:
+//   MLP             chunk by chunk, the chunks independent;
+//   attention       the layer's keys and values are laid out head-major for the whole trajectory first; then the
+//                   chunks from the last: a chunk's queries against every key up to its own rows (probabilities
+//                   [heads, chunk, keys]), their adjoints added to the keys' and values' of the whole trajectory,
+//                   which are complete for a chunk's own rows when the chunk is reached;
+//   Gated DeltaNet  the session's state and carried inputs before every chunk are kept by a pass of the mixer over
+//                   the chunks; then the chunks from the last, each run again from its kept state with the state
+//                   after every row kept (kernels/gated_delta_backward.cu), the state's adjoint and the
+//                   convolution's passed from a chunk to the one before it.
+//
+// Arithmetic (the fp32_stream profile). The stream's adjoint is fp32. A half's output is bf16, so the adjoint it
 // starts from is the stream's rounded to bf16; the products of the backward take bf16 operands and accumulate in
-// fp32 like the forward's, and where their result is added to something fp32 (a weight's gradient, the adjoint of a
-// norm's bf16 output on its way to the fp32 stream) the fp32 sums are kept unrounded. Weight gradients are fp32, per
-// share: a share's slice of a weight has its slice of the gradient, on the share's device.
+// fp32 like the forward's (probabilities and their adjoints are rounded to bf16 where they are operands), and where
+// a result is added to something fp32 (a weight's gradient, the keys' and values' adjoints, the adjoint of a norm's
+// output) the fp32 sums are kept. The attention's output is computed again from the dense probabilities, not by the
+// forward's paged kernel: the same sums in another order. Weight gradients are fp32 and per share: a share's slice
+// of a weight has its slice of the gradient, on the share's device.
 //
-// What is here: the head (the gradient at the logits to the final states and lm_head), the final norm, a layer's MLP
-// half, and a layer's token mixer half of either kind in the form for short calls (a dense attention backward, a
-// delta rule that keeps its state after every row). The forms for a long trajectory are not here yet.
+// Memory: the stream at every boundary and the adjoint are kept for the whole trajectory on the first share's
+// device ((2 layers + 3) x rows x hidden fp32), which bounds a trajectory's length; keeping the stream at intervals
+// of layers and running the layers between again is the form for longer ones and is not here.
 namespace flashrt_train::qwen3_5 {
 
 class Update {
  public:
-  explicit Update(Rollout& rollout);
+  // chunk: the rows of a call, in the forward and in every half's backward.
+  explicit Update(Rollout& rollout, int64_t chunk = 256);
   ~Update();
   Update(const Update&) = delete;
   Update& operator=(const Update&) = delete;
@@ -37,38 +57,39 @@ class Update {
   void zero();  // every gradient
   // A share's gradient of a parameter (the share's slice, fp32, on its device), or null when nothing touched it.
   const float* grad(int64_t share, const std::string& name) const;
-  // The same on the host (one share: the whole parameter's).
   std::vector<float> grad_host(int64_t share, const std::string& name) const;
 
-  // The head, for the rows of the rollout's last call (their logits still held). The gradient at a row's logits is
+  // A trajectory's rows (SessionRows of the whole trajectory): the session is reset and given them chunk by chunk.
+  // targets [count]: log_probs [count] = log p(targets[row] | the row's context). at_ids [count * per_row] (or
+  // null): at_log_probs likewise at per_row more tokens a row (-1: none), e.g. the sampler's recorded heads.
+  void forward(const SessionRows& rows, const std::vector<int64_t>& targets, std::vector<float>* log_probs, const std::vector<int64_t>* at_ids = nullptr,
+               int64_t per_row = 0, std::vector<float>* at_log_probs = nullptr);
+  int64_t rows() const { return rows_; }
+
+  // The whole backward of the trajectory forward() was given: the loss's gradient at a row's logits is
   // dense[row] * p[row, :] with p the row's distribution, but for the listed (row, token) places, where it is
-  // values[i] (each place once; the caller has p there from scoring the rows): what a policy-gradient loss with a
-  // centering term over a short list gives (tools/hosts/transformers/dump_gradients_qwen3_5.py writes the formula
-  // out). It is rounded to bf16, as the adjoint of a bf16 product is. Returns the adjoint of the final states [rows, hidden] in fp32 (the first share's
-  // device, valid until the next call here) and accumulates lm_head's gradient.
-  const float* head(const std::vector<float>& dense, const std::vector<int32_t>& rows, const std::vector<int64_t>& tokens, const std::vector<float>& values);
-  // The final norm: x the stream after the last layer [rows, hidden] fp32 and g_final the adjoint of its output; g_x
-  // (the first share's device; may be x's adjoint buffer of the caller) the stream's adjoint. Accumulates norm.weight.
-  void final_norm(const float* x, const float* g_final, float* g_x);
-  // A layer's MLP half: x_mid the stream between the layer's halves, g_out the adjoint of the layer's output stream;
-  // g_mid = g_out + what returns through the half. Accumulates the layer's mlp.* and post_attention_layernorm.weight.
-  void mlp_half(int64_t layer, const float* x_mid, const float* g_out, float* g_mid);
-  // A full-attention layer's first half, for a call that gave an empty session all of its rows (the rows attend
-  // among themselves): x_in the layer's input stream, g_mid the adjoint of the stream between the halves; g_in =
-  // g_mid + what returns through the half. Accumulates the layer's self_attn.in_proj (the stacked query, gate, key
-  // and value projections: a share's rows of them), o_proj, q_norm / k_norm weights and input_layernorm.weight.
-  // The attention's own backward is a dense fp32 one over the call's rows (probabilities [heads, rows, rows]): the
-  // formula, for short calls; a long context needs the paged form.
-  void attention_half(int64_t layer, const float* x_in, const float* g_mid, float* g_in);
-  // A Gated DeltaNet layer's first half, for the same kind of call: the convolution and the rule from an empty
-  // state, the rule's backward in the plain form that keeps its state after every row (kernels/
-  // gated_delta_backward.cu). Accumulates the layer's linear_attn.in_proj (the stacked qkv, z, b and a projections),
-  // conv1d.weight, norm.weight, A_log, dt_bias, out_proj and input_layernorm.weight.
-  void delta_half(int64_t layer, const float* x_in, const float* g_mid, float* g_in);
-  // The token embeddings: g the adjoint of the call's input rows [rows, hidden] fp32 (the first share's device),
-  // ids the rows' tokens (-1: a row whose embedding was given, e.g. an image row: its adjoint is the giver's).
-  // Accumulates embed_tokens.weight: a token's row is the sum of its rows' adjoints, in row order.
-  void embeddings(const std::vector<int64_t>& ids, const float* g);
+  // values[i] (each place once; the caller has p there from the scores): what a policy-gradient loss with a
+  // centering term over a short list gives (flashrt_train/lm_rl/loss.py). Accumulates every gradient of the decoder.
+  void backward(const std::vector<float>& dense, const std::vector<int32_t>& rows, const std::vector<int64_t>& tokens, const std::vector<float>& values);
+  // Its pieces, in the order backward() runs them; each takes the adjoint the update holds one step back.
+  void head(const std::vector<float>& dense, const std::vector<int32_t>& rows, const std::vector<int64_t>& tokens, const std::vector<float>& values);
+  void mlp(int64_t layer);    // from a layer's output to the stream between its halves
+  void mixer(int64_t layer);  // from there to the layer's input
+  void embeddings();          // the token embeddings' gradient from the adjoint of the input rows
+  // The adjoint the update holds [rows, hidden], on the host: after backward(), of the input rows (a row whose
+  // embedding was given, an image row, has the adjoint its giver takes on). set_adjoint: a piece from a given one.
+  std::vector<float> adjoint() const;
+  void set_adjoint(const std::vector<float>& host);
+
+  // What backward() does with a group of gradients once the trajectory's part of them is whole (lm_head and the
+  // final norm after the head, a layer's after its two halves, the token embeddings' at the end): their sum of
+  // squares is added to squares(), and unless keep is set their device memory is freed. A model whose gradients do
+  // not fit its devices next to its weights runs with keep off and takes each group as it is settled (taken:
+  // called with a gradient's share, name, device pointer and element count before it is freed).
+  bool keep = true;
+  std::function<void(int64_t share, const std::string& name, const float* gradient, int64_t count)> taken;
+  double squares() const { return squares_; }
+  void clear_squares() { squares_ = 0.0; }
 
  private:
   using Part = Rollout::Part;
@@ -76,13 +97,38 @@ class Update {
   float* floats(Part& part, int64_t n);
   uint16_t* halves(Part& part, int64_t n);
   Arena& arena(Part& part) { return *arenas_[static_cast<size_t>(part.index)]; }
-  // dst on `to`'s device = src on `from`'s
+  void reserve(Part& part, int64_t bytes);  // the share's arena, while nothing of it is in use
   void carry(Part& from, const void* src, Part& to, void* dst, size_t nbytes);
-  void norm_backward(const std::string& weight, const float* x, const float* g_out, const float* g_through, float* g_x);
+  // a boundary of the stream [rows, hidden] fp32 (the first share's device): 0 after the embeddings, 1 + 2 i between
+  // layer i's halves, 2 + 2 i after layer i
+  float* tape(int64_t boundary) const { return static_cast<float*>(tape_[static_cast<size_t>(boundary)].data()); }
+  float* layer_input(int64_t layer) const { return tape(layer == 0 ? 0 : 2 * layer); }
+  void flip() { std::swap(adjoint_, spare_); }
+  // a share's copies of a chunk's stream and adjoint rows, the half's input h = norm(x) and the adjoint of its output
+  struct Chunk {
+    const float* x = nullptr;
+    uint16_t* h = nullptr;
+    uint16_t* gy = nullptr;
+  };
+  Chunk open(Part& part, const std::string& norm, const float* x, const float* g, int64_t rows);
+  void add_from(Part& part, float* dh, float*& total, int64_t rows);  // the shares' input adjoints summed on the first
+  void norm_backward(const std::string& weight, const float* x, const float* g_out, const float* g_through, float* g_x, int64_t rows);
+  void rotary(Part& part, int64_t first, int64_t rows, const float** cos, const float** sin);
+  void attention(int64_t layer);
+  void delta(int64_t layer);
+  void settle(const std::string& prefix);
 
   Rollout& rollout_;
+  int64_t chunk_;
   std::vector<std::unique_ptr<Arena>> arenas_;
   std::vector<std::unordered_map<std::string, DeviceBuffer>> grads_;
+  // the trajectory
+  int64_t rows_ = 0;
+  std::vector<int64_t> ids_;                  // -1: a row whose embedding was given
+  std::vector<std::array<int64_t, 3>> pos_;
+  std::vector<DeviceBuffer> tape_;
+  DeviceBuffer adjoint_, spare_;              // [rows, hidden] fp32, the first share's device
+  double squares_ = 0.0;
 };
 
 }  // namespace flashrt_train::qwen3_5

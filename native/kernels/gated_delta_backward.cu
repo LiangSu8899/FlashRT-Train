@@ -1,10 +1,11 @@
-// The backward of a Gated DeltaNet token mixer (gated_delta.cu) for one session's rows from an empty state: the
-// causal convolution, and the gated delta rule back through time with the gated norm of its output.
+// The backward of a Gated DeltaNet token mixer (gated_delta.cu) for a call of one session's rows: the causal
+// convolution, and the gated delta rule back through time with the gated norm of its output. A context longer than a
+// call is walked call by call from its last: a call takes the session's state and carried inputs as they were before
+// it (kept by the forward) and the adjoints the call after it left (the state's, the convolution's), and leaves its own.
 //
-// The plain form: the rule's forward is run again keeping the state after every row (history, [value heads][rows]
-// [128][128] fp32), and the backward walks the rows in reverse reading it. That is 64 KiB a row and head: the form
-// for short calls and for reading the formulas against a reference; a long trajectory keeps the state at intervals
-// and runs the rows between two of them again.
+// The plain form: the rule's forward is run again over the call's rows keeping the state after every row (history,
+// [value heads][rows][128][128] fp32), and the backward walks the rows in reverse reading it: 64 KiB a row and head,
+// so a call is a few hundred rows.
 //
 // The forward's values are recomputed with its rounding points (gated_delta.cu's header); the adjoints are fp32 and
 // take every rounding as the identity. Per (value head h, key head h / ratio), row t, with A the adjoint of the state:
@@ -64,53 +65,81 @@ __device__ __forceinline__ int64_t index_of() {
   return (static_cast<int64_t>(blockIdx.y) * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
 }
 
-// bf16(sum_j w[c, j] x[u - (width - 1) + j]) of row u, the inputs before row 0 zero: the convolution before its SiLU.
-__device__ __forceinline__ float conv_at(const uint16_t* x, int64_t pitch, const uint16_t* weight, int c, int width, int u) {
+// bf16(sum_j w[c, j] x[u - (width - 1) + j]) of row u: the convolution before its SiLU. The inputs before row 0 are
+// the session's carried ones (before [channels][width - 1], the oldest first), or zero.
+__device__ __forceinline__ float conv_at(const uint16_t* x, int64_t pitch, const uint16_t* weight, const uint16_t* before, int c, int width, int u) {
   float acc = 0.0f;
   for (int j = 0; j < width; ++j) {
     const int at = u - (width - 1) + j;
-    const float v = at >= 0 ? load_bf16(x[static_cast<int64_t>(at) * pitch + c]) : 0.0f;
+    float v = 0.0f;
+    if (at >= 0) {
+      v = load_bf16(x[static_cast<int64_t>(at) * pitch + c]);
+    } else if (before != nullptr) {
+      v = load_bf16(before[static_cast<int64_t>(c) * (width - 1) + (width - 1) + at]);
+    }
     acc = __fmaf_rn(load_bf16(weight[static_cast<int64_t>(c) * width + j]), v, acc);
   }
   return round_bf16(acc);
 }
 
+// The adjoint of the convolution's output before the SiLU, of row u: a row of the call, or one of the rows after it
+// (d_after [width - 1][channels], from the backward of the call that holds them).
+__device__ __forceinline__ float pre_adjoint(const uint16_t* x, int64_t pitch, const uint16_t* weight, const uint16_t* before, const float* d_out, const float* d_after,
+                                             int rows, int channels, int width, int c, int u) {
+  if (u < rows) return d_out[static_cast<int64_t>(u) * channels + c] * silu_slope(conv_at(x, pitch, weight, before, c, width, u));
+  return d_after != nullptr ? d_after[static_cast<int64_t>(u - rows) * channels + c] : 0.0f;
+}
+
 // One thread per (row, channel): the input's adjoint, from the rows that read it.
-__global__ void conv_backward_rows_kernel(const uint16_t* x, int64_t pitch, const uint16_t* weight, const float* d_out, float* d_x, int rows, int channels, int width,
-                                          int64_t count) {
+__global__ void conv_backward_rows_kernel(const uint16_t* x, int64_t pitch, const uint16_t* weight, const uint16_t* before, const float* d_out, const float* d_after,
+                                          float* d_x, int rows, int channels, int width, int64_t count) {
   const int64_t i = index_of();
   if (i >= count) return;
   const int t = static_cast<int>(i / channels), c = static_cast<int>(i - static_cast<int64_t>(t) * channels);
   float acc = 0.0f;
   for (int j = 0; j < width; ++j) {
     const int u = t + (width - 1 - j);
-    if (u >= rows) continue;
-    const float d_pre = d_out[static_cast<int64_t>(u) * channels + c] * silu_slope(conv_at(x, pitch, weight, c, width, u));
-    acc += load_bf16(weight[static_cast<int64_t>(c) * width + j]) * d_pre;
+    acc += load_bf16(weight[static_cast<int64_t>(c) * width + j]) * pre_adjoint(x, pitch, weight, before, d_out, d_after, rows, channels, width, c, u);
   }
   d_x[i] = acc;
 }
 
-// One thread per (channel, tap): the weight's gradient, the rows in order.
-__global__ void conv_backward_weight_kernel(const uint16_t* x, int64_t pitch, const uint16_t* weight, const float* d_out, float* d_w, int rows, int channels,
-                                            int width, int64_t count) {
+// One thread per (channel, tap): the weight's gradient from the call's rows, in order.
+__global__ void conv_backward_weight_kernel(const uint16_t* x, int64_t pitch, const uint16_t* weight, const uint16_t* before, const float* d_out, float* d_w, int rows,
+                                            int channels, int width, int64_t count) {
   const int64_t i = index_of();
   if (i >= count) return;
   const int c = static_cast<int>(i / width), j = static_cast<int>(i - static_cast<int64_t>(c) * width);
   float acc = 0.0f;
   for (int t = 0; t < rows; ++t) {
     const int at = t - (width - 1) + j;
-    if (at < 0) continue;
-    const float d_pre = d_out[static_cast<int64_t>(t) * channels + c] * silu_slope(conv_at(x, pitch, weight, c, width, t));
-    acc += d_pre * load_bf16(x[static_cast<int64_t>(at) * pitch + c]);
+    float v = 0.0f;
+    if (at >= 0) {
+      v = load_bf16(x[static_cast<int64_t>(at) * pitch + c]);
+    } else if (before != nullptr) {
+      v = load_bf16(before[static_cast<int64_t>(c) * (width - 1) + (width - 1) + at]);
+    } else {
+      continue;
+    }
+    acc += d_out[static_cast<int64_t>(t) * channels + c] * silu_slope(conv_at(x, pitch, weight, before, c, width, t)) * v;
   }
   d_w[i] += acc;
 }
 
+// One thread per (row, channel) of the first width - 1 rows from the call's first on: their pre-activation adjoints,
+// what the call before this one reads as its d_after.
+__global__ void conv_backward_head_kernel(const uint16_t* x, int64_t pitch, const uint16_t* weight, const uint16_t* before, const float* d_out, const float* d_after,
+                                          float* d_head, int rows, int channels, int width, int64_t count) {
+  const int64_t i = index_of();
+  if (i >= count) return;
+  const int u = static_cast<int>(i / channels), c = static_cast<int>(i - static_cast<int64_t>(u) * channels);
+  d_head[i] = pre_adjoint(x, pitch, weight, before, d_out, d_after, rows, channels, width, c, u);
+}
+
 // The rule again from an empty state, the state after every row kept: one block per value head, thread v the state's
 // column v (scan_plain_kernel's operations).
-__global__ void history_kernel(const uint16_t* qkv, const uint16_t* a, const uint16_t* b, const float* a_log, const float* dt_bias, float* history, int rows,
-                               int key_heads, int value_heads, int gate_pitch) {
+__global__ void history_kernel(const uint16_t* qkv, const uint16_t* a, const uint16_t* b, const float* a_log, const float* dt_bias, const float* initial,
+                               float* history, int rows, int key_heads, int value_heads, int gate_pitch) {
   extern __shared__ float smem[];
   float* S = smem;
   float* qs = smem + kDim * kDim;
@@ -118,7 +147,7 @@ __global__ void history_kernel(const uint16_t* qkv, const uint16_t* a, const uin
   float* scalars = ks + kDim;
   const int h = blockIdx.x, v = threadIdx.x, kh = h / (value_heads / key_heads);
   const int key_dim = key_heads * kDim, channels = 2 * key_dim + value_heads * kDim;
-  for (int k = 0; k < kDim; ++k) S[k * kDim + v] = 0.0f;
+  for (int k = 0; k < kDim; ++k) S[k * kDim + v] = initial != nullptr ? initial[(static_cast<int64_t>(h) * kDim + k) * kDim + v] : 0.0f;
   const float neg_rate = -expf(a_log[h]), bias = dt_bias[h];
   __syncthreads();
   for (int t = 0; t < rows; ++t) {
@@ -160,9 +189,9 @@ __global__ void history_kernel(const uint16_t* qkv, const uint16_t* a, const uin
 // The backward through time: one block per value head, 128 threads; a thread is the state's column v where a sum
 // runs over the keys and its row k where one runs over the values.
 __global__ void rule_backward_kernel(const uint16_t* qkv, const uint16_t* a, const uint16_t* b, const uint16_t* z, int z_pitch, int gate_pitch, const float* a_log,
-                                     const float* dt_bias, const uint16_t* norm_weight, const float* history, const uint16_t* d_out, float* d_q, float* d_k,
-                                     float* d_v, float* d_z, float* d_b, float* d_a, float* d_norm, float* d_a_log, float* d_dt_bias, int rows, int key_heads,
-                                     int value_heads, float norm_eps) {
+                                     const float* dt_bias, const uint16_t* norm_weight, const float* history, const float* initial, float* adjoint, const uint16_t* d_out,
+                                     float* d_q, float* d_k, float* d_v, float* d_z, float* d_b, float* d_a, float* d_norm, float* d_a_log, float* d_dt_bias,
+                                     int rows, int key_heads, int value_heads, float norm_eps) {
   extern __shared__ float smem[];
   float* A = smem;               // the state's adjoint, A[k * kDim + v]
   float* qs = A + kDim * kDim;   // q', then k'
@@ -177,7 +206,8 @@ __global__ void rule_backward_kernel(const uint16_t* qkv, const uint16_t* a, con
   float* red = w2 + kDim;        // the row's scalars
   const int h = blockIdx.x, i = threadIdx.x, kh = h / (value_heads / key_heads);
   const int key_dim = key_heads * kDim, value_dim = value_heads * kDim, channels = 2 * key_dim + value_dim;
-  for (int k = 0; k < kDim; ++k) A[k * kDim + i] = 0.0f;
+  float* carried = adjoint != nullptr ? adjoint + static_cast<int64_t>(h) * kDim * kDim : nullptr;  // in: of the state after the last row
+  for (int k = 0; k < kDim; ++k) A[k * kDim + i] = carried != nullptr ? carried[k * kDim + i] : 0.0f;
   const float w = load_bf16(norm_weight[i]);
   const float neg_rate = -expf(a_log[h]), bias = dt_bias[h], scale = rsqrtf(static_cast<float>(kDim));
   float dw = 0.0f, d_rate = 0.0f, d_bias = 0.0f;
@@ -208,7 +238,7 @@ __global__ void rule_backward_kernel(const uint16_t* qkv, const uint16_t* a, con
     const float decay = expf(g);
     __syncthreads();
     const float* now = history + (static_cast<int64_t>(h) * rows + t) * kDim * kDim;
-    const float* before = t > 0 ? now - kDim * kDim : nullptr;
+    const float* before = t > 0 ? now - kDim * kDim : (initial != nullptr ? initial + static_cast<int64_t>(h) * kDim * kDim : nullptr);
     // the row's values of column i: m, d, o, c
     float m = 0.0f, o = 0.0f;
     for (int k = 0; k < kDim; ++k) {
@@ -299,6 +329,9 @@ __global__ void rule_backward_kernel(const uint16_t* qkv, const uint16_t* a, con
     d_k[head_at] = rk * dkp - k_raw * rk * rk * rk * red[5];
     __syncthreads();
   }
+  if (carried != nullptr) {  // out: of the state before the first row
+    for (int k = 0; k < kDim; ++k) carried[k * kDim + i] = A[k * kDim + i];
+  }
   d_norm[h * kDim + i] = dw;
   if (i == 0) {
     d_a_log[h] = d_rate;
@@ -338,12 +371,13 @@ void allow_shared(Kernel kernel, size_t bytes, const char* name) {
 int64_t gated_delta_history_floats(int64_t rows, int64_t value_heads) { return value_heads * rows * kDim * kDim; }
 
 void gated_delta_history_bf16(const uint16_t* qkv, const uint16_t* a, const uint16_t* b, int64_t gate_pitch, const float* a_log, const float* dt_bias,
-                              float* history, int64_t rows, int64_t key_heads, int64_t value_heads) {
+                              const float* initial, float* history, int64_t rows, int64_t key_heads, int64_t value_heads) {
   if (rows == 0) return;
   const size_t smem = static_cast<size_t>(kDim * kDim + 2 * kDim + 16) * 4;
   allow_shared(history_kernel, smem, "gated_delta_history_bf16");
-  history_kernel<<<static_cast<unsigned>(value_heads), kDim, smem, stream()>>>(qkv, a, b, a_log, dt_bias, history, static_cast<int>(rows), static_cast<int>(key_heads),
-                                                                             static_cast<int>(value_heads), static_cast<int>(gate_pitch == 0 ? value_heads : gate_pitch));
+  history_kernel<<<static_cast<unsigned>(value_heads), kDim, smem, stream()>>>(qkv, a, b, a_log, dt_bias, initial, history, static_cast<int>(rows),
+                                                                             static_cast<int>(key_heads), static_cast<int>(value_heads),
+                                                                             static_cast<int>(gate_pitch == 0 ? value_heads : gate_pitch));
   check_launch("gated_delta_history_bf16");
 }
 
@@ -354,24 +388,29 @@ void gated_delta_backward_bf16(const GatedDeltaBackward& p) {
   allow_shared(rule_backward_kernel, smem, "gated_delta_backward_bf16");
   rule_backward_kernel<<<static_cast<unsigned>(p.value_heads), kDim, smem, stream()>>>(
       p.qkv, p.a, p.b, p.z, static_cast<int>(p.z_pitch == 0 ? value_dim : p.z_pitch), static_cast<int>(p.gate_pitch == 0 ? p.value_heads : p.gate_pitch), p.a_log,
-      p.dt_bias, p.norm_weight, p.history, p.d_out, p.d_q, p.d_k, p.d_v, p.d_z, p.d_b, p.d_a, p.d_norm, p.d_a_log, p.d_dt_bias, static_cast<int>(p.rows),
-      static_cast<int>(p.key_heads), static_cast<int>(p.value_heads), p.norm_eps);
+      p.dt_bias, p.norm_weight, p.history, p.initial, p.adjoint, p.d_out, p.d_q, p.d_k, p.d_v, p.d_z, p.d_b, p.d_a, p.d_norm, p.d_a_log, p.d_dt_bias,
+      static_cast<int>(p.rows), static_cast<int>(p.key_heads), static_cast<int>(p.value_heads), p.norm_eps);
   check_launch("gated_delta_backward_bf16");
   const int64_t count = p.rows * channels;
   gather_kernel<<<grid_for(count), kThreads, 0, stream()>>>(p.d_q, p.d_k, p.d_v, p.d_mixed, static_cast<int>(p.key_heads), static_cast<int>(p.value_heads), count);
   check_launch("gated_delta_backward_bf16 (gather)");
 }
 
-void causal_conv_silu_backward_bf16(const uint16_t* x, int64_t x_pitch, const uint16_t* weight, const float* d_out, float* d_x, float* d_weight, int64_t rows,
-                                    int64_t channels, int64_t width) {
-  if (rows == 0) return;
-  const int64_t pitch = x_pitch == 0 ? channels : x_pitch;
-  conv_backward_rows_kernel<<<grid_for(rows * channels), kThreads, 0, stream()>>>(x, pitch, weight, d_out, d_x, static_cast<int>(rows), static_cast<int>(channels),
-                                                                                static_cast<int>(width), rows * channels);
+void causal_conv_silu_backward_bf16(const CausalConvBackward& p) {
+  if (p.rows == 0) return;
+  const int64_t pitch = p.x_pitch == 0 ? p.channels : p.x_pitch;
+  const int rows = static_cast<int>(p.rows), channels = static_cast<int>(p.channels), width = static_cast<int>(p.width);
+  conv_backward_rows_kernel<<<grid_for(p.rows * p.channels), kThreads, 0, stream()>>>(p.x, pitch, p.weight, p.before, p.d_out, p.d_after, p.d_x, rows, channels, width,
+                                                                                    p.rows * p.channels);
   check_launch("causal_conv_silu_backward_bf16 (rows)");
-  conv_backward_weight_kernel<<<grid_for(channels * width), kThreads, 0, stream()>>>(x, pitch, weight, d_out, d_weight, static_cast<int>(rows), static_cast<int>(channels),
-                                                                                    static_cast<int>(width), channels * width);
+  conv_backward_weight_kernel<<<grid_for(p.channels * p.width), kThreads, 0, stream()>>>(p.x, pitch, p.weight, p.before, p.d_out, p.d_weight, rows, channels, width,
+                                                                                        p.channels * p.width);
   check_launch("causal_conv_silu_backward_bf16 (weight)");
+  if (p.d_head != nullptr) {
+    const int64_t count = (p.width - 1) * p.channels;
+    conv_backward_head_kernel<<<grid_for(count), kThreads, 0, stream()>>>(p.x, pitch, p.weight, p.before, p.d_out, p.d_after, p.d_head, rows, channels, width, count);
+    check_launch("causal_conv_silu_backward_bf16 (head)");
+  }
 }
 
 }  // namespace kernels

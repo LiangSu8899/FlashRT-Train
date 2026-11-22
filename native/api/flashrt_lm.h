@@ -120,6 +120,31 @@ int frt_lm_times(frt_lm* lm, double* queue_seconds, double* step_seconds, double
  * was made (all zero under FRT_TRAIN_LM_GRAPH=0, which queues every launch by itself). */
 int frt_lm_graphs(frt_lm* lm, int64_t* captured, int64_t* replayed, int64_t* given_up);
 
+/* An update's forward and backward over a trajectory (models/qwen3_5/update.h), on a decoder with the fp32_stream
+ * profile. The decoder's sessions are the update's to use: forward resets the rows' session and gives it the
+ * trajectory `chunk` rows a call. */
+typedef struct frt_lm_update frt_lm_update;
+
+int frt_lm_update_create(frt_lm* lm, int64_t chunk, frt_lm_update** out);
+void frt_lm_update_destroy(frt_lm_update* update);
+/* The trajectory's rows scored: log_probs [count] at targets [count]; with at_ids [count][per_row] (-1: none),
+ * at_log_probs likewise (both null: not asked). The stream is kept for the backward. */
+int frt_lm_update_forward(frt_lm_update* update, const frt_lm_rows* rows, const int64_t* targets, float* log_probs, const int64_t* at_ids, int32_t per_row,
+                          float* at_log_probs);
+/* The backward of that trajectory: the loss's gradient at a row's logits is dense[row] times the row's distribution,
+ * but for `places` listed (row, token) pairs where it is values[i]. keep 0: every group of gradients is freed once
+ * the trajectory's part of it is whole, only its squares counted (a model whose gradients do not fit its devices). */
+int frt_lm_update_backward(frt_lm_update* update, const float* dense, const int32_t* place_rows, const int64_t* place_tokens, const float* place_values,
+                           int64_t places, int32_t keep);
+/* The sum of squares of the gradients settled since the last call with reset set. */
+int frt_lm_update_squares(frt_lm_update* update, double* squares, int32_t reset);
+/* The adjoint of the trajectory's input rows after the backward, [count][hidden] fp32: what the giver of a row's
+ * embedding (the image tower) takes on. */
+int frt_lm_update_adjoint(frt_lm_update* update, float* out, int64_t capacity);
+/* A share's gradient of a parameter (keep 1): its element count, and its values when out holds that many. */
+int frt_lm_update_gradient(frt_lm_update* update, int32_t share, const char* name, float* out, int64_t capacity, int64_t* count);
+void frt_lm_update_zero(frt_lm_update* update);
+
 /* The family's image tower (models/qwen3_5/vision.h): images to the rows a session is given in place of its image
  * tokens' embeddings (frt_lm_rows.embeds of an fp32 decoder; a bf16 decoder takes them rounded). It is its own
  * object on one device, used from one thread at a time. */

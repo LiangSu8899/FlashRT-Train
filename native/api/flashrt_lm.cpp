@@ -10,6 +10,7 @@
 
 #include "core/cuda_buffer.h"
 #include "models/qwen3_5/decode.h"
+#include "models/qwen3_5/update.h"
 #include "models/qwen3_5/vision.h"
 
 using namespace flashrt_train;
@@ -21,6 +22,11 @@ struct frt_lm {
   std::vector<int32_t> head_ids;      // the heads of the last step's emitted tokens, stream after stream
   std::vector<float> head_log_probs;
   double step_seconds = 0.0, propose_seconds = 0.0;
+};
+
+struct frt_lm_update {
+  std::unique_ptr<qwen3_5::Update> update;
+  int64_t hidden = 0;
 };
 
 struct frt_lm_vision {
@@ -257,6 +263,78 @@ int frt_lm_graphs(frt_lm* lm, int64_t* captured, int64_t* replayed, int64_t* giv
     if (replayed != nullptr) *replayed = lm->rollout->step_replays;
     if (given_up != nullptr) *given_up = lm->rollout->step_refused;
   });
+}
+
+int frt_lm_update_create(frt_lm* lm, int64_t chunk, frt_lm_update** out) {
+  return guarded([&] {
+    need(lm != nullptr && out != nullptr, "frt_lm_update_create: null argument");
+    auto u = std::make_unique<frt_lm_update>();
+    u->update = std::make_unique<qwen3_5::Update>(*lm->rollout, chunk);
+    u->hidden = lm->rollout->config().hidden;
+    *out = u.release();
+  });
+}
+
+void frt_lm_update_destroy(frt_lm_update* update) { delete update; }
+
+int frt_lm_update_forward(frt_lm_update* update, const frt_lm_rows* rows, const int64_t* targets, float* log_probs, const int64_t* at_ids, int32_t per_row,
+                          float* at_log_probs) {
+  return guarded([&] {
+    need(update != nullptr && rows != nullptr && targets != nullptr && log_probs != nullptr, "frt_lm_update_forward: null argument");
+    need(rows->count > 0 && rows->ids != nullptr && rows->pos != nullptr, "frt_lm_update_forward: a trajectory without rows");
+    need((at_ids == nullptr) == (at_log_probs == nullptr) && (at_ids == nullptr || per_row > 0), "frt_lm_update_forward: the tokens to score and their output go together");
+    const qwen3_5::SessionRows r{rows->session, rows->count, rows->ids, rows->pos, rows->embeds, rows->embed_at};
+    const std::vector<int64_t> t(targets, targets + rows->count);
+    std::vector<int64_t> at;
+    if (at_ids != nullptr) at.assign(at_ids, at_ids + rows->count * per_row);
+    std::vector<float> lp, at_lp;
+    update->update->forward(r, t, &lp, at_ids != nullptr ? &at : nullptr, per_row, at_ids != nullptr ? &at_lp : nullptr);
+    std::copy(lp.begin(), lp.end(), log_probs);
+    if (at_ids != nullptr) std::copy(at_lp.begin(), at_lp.end(), at_log_probs);
+  });
+}
+
+int frt_lm_update_backward(frt_lm_update* update, const float* dense, const int32_t* place_rows, const int64_t* place_tokens, const float* place_values,
+                           int64_t places, int32_t keep) {
+  return guarded([&] {
+    need(update != nullptr && dense != nullptr && places >= 0 && (places == 0 || (place_rows != nullptr && place_tokens != nullptr && place_values != nullptr)),
+         "frt_lm_update_backward: null argument");
+    const int64_t n = update->update->rows();
+    need(n > 0, "frt_lm_update_backward: no trajectory was given to the forward");
+    update->update->keep = keep != 0;
+    update->update->backward(std::vector<float>(dense, dense + n), std::vector<int32_t>(place_rows, place_rows + places),
+                             std::vector<int64_t>(place_tokens, place_tokens + places), std::vector<float>(place_values, place_values + places));
+  });
+}
+
+int frt_lm_update_squares(frt_lm_update* update, double* squares, int32_t reset) {
+  return guarded([&] {
+    need(update != nullptr && squares != nullptr, "frt_lm_update_squares: null argument");
+    *squares = update->update->squares();
+    if (reset != 0) update->update->clear_squares();
+  });
+}
+
+int frt_lm_update_adjoint(frt_lm_update* update, float* out, int64_t capacity) {
+  return guarded([&] {
+    need(update != nullptr && out != nullptr, "frt_lm_update_adjoint: null argument");
+    need(capacity >= update->update->rows() * update->hidden, "frt_lm_update_adjoint: an array for fewer rows than the trajectory's");
+    const std::vector<float> a = update->update->adjoint();
+    std::copy(a.begin(), a.end(), out);
+  });
+}
+
+int frt_lm_update_gradient(frt_lm_update* update, int32_t share, const char* name, float* out, int64_t capacity, int64_t* count) {
+  return guarded([&] {
+    need(update != nullptr && name != nullptr && count != nullptr, "frt_lm_update_gradient: null argument");
+    const std::vector<float> g = update->update->grad_host(share, name);
+    *count = static_cast<int64_t>(g.size());
+    if (out != nullptr && capacity >= *count) std::copy(g.begin(), g.end(), out);
+  });
+}
+
+void frt_lm_update_zero(frt_lm_update* update) {
+  if (update != nullptr) update->update->zero();
 }
 
 int frt_lm_vision_create(const char* model_dir, int32_t device, frt_lm_vision** out) {

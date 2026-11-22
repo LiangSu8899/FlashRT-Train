@@ -48,25 +48,35 @@ __global__ void cast_rows_kernel(const uint16_t* in, int64_t in_pitch, float* ou
   out[row * out_pitch + col] = load_bf16(in[row * in_pitch + col]);
 }
 
-__global__ void rows_to_heads_kernel(const float* in, float* out, int tokens, int heads, int head_dim, int64_t count) {
+// One thread per element: rows [rows, heads * head_dim] to out[(head * tokens + first + row) * head_dim + e].
+__global__ void rows_to_heads_kernel(const uint16_t* in, uint16_t* out, int64_t tokens, int64_t first, int heads, int head_dim, int64_t count) {
   const int64_t i = index_of();
   if (i >= count) return;
   const int width = heads * head_dim;
   const int64_t row = i / width;
   const int at = static_cast<int>(i - row * width);
   const int head = at / head_dim, e = at - head * head_dim;
-  const int64_t image = row / tokens;
-  const int token = static_cast<int>(row - image * tokens);
-  out[((image * heads + head) * tokens + token) * head_dim + e] = in[i];
+  out[(head * tokens + first + row) * head_dim + e] = in[i];
 }
 
-// One block per row (batch, query): the keys 0..query of its sequence; the entries past them are set to zero.
-__global__ void softmax_causal_kernel(float* x, float scale, int tokens, int64_t rows) {
+__global__ void heads_to_rows_range_kernel(const float* in, float* out, int64_t tokens, int64_t first, int heads, int head_dim, int64_t count) {
+  const int64_t i = index_of();
+  if (i >= count) return;
+  const int width = heads * head_dim;
+  const int64_t row = i / width;
+  const int at = static_cast<int>(i - row * width);
+  const int head = at / head_dim, e = at - head * head_dim;
+  out[i] = in[(head * tokens + first + row) * head_dim + e];
+}
+
+// One block per row: row i is query i % queries of the call, which sees the keys 0 .. first + i % queries of its
+// `width`; the entries past them are set to zero.
+__global__ void softmax_causal_kernel(float* x, float scale, int queries, int width, int first, int64_t rows) {
   const int64_t row = static_cast<int64_t>(blockIdx.y) * gridDim.x + blockIdx.x;
   if (row >= rows) return;
   __shared__ float part[kThreads];
-  float* r = x + row * tokens;
-  const int len = static_cast<int>(row % tokens) + 1;
+  float* r = x + row * width;
+  const int len = min(width, first + static_cast<int>(row % queries) + 1);
   const int t = threadIdx.x;
   float m = -INFINITY;
   for (int i = t; i < len; i += kThreads) m = fmaxf(m, __fmul_rn(r[i], scale));
@@ -79,7 +89,7 @@ __global__ void softmax_causal_kernel(float* x, float scale, int tokens, int64_t
   m = part[0];
   __syncthreads();
   float sum = 0.0f;
-  for (int i = t; i < tokens; i += kThreads) {
+  for (int i = t; i < width; i += kThreads) {
     const float e = i < len ? expf(__fsub_rn(__fmul_rn(r[i], scale), m)) : 0.0f;
     r[i] = e;
     sum = __fadd_rn(sum, e);
@@ -91,7 +101,7 @@ __global__ void softmax_causal_kernel(float* x, float scale, int tokens, int64_t
     __syncthreads();
   }
   const float total = part[0];
-  for (int i = t; i < tokens; i += kThreads) r[i] = __fdiv_rn(r[i], total);
+  for (int i = t; i < width; i += kThreads) r[i] = __fdiv_rn(r[i], total);
 }
 
 // One block per row: g = p (g - sum(p g)).
@@ -152,16 +162,23 @@ void cast_rows_bf16_to_f32(const uint16_t* in, int64_t in_pitch, float* out, int
   check_launch("cast_rows_bf16_to_f32");
 }
 
-void rows_to_heads_f32(const float* in, float* out, int64_t images, int64_t tokens, int64_t heads, int64_t head_dim) {
-  const int64_t count = images * tokens * heads * head_dim;
+void rows_to_heads_bf16(const uint16_t* in, uint16_t* out, int64_t tokens, int64_t first, int64_t rows, int64_t heads, int64_t head_dim) {
+  const int64_t count = rows * heads * head_dim;
   if (count == 0) return;
-  rows_to_heads_kernel<<<grid_for(count), kThreads, 0, stream()>>>(in, out, static_cast<int>(tokens), static_cast<int>(heads), static_cast<int>(head_dim), count);
-  check_launch("rows_to_heads_f32");
+  rows_to_heads_kernel<<<grid_for(count), kThreads, 0, stream()>>>(in, out, tokens, first, static_cast<int>(heads), static_cast<int>(head_dim), count);
+  check_launch("rows_to_heads_bf16");
 }
 
-void softmax_rows_causal_f32(float* x, float scale, int64_t batch, int64_t tokens) {
-  if (batch == 0 || tokens == 0) return;
-  softmax_causal_kernel<<<rows_grid(batch * tokens), kThreads, 0, stream()>>>(x, scale, static_cast<int>(tokens), batch * tokens);
+void heads_to_rows_range_f32(const float* in, float* out, int64_t tokens, int64_t first, int64_t rows, int64_t heads, int64_t head_dim) {
+  const int64_t count = rows * heads * head_dim;
+  if (count == 0) return;
+  heads_to_rows_range_kernel<<<grid_for(count), kThreads, 0, stream()>>>(in, out, tokens, first, static_cast<int>(heads), static_cast<int>(head_dim), count);
+  check_launch("heads_to_rows_range_f32");
+}
+
+void softmax_rows_causal_f32(float* x, float scale, int64_t rows, int64_t queries, int64_t width, int64_t first) {
+  if (rows == 0 || width == 0) return;
+  softmax_causal_kernel<<<rows_grid(rows), kThreads, 0, stream()>>>(x, scale, static_cast<int>(queries), static_cast<int>(width), static_cast<int>(first), rows);
   check_launch("softmax_rows_causal_f32");
 }
 

@@ -596,10 +596,14 @@ void put_values_bf16(uint16_t* out, const int64_t* at, const uint16_t* values, i
 // ---- pieces of a decoder's backward in fp32 (backward_f32.cu) ----------------------------------------------
 // out [rows, width] fp32 = in [rows, width] bf16, each with its own row pitch (columns of a wider array).
 void cast_rows_bf16_to_f32(const uint16_t* in, int64_t in_pitch, float* out, int64_t out_pitch, int64_t rows, int64_t width);
-// Rows [images * tokens, heads * head_dim] to head-major [images * heads, tokens, head_dim] (heads_to_rows_f32's inverse).
-void rows_to_heads_f32(const float* in, float* out, int64_t images, int64_t tokens, int64_t heads, int64_t head_dim);
-// x [batch, tokens, tokens] = softmax(x * scale) over the keys 0..query of every (batch, query) row, zero past them.
-void softmax_rows_causal_f32(float* x, float scale, int64_t batch, int64_t tokens);
+// Rows [rows, heads * head_dim] bf16 into a head-major array [heads][tokens][head_dim] at the rows first .. first +
+// rows of every head (a call's rows into a whole context's array).
+void rows_to_heads_bf16(const uint16_t* in, uint16_t* out, int64_t tokens, int64_t first, int64_t rows, int64_t heads, int64_t head_dim);
+// The rows first .. first + rows of a head-major fp32 array [heads][tokens][head_dim] as rows [rows, heads * head_dim].
+void heads_to_rows_range_f32(const float* in, float* out, int64_t tokens, int64_t first, int64_t rows, int64_t heads, int64_t head_dim);
+// x [rows, width] = softmax(x * scale) by row, causal: row i is query i % queries of a call whose first query has
+// `first` keys before it, and sees the keys 0 .. first + i % queries; the entries past them are set to zero.
+void softmax_rows_causal_f32(float* x, float scale, int64_t rows, int64_t queries, int64_t width, int64_t first);
 // A row softmax's backward, in place: g = p (g - sum(p g)), p the softmax's output and g the adjoint of it.
 void softmax_backward_rows_f32(const float* p, float* g, int64_t rows, int64_t len);
 // mul_sigmoid_rows_bf16's backward: out = bf16(a bf16(sigmoid(gate))) -> d_a = d_out s, d_gate = d_out a s (1 - s)
@@ -611,15 +615,18 @@ void mul_sigmoid_backward_bf16(const uint16_t* a, const uint16_t* gate, int64_t 
 void partial_rotary_backward_f32(float* g, const float* cos_table, const float* sin_table, int64_t rows, int64_t heads, int64_t head_dim, int64_t rot);
 
 // ---- the Gated DeltaNet token mixer's backward (gated_delta_backward.cu) -----------------------------------
-// For one session's rows from an empty state, in the plain form: the rule's state after every row is kept
-// (64 KiB a row and value head), and the backward walks the rows in reverse reading it. Adjoints are fp32; the
-// forward's values are recomputed with its rounding points.
+// For a call of one session's rows, in the plain form: the rule's state after every row of the call is kept
+// (64 KiB a row and value head), and the backward walks the rows in reverse reading it. A context longer than a call
+// is walked call by call from its last, each call given the session's state and carried inputs as they were before
+// it and the adjoints the call after it left. Adjoints are fp32; the forward's values are recomputed with its
+// rounding points.
 int64_t gated_delta_history_floats(int64_t rows, int64_t value_heads);
-// history [value_heads][rows][128][128]: the state after each row (GatedDeltaScan's arguments, from an empty state).
+// history [value_heads][rows][128][128]: the state after each row (GatedDeltaScan's arguments), from `initial`
+// [value_heads][128][128] (null: an empty state).
 void gated_delta_history_bf16(const uint16_t* qkv, const uint16_t* a, const uint16_t* b, int64_t gate_pitch, const float* a_log, const float* dt_bias,
-                              float* history, int64_t rows, int64_t key_heads, int64_t value_heads);
+                              const float* initial, float* history, int64_t rows, int64_t key_heads, int64_t value_heads);
 struct GatedDeltaBackward {
-  // the forward's inputs (GatedDeltaScan) and the history of its state
+  // the forward's inputs (GatedDeltaScan), the state before the call's first row and the history of the call
   const uint16_t* qkv = nullptr;
   const uint16_t* a = nullptr;
   const uint16_t* b = nullptr;
@@ -628,7 +635,11 @@ struct GatedDeltaBackward {
   const float* a_log = nullptr;
   const float* dt_bias = nullptr;
   const uint16_t* norm_weight = nullptr;
+  const float* initial = nullptr;  // [value_heads][128][128]; null: an empty state
   const float* history = nullptr;
+  // [value_heads][128][128] or null: in, the adjoint of the state after the call's last row (what the rows after
+  // the call did with it); out, of the state before its first row
+  float* adjoint = nullptr;
   const uint16_t* d_out = nullptr;  // the adjoint of the mixer's output [rows, value_heads * 128] bf16
   // scratch [rows, value_heads, 128] each: a value head's adjoints of its key head's q and k
   float* d_q = nullptr;
@@ -645,9 +656,21 @@ struct GatedDeltaBackward {
   float norm_eps = 1e-6f;
 };
 void gated_delta_backward_bf16(const GatedDeltaBackward& p);
-// causal_conv_silu_bf16's backward from an empty history: d_out the adjoint of its output [rows, channels] fp32;
-// d_x the adjoint of its input [rows, channels] (written); d_weight [channels, width] (added to).
-void causal_conv_silu_backward_bf16(const uint16_t* x, int64_t x_pitch, const uint16_t* weight, const float* d_out, float* d_x, float* d_weight, int64_t rows,
-                                    int64_t channels, int64_t width);
+// causal_conv_silu_bf16's backward for a call of one session's rows.
+struct CausalConvBackward {
+  const uint16_t* x = nullptr;       // the call's inputs [rows, channels] (x_pitch values a row; 0: channels)
+  int64_t x_pitch = 0;
+  const uint16_t* weight = nullptr;  // [channels, width]
+  const uint16_t* before = nullptr;  // the session's carried inputs before the call [channels][width - 1]; null: none
+  const float* d_out = nullptr;      // the adjoint of the output [rows, channels]
+  // [width - 1][channels] or null: the adjoints, before the SiLU, of the rows after the call (d_head of the call
+  // that holds them)
+  const float* d_after = nullptr;
+  float* d_x = nullptr;              // out: the adjoint of the inputs [rows, channels] (written)
+  float* d_weight = nullptr;         // out [channels, width] (added to)
+  float* d_head = nullptr;           // out or null [width - 1][channels]: those adjoints of the rows from the call's first on
+  int64_t rows = 0, channels = 0, width = 0;
+};
+void causal_conv_silu_backward_bf16(const CausalConvBackward& p);
 
 }  // namespace flashrt_train::kernels
