@@ -23,6 +23,7 @@
 #include <cuda_runtime_api.h>
 
 #include <cstdint>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 
@@ -839,6 +840,49 @@ void backward_plain(const GatedDeltaBackward& p) {
   check_launch("gated_delta_backward_bf16 (gather)");
 }
 
+// FRT_TRAIN_LM_DELTA_TIMING=1: every launch of the column form timed with events (the host waits after each call),
+// the means printed at exit by kernel. For a bench on one device: on a profiler-less machine, what each kernel takes.
+struct ColumnTimes {
+  static constexpr int kKernels = 7;
+  const char* names[kKernels] = {"norms", "gates", "history", "gated norm", "rule", "finish", "rows sum"};
+  bool on = [] {
+    const char* how = std::getenv("FRT_TRAIN_LM_DELTA_TIMING");
+    return how != nullptr && std::string(how) == "1";
+  }();
+  cudaEvent_t ev[kKernels + 1] = {};
+  double ms[kKernels] = {};
+  int64_t calls = 0;
+  void mark(int i) {
+    if (!on) return;
+    if (ev[i] == nullptr) cudaEventCreate(&ev[i]);
+    cudaEventRecord(ev[i], stream());
+  }
+  void done() {
+    if (!on) return;
+    cudaEventSynchronize(ev[kKernels]);
+    for (int i = 0; i < kKernels; ++i) {
+      float t = 0.0f;
+      cudaEventElapsedTime(&t, ev[i], ev[i + 1]);
+      ms[i] += t;
+    }
+    ++calls;
+  }
+  ~ColumnTimes() {
+    if (!on || calls == 0) return;
+    std::fprintf(stderr, "gated delta backward, the column form, ms a call over %lld calls:", static_cast<long long>(calls));
+    double total = 0.0;
+    for (int i = 0; i < kKernels; ++i) {
+      std::fprintf(stderr, " %s %.3f", names[i], ms[i] / static_cast<double>(calls));
+      total += ms[i];
+    }
+    std::fprintf(stderr, "; all %.3f\n", total / static_cast<double>(calls));
+  }
+};
+ColumnTimes& column_times() {
+  static ColumnTimes t;
+  return t;
+}
+
 void backward_columns(const GatedDeltaBackward& p) {
   const int rows = static_cast<int>(p.rows), KH = static_cast<int>(p.key_heads), VH = static_cast<int>(p.value_heads);
   const int key_dim = KH * kDim, value_dim = VH * kDim, channels = 2 * key_dim + value_dim;
@@ -881,16 +925,22 @@ void backward_columns(const GatedDeltaBackward& p) {
   float* rate_rows = f;
   f += p.rows * VH;
   float* bias_rows = f;
+  ColumnTimes& timing = column_times();
+  timing.mark(0);
   norm_rows_kernel<<<dim3(static_cast<unsigned>(rows), static_cast<unsigned>(KH)), kDim, 0, stream()>>>(p.qkv, qn, kn, rq, rk, KH, channels);
   check_launch("gated_delta_backward_bf16 (norms)");
+  timing.mark(1);
   gates_rows_kernel<<<grid_for(p.rows * VH), kThreads, 0, stream()>>>(p.a, p.b, gate_pitch, p.a_log, p.dt_bias, beta, decay, VH, p.rows * VH);
   check_launch("gated_delta_backward_bf16 (gates)");
+  timing.mark(2);
   const dim3 columns(static_cast<unsigned>(VH), static_cast<unsigned>(kGroups));
   history_columns_kernel<<<columns, kBlockColumns * kSplit, 0, stream()>>>(p.qkv, qn, kn, beta, decay, p.initial, history, m, d, o, rows, KH, VH);
   check_launch("gated_delta_backward_bf16 (history)");
+  timing.mark(3);
   gate_norm_backward_kernel<<<dim3(static_cast<unsigned>(rows), static_cast<unsigned>(VH)), kDim, 0, stream()>>>(o, p.z, z_pitch, p.norm_weight, p.d_out, d_o, p.d_z,
                                                                                                                 dw_rows, VH, p.norm_eps);
   check_launch("gated_delta_backward_bf16 (gated norm)");
+  timing.mark(4);
   static const bool ahead = [] {  // a candidate until timed on the target: FRT_TRAIN_LM_DELTA_AHEAD=1
     const char* how = std::getenv("FRT_TRAIN_LM_DELTA_AHEAD");
     return how != nullptr && std::string(how) == "1";
@@ -903,11 +953,15 @@ void backward_columns(const GatedDeltaBackward& p) {
                                                                                    dq_part, dk_part, dbeta_cols, de_cols, rows, KH, VH);
   }
   check_launch("gated_delta_backward_bf16 (rule)");
+  timing.mark(5);
   finish_rows_kernel<<<dim3(static_cast<unsigned>(rows), static_cast<unsigned>(KH)), kDim, 0, stream()>>>(
       p.qkv, rq, rk, dq_part, dk_part, dbeta_cols, de_cols, p.a, beta, decay, gate_pitch, p.a_log, p.dt_bias, p.d_mixed, p.d_b, p.d_a, rate_rows, bias_rows, KH, VH);
   check_launch("gated_delta_backward_bf16 (finish)");
+  timing.mark(6);
   rows_sum_kernel<<<(VH * kDim + kThreads - 1) / kThreads, kThreads, 0, stream()>>>(dw_rows, rate_rows, bias_rows, p.d_norm, p.d_a_log, p.d_dt_bias, rows, VH);
   check_launch("gated_delta_backward_bf16 (rows)");
+  timing.mark(7);
+  timing.done();
 }
 
 }  // namespace
