@@ -137,6 +137,9 @@ class Rollout {
   const uint16_t* final() const { return parts_[0]->final; }
   // log p(targets[row] | the row's context) of the last call's rows, from its logits: fp32, on the host.
   std::vector<float> log_probs(const std::vector<int64_t>& targets);
+  // The same at per_row tokens a row (ids [rows, per_row]; -1: none, its entry -inf): what an update that centers
+  // its scores reads at the sampler's head. A token's log-probability is the bits log_probs and a draw's head give.
+  std::vector<float> log_probs_at(const std::vector<int64_t>& ids, int64_t per_row);
   // A draw per row of the last call from softmax(logits / temperature), the noise addressed by (seeds[row],
   // positions[row]) (kernels::sample_gumbel_rows): the token that follows the row.
   std::vector<int64_t> sample(const std::vector<uint64_t>& seeds, const std::vector<int64_t>& positions, float temperature = 1.0f);
@@ -159,6 +162,15 @@ class Rollout {
   // all of them): on a long context the head's reads then stop growing with it. Like the list, a guess's business:
   // it changes how often drafts are right and never what is generated. Default: FRT_TRAIN_LM_DRAFT_WINDOW, else 0.
   void set_draft_window(int64_t rows);
+  // The sampler's head: with k > 0 the draws of a call also keep, per row, the k most probable tokens of the
+  // distribution the row's token was drawn from and their log-probabilities, read with head_ids() /
+  // head_log_probs() ([rows, k]) after sample(). 0: none. The order is the logits': a larger logit first, of equal
+  // ones the lower token. The log-probabilities never increase along a head; two different logits can round to
+  // one log-probability, and those two stay in their logits' order.
+  void set_heads(int64_t k);
+  int64_t heads() const { return heads_; }
+  const std::vector<int32_t>& head_ids() const { return drawn_.head_ids; }
+  const std::vector<float>& head_log_probs() const { return drawn_.head_log_probs; }
   int64_t draft_window() const { return draft_window_; }
   std::vector<std::vector<int64_t>> draft(const std::vector<DraftRow>& context, const std::vector<DraftRow>& queries, int64_t count, bool sampled,
                                           float temperature = 1.0f);
@@ -419,8 +431,12 @@ class Rollout {
     std::array<void*, 2> out{};
     std::vector<int64_t> tokens;
     std::vector<float> log_probs;
+    std::array<void*, 2> head_values{}, head_index{};  // the shares' own k largest logits and their tokens
+    std::vector<int32_t> head_ids;
+    std::vector<float> head_log_probs;
   };
   Drawn drawn_;
+  int64_t heads_ = 0;
   void queue_draws(const std::vector<uint64_t>& seeds, const std::vector<int64_t>& positions, float temperature);
   void read_draws();
   std::chrono::steady_clock::time_point lap_start_ = std::chrono::steady_clock::now();

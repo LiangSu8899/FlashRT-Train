@@ -39,6 +39,9 @@ class Request:
     # the answer
     tokens: list[int] = field(default_factory=list)
     log_probs: list[float] = field(default_factory=list)
+    # with the decoder's heads on: per token the k most probable tokens of its distribution, a piece per step
+    head_ids: list[np.ndarray] = field(default_factory=list)
+    head_log_probs: list[np.ndarray] = field(default_factory=list)
     stop_reason: Optional[str] = None  # "stop" | "length" | "aborted"
     held: int = 0  # rows of the prompt the session already held
     steps: int = 0  # decode steps the answer took
@@ -307,6 +310,9 @@ class Server:
             s.position = stream.position
             request.tokens += emitted
             request.log_probs += stream.log_probs
+            if stream.head_ids is not None:
+                request.head_ids.append(stream.head_ids)
+                request.head_log_probs.append(stream.head_log_probs)
             request.steps += 1
             self.stats["tokens"] += len(emitted)
             if emitted[-1] in request.stops:

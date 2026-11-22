@@ -41,26 +41,34 @@ double real(const std::string& text, const std::string& key, double fallback) {
   return v.empty() || v == "null" ? fallback : std::strtod(v.c_str(), nullptr);
 }
 
-}  // namespace
-
-Config Config::load(const std::string& dir) {
+// config.json's text, and the object under `key` in it (up to the matching brace), or empty.
+std::string read_config(const std::string& dir) {
   std::ifstream file(dir + "/config.json");
   if (!file) throw std::runtime_error("cannot open " + dir + "/config.json");
   std::stringstream buffer;
   buffer << file.rdbuf();
-  std::string text = buffer.str();
-  const size_t at = text.find("\"text_config\"");
-  if (at != std::string::npos) {
-    // the text decoder's object: up to the matching brace
-    const size_t open = text.find('{', at);
-    int depth = 0;
-    size_t close = open;
-    for (; close < text.size(); ++close) {
-      if (text[close] == '{') ++depth;
-      if (text[close] == '}' && --depth == 0) break;
-    }
-    text = text.substr(open, close - open + 1);
+  return buffer.str();
+}
+
+std::string object_of(const std::string& text, const std::string& key) {
+  const size_t at = text.find("\"" + key + "\"");
+  if (at == std::string::npos) return {};
+  const size_t open = text.find('{', at);
+  int depth = 0;
+  size_t close = open;
+  for (; close < text.size(); ++close) {
+    if (text[close] == '{') ++depth;
+    if (text[close] == '}' && --depth == 0) break;
   }
+  return text.substr(open, close - open + 1);
+}
+
+}  // namespace
+
+Config Config::load(const std::string& dir) {
+  std::string text = read_config(dir);
+  const std::string decoder = object_of(text, "text_config");  // the text decoder's object when the file holds the whole model's
+  if (!decoder.empty()) text = decoder;
   Config c;
   c.vocab = integer(text, "vocab_size");
   c.hidden = integer(text, "hidden_size");
@@ -104,6 +112,33 @@ Config Config::load(const std::string& dir) {
     for (int64_t i = 0; i < c.layers; ++i) c.full_attention[static_cast<size_t>(i)] = (i + 1) % 4 == 0;
   }
   if (c.value_heads % c.key_heads != 0 || c.heads % c.kv_heads != 0) throw std::runtime_error("config.json: head counts do not divide");
+  return c;
+}
+
+int64_t VisionConfig::side() const {
+  int64_t s = 0;
+  while ((s + 1) * (s + 1) <= positions) ++s;
+  return s;
+}
+
+VisionConfig VisionConfig::load(const std::string& dir) {
+  const std::string text = object_of(read_config(dir), "vision_config");
+  if (text.empty()) throw std::runtime_error("config.json: no vision_config");
+  VisionConfig c;
+  c.depth = integer(text, "depth");
+  c.hidden = integer(text, "hidden_size");
+  c.heads = integer(text, "num_heads");
+  c.intermediate = integer(text, "intermediate_size");
+  c.patch = integer(text, "patch_size");
+  c.temporal = integer(text, "temporal_patch_size");
+  c.merge = integer(text, "spatial_merge_size");
+  c.channels = integer(text, "in_channels", 3);
+  c.positions = integer(text, "num_position_embeddings");
+  c.out_hidden = integer(text, "out_hidden_size");
+  const std::string act = value_of(text, "hidden_act");
+  if (!act.empty() && act.find("gelu_pytorch_tanh") == std::string::npos) throw std::runtime_error("config.json: the image tower's MLP takes gelu_pytorch_tanh");
+  if (c.hidden % c.heads != 0 || c.head_dim() % 4 != 0) throw std::runtime_error("config.json: the image tower's head dimension must be a multiple of 4");
+  if (c.side() * c.side() != c.positions) throw std::runtime_error("config.json: the image tower's position table is not a square");
   return c;
 }
 

@@ -252,6 +252,58 @@ void sampler_checks() {
     report(taken && differ == 0 && refused, "norm rows: one launch == the sum, the rows' scale and the norm one after the other (" + std::to_string(differ) +
                                                 " codes differ; rows of 40 elements left to them: " + (refused ? "yes" : "no") + ")");
   }
+  // the k largest logits of a row and their tokens against a sort on the host: larger first, of equal ones the lower
+  // token; fp32 and bf16 logits, rows of equal values among them, a share's first token added
+  {
+    size_t differ = 0, cases = 0;
+    for (const auto& shape : {std::array<int64_t, 3>{5, 124028, 32}, std::array<int64_t, 3>{3, 60000, 5}, std::array<int64_t, 3>{2, 1000, 32},
+                              std::array<int64_t, 3>{1, 40, 32}}) {
+      const int64_t rows = shape[0], vocab = shape[1], k = shape[2], first = 1000;
+      uint32_t state = 7u + static_cast<uint32_t>(vocab);
+      std::vector<float> z(static_cast<size_t>(rows * vocab));
+      for (size_t i = 0; i < z.size(); ++i) {
+        state = state * 1664525u + 1013904223u;
+        const float v = (static_cast<float>(state >> 8) / 16777216.0f - 0.5f) * 30.0f;
+        z[i] = (i / static_cast<size_t>(vocab)) % 2 == 1 ? std::round(v) : v;  // every other row: many equal values
+      }
+      std::vector<uint16_t> zb(z.size());
+      for (size_t i = 0; i < z.size(); ++i) zb[i] = f32_to_bf16(z[i]);
+      for (int wide = 0; wide < 2; ++wide) {
+        const DeviceBuffer dz = wide ? upload(z) : upload(zb);
+        DeviceBuffer values(static_cast<size_t>(rows * k) * 4), index(static_cast<size_t>(rows * k) * 4),
+            scratch(static_cast<size_t>(kernels::top_rows_scratch_bytes(rows, k)));
+        if (wide) {
+          kernels::top_rows_f32(static_cast<const float*>(dz.data()), static_cast<float*>(values.data()), static_cast<int32_t*>(index.data()), rows, vocab, first, k,
+                                scratch.data());
+        } else {
+          kernels::top_rows_bf16(static_cast<const uint16_t*>(dz.data()), static_cast<float*>(values.data()), static_cast<int32_t*>(index.data()), rows, vocab, first, k,
+                                 scratch.data());
+        }
+        cuda_synchronize();
+        std::vector<float> got_values(static_cast<size_t>(rows * k));
+        std::vector<int32_t> got_index(got_values.size());
+        copy_device_to_host(got_values.data(), values.data(), got_values.size() * 4);
+        copy_device_to_host(got_index.data(), index.data(), got_index.size() * 4);
+        for (int64_t r = 0; r < rows; ++r) {
+          std::vector<std::pair<float, int32_t>> want(static_cast<size_t>(vocab));
+          for (int64_t i = 0; i < vocab; ++i)
+            want[static_cast<size_t>(i)] = {wide ? z[static_cast<size_t>(r * vocab + i)] : bf16_to_f32(zb[static_cast<size_t>(r * vocab + i)]), static_cast<int32_t>(i)};
+          std::sort(want.begin(), want.end(), [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+          for (int64_t j = 0; j < k; ++j) {
+            const size_t at = static_cast<size_t>(r * k + j);
+            if (j < vocab) {
+              differ += got_index[at] != want[static_cast<size_t>(j)].second + first || std::memcmp(&got_values[at], &want[static_cast<size_t>(j)].first, 4) != 0;
+            } else {
+              differ += got_index[at] != -1;
+            }
+          }
+        }
+        ++cases;
+      }
+    }
+    report(differ == 0, "top rows: the k largest logits of a row and their tokens == a sort on the host, " + std::to_string(cases) + " cases (" + std::to_string(differ) +
+                            " entries differ)");
+  }
   // the fused activation: silu then the product, each rounded, in one pass
   {
     const int64_t count = 200000;
@@ -435,6 +487,8 @@ struct Generated {
   std::vector<int64_t> tokens;
   std::vector<float> log_probs;
   int steps = 0;
+  std::vector<int32_t> head_ids;
+  std::vector<float> head_log_probs;
 };
 
 }  // namespace
@@ -487,6 +541,8 @@ int main(int argc, char** argv) {
         for (size_t s = 0; s < 2; ++s) {
           out[s].tokens.insert(out[s].tokens.end(), e[s].tokens.begin(), e[s].tokens.end());
           out[s].log_probs.insert(out[s].log_probs.end(), e[s].log_probs.begin(), e[s].log_probs.end());
+          out[s].head_ids.insert(out[s].head_ids.end(), e[s].head_ids.begin(), e[s].head_ids.end());
+          out[s].head_log_probs.insert(out[s].head_log_probs.end(), e[s].head_log_probs.begin(), e[s].head_log_probs.end());
           ++out[s].steps;
         }
       }
@@ -514,6 +570,72 @@ int main(int argc, char** argv) {
       std::snprintf(text, sizeof text, "drafts %s: tokens and log-probabilities == without drafts (%zu of %zu differ); %.2f tokens per step", names[mode], d,
                     2 * compared, per_step);
       report(d == 0 && compared == static_cast<size_t>(2 * want), text);
+    }
+    {  // the sampler's heads: they change no draw, drafts change none of them, and a head is the row's largest
+      const size_t k = 8;
+      rollout.set_heads(static_cast<int64_t>(k));
+      const std::vector<Generated> with = generate(0, seeds, {}), drafted = generate(3, seeds, truth);
+      rollout.set_heads(0);
+      size_t d = 0, order = 0, inside = 0, mass = 0, compared = 0;
+      for (size_t s = 0; s < 2; ++s) {
+        const size_t m = static_cast<size_t>(want);
+        for (size_t i = 0; i < m; ++i) {
+          d += with[s].tokens[i] != plain[s].tokens[i] || std::memcmp(&with[s].log_probs[i], &plain[s].log_probs[i], 4) != 0;
+          d += drafted[s].tokens[i] != plain[s].tokens[i];
+          double sum = 0.0;
+          for (size_t j = 0; j < k; ++j) {
+            const size_t at = i * k + j;
+            d += with[s].head_ids[at] != drafted[s].head_ids[at] || std::memcmp(&with[s].head_log_probs[at], &drafted[s].head_log_probs[at], 4) != 0;
+            if (j > 0) {
+              const bool sorted = with[s].head_log_probs[at - 1] > with[s].head_log_probs[at] ||
+                                  (with[s].head_log_probs[at - 1] == with[s].head_log_probs[at] && with[s].head_ids[at - 1] < with[s].head_ids[at]);
+              order += !sorted;
+            }
+            // the drawn token, when it is among them, with the log-probability the draw recorded
+            if (with[s].head_ids[at] == with[s].tokens[i]) inside += std::memcmp(&with[s].head_log_probs[at], &with[s].log_probs[i], 4) != 0;
+            sum += std::exp(static_cast<double>(with[s].head_log_probs[at]));
+          }
+          mass += !(sum <= 1.0 + 1e-4) || !(with[s].head_log_probs[i * k] >= with[s].log_probs[i]);
+          ++compared;
+        }
+      }
+      char text[260];
+      std::snprintf(text, sizeof text,
+                    "heads: draws unchanged and heads the same with drafts (%zu differ), each sorted (%zu not), the drawn token's entry == its log-probability "
+                    "(%zu not), a head's mass at most 1 and its first at least the drawn token's (%zu not), over %zu tokens",
+                    d, order, inside, mass, compared);
+      report(d + order + inside + mass == 0 && compared == static_cast<size_t>(2 * want), text);
+
+      // a stream's sequence given back as rows and scored: the sampled tokens' log-probabilities and, at the recorded
+      // heads' tokens, the heads' (log_probs_at), as bits
+      const size_t m = static_cast<size_t>(want);
+      std::vector<int64_t> seq(ids.begin(), ids.end()), seq_pos;
+      seq.insert(seq.end(), with[0].tokens.begin(), with[0].tokens.begin() + static_cast<long>(m) - 1);
+      const size_t rows = seq.size();
+      for (int axis = 1; axis < 4; ++axis) {
+        for (int64_t i = 0; i < n; ++i) seq_pos.push_back(pos4[static_cast<size_t>(axis * n + i)]);
+        for (size_t i = 1; i < m; ++i) seq_pos.push_back(pos4[static_cast<size_t>(n + n - 1)] + static_cast<int64_t>(i));
+      }
+      std::vector<int64_t> targets(seq.begin() + 1, seq.end()), at(rows * k, -1);
+      targets.push_back(with[0].tokens[m - 1]);
+      for (size_t i = 0; i < m; ++i)
+        for (size_t j = 0; j < k; ++j) at[(static_cast<size_t>(n) - 1 + i) * k + j] = with[0].head_ids[i * k + j];
+      rollout.reset(0);
+      rollout.append({{0, static_cast<int64_t>(rows), seq.data(), seq_pos.data()}});
+      const std::vector<float> scored = rollout.log_probs(targets), heads = rollout.log_probs_at(at, static_cast<int64_t>(k));
+      size_t token_diff = 0, head_diff = 0, empty = 0;
+      for (size_t i = 0; i < m; ++i) {
+        const size_t r = static_cast<size_t>(n) - 1 + i;
+        token_diff += std::memcmp(&scored[r], &with[0].log_probs[i], 4) != 0;
+        for (size_t j = 0; j < k; ++j) head_diff += std::memcmp(&heads[r * k + j], &with[0].head_log_probs[i * k + j], 4) != 0;
+      }
+      for (size_t r = 0; r + 1 < static_cast<size_t>(n); ++r)
+        for (size_t j = 0; j < k; ++j) empty += !(std::isinf(heads[r * k + j]) && heads[r * k + j] < 0);
+      std::snprintf(text, sizeof text,
+                    "scored again: the sampled tokens' log-probabilities (%zu of %zu differ) and the heads' at their tokens (%zu of %zu differ) == recorded; "
+                    "no token: -inf (%zu not)",
+                    token_diff, m, head_diff, m * k, empty);
+      report(token_diff + head_diff + empty == 0, text);
     }
     {
       const std::vector<Generated> other = generate(0, {seeds[1], seeds[0]}, {});

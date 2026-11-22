@@ -1463,6 +1463,12 @@ std::vector<uint8_t> Rollout::logits_bytes() {
   return all;
 }
 
+void Rollout::set_heads(int64_t k) {
+  if (k < 0 || k > 64) throw std::runtime_error("rollout: a head of 0 to 64 tokens");
+  heads_ = k;
+  drawn_.queued = false;  // draws already queued were queued without it
+}
+
 void Rollout::queue_draws(const std::vector<uint64_t>& seeds, const std::vector<int64_t>& positions, float temperature) {
   if (static_cast<int64_t>(seeds.size()) != rows_ || static_cast<int64_t>(positions.size()) != rows_) throw std::runtime_error("rollout: one seed and one position per row of the last call");
   const int64_t R = rows_;
@@ -1503,6 +1509,19 @@ void Rollout::queue_draws(const std::vector<uint64_t>& seeds, const std::vector<
       }
     }
     drawn_.out[static_cast<size_t>(part.index)] = token;
+    if (heads_ > 0) {  // the share's k largest logits: the head over the whole row is taken from the shares' on the host
+      float* values = static_cast<float*>(in.take(static_cast<size_t>(R * heads_) * 4));
+      int32_t* index = static_cast<int32_t*>(in.take(static_cast<size_t>(R * heads_) * 4));
+      void* top_scratch = in.take(static_cast<size_t>(kernels::top_rows_scratch_bytes(R, heads_)));
+      const int64_t count = shares() == 1 ? config_.vocab : part.vocab, first = shares() == 1 ? 0 : part.vocab_first;
+      if (wide) {
+        kernels::top_rows_f32(static_cast<const float*>(part.logits), values, index, R, count, first, heads_, top_scratch);
+      } else {
+        kernels::top_rows_bf16(static_cast<const uint16_t*>(part.logits), values, index, R, count, first, heads_, top_scratch);
+      }
+      drawn_.head_values[static_cast<size_t>(part.index)] = values;
+      drawn_.head_index[static_cast<size_t>(part.index)] = index;
+    }
   }
   drawn_.queued = true;
   drawn_.read = false;
@@ -1523,12 +1542,41 @@ void Rollout::read_draws() {
     std::memcpy(token[p].data(), block.data(), R * 8);
     std::memcpy(f[p].data(), block.data() + R * 8, R * 16);
   }
+  const size_t K = static_cast<size_t>(heads_);
+  std::vector<std::vector<float>> head_values(P, std::vector<float>(R * K));
+  std::vector<std::vector<int32_t>> head_index(P, std::vector<int32_t>(R * K));
+  if (K > 0) {
+    for (auto& owned : parts_) {
+      const size_t p = static_cast<size_t>(owned->index);
+      DeviceScope scope(owned->device);
+      copy_device_to_host(head_values[p].data(), drawn_.head_values[p], R * K * 4);
+      copy_device_to_host(head_index[p].data(), drawn_.head_index[p], R * K * 4);
+    }
+    drawn_.head_ids.assign(R * K, -1);
+    drawn_.head_log_probs.assign(R * K, -INFINITY);
+  }
+  // a row's head: the k largest of the shares' own (a larger logit first, of equal ones the lower token), each less
+  // the row's log sum exp the way the drawn token's is
+  std::vector<std::pair<float, int32_t>> candidates;
+  const auto head = [&](size_t r, const auto& log_prob_of) {
+    candidates.clear();
+    for (size_t p = 0; p < P; ++p)
+      for (size_t j = 0; j < K; ++j)
+        if (head_index[p][r * K + j] >= 0) candidates.emplace_back(head_values[p][r * K + j], head_index[p][r * K + j]);
+    std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+    for (size_t j = 0; j < std::min(K, candidates.size()); ++j) {
+      drawn_.head_ids[r * K + j] = candidates[j].second;
+      drawn_.head_log_probs[r * K + j] = log_prob_of(candidates[j].first);
+    }
+  };
   drawn_.tokens.assign(R, 0);
   drawn_.log_probs.assign(R, 0.0f);
   for (size_t r = 0; r < R; ++r) {
     if (P == 1) {
       drawn_.tokens[r] = token[0][r];
       drawn_.log_probs[r] = f[0][r];
+      const float lse = f[0][R + r];  // log_prob_rows': a token's log-probability is its logit less this, in fp32
+      if (K > 0) head(r, [&](float z) { return z - lse; });
       continue;
     }
     size_t winner = 0;  // shares in token order: a tie keeps the lower token
@@ -1539,7 +1587,9 @@ void Rollout::read_draws() {
     double top = -INFINITY, sum = 0.0;
     for (size_t p = 0; p < P; ++p) top = std::max(top, static_cast<double>(f[p][R + r]));
     for (size_t p = 0; p < P; ++p) sum += static_cast<double>(f[p][2 * R + r]) * std::exp(static_cast<double>(f[p][R + r]) - top);
-    drawn_.log_probs[r] = static_cast<float>(static_cast<double>(f[winner][3 * R + r]) - (top + std::log(sum)));
+    const double lse = top + std::log(sum);
+    drawn_.log_probs[r] = static_cast<float>(static_cast<double>(f[winner][3 * R + r]) - lse);
+    if (K > 0) head(r, [&](float z) { return static_cast<float>(static_cast<double>(z) - lse); });
   }
   drawn_.read = true;
 }
@@ -1608,6 +1658,74 @@ std::vector<float> Rollout::log_probs(const std::vector<int64_t>& targets) {
       if (t >= 0 && t < parts_[p]->vocab) target = static_cast<double>(got[p][static_cast<size_t>(2 * rows_ + r)]);
     }
     host[static_cast<size_t>(r)] = static_cast<float>(target - (top + std::log(sum)));
+  }
+  lap("sampling: log-probabilities");
+  return host;
+}
+
+std::vector<float> Rollout::log_probs_at(const std::vector<int64_t>& ids, int64_t per_row) {
+  if (per_row <= 0 || static_cast<int64_t>(ids.size()) != rows_ * per_row) throw std::runtime_error("rollout: per_row tokens for every row of the last call");
+  const size_t R = static_cast<size_t>(rows_), K = static_cast<size_t>(per_row), P = parts_.size();
+  const bool f32 = logits_dtype() == DType::F32;
+  // every share: the rows' (max, sum exp) once, and the logits at the tokens it holds, a column of them a launch
+  std::vector<float*> out(P);
+  std::vector<int64_t> local(R);
+  for (auto& owned : parts_) {
+    Part& part = *owned;
+    DeviceScope scope(part.device);
+    float* o = static_cast<float*>(part.inputs.take((2 + K) * R * 4));
+    out[static_cast<size_t>(part.index)] = o;
+    if (P == 1) {  // one share: the row's log sum exp as log_prob_rows computes it (o + R; o: a token's, unused)
+      std::fill(local.begin(), local.end(), 0);
+      const int64_t* zero = static_cast<const int64_t*>(part.inputs.put(local));
+      if (f32) {
+        kernels::log_prob_rows_f32(static_cast<const float*>(part.logits), zero, o, o + R, rows_, config_.vocab);
+      } else {
+        kernels::log_prob_rows_bf16(static_cast<const uint16_t*>(part.logits), zero, o, o + R, rows_, config_.vocab);
+      }
+    } else if (f32) {
+      kernels::max_sum_exp_rows_f32(static_cast<const float*>(part.logits), o, o + R, rows_, part.vocab);
+    } else {
+      kernels::max_sum_exp_rows_bf16(static_cast<const uint16_t*>(part.logits), o, o + R, rows_, part.vocab);
+    }
+    for (size_t j = 0; j < K; ++j) {
+      for (size_t r = 0; r < R; ++r) {
+        const int64_t t = ids[r * K + j] - part.vocab_first;
+        local[r] = t >= 0 && t < part.vocab ? t : -1;
+      }
+      const int64_t* index = static_cast<const int64_t*>(part.inputs.put(local));
+      if (f32) {
+        kernels::pick_rows_f32(static_cast<const float*>(part.logits), index, o + (2 + j) * R, rows_, part.vocab);
+      } else {
+        kernels::pick_rows_bf16(static_cast<const uint16_t*>(part.logits), index, o + (2 + j) * R, rows_, part.vocab);
+      }
+    }
+  }
+  std::vector<std::vector<float>> got(P, std::vector<float>((2 + K) * R));
+  for (auto& owned : parts_) {
+    DeviceScope scope(owned->device);
+    copy_device_to_host(got[static_cast<size_t>(owned->index)].data(), out[static_cast<size_t>(owned->index)], (2 + K) * R * 4);
+  }
+  // a token's log-probability: its logit less the row's log sum exp, the way a drawn token's and its head's are (one
+  // share: in fp32 from the share's own; more: from the shares' in share order, in fp64)
+  std::vector<float> host(R * K, -INFINITY);
+  for (size_t r = 0; r < R; ++r) {
+    double top = -INFINITY, sum = 0.0, lse = 0.0;
+    if (P > 1) {
+      for (const auto& g : got) top = std::max(top, static_cast<double>(g[r]));
+      for (const auto& g : got) sum += static_cast<double>(g[R + r]) * std::exp(static_cast<double>(g[r]) - top);
+      lse = top + std::log(sum);
+    }
+    for (size_t j = 0; j < K; ++j) {
+      const int64_t id = ids[r * K + j];
+      if (id < 0 || id >= config_.vocab) continue;  // no token: left at -inf
+      for (size_t p = 0; p < P; ++p) {
+        const int64_t t = id - parts_[p]->vocab_first;
+        if (t < 0 || t >= parts_[p]->vocab) continue;
+        const float z = got[p][(2 + j) * R + r];
+        host[r * K + j] = P == 1 ? z - got[0][R + r] : static_cast<float>(static_cast<double>(z) - lse);
+      }
+    }
   }
   lap("sampling: log-probabilities");
   return host;

@@ -339,6 +339,13 @@ void max_sum_exp_rows_f32(const float* logits, float* max_out, float* sum_out, i
 void max_sum_exp_rows_bf16(const uint16_t* logits, float* max_out, float* sum_out, int64_t rows, int64_t count);
 void pick_rows_f32(const float* logits, const int64_t* index, float* out, int64_t rows, int64_t count, int64_t first = 0);
 void pick_rows_bf16(const uint16_t* logits, const int64_t* index, float* out, int64_t rows, int64_t count, int64_t first = 0);
+// The k largest logits of every row of a share ([rows, count], the share's first token `first`) and their tokens:
+// values [rows, k] fp32 and index [rows, k], larger first, of equal ones the lower token first; -1 where a row has
+// no more. A row's result depends on the row alone. k up to 64; scratch: top_rows_scratch_bytes(rows, k) of this
+// device's memory.
+int64_t top_rows_scratch_bytes(int64_t rows, int64_t k);
+void top_rows_f32(const float* logits, float* values, int32_t* index, int64_t rows, int64_t count, int64_t first, int64_t k, void* scratch);
+void top_rows_bf16(const uint16_t* logits, float* values, int32_t* index, int64_t rows, int64_t count, int64_t first, int64_t k, void* scratch);
 // Two devices with peer access ordering their queues without the host: mark_sequence writes `sequence` to this
 // device's flag behind whatever its queue holds; wait_sequence, queued on the other device, returns once the peer's
 // flag has reached `sequence` (numbers only grow), so the kernels queued after it may read what the peer wrote before
@@ -561,5 +568,22 @@ void adamw_step_fused_master(uint16_t* param, const uint16_t* grad, float* maste
 void adamw_step_fused_master_f32(float* param, const float* grad, float* exp_avg, float* exp_avg_sq, int64_t n, float grad_scale, double lr,
                                  double beta1, double beta2, double eps, double weight_decay, double bias_correction1,
                                  double bias_correction2_sqrt);
+
+// ---- fp32 rows of a tower that computes in fp32 (rows_f32.cu) -----------------------------------------------
+// Every output element comes from its own row (or image) alone, with sums in a fixed order.
+// out = (x - mean) * inv * weight + bias from row_mean_inv_std_f32's statistics; out may alias x.
+void layer_norm_from_stats_f32(const float* x, const float* mean, const float* inv, const float* weight, const float* bias, float* out, int64_t rows,
+                               int64_t dim);
+void gelu_tanh_f32(const float* in, float* out, int64_t n);  // out may alias in
+void gelu_erf_f32(const float* in, float* out, int64_t n);   // the exact GELU; out may alias in
+// A projection's rows qkv [images * tokens, 3 * heads * head_dim] (q, k, v, each [heads, head_dim]) to head-major
+// q, k, v [images * heads, tokens, head_dim], q and k rotated on the way: x cos + rotate_half(x) sin with the tables
+// [tokens, head_dim] of an image's tokens, rotate_half(x) = (-x[half:], x[:half]).
+void rotary_heads_f32(const float* qkv, const float* cos_table, const float* sin_table, float* q, float* k, float* v, int64_t images, int64_t tokens,
+                      int64_t heads, int64_t head_dim);
+// Head-major [images * heads, tokens, head_dim] back to rows [images * tokens, heads * head_dim].
+void heads_to_rows_f32(const float* in, float* out, int64_t images, int64_t tokens, int64_t heads, int64_t head_dim);
+// x [rows, len] = softmax(x * scale) by row, in place.
+void softmax_rows_f32(float* x, float scale, int64_t rows, int64_t len);
 
 }  // namespace flashrt_train::kernels

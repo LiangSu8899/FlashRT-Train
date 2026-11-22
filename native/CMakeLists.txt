@@ -57,6 +57,7 @@ add_library(flashrt_train_native STATIC
   kernels/gated_delta.cu
   kernels/stream_linear.cu
   kernels/decoder_rows.cu
+  kernels/rows_f32.cu
   kernels/temporal.cu
   kernels/vision_attention.cu
   models/pi05/inputs.cpp
@@ -68,6 +69,7 @@ add_library(flashrt_train_native STATIC
   models/qwen3_5/rollout.cpp
   models/qwen3_5/decode.cpp
   models/qwen3_5/draft.cpp
+  models/qwen3_5/vision.cpp
 )
 target_include_directories(flashrt_train_native PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${FRT_TRAIN_CUBLAS_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 target_link_libraries(flashrt_train_native PUBLIC CUDA::cudart ${FRT_TRAIN_CUBLASLT_LIB} ${FRT_TRAIN_CUBLAS_LIB})

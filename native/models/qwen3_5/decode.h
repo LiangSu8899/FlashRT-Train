@@ -31,6 +31,10 @@ struct Stream {
 struct Emitted {
   std::vector<int64_t> tokens;     // 1 + the drafts that were right
   std::vector<float> log_probs;    // of each, under the distribution it was drawn from
+  // with Rollout::set_heads(k): the k most probable tokens of each one's distribution and their log-probabilities,
+  // k per emitted token
+  std::vector<int32_t> head_ids;
+  std::vector<float> head_log_probs;
 };
 
 class Decoder {

@@ -6,6 +6,7 @@
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -324,6 +325,104 @@ __global__ void pick_kernel(const T* logits, const int64_t* index, float* out, i
   out[row] = logit(logits + static_cast<int64_t>(row) * vocab, static_cast<int>(index[row] - first));
 }
 
+// The k largest logits of every row of a share and where they lie: larger first, of equal ones the lower index
+// first. A row is cut in slices; a block takes a slice's k, one value a round (every thread the best of its own
+// elements, the block the best of those, which then leaves the slice), and one block a row takes the k of the
+// slices' (the slices' lists are sorted: a slice offers its next). An index is -1 where a row has no more values.
+constexpr int kTopThreads = 256, kTopSegments = 64, kTopMost = 64;
+
+__device__ __forceinline__ void top_of_warp(float& best, int& at) {
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    const float other = __shfl_down_sync(0xffffffffu, best, offset);
+    const int other_at = __shfl_down_sync(0xffffffffu, at, offset);
+    if (other > best || (other == best && other_at < at)) {
+      best = other;
+      at = other_at;
+    }
+  }
+}
+
+template <typename T>
+__global__ void top_slice_kernel(const T* logits, float* values, int32_t* index, int vocab, int k, int segments) {
+  extern __shared__ float held[];  // the slice's values (a taken one becomes -inf), then a warp's best and its place
+  const int row = blockIdx.y, segment = blockIdx.x, t = threadIdx.x;
+  const int lo = static_cast<int>(static_cast<int64_t>(vocab) * segment / segments);
+  const int n = static_cast<int>(static_cast<int64_t>(vocab) * (segment + 1) / segments) - lo;
+  const T* z = logits + static_cast<int64_t>(row) * vocab + lo;
+  float* best_of = held + n;
+  int* at_of = reinterpret_cast<int*>(best_of + kTopThreads / 32);
+  for (int i = t; i < n; i += kTopThreads) held[i] = logit(z, i);
+  __syncthreads();
+  float* out_values = values + (static_cast<int64_t>(row) * segments + segment) * k;
+  int32_t* out_index = index + (static_cast<int64_t>(row) * segments + segment) * k;
+  for (int round = 0; round < k; ++round) {
+    float best = -INFINITY;
+    int at = INT_MAX;
+    for (int i = t; i < n; i += kTopThreads) {  // ascending: of equal ones the first
+      const float v = held[i];
+      if (v > best) {
+        best = v;
+        at = i;
+      }
+    }
+    top_of_warp(best, at);
+    if ((t & 31) == 0) {
+      best_of[t >> 5] = best;
+      at_of[t >> 5] = at;
+    }
+    __syncthreads();
+    if (t == 0) {
+      for (int w = 1; w < kTopThreads / 32; ++w) {
+        if (best_of[w] > best || (best_of[w] == best && at_of[w] < at)) {
+          best = best_of[w];
+          at = at_of[w];
+        }
+      }
+      out_values[round] = best;
+      out_index[round] = at == INT_MAX ? -1 : lo + at;
+      if (at != INT_MAX) held[at] = -INFINITY;
+    }
+    __syncthreads();
+  }
+}
+
+__global__ void top_join_kernel(const float* values, const int32_t* index, float* out_values, int32_t* out_index, int k, int segments, int first) {
+  __shared__ float best_of[kTopSegments / 32];
+  __shared__ int at_of[kTopSegments / 32];
+  __shared__ int taken;
+  const int row = blockIdx.x, t = threadIdx.x;
+  const float* v = values + (static_cast<int64_t>(row) * segments + t) * k;
+  const int32_t* ix = index + (static_cast<int64_t>(row) * segments + t) * k;
+  int next = 0;  // of this slice's list
+  for (int round = 0; round < k; ++round) {
+    const bool has = t < segments && next < k && ix[next] >= 0;
+    const int mine = has ? ix[next] : INT_MAX;
+    float best = has ? v[next] : -INFINITY;
+    int at = mine;
+    top_of_warp(best, at);
+    if ((t & 31) == 0) {
+      best_of[t >> 5] = best;
+      at_of[t >> 5] = at;
+    }
+    __syncthreads();
+    if (t == 0) {
+      for (int w = 1; w < kTopSegments / 32; ++w) {
+        if (best_of[w] > best || (best_of[w] == best && at_of[w] < at)) {
+          best = best_of[w];
+          at = at_of[w];
+        }
+      }
+      taken = at;
+      out_values[static_cast<int64_t>(row) * k + round] = best;
+      out_index[static_cast<int64_t>(row) * k + round] = at == INT_MAX ? -1 : first + at;
+    }
+    __syncthreads();
+    if (has && mine == taken) ++next;
+    __syncthreads();
+  }
+}
+
 __global__ void sum_round_kernel(const float* a, const float* b, uint16_t* out, int64_t count) {
   const int64_t i = (static_cast<int64_t>(blockIdx.y) * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= count) return;
@@ -559,6 +658,35 @@ void log_prob_rows_bf16(const uint16_t* logits, const int64_t* ids, float* log_p
 }
 
 int64_t sample_scratch_bytes(int64_t rows) { return rows * kDrawParts * static_cast<int64_t>(sizeof(DrawStage)); }
+
+int64_t top_rows_scratch_bytes(int64_t rows, int64_t k) { return rows * kTopSegments * k * 8; }
+
+namespace {
+template <typename T>
+void top_rows(const T* logits, float* values, int32_t* index, int64_t rows, int64_t count, int64_t first, int64_t k, void* scratch, const char* name) {
+  if (rows <= 0) return;
+  if (k < 1 || k > kTopMost) throw std::runtime_error(std::string(name) + ": 1 to 64 values a row");
+  if (scratch == nullptr) throw std::runtime_error(std::string(name) + ": needs its scratch (top_rows_scratch_bytes)");
+  const int segments = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(kTopSegments, count / (4 * k))));
+  float* slice_values = static_cast<float*>(scratch);
+  int32_t* slice_index = reinterpret_cast<int32_t*>(slice_values + rows * segments * k);
+  const size_t smem = (static_cast<size_t>(count / segments) + 1 + 2 * (kTopThreads / 32)) * sizeof(float);
+  if (smem > (48u << 10)) throw std::runtime_error(std::string(name) + ": a row of too many logits");
+  const auto stream = static_cast<cudaStream_t>(compute_stream());
+  top_slice_kernel<T><<<dim3(static_cast<unsigned>(segments), static_cast<unsigned>(rows)), kTopThreads, smem, stream>>>(
+      logits, slice_values, slice_index, static_cast<int>(count), static_cast<int>(k), segments);
+  top_join_kernel<<<static_cast<unsigned>(rows), kTopSegments, 0, stream>>>(slice_values, slice_index, values, index, static_cast<int>(k), segments,
+                                                                         static_cast<int>(first));
+  check_launch(name);
+}
+}  // namespace
+
+void top_rows_f32(const float* logits, float* values, int32_t* index, int64_t rows, int64_t count, int64_t first, int64_t k, void* scratch) {
+  top_rows(logits, values, index, rows, count, first, k, scratch, "top_rows_f32");
+}
+void top_rows_bf16(const uint16_t* logits, float* values, int32_t* index, int64_t rows, int64_t count, int64_t first, int64_t k, void* scratch) {
+  top_rows(logits, values, index, rows, count, first, k, scratch, "top_rows_bf16");
+}
 
 void sample_gumbel_rows_f32(const float* logits, const uint64_t* seed, const int64_t* position, const float* temperature, int64_t* token, int64_t rows,
                             int64_t vocab, void* scratch) {

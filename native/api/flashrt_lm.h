@@ -95,11 +95,23 @@ int frt_lm_step(frt_lm* lm, const frt_lm_rows* context, int32_t contexts, frt_lm
  * order, takes log p(targets[row] | the row's context). What a trainer's forward gives for the same tokens, so a
  * recorded trajectory can be replayed against it. */
 int frt_lm_score(frt_lm* lm, const frt_lm_rows* context, int32_t contexts, const int64_t* targets, float* log_probs);
+/* After frt_lm_score: the log-probabilities of per_row more tokens of every scored row (ids [rows][per_row], -1:
+ * none, its entry -inf), e.g. the sampler's recorded heads; log_probs [rows][per_row]. */
+int frt_lm_score_at(frt_lm* lm, const int64_t* ids, int64_t rows, int32_t per_row, float* log_probs);
 
 /* Drafts for the next step of the streams of the last frt_lm_step (the same array, in its order): `drafts` guesses
  * each of the tokens after a stream's next, written to its draft / drafts fields. sampled: with the noise of the draws
  * they guess. A decoder without a draft head writes none. */
 int frt_lm_propose(frt_lm* lm, frt_lm_stream* streams, int32_t count, int32_t drafts, int32_t sampled, float temperature);
+
+/* The sampler's head. With k > 0 (up to 64) every step keeps, for each token it emits, the k most probable tokens of
+ * the distribution the token was drawn from and their log-probabilities, in the logits' order: a larger logit
+ * first, of equal ones the lower token.
+ * frt_lm_heads gives those of the last frt_lm_step: ids and log_probs take [tokens, k] for the tokens the streams
+ * emitted, stream after stream in each stream's order; *tokens is their number (capacity: the tokens the arrays
+ * hold). 0 (the default): none kept. */
+int frt_lm_set_heads(frt_lm* lm, int32_t k);
+int frt_lm_heads(frt_lm* lm, int32_t* ids, float* log_probs, int64_t capacity, int64_t* tokens);
 
 /* Seconds the decoder has spent queueing its calls and in all, since it was made (the host's accounting). */
 int frt_lm_times(frt_lm* lm, double* queue_seconds, double* step_seconds, double* propose_seconds);
@@ -107,6 +119,24 @@ int frt_lm_times(frt_lm* lm, double* queue_seconds, double* step_seconds, double
 /* Calls whose device work was captured as graphs, calls replayed from them, captures given up, since the decoder
  * was made (all zero under FRT_TRAIN_LM_GRAPH=0, which queues every launch by itself). */
 int frt_lm_graphs(frt_lm* lm, int64_t* captured, int64_t* replayed, int64_t* given_up);
+
+/* The family's image tower (models/qwen3_5/vision.h): images to the rows a session is given in place of its image
+ * tokens' embeddings (frt_lm_rows.embeds of an fp32 decoder; a bf16 decoder takes them rounded). It is its own
+ * object on one device, used from one thread at a time. */
+typedef struct frt_lm_vision frt_lm_vision;
+
+typedef struct frt_lm_vision_info {
+  int64_t patch, temporal, merge, channels; /* an image row: channels * temporal * patch * patch values */
+  int64_t out_hidden;                       /* the decoder's width */
+} frt_lm_vision_info;
+
+int frt_lm_vision_create(const char* model_dir, int32_t device, frt_lm_vision** out);
+void frt_lm_vision_destroy(frt_lm_vision* tower);
+int frt_lm_vision_get_info(frt_lm_vision* tower, frt_lm_vision_info* info);
+/* `images` single-frame images in the family's processor layout: grid_thw [images][3] = (1, h, w) in patches, pixels
+ * fp32 [sum of h * w, channels * temporal * patch * patch] with the patches of a merge block together; out fp32
+ * [sum of h * w / merge^2, out_hidden]. An image's rows do not depend on the other images of the call. */
+int frt_lm_vision_encode(frt_lm_vision* tower, const float* pixels, const int64_t* grid_thw, int32_t images, float* out);
 
 #ifdef __cplusplus
 }

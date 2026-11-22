@@ -91,6 +91,9 @@ class Stream:
     limit: int = 0  # the most tokens the next step may emit; 0: no limit
     tokens: list[int] = field(default_factory=list)  # what the last step emitted
     log_probs: list[float] = field(default_factory=list)
+    # with Decoder.set_heads(k): per emitted token the k most probable tokens of its distribution, [emitted, k]
+    head_ids: Optional[np.ndarray] = None
+    head_log_probs: Optional[np.ndarray] = None
 
 
 _lib = None
@@ -174,6 +177,12 @@ class Decoder:
         """The draft head's attention looks at a session's last ``rows`` keys (0: all): drafts only, not what is generated."""
         _check(self._lib.frt_lm_set_draft_window(self._handle, ctypes.c_int64(rows)))
 
+    def set_heads(self, k: int) -> None:
+        """The sampler's head: every step then gives each stream, for the tokens it emits, the ``k`` most probable tokens of
+        the distribution each was drawn from and their log-probabilities (``head_ids`` / ``head_log_probs``). 0: none."""
+        _check(self._lib.frt_lm_set_heads(self._handle, ctypes.c_int32(k)))
+        self.heads = int(k)
+
     def step(self, context: Sequence[Rows], streams: Sequence[Stream], temperature: float = 1.0, stops: Sequence[int] = ()) -> None:
         """One call of the decoder. Every stream's ``tokens`` / ``log_probs`` are what it emitted; its ``next`` and
         ``position`` are advanced, its drafts cleared."""
@@ -198,6 +207,19 @@ class Decoder:
             s.tokens = [int(native[i].tokens[j]) for j in range(n)]
             s.log_probs = [float(native[i].log_probs[j]) for j in range(n)]
             s.next, s.position, s.drafts = int(native[i].next), int(native[i].position), []
+        if getattr(self, "heads", 0):
+            total = sum(len(s.tokens) for s in streams)
+            ids = np.empty((max(total, 1), self.heads), dtype=np.int32)
+            log_probs = np.empty((max(total, 1), self.heads), dtype=np.float32)
+            got = ctypes.c_int64()
+            _check(self._lib.frt_lm_heads(self._handle, ids.ctypes.data_as(ctypes.c_void_p), log_probs.ctypes.data_as(ctypes.c_void_p),
+                                          ctypes.c_int64(total), ctypes.byref(got)))
+            if got.value != total:
+                raise RuntimeError(f"{got.value} heads for {total} emitted tokens")
+            at = 0
+            for s in streams:
+                s.head_ids, s.head_log_probs = ids[at : at + len(s.tokens)], log_probs[at : at + len(s.tokens)]
+                at += len(s.tokens)
         self._last = native  # the streams of this step, as the library advanced them: what propose() is asked about
         self._last_count = len(streams)
 
@@ -232,6 +254,14 @@ class Decoder:
         self._last_count = -1
         return out
 
+    def score_at(self, ids: np.ndarray) -> np.ndarray:
+        """After score: the log-probabilities of more tokens of every scored row (ids [rows, k]; -1: none, -inf)."""
+        t = np.ascontiguousarray(ids, dtype=np.int64)
+        out = np.empty(t.shape, dtype=np.float32)
+        _check(self._lib.frt_lm_score_at(self._handle, t.ctypes.data_as(ctypes.c_void_p), ctypes.c_int64(t.shape[0]), ctypes.c_int32(t.shape[1]),
+                                         out.ctypes.data_as(ctypes.c_void_p)))
+        return out
+
     def propose(self, streams: Sequence[Stream], drafts: int, sampled: bool = True, temperature: float = 1.0) -> None:
         """Drafts for the next step of the streams of the last ``step`` (all of them, in its order), into their
         ``drafts``."""
@@ -254,3 +284,47 @@ class Decoder:
             _check(self._lib.frt_lm_graphs(self._handle, *[ctypes.byref(c) for c in counts]))
             times.update(graphs_captured=counts[0].value, graphs_replayed=counts[1].value, graphs_given_up=counts[2].value)
         return times
+
+
+class _VisionInfo(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_int64) for name in ("patch", "temporal", "merge", "channels", "out_hidden")]
+
+
+class Vision:
+    """The family's image tower (native/models/qwen3_5/vision.h) on one device: images in the family's processor
+    layout to the rows a decoder takes in place of its image tokens' embeddings."""
+
+    def __init__(self, model_dir: str, device: int = 0) -> None:
+        lib = _load()
+        lib.frt_lm_vision_destroy.argtypes = [ctypes.c_void_p]
+        lib.frt_lm_vision_destroy.restype = None
+        handle = ctypes.c_void_p()
+        _check(lib.frt_lm_vision_create(model_dir.encode(), ctypes.c_int32(device), ctypes.byref(handle)))
+        self._lib, self._handle = lib, handle
+        info = _VisionInfo()
+        _check(lib.frt_lm_vision_get_info(handle, ctypes.byref(info)))
+        self.patch, self.temporal, self.merge, self.channels, self.hidden = info.patch, info.temporal, info.merge, info.channels, info.out_hidden
+        self.inputs = self.channels * self.temporal * self.patch * self.patch
+
+    def close(self) -> None:
+        if self._handle:
+            self._lib.frt_lm_vision_destroy(self._handle)
+            self._handle = None
+
+    def __del__(self) -> None:  # pragma: no cover
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def encode(self, pixels: np.ndarray, grid_thw: np.ndarray) -> np.ndarray:
+        """pixels fp32 [patches, inputs], grid_thw [images, 3] = (1, h, w) in patches -> fp32 [rows, hidden]."""
+        px = np.ascontiguousarray(pixels, dtype=np.float32)
+        grid = np.ascontiguousarray(grid_thw, dtype=np.int64).reshape(-1, 3)
+        patches = int((grid[:, 1] * grid[:, 2]).sum())
+        if px.shape != (patches, self.inputs):
+            raise ValueError(f"pixels {px.shape} for grids of {patches} patches of {self.inputs} values")
+        out = np.empty((patches // (self.merge * self.merge), self.hidden), dtype=np.float32)
+        _check(self._lib.frt_lm_vision_encode(self._handle, px.ctypes.data_as(ctypes.c_void_p), grid.ctypes.data_as(ctypes.c_void_p), ctypes.c_int32(len(grid)),
+                                              out.ctypes.data_as(ctypes.c_void_p)))
+        return out

@@ -1,5 +1,6 @@
 #include "api/flashrt_lm.h"
 
+#include <algorithm>
 #include <chrono>
 #include <exception>
 #include <memory>
@@ -9,6 +10,7 @@
 
 #include "core/cuda_buffer.h"
 #include "models/qwen3_5/decode.h"
+#include "models/qwen3_5/vision.h"
 
 using namespace flashrt_train;
 
@@ -16,7 +18,13 @@ struct frt_lm {
   std::unique_ptr<qwen3_5::Rollout> rollout;
   std::unique_ptr<qwen3_5::Decoder> decoder;
   std::vector<qwen3_5::Stream> last;  // the streams of the last step, for propose
+  std::vector<int32_t> head_ids;      // the heads of the last step's emitted tokens, stream after stream
+  std::vector<float> head_log_probs;
   double step_seconds = 0.0, propose_seconds = 0.0;
+};
+
+struct frt_lm_vision {
+  std::unique_ptr<qwen3_5::Vision> tower;
 };
 
 namespace {
@@ -159,6 +167,12 @@ int frt_lm_step(frt_lm* lm, const frt_lm_rows* context, int32_t contexts, frt_lm
       out.position = s[static_cast<size_t>(i)].position;
       out.drafts = 0;
     }
+    lm->head_ids.clear();
+    lm->head_log_probs.clear();
+    for (const qwen3_5::Emitted& got : e) {
+      lm->head_ids.insert(lm->head_ids.end(), got.head_ids.begin(), got.head_ids.end());
+      lm->head_log_probs.insert(lm->head_log_probs.end(), got.head_log_probs.begin(), got.head_log_probs.end());
+    }
     lm->last = s;
     lm->step_seconds += now() - t0;
   });
@@ -179,6 +193,14 @@ int frt_lm_score(frt_lm* lm, const frt_lm_rows* context, int32_t contexts, const
     const std::vector<float> got = lm->rollout->log_probs(std::vector<int64_t>(targets, targets + total));
     for (int64_t i = 0; i < total; ++i) log_probs[i] = got[static_cast<size_t>(i)];
     lm->last.clear();
+  });
+}
+
+int frt_lm_score_at(frt_lm* lm, const int64_t* ids, int64_t rows, int32_t per_row, float* log_probs) {
+  return guarded([&] {
+    need(lm != nullptr && ids != nullptr && log_probs != nullptr && rows > 0 && per_row > 0, "frt_lm_score_at: null argument");
+    const std::vector<float> got = lm->rollout->log_probs_at(std::vector<int64_t>(ids, ids + rows * per_row), per_row);
+    std::copy(got.begin(), got.end(), log_probs);
   });
 }
 
@@ -208,12 +230,58 @@ int frt_lm_times(frt_lm* lm, double* queue_seconds, double* step_seconds, double
   });
 }
 
+int frt_lm_set_heads(frt_lm* lm, int32_t k) {
+  return guarded([&] {
+    need(lm != nullptr && k >= 0 && k <= 64, "frt_lm_set_heads: null decoder, or a head of more than 64 tokens");
+    lm->rollout->set_heads(k);
+  });
+}
+
+int frt_lm_heads(frt_lm* lm, int32_t* ids, float* log_probs, int64_t capacity, int64_t* tokens) {
+  return guarded([&] {
+    need(lm != nullptr && tokens != nullptr, "frt_lm_heads: null argument");
+    const int64_t k = lm->rollout->heads();
+    const int64_t n = k > 0 ? static_cast<int64_t>(lm->head_ids.size()) / k : 0;
+    *tokens = n;
+    if (n == 0) return;
+    need(ids != nullptr && log_probs != nullptr && capacity >= n, "frt_lm_heads: arrays for fewer tokens than the last step emitted");
+    std::copy(lm->head_ids.begin(), lm->head_ids.end(), ids);
+    std::copy(lm->head_log_probs.begin(), lm->head_log_probs.end(), log_probs);
+  });
+}
+
 int frt_lm_graphs(frt_lm* lm, int64_t* captured, int64_t* replayed, int64_t* given_up) {
   return guarded([&] {
     need(lm != nullptr, "frt_lm_graphs: null decoder");
     if (captured != nullptr) *captured = lm->rollout->step_captures;
     if (replayed != nullptr) *replayed = lm->rollout->step_replays;
     if (given_up != nullptr) *given_up = lm->rollout->step_refused;
+  });
+}
+
+int frt_lm_vision_create(const char* model_dir, int32_t device, frt_lm_vision** out) {
+  return guarded([&] {
+    need(model_dir != nullptr && out != nullptr, "frt_lm_vision_create: null argument");
+    auto v = std::make_unique<frt_lm_vision>();
+    v->tower = std::make_unique<qwen3_5::Vision>(model_dir, device);
+    *out = v.release();
+  });
+}
+
+void frt_lm_vision_destroy(frt_lm_vision* tower) { delete tower; }
+
+int frt_lm_vision_get_info(frt_lm_vision* tower, frt_lm_vision_info* info) {
+  return guarded([&] {
+    need(tower != nullptr && info != nullptr, "frt_lm_vision_get_info: null argument");
+    const qwen3_5::VisionConfig& c = tower->tower->config();
+    *info = frt_lm_vision_info{c.patch, c.temporal, c.merge, c.channels, c.out_hidden};
+  });
+}
+
+int frt_lm_vision_encode(frt_lm_vision* tower, const float* pixels, const int64_t* grid_thw, int32_t images, float* out) {
+  return guarded([&] {
+    need(tower != nullptr && images >= 0 && (images == 0 || (pixels != nullptr && grid_thw != nullptr && out != nullptr)), "frt_lm_vision_encode: null argument");
+    tower->tower->encode(pixels, grid_thw, images, out);
   });
 }
 

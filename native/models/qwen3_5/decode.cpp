@@ -54,6 +54,7 @@ std::vector<Emitted> Decoder::step(std::vector<Stream>& streams, const std::vect
   }
   const std::vector<int64_t> draws = rollout_.sample(seeds, draw_at, temperature);
   const std::vector<float> log_probs = rollout_.log_probs(draws);
+  const size_t heads = static_cast<size_t>(rollout_.heads());
   std::vector<Emitted> out(n);
   last_.assign(n, Last{});
   for (size_t i = 0; i < n; ++i) {
@@ -71,6 +72,12 @@ std::vector<Emitted> Decoder::step(std::vector<Stream>& streams, const std::vect
     for (size_t j = 0; j <= right; ++j) {
       out[i].tokens.push_back(draws[at + j]);
       out[i].log_probs.push_back(log_probs[at + j]);
+      if (heads > 0) {
+        const auto first = static_cast<std::ptrdiff_t>((at + j) * heads);
+        out[i].head_ids.insert(out[i].head_ids.end(), rollout_.head_ids().begin() + first, rollout_.head_ids().begin() + first + static_cast<std::ptrdiff_t>(heads));
+        out[i].head_log_probs.insert(out[i].head_log_probs.end(), rollout_.head_log_probs().begin() + first,
+                                     rollout_.head_log_probs().begin() + first + static_cast<std::ptrdiff_t>(heads));
+      }
     }
     if (this->replay) {
       s.accepted.assign(drafts[i].begin(), drafts[i].begin() + static_cast<std::ptrdiff_t>(right));

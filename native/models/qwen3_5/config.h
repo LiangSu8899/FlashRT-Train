@@ -28,4 +28,22 @@ struct Config {
   static Config load(const std::string& dir);
 };
 
+// The family's image tower (the checkpoint's "vision_config"): patches of an image to a pre-norm transformer with a
+// learned position table interpolated to the image's grid and a two-axis rotary embedding on q and k, then every
+// merge x merge block of patches joined into one row of the decoder's width.
+struct VisionConfig {
+  int64_t depth = 0, hidden = 0, heads = 0, intermediate = 0;
+  int64_t patch = 0, temporal = 0, merge = 0, channels = 3;
+  int64_t positions = 0;   // rows of the position table (a square)
+  int64_t out_hidden = 0;  // the decoder's width
+  float norm_eps = 1e-6f;
+  double rope_theta = 1e4;
+
+  int64_t head_dim() const { return hidden / heads; }
+  int64_t patch_inputs() const { return channels * temporal * patch * patch; }
+  int64_t side() const;  // of the position table
+
+  static VisionConfig load(const std::string& dir);
+};
+
 }  // namespace flashrt_train::qwen3_5

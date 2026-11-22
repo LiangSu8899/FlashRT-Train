@@ -1,0 +1,69 @@
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "core/arena.h"
+#include "core/blas.h"
+#include "core/cuda_buffer.h"
+#include "models/qwen3_5/config.h"
+
+// The Qwen3.5 family's image tower: an image's patches to the rows the decoder takes in place of its image tokens'
+// embeddings (frt_lm_rows.embeds).
+//
+// Arithmetic: fp32 throughout, as the family's hosts keep the tower (out of autocast, fp32 weights): fp32 products
+// with fp32 accumulation, norms and the softmax in a fixed order. An image's rows depend on the image alone: the
+// products run one algorithm whatever the number of images of a call (Blas's width invariance, pinned at one image),
+// and every other kernel computes a row from that row or an image from that image.
+//
+// Layout (the family's processor): an image of h x w patches arrives as rows [h * w, channels * temporal * patch *
+// patch] with the patches of every merge x merge block together, blocks in raster order; the tower keeps that order,
+// so the merger joins consecutive rows.
+namespace flashrt_train::qwen3_5 {
+
+class Vision {
+ public:
+  // dir: config.json (vision_config) and model*.safetensors (model.visual.*, fp32). The tower lives on `device`.
+  Vision(const std::string& dir, int device);
+  ~Vision();
+  Vision(const Vision&) = delete;
+  Vision& operator=(const Vision&) = delete;
+
+  const VisionConfig& config() const { return config_; }
+  int device() const { return device_; }
+  // Rows an image of h x w patches gives the decoder.
+  int64_t tokens(int64_t h, int64_t w) const { return h * w / (config_.merge * config_.merge); }
+
+  // `images` single-frame images: grid [images][3] = (1, h, w) in patches (h and w multiples of merge), pixels fp32
+  // [sum of h * w, patch_inputs] image after image; out fp32 [sum of tokens(h, w), out_hidden], on the host.
+  void encode(const float* pixels, const int64_t* grid, int64_t images, float* out);
+
+  // Tests: when set, every stage's output of the calls that follow is read back and appended, image after image:
+  // [0] the patch embedding (before the position table), [1 + i] block i, on the host.
+  std::vector<std::vector<float>>* taps = nullptr;
+
+ private:
+  struct Tables {  // of a grid: the position table interpolated to it and the rotary tables, in the tower's row order
+    DeviceBuffer position, cos, sin;
+  };
+  const Tables& tables(int64_t h, int64_t w);
+  const float* param(const std::string& name) const;
+  float* floats(int64_t n) { return static_cast<float*>(arena_->alloc(static_cast<size_t>(n) * sizeof(float))); }
+  void tap(size_t stage, const float* device, int64_t n);
+  void group(const float* pixels, int64_t images, int64_t h, int64_t w, float* out);
+  void block(int64_t layer, float* x, int64_t images, int64_t tokens, const Tables& t);
+
+  VisionConfig config_;
+  int device_;
+  std::map<std::string, DeviceBuffer> params_;
+  std::vector<float> position_table_;  // [positions, hidden], on the host: interpolated per grid
+  std::map<std::pair<int64_t, int64_t>, Tables> tables_;
+  std::unique_ptr<Blas> blas_;
+  std::unique_ptr<Arena> arena_;
+};
+
+}  // namespace flashrt_train::qwen3_5
