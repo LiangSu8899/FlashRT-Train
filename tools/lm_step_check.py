@@ -130,7 +130,7 @@ def main() -> int:
         opt.add_vision(tower.vision)
     extra = {}
     if a.long:
-        extra = dict(long_rows=0, long_stride=1, boundary_dir=tempfile.mkdtemp(prefix="frt_lm_step_check_"))
+        extra = dict(long_rows=0, long_stride=1, boundary_dir=tempfile.mkdtemp(prefix="frt_lm_step_check_"), short_rows=0)
     out = update_mod.update_step(dec, opt, samples, a.lr, image_token, chunk=32, stride=2, check=True, tower=tower, pixel_dtype="fp32", **extra)
     expect(out["same_bits"] == out["compared"] and out["head_same_bits"] == out["head_compared"],
            f"scores: the sampled tokens {out['same_bits']} of {out['compared']}, the heads' {out['head_same_bits']} of {out['head_compared']} the sampler's bits")

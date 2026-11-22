@@ -1,11 +1,16 @@
 #pragma once
 
 #include <array>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -180,6 +185,7 @@ class Update {
   // the trajectory
   int64_t stride_;
   bool plain_delta_ = false;  // the Gated DeltaNet's backward in the plain form (the reference)
+  bool fused_softmax_ = false;  // the attention's softmaxes and their bf16 casts in one pass each (the same bits)
   int64_t rows_ = 0;
   int32_t session_ = 0;
   std::vector<int64_t> input_ids_, input_pos_;  // the trajectory's rows as given (pos [3][rows])
@@ -194,9 +200,29 @@ class Update {
   int boundary_fd_ = -1;
   bool boundary_direct_ = false;
   std::vector<int64_t> boundary_at_;  // [2 layers + 1]: -1 for a boundary not kept
-  PinnedBuffer boundary_stage_;
+  PinnedBuffer boundary_stage_;       // the reads'
+  // the forward's writes: a chunk's rows copied to a stage of a ring on the compute stream (an event after the copy),
+  // written to the file by a thread in the order queued while the forward goes on; flushed before the file is read
+  struct WriteStage {
+    PinnedBuffer buffer;
+    void* event = nullptr;
+    bool busy = false;
+  };
+  struct Write {
+    size_t stage;
+    int64_t offset, bytes;
+  };
+  std::vector<WriteStage> write_stages_;
+  size_t next_write_ = 0, writes_pending_ = 0;
+  std::deque<Write> writes_;
+  bool writer_stop_ = false;
+  std::exception_ptr writer_error_;
+  std::mutex write_mu_;
+  std::condition_variable write_cv_;
+  std::thread writer_;
   void boundary_write(int64_t boundary, int64_t first_row, const void* device, int64_t rows);
   void boundary_read(int64_t boundary, void* device);
+  void flush_writes();
   int64_t span_first_ = -1, span_last_ = -1;  // the span whose boundaries the device holds
   DeviceBuffer adjoint_, spare_;              // [rows, hidden] fp32, the first share's device
   double squares_ = 0.0;

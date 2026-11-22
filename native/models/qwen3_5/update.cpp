@@ -56,6 +56,10 @@ Update::Update(Rollout& rollout, int64_t chunk, int64_t stride) : rollout_(rollo
   if (rollout_.profile() != Profile::fp32_stream) throw std::runtime_error("update: the fp32_stream profile only");
   if (chunk_ <= 0) throw std::runtime_error("update: a chunk of no rows");
   if (stride_ < 0) throw std::runtime_error("update: a negative stride");
+  if (const char* how = std::getenv("FRT_TRAIN_LM_ATTENTION_SOFTMAX")) {  // a candidate until timed on the target
+    if (std::string(how) != "fused" && std::string(how) != "split") throw std::runtime_error("FRT_TRAIN_LM_ATTENTION_SOFTMAX: fused or split");
+    fused_softmax_ = std::string(how) == "fused";
+  }
   if (const char* form = std::getenv("FRT_TRAIN_LM_DELTA_BACKWARD")) {
     if (std::string(form) != "plain" && std::string(form) != "columns") throw std::runtime_error("FRT_TRAIN_LM_DELTA_BACKWARD: plain or columns");
     plain_delta_ = std::string(form) == "plain";
@@ -77,6 +81,7 @@ void Update::set_stride(int64_t stride) {
 }
 
 void Update::set_boundary_dir(const std::string& dir) {
+  flush_writes();
   if (boundary_fd_ >= 0) ::close(std::exchange(boundary_fd_, -1));
   boundary_dir_ = dir;
   if (dir.empty()) return;
@@ -108,20 +113,77 @@ void transfer(bool writing, int fd, void* buffer, int64_t bytes, int64_t offset)
 constexpr int64_t kBoundaryStage = int64_t{64} << 20;  // bytes of a boundary between the device and the file at a time
 }  // namespace
 
-// a chunk's rows of a kept boundary into its place in the file, through the page-locked stage (the rows' offset is a
+constexpr size_t kWriteStages = 16;  // the forward's writes in flight
+constexpr int64_t kWriteStage = int64_t{8} << 20;
+
+// a chunk's rows of a kept boundary into its place in the file, through a stage of the ring (the rows' offset is a
 // multiple of the chunk's bytes; the tail of a write past the rows lands in the boundary's padding)
 void Update::boundary_write(int64_t boundary, int64_t first_row, const void* device, int64_t rows) {
   const int64_t H = rollout_.config().hidden, row_bytes = H * 4;
+  if (write_stages_.empty()) {
+    write_stages_.resize(kWriteStages);
+    for (WriteStage& st : write_stages_) {
+      st.buffer = PinnedBuffer(static_cast<size_t>(kWriteStage + kAlign));
+      st.event = event_create();  // on the lead device, the one the forward's boundaries are on
+    }
+    writer_ = std::thread([this] {
+      for (;;) {
+        Write w{};
+        {
+          std::unique_lock<std::mutex> lock(write_mu_);
+          write_cv_.wait(lock, [&] { return writer_stop_ || !writes_.empty(); });
+          if (writes_.empty()) return;
+          w = writes_.front();
+          writes_.pop_front();
+        }
+        try {
+          event_synchronize(write_stages_[w.stage].event);
+          transfer(true, boundary_fd_, write_stages_[w.stage].buffer.data(), aligned(w.bytes), w.offset);
+        } catch (...) {
+          std::lock_guard<std::mutex> lock(write_mu_);
+          if (!writer_error_) writer_error_ = std::current_exception();
+        }
+        {
+          std::lock_guard<std::mutex> lock(write_mu_);
+          write_stages_[w.stage].busy = false;
+          --writes_pending_;
+        }
+        write_cv_.notify_all();
+      }
+    });
+  }
   const char* src = static_cast<const char*>(device);
   for (int64_t done = 0; done < rows;) {
-    const int64_t n = std::min(rows - done, kBoundaryStage / row_bytes);
-    copy_bytes(boundary_stage_.data(), src + done * row_bytes, static_cast<size_t>(n * row_bytes));
-    transfer(true, boundary_fd_, boundary_stage_.data(), aligned(n * row_bytes), boundary_at_[static_cast<size_t>(boundary)] + (first_row + done) * row_bytes);
+    const int64_t n = std::min(rows - done, kWriteStage / row_bytes);
+    size_t k;
+    {
+      std::unique_lock<std::mutex> lock(write_mu_);
+      write_cv_.wait(lock, [&] { return writer_error_ != nullptr || !write_stages_[next_write_].busy; });
+      if (writer_error_) std::rethrow_exception(writer_error_);
+      k = next_write_;
+      next_write_ = (next_write_ + 1) % write_stages_.size();
+      write_stages_[k].busy = true;
+      ++writes_pending_;
+    }
+    copy_device_to_host_async(write_stages_[k].buffer.data(), src + done * row_bytes, static_cast<size_t>(n * row_bytes));  // behind the rows' work
+    event_record(write_stages_[k].event);
+    {
+      std::lock_guard<std::mutex> lock(write_mu_);
+      writes_.push_back(Write{k, boundary_at_[static_cast<size_t>(boundary)] + (first_row + done) * row_bytes, n * row_bytes});
+    }
+    write_cv_.notify_all();
     done += n;
   }
 }
 
+void Update::flush_writes() {
+  std::unique_lock<std::mutex> lock(write_mu_);
+  write_cv_.wait(lock, [&] { return writes_pending_ == 0 || writer_error_ != nullptr; });
+  if (writer_error_) std::rethrow_exception(writer_error_);
+}
+
 void Update::boundary_read(int64_t boundary, void* device) {
+  flush_writes();
   const int64_t H = rollout_.config().hidden, row_bytes = H * 4, total = rows_ * row_bytes;
   for (int64_t done = 0; done < total;) {
     const int64_t n = std::min(total - done, kBoundaryStage / row_bytes * row_bytes);
@@ -132,6 +194,19 @@ void Update::boundary_read(int64_t boundary, void* device) {
 }
 
 Update::~Update() {
+  if (writer_.joinable()) {
+    {
+      std::lock_guard<std::mutex> lock(write_mu_);
+      writer_stop_ = true;
+    }
+    write_cv_.notify_all();
+    writer_.join();
+  }
+  {
+    DeviceScope scope(rollout_.lead_part().device);
+    for (WriteStage& st : write_stages_)
+      if (st.event != nullptr) event_destroy(st.event);
+  }
   if (boundary_fd_ >= 0) ::close(boundary_fd_);
   {
     DeviceScope scope(rollout_.lead_part().device);
@@ -306,6 +381,7 @@ void Update::forward(const SessionRows& rows, const std::vector<int64_t>& target
     if (stride_ == 0) {
       for (int64_t b = 0; b < 2 * L + 1; ++b) hold(b);
     } else if (boundary_fd_ >= 0) {  // a place in the file for every kept boundary, each padded to 4 KiB
+      flush_writes();                 // the last trajectory's, before the file changes size
       int64_t at = 0;
       for (int64_t b = 0; b < 2 * L + 1; ++b)
         if (kept(b)) {
@@ -872,9 +948,13 @@ void Update::attention(int64_t layer) {
       kernels::rows_to_heads_bf16(rows.q, qh, R, 0, R, Hq, hd);
       float* probs = floats(part, Hq * R * seen);
       products(blas, false, qh, gR, hd, gR * hd, true, K, seen, hd, T * hd, probs, seen, gR * seen, Hk);
-      kernels::softmax_rows_causal_f32(probs, scale, Hq * R, R, seen, first);
       uint16_t* probs_b = halves(part, Hq * R * seen);
-      kernels::cast_f32_to_bf16(probs, probs_b, Hq * R * seen);
+      if (fused_softmax_) {
+        kernels::softmax_rows_causal_f32_bf16(probs, probs_b, scale, Hq * R, R, seen, first);
+      } else {
+        kernels::softmax_rows_causal_f32(probs, scale, Hq * R, R, seen, first);
+        kernels::cast_f32_to_bf16(probs, probs_b, Hq * R * seen);
+      }
       float* att_h = floats(part, R * q_row);
       products(blas, false, probs_b, gR, seen, gR * seen, false, V, seen, hd, T * hd, att_h, hd, gR * hd, Hk);
       float* att_r = floats(part, R * q_row);
@@ -899,9 +979,13 @@ void Update::attention(int64_t layer) {
       kernels::rows_to_heads_bf16(d_att_b, d_att_h, R, 0, R, Hq, hd);
       float* d_logits = floats(part, Hq * R * seen);
       products(blas, false, d_att_h, gR, hd, gR * hd, true, V, seen, hd, T * hd, d_logits, seen, gR * seen, Hk);
-      kernels::softmax_backward_rows_f32(probs, d_logits, Hq * R, seen);
       uint16_t* d_logits_b = halves(part, Hq * R * seen);
-      kernels::cast_f32_to_bf16(d_logits, d_logits_b, Hq * R * seen);
+      if (fused_softmax_) {
+        kernels::softmax_backward_rows_f32_bf16(probs, d_logits, d_logits_b, Hq * R, seen);
+      } else {
+        kernels::softmax_backward_rows_f32(probs, d_logits, Hq * R, seen);
+        kernels::cast_f32_to_bf16(d_logits, d_logits_b, Hq * R * seen);
+      }
       float* dq_h = floats(part, R * q_row);
       products(blas, false, d_logits_b, gR, seen, gR * seen, false, K, seen, hd, T * hd, dq_h, hd, gR * hd, Hk, scale);
       products(blas, true, d_logits_b, gR, seen, gR * seen, false, qh, gR, hd, gR * hd, dK, hd, T * hd, Hk, scale, 1.0f);

@@ -64,6 +64,7 @@ def main():
     ap.add_argument("--long-rows", type=int, default=40000)
     ap.add_argument("--long-stride", type=int, default=2)
     ap.add_argument("--boundary-dir", default=None)
+    ap.add_argument("--short-rows", type=int, default=0, help="--step: a trajectory of at most so many rows takes stride 0 (0: none)")
     a = ap.parse_args()
     devices = [int(d) for d in a.devices.split(",")] if a.devices else []
     with open(os.path.join(a.model, "config.json")) as f:
@@ -120,7 +121,8 @@ def main():
                                               group=0 if a.group_by == "all" else int(name.split("_")[0]), image=lambda i, e=images: e[i], name=name,
                                               frames=list(t["frames"])))
         out = update_step.update_step(decoder, optimizer, samples, a.lr, image_token, a.chunk, a.stride, check=True, log=lambda text: print(text, flush=True),
-                                      tower=trained_tower, pixel_dtype=a.pixel_dtype, long_rows=a.long_rows, long_stride=a.long_stride, boundary_dir=a.boundary_dir)
+                                      tower=trained_tower, pixel_dtype=a.pixel_dtype, long_rows=a.long_rows, long_stride=a.long_stride, boundary_dir=a.boundary_dir,
+                                      short_rows=a.short_rows)
         print("STEP " + json.dumps(out), flush=True)
         if "measured" in out:
             print(f"the batch's loss {out['loss']:+.6e} -> {out['loss_after']:+.6e}: change {out['measured']:+.4e}, the step's first-order prediction "

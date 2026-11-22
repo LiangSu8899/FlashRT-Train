@@ -628,6 +628,10 @@ void heads_to_rows_range_f32(const float* in, float* out, int64_t tokens, int64_
 void softmax_rows_causal_f32(float* x, float scale, int64_t rows, int64_t queries, int64_t width, int64_t first);
 // A row softmax's backward, in place: g = p (g - sum(p g)), p the softmax's output and g the adjoint of it.
 void softmax_backward_rows_f32(const float* p, float* g, int64_t rows, int64_t len);
+// The two above with their results also rounded to bf16 on the way out (as cast_f32_to_bf16 rounds): the same bits as
+// each followed by the cast, a pass over the rows fewer. The backward's writes only the bf16 result.
+void softmax_rows_causal_f32_bf16(float* x, uint16_t* out, float scale, int64_t rows, int64_t queries, int64_t width, int64_t first);
+void softmax_backward_rows_f32_bf16(const float* p, const float* g, uint16_t* out, int64_t rows, int64_t len);
 // mul_sigmoid_rows_bf16's backward: out = bf16(a bf16(sigmoid(gate))) -> d_a = d_out s, d_gate = d_out a s (1 - s)
 // with s the forward's rounded sigmoid; d_a and d_gate fp32 [rows, width].
 void mul_sigmoid_backward_bf16(const uint16_t* a, const uint16_t* gate, int64_t gate_pitch, const uint16_t* d_out, float* d_a, float* d_gate, int64_t rows,

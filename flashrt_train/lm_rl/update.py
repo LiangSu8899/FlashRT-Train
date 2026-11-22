@@ -13,9 +13,10 @@ weights the decoder computes with.
 
 The update takes the decoder's sessions: every one is reset first, and whoever serves requests on the decoder forgets
 what its sessions held (lm_serve.Server.forget) before and after. For its time the attention caches are made for the
-longest trajectory alone (the rollout's are made again after it): a long trajectory's update needs that memory. A
-trajectory longer than long_rows is given a stride of long_stride (the device holds 2 stride + 1 of its stream's
-boundaries) and, with a boundary_dir, its kept boundaries go to a file there instead of host memory.
+longest trajectory alone (the rollout's are made again after it): a long trajectory's update needs that memory. The
+stride follows a trajectory's length (the bits do not): up to short_rows rows every boundary of the stream stays on
+the device and no span is computed again (stride 0); longer, the stride `stride`; longer than long_rows, long_stride
+(the device holds 2 stride + 1 boundaries) and, with a boundary_dir, the kept boundaries in a file there.
 """
 from __future__ import annotations
 
@@ -65,7 +66,7 @@ def _rows_of(decoder: lm.Decoder, s: Sample, image_token: int):
 
 def update_step(decoder: lm.Decoder, optimizer: lm.Optimizer, samples: Sequence[Sample], lr: float, image_token: int, chunk: int = 256, stride: int = 8,
                 check: bool = False, log: Callable[[str], None] = print, tower=None, pixel_dtype: str = "bf16", long_rows: int = 40000, long_stride: int = 2,
-                boundary_dir: Optional[str] = None) -> dict:
+                boundary_dir: Optional[str] = None, short_rows: int = 12000) -> dict:
     """One update with the batch of samples. tower: the image tower (lm_vision.Tower) whose parameters the optimizer
     trains too (Optimizer.add_vision), given its samples' frames as the rollout gave them (pixel_dtype). Returns what
     it measured (see the keys)."""
@@ -87,80 +88,84 @@ def update_step(decoder: lm.Decoder, optimizer: lm.Optimizer, samples: Sequence[
     pool = decoder.free_rows()  # every session empty: the caches' size
     need = (max(samples[i].ids.size for i in kept) + 16 + 255) // 256 * 256
     resized = pool > 2 * need
-    if resized:
-        decoder.resize_pool(need)
-    update = lm.Update(decoder, chunk, stride)
-    update.set_optimizer(optimizer)
+    update = None
+    try:
+        if resized:
+            decoder.resize_pool(need)
+        update = lm.Update(decoder, chunk, stride)
+        update.set_optimizer(optimizer)
 
-    def fit(s: Sample) -> None:  # the stride and the boundaries' place for the trajectory's length
-        long = s.ids.size > long_rows
-        want = long_stride if long else stride
-        if want != update.stride:
-            update.set_stride(want)
-        where = boundary_dir if long and boundary_dir else ""
-        if where != update._where:
-            update.set_boundary_dir(where)
+        def fit(s: Sample) -> None:  # the stride and the boundaries' place for the trajectory's length
+            long = s.ids.size > long_rows
+            want = 0 if s.ids.size <= short_rows else (long_stride if long else stride)
+            if want != update.stride:
+                update.set_stride(want)
+            where = boundary_dir if long and boundary_dir else ""
+            if where != update._where:
+                update.set_boundary_dir(where)
 
-    seconds = {"forward": 0.0, "backward": 0.0, "tower": 0.0}
-    loss_before, same, compared, head_same, head_compared, kl = 0.0, 0, 0, 0, 0, 0.0
-    terms_of = {}
-    for i in kept:
-        s = samples[i]
-        fit(s)
-        rows, targets, at_ids, generated, scoring = _rows_of(decoder, s, image_token)
-        t0 = time.time()
-        lp, lph = update.forward(rows, targets, at_ids)
-        t1 = time.time()
-        recorded = np.asarray(s.log_probs, dtype=np.float32)[np.flatnonzero(s.mask)]
-        same += int((lp[scoring].view(np.uint32) == recorded.view(np.uint32)).sum())
-        head_same += int((lph[scoring].view(np.uint32) == np.asarray(s.head_log_probs, dtype=np.float32).view(np.uint32)).sum())
-        compared += generated.size
-        head_compared += s.head_log_probs.size
-        terms = loss.head_terms(lp[scoring], lph[scoring], recorded, s.head_log_probs, s.ids[generated], s.head_ids, np.full(generated.size, advantages[i]), tokens)
-        terms_of[i] = terms
-        loss_before += terms.loss
-        kl += terms.kl * generated.size
-        dense = np.zeros(s.ids.size, dtype=np.float32)
-        dense[scoring] = terms.dense
-        t2 = time.time()
-        update.backward(dense, scoring[terms.rows], terms.tokens, terms.values, keep=False)
-        t3 = time.time()
-        if tower is not None and s.frames:
-            image_rows = np.flatnonzero(s.ids == image_token)
-            tower.backward(s.frames, update.adjoint_rows(image_rows), pixel_dtype)
-        t4 = time.time()
-        seconds["forward"] += t1 - t0
-        seconds["backward"] += t3 - t2
-        seconds["tower"] += t4 - t3
-        log(f"  {s.name or i}: {s.ids.size} rows, {generated.size} generated, advantage {advantages[i]:+.4f}; forward {t1 - t0:.1f} s, backward {t3 - t2:.1f} s; "
-            f"the sampler's log-probabilities {int((lp[scoring].view(np.uint32) == recorded.view(np.uint32)).sum())} of {generated.size} the same bits")
-    t0 = time.time()
-    result = optimizer.step(lr)
-    seconds["step"] = time.time() - t0
-    out.update(loss=loss_before, kl=kl / max(tokens, 1), norm=result["norm"], coefficient=result["coefficient"],
-               skipped=result["skipped"], parameters=result["parameters"], predicted=result["predicted"], changed=result["changed"],
-               same_bits=same, compared=compared, head_same_bits=head_same, head_compared=head_compared)
-    if check:
-        t0 = time.time()
-        loss_after = 0.0
-        for session in range(decoder.max_sessions):
-            decoder.reset(session)
+        seconds = {"forward": 0.0, "backward": 0.0, "tower": 0.0}
+        loss_before, same, compared, head_same, head_compared, kl = 0.0, 0, 0, 0, 0, 0.0
+        terms_of = {}
         for i in kept:
             s = samples[i]
-            if tower is not None and s.frames:  # the image rows from the tower as the step left it
-                images = tower.encode(s.frames, decoder.embed_dtype, pixel_dtype)
-                s = Sample(**{**s.__dict__, "image": lambda k, e=images: e[k]})
             fit(s)
             rows, targets, at_ids, generated, scoring = _rows_of(decoder, s, image_token)
+            t0 = time.time()
             lp, lph = update.forward(rows, targets, at_ids)
-            loss_after += loss.frozen_loss(terms_of[i], lp[scoring], lph[scoring])
-        seconds["check"] = time.time() - t0
-        out.update(loss_after=loss_after, measured=loss_after - loss_before)
-    update.close()
-    for session in range(decoder.max_sessions):
-        decoder.reset(session)
-    if resized:
-        decoder.resize_pool(pool)
+            t1 = time.time()
+            recorded = np.asarray(s.log_probs, dtype=np.float32)[np.flatnonzero(s.mask)]
+            same += int((lp[scoring].view(np.uint32) == recorded.view(np.uint32)).sum())
+            head_same += int((lph[scoring].view(np.uint32) == np.asarray(s.head_log_probs, dtype=np.float32).view(np.uint32)).sum())
+            compared += generated.size
+            head_compared += s.head_log_probs.size
+            terms = loss.head_terms(lp[scoring], lph[scoring], recorded, s.head_log_probs, s.ids[generated], s.head_ids, np.full(generated.size, advantages[i]), tokens)
+            terms_of[i] = terms
+            loss_before += terms.loss
+            kl += terms.kl * generated.size
+            dense = np.zeros(s.ids.size, dtype=np.float32)
+            dense[scoring] = terms.dense
+            t2 = time.time()
+            update.backward(dense, scoring[terms.rows], terms.tokens, terms.values, keep=False)
+            t3 = time.time()
+            if tower is not None and s.frames:
+                image_rows = np.flatnonzero(s.ids == image_token)
+                tower.backward(s.frames, update.adjoint_rows(image_rows), pixel_dtype)
+            t4 = time.time()
+            seconds["forward"] += t1 - t0
+            seconds["backward"] += t3 - t2
+            seconds["tower"] += t4 - t3
+            log(f"  {s.name or i}: {s.ids.size} rows, {generated.size} generated, advantage {advantages[i]:+.4f}; forward {t1 - t0:.1f} s, backward {t3 - t2:.1f} s; "
+                f"the sampler's log-probabilities {int((lp[scoring].view(np.uint32) == recorded.view(np.uint32)).sum())} of {generated.size} the same bits")
+        t0 = time.time()
+        result = optimizer.step(lr)
+        seconds["step"] = time.time() - t0
+        out.update(loss=loss_before, kl=kl / max(tokens, 1), norm=result["norm"], coefficient=result["coefficient"],
+                   skipped=result["skipped"], parameters=result["parameters"], predicted=result["predicted"], changed=result["changed"],
+                   same_bits=same, compared=compared, head_same_bits=head_same, head_compared=head_compared)
+        if check:
+            t0 = time.time()
+            loss_after = 0.0
+            for session in range(decoder.max_sessions):
+                decoder.reset(session)
+            for i in kept:
+                s = samples[i]
+                if tower is not None and s.frames:  # the image rows from the tower as the step left it
+                    images = tower.encode(s.frames, decoder.embed_dtype, pixel_dtype)
+                    s = Sample(**{**s.__dict__, "image": lambda k, e=images: e[k]})
+                fit(s)
+                rows, targets, at_ids, generated, scoring = _rows_of(decoder, s, image_token)
+                lp, lph = update.forward(rows, targets, at_ids)
+                loss_after += loss.frozen_loss(terms_of[i], lp[scoring], lph[scoring])
+            seconds["check"] = time.time() - t0
+            out.update(loss_after=loss_after, measured=loss_after - loss_before)
+    finally:  # the decoder as the rollout wants it, whatever happened
+        if update is not None:
+            update.close()
+        for session in range(decoder.max_sessions):
+            decoder.reset(session)
+        if resized:
+            decoder.resize_pool(pool)
     out["seconds"] = {k: round(v, 1) for k, v in seconds.items()}
     out["seconds"]["total"] = round(time.time() - began, 1)
     return out

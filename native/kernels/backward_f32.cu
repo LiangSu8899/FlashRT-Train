@@ -104,6 +104,67 @@ __global__ void softmax_causal_kernel(float* x, float scale, int queries, int wi
   for (int i = t; i < width; i += kThreads) r[i] = __fdiv_rn(r[i], total);
 }
 
+// softmax_causal_kernel, the result also rounded to bf16 into `out` on its way out (cast_f32_to_bf16's rounding): the
+// same bits as the two kernels one after the other, one pass over the row fewer.
+__global__ void softmax_causal_bf16_kernel(float* x, uint16_t* out, float scale, int queries, int width, int first, int64_t rows) {
+  const int64_t row = static_cast<int64_t>(blockIdx.y) * gridDim.x + blockIdx.x;
+  if (row >= rows) return;
+  __shared__ float part[kThreads];
+  float* r = x + row * width;
+  uint16_t* o = out + row * width;
+  const int len = min(width, first + static_cast<int>(row % queries) + 1);
+  const int t = threadIdx.x;
+  float m = -INFINITY;
+  for (int i = t; i < len; i += kThreads) m = fmaxf(m, __fmul_rn(r[i], scale));
+  part[t] = m;
+  __syncthreads();
+  for (int step = kThreads / 2; step > 0; step >>= 1) {
+    if (t < step) part[t] = fmaxf(part[t], part[t + step]);
+    __syncthreads();
+  }
+  m = part[0];
+  __syncthreads();
+  float sum = 0.0f;
+  for (int i = t; i < width; i += kThreads) {
+    const float e = i < len ? expf(__fsub_rn(__fmul_rn(r[i], scale), m)) : 0.0f;
+    r[i] = e;
+    sum = __fadd_rn(sum, e);
+  }
+  part[t] = sum;
+  __syncthreads();
+  for (int step = kThreads / 2; step > 0; step >>= 1) {
+    if (t < step) part[t] = __fadd_rn(part[t], part[t + step]);
+    __syncthreads();
+  }
+  const float total = part[0];
+  for (int i = t; i < width; i += kThreads) {
+    const float v = __fdiv_rn(r[i], total);
+    r[i] = v;
+    o[i] = store_bf16(v);
+  }
+}
+
+// softmax_backward_kernel with its result rounded to bf16 into `out` instead of written over g.
+__global__ void softmax_backward_bf16_kernel(const float* p, const float* g, uint16_t* out, int len, int64_t rows) {
+  const int64_t row = static_cast<int64_t>(blockIdx.y) * gridDim.x + blockIdx.x;
+  if (row >= rows) return;
+  __shared__ float part[kThreads];
+  const float* pr = p + row * len;
+  const float* gr = g + row * len;
+  uint16_t* o = out + row * len;
+  const int t = threadIdx.x;
+  float sum = 0.0f;
+  for (int i = t; i < len; i += kThreads) sum = __fadd_rn(sum, __fmul_rn(pr[i], gr[i]));
+  part[t] = sum;
+  __syncthreads();
+  for (int step = kThreads / 2; step > 0; step >>= 1) {
+    if (t < step) part[t] = __fadd_rn(part[t], part[t + step]);
+    __syncthreads();
+  }
+  const float total = part[0];
+  for (int i = t; i < len; i += kThreads) o[i] = store_bf16(pr[i] * (gr[i] - total));
+}
+
 // One block per row: g = p (g - sum(p g)).
 __global__ void softmax_backward_kernel(const float* p, float* g, int len, int64_t rows) {
   const int64_t row = static_cast<int64_t>(blockIdx.y) * gridDim.x + blockIdx.x;
@@ -223,6 +284,18 @@ void softmax_rows_causal_f32(float* x, float scale, int64_t rows, int64_t querie
   if (rows == 0 || width == 0) return;
   softmax_causal_kernel<<<rows_grid(rows), kThreads, 0, stream()>>>(x, scale, static_cast<int>(queries), static_cast<int>(width), static_cast<int>(first), rows);
   check_launch("softmax_rows_causal_f32");
+}
+
+void softmax_rows_causal_f32_bf16(float* x, uint16_t* out, float scale, int64_t rows, int64_t queries, int64_t width, int64_t first) {
+  if (rows == 0 || width == 0) return;
+  softmax_causal_bf16_kernel<<<rows_grid(rows), kThreads, 0, stream()>>>(x, out, scale, static_cast<int>(queries), static_cast<int>(width), static_cast<int>(first), rows);
+  check_launch("softmax_rows_causal_f32_bf16");
+}
+
+void softmax_backward_rows_f32_bf16(const float* p, const float* g, uint16_t* out, int64_t rows, int64_t len) {
+  if (rows == 0 || len == 0) return;
+  softmax_backward_bf16_kernel<<<rows_grid(rows), kThreads, 0, stream()>>>(p, g, out, static_cast<int>(len), rows);
+  check_launch("softmax_backward_rows_f32_bf16");
 }
 
 void softmax_backward_rows_f32(const float* p, float* g, int64_t rows, int64_t len) {
