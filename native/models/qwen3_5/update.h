@@ -173,6 +173,7 @@ class Update {
   void add_from(Part& part, float* dh, float*& total, int64_t rows);
   void norm_backward(const std::string& weight, const float* x, const float* g_out, const float* g_through, float* g_x, int64_t rows);
   void attention(int64_t layer);
+  int64_t attention_rows(int64_t rows, int64_t heads) const;
   void delta(int64_t layer);
   void settle(const std::string& prefix);
 

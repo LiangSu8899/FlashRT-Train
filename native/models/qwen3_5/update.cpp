@@ -112,6 +112,7 @@ void transfer(bool writing, int fd, void* buffer, int64_t bytes, int64_t offset)
 }
 constexpr int64_t kBoundaryStage = int64_t{64} << 20;  // bytes of a boundary between the device and the file at a time
 constexpr int64_t kKeptRowsBytes = int64_t{2} << 30;    // a share's bytes of a Gated DeltaNet half's rows kept for its backward
+constexpr int64_t kAttentionBytes = int64_t{3} << 30;   // a share's bytes of an attention call's probabilities in the backward
 }  // namespace
 
 constexpr size_t kWriteStages = 16;  // the forward's writes in flight
@@ -850,6 +851,20 @@ void Update::mixer(int64_t layer) {
 
 // ---- the attention half ----------------------------------------------------------------------------------------
 
+// The queries of an attention call in the backward: the update's chunk, halved until a call's probabilities against
+// every key of the trajectory ([heads, rows, keys] fp32 and bf16, and their adjoints) fit kAttentionBytes, 32 at least.
+// The gradients' bits depend on it (the keys' and values' adjoints are summed over the calls); a trajectory's rows
+// decide it.
+int64_t Update::attention_rows(int64_t rows, int64_t heads) const {
+  static const int64_t budget = [] {  // FRT_TRAIN_LM_ATTENTION_BYTES: another budget (tests)
+    const char* bytes = std::getenv("FRT_TRAIN_LM_ATTENTION_BYTES");
+    return bytes != nullptr ? std::atoll(bytes) : kAttentionBytes;
+  }();
+  int64_t q = chunk_;
+  while (q / 2 >= 32 && q * heads * rows * 12 > budget) q /= 2;
+  return q;
+}
+
 void Update::attention(int64_t layer) {
   const Config& c = rollout_.config();
   const int64_t T = rows_, H = c.hidden, hd = c.head_dim, rot = c.rotary_dim();
@@ -863,7 +878,7 @@ void Update::attention(int64_t layer) {
     Lanes& l = lanes_[static_cast<size_t>(part.index)];
     const int64_t Hq = part.heads, pitch = 2 * Hq * hd + 2 * part.kv_heads * hd;
     DeviceScope scope(part.device);
-    reserve(part, chunk_ * (H * 4 + pitch * 8 + Hq * hd * 64 + Hq * T * 12) + T * (H / 16 + 16) + (int64_t{8} << 20));
+    reserve(part, chunk_ * (H * 4 + pitch * 8 + Hq * hd * 64) + attention_rows(T, Hq) * Hq * T * 12 + T * (H / 16 + 16) + (int64_t{8} << 20));
     zero_async(l.d_keys.data(), l.d_keys.nbytes());
     zero_async(l.d_values.data(), l.d_values.nbytes());
   }
@@ -925,10 +940,12 @@ void Update::attention(int64_t layer) {
       arena(part).release(mark);
     }
   }
-  // the calls from the last: a call's queries see every key up to its own rows
-  const int64_t chunks = (T + chunk_ - 1) / chunk_;
+  // the calls from the last: a call's queries see every key up to its own rows (a long trajectory's calls take fewer
+  // queries: their probabilities against every key are the half's largest array)
+  const int64_t q_rows = attention_rows(T, rollout_.lead_part().heads);
+  const int64_t chunks = (T + q_rows - 1) / q_rows;
   for (int64_t index = chunks - 1; index >= 0; --index) {
-    const int64_t first = index * chunk_, R = std::min(chunk_, T - first), seen = first + R;
+    const int64_t first = index * q_rows, R = std::min(q_rows, T - first), seen = first + R;
     for (auto& owned : rollout_.parts_) {
       Part& part = *owned;
       Lanes& l = lanes_[static_cast<size_t>(part.index)];

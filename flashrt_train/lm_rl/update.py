@@ -15,8 +15,9 @@ The update takes the decoder's sessions: every one is reset first, and whoever s
 what its sessions held (lm_serve.Server.forget) before and after. For its time the attention caches are made for the
 longest trajectory alone (the rollout's are made again after it): a long trajectory's update needs that memory. The
 stride follows a trajectory's length (the bits do not): up to short_rows rows every boundary of the stream stays on
-the device and no span is computed again (stride 0); longer, the stride `stride`; longer than long_rows, long_stride
-(the device holds 2 stride + 1 boundaries) and, with a boundary_dir, the kept boundaries in a file there.
+the device and no span is computed again (stride 0); longer, the stride `stride`; longer than long_rows, long_stride,
+and longer than longest_rows, longest_stride (the device holds 2 stride + 1 boundaries), with a boundary_dir the
+kept boundaries of those in a file there.
 """
 from __future__ import annotations
 
@@ -73,7 +74,7 @@ def _rows_of(decoder: lm.Decoder, s: Sample, image_token: int):
 
 def update_step(decoder: lm.Decoder, optimizer: lm.Optimizer, samples: Sequence[Sample], lr: float, image_token: int, chunk: int = 256, stride: int = 8,
                 check: bool = False, log: Callable[[str], None] = print, tower=None, pixel_dtype: str = "bf16", long_rows: int = 40000, long_stride: int = 2,
-                boundary_dir: Optional[str] = None, short_rows: int = 12000) -> dict:
+                boundary_dir: Optional[str] = None, short_rows: int = 12000, longest_rows: int = 100000, longest_stride: int = 1) -> dict:
     """One update with the batch of samples. tower: the image tower (lm_vision.Tower) whose parameters the optimizer
     trains too (Optimizer.add_vision), given its samples' frames as the rollout gave them (pixel_dtype). Returns what
     it measured (see the keys)."""
@@ -104,7 +105,7 @@ def update_step(decoder: lm.Decoder, optimizer: lm.Optimizer, samples: Sequence[
 
         def fit(s: Sample) -> None:  # the stride and the boundaries' place for the trajectory's length
             long = s.ids.size > long_rows
-            want = 0 if s.ids.size <= short_rows else (long_stride if long else stride)
+            want = 0 if s.ids.size <= short_rows else (longest_stride if s.ids.size > longest_rows else long_stride) if long else stride
             if want != update.stride:
                 update.set_stride(want)
             where = boundary_dir if long and boundary_dir else ""

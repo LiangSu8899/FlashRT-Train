@@ -54,6 +54,8 @@ def main() -> None:
     p.add_argument("--long-rows", type=int, default=40000, help="a trajectory of more rows takes --long-stride and, with --boundary-dir, a file for its kept boundaries")
     p.add_argument("--long-stride", type=int, default=2)
     p.add_argument("--short-rows", type=int, default=12000, help="a trajectory of at most so many rows keeps every boundary on the device (stride 0)")
+    p.add_argument("--longest-rows", type=int, default=100000, help="a trajectory of more rows takes --longest-stride")
+    p.add_argument("--longest-stride", type=int, default=1)
     p.add_argument("--boundary-dir", default=None, help="a directory on a local disk for long trajectories' kept boundaries")
     a = p.parse_args()
     if a.heads <= 0:
@@ -86,7 +88,8 @@ def main() -> None:
             print(f"step {step}: {len(trajectories)} trajectories in {collected:.0f} s, {sum(int(t.success) for t in trajectories)} succeeded; the update of {len(samples)}", flush=True)
             stats = update.update_step(decoder, optimizer, samples, a.lr, collector.chat.image_pad, a.chunk, a.stride, check=a.check,
                                        log=lambda text: print(text, flush=True), tower=tower, pixel_dtype=a.pixel_dtype, long_rows=a.long_rows,
-                                       long_stride=a.long_stride, boundary_dir=a.boundary_dir, short_rows=a.short_rows)
+                                       long_stride=a.long_stride, boundary_dir=a.boundary_dir, short_rows=a.short_rows, longest_rows=a.longest_rows,
+                                       longest_stride=a.longest_stride)
             collector.server.forget()  # the weights changed
             for t in trajectories:
                 t.frames = []

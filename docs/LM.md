@@ -108,14 +108,17 @@ is replayed from its native actions, so a lost call restarts that trajectory
 only); the server forgets its sessions; `update_step` runs the update on the
 same decoder; the server forgets again and the next step's rollouts run the new
 weights. The rollout's records and the update's scores are one forward, so
-nothing is scored twice for an old policy.
+nothing is scored twice for an old policy. A finished trajectory keeps its
+frames, not its image rows: the update encodes them again with the same tower
+and pixels (the same bits), so no batch of fp32 rows is held in host memory
+beside the optimizer's gradients.
 
 ## What lives where
 
 | | |
 |---|---|
 | each device | its share's weights; the attention caches (made again, for the update's time, for its longest trajectory); the update's arrays: `2 k + 1` stream boundaries, the adjoint, a half layer's inputs and adjoints, a layer's gradients |
-| host memory | the gradient accumulators; with a stride, the kept boundaries of a trajectory that fits |
+| host memory | the gradient accumulators; with a stride, the kept boundaries of a trajectory that fits; the batch's frames |
 | a local disk | the optimizer's masters and moments when they do not fit host memory; the kept boundaries of a long trajectory |
 
 A trajectory longer than a threshold takes a shorter stride, the device holding
