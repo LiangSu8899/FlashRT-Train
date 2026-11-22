@@ -586,4 +586,68 @@ void heads_to_rows_f32(const float* in, float* out, int64_t images, int64_t toke
 // x [rows, len] = softmax(x * scale) by row, in place.
 void softmax_rows_f32(float* x, float scale, int64_t rows, int64_t len);
 
+// ---- the head of an update (update_head.cu) ----------------------------------------------------------------
+// out[r, v] = bf16(coef[r] * exp(z[r, v] - lse[r])): a multiple of every row's distribution (a share's columns of
+// it: lse is the row's over all of them), the dense part of a policy-gradient loss's gradient at the logits.
+void scaled_softmax_rows_f32_to_bf16(const float* z, const float* lse, const float* coef, uint16_t* out, int64_t rows, int64_t width);
+// out[at[i]] = values[i] (distinct places): the entries of that gradient that are not the dense part alone.
+void put_values_bf16(uint16_t* out, const int64_t* at, const uint16_t* values, int64_t n);
+
+// ---- pieces of a decoder's backward in fp32 (backward_f32.cu) ----------------------------------------------
+// out [rows, width] fp32 = in [rows, width] bf16, each with its own row pitch (columns of a wider array).
+void cast_rows_bf16_to_f32(const uint16_t* in, int64_t in_pitch, float* out, int64_t out_pitch, int64_t rows, int64_t width);
+// Rows [images * tokens, heads * head_dim] to head-major [images * heads, tokens, head_dim] (heads_to_rows_f32's inverse).
+void rows_to_heads_f32(const float* in, float* out, int64_t images, int64_t tokens, int64_t heads, int64_t head_dim);
+// x [batch, tokens, tokens] = softmax(x * scale) over the keys 0..query of every (batch, query) row, zero past them.
+void softmax_rows_causal_f32(float* x, float scale, int64_t batch, int64_t tokens);
+// A row softmax's backward, in place: g = p (g - sum(p g)), p the softmax's output and g the adjoint of it.
+void softmax_backward_rows_f32(const float* p, float* g, int64_t rows, int64_t len);
+// mul_sigmoid_rows_bf16's backward: out = bf16(a bf16(sigmoid(gate))) -> d_a = d_out s, d_gate = d_out a s (1 - s)
+// with s the forward's rounded sigmoid; d_a and d_gate fp32 [rows, width].
+void mul_sigmoid_backward_bf16(const uint16_t* a, const uint16_t* gate, int64_t gate_pitch, const uint16_t* d_out, float* d_a, float* d_gate, int64_t rows,
+                               int64_t width);
+// The transpose of the partial rotary embedding (partial_rotary_f32_bf16), in place on an adjoint g [rows, heads,
+// head_dim] fp32 with the forward's tables [rows, rot].
+void partial_rotary_backward_f32(float* g, const float* cos_table, const float* sin_table, int64_t rows, int64_t heads, int64_t head_dim, int64_t rot);
+
+// ---- the Gated DeltaNet token mixer's backward (gated_delta_backward.cu) -----------------------------------
+// For one session's rows from an empty state, in the plain form: the rule's state after every row is kept
+// (64 KiB a row and value head), and the backward walks the rows in reverse reading it. Adjoints are fp32; the
+// forward's values are recomputed with its rounding points.
+int64_t gated_delta_history_floats(int64_t rows, int64_t value_heads);
+// history [value_heads][rows][128][128]: the state after each row (GatedDeltaScan's arguments, from an empty state).
+void gated_delta_history_bf16(const uint16_t* qkv, const uint16_t* a, const uint16_t* b, int64_t gate_pitch, const float* a_log, const float* dt_bias,
+                              float* history, int64_t rows, int64_t key_heads, int64_t value_heads);
+struct GatedDeltaBackward {
+  // the forward's inputs (GatedDeltaScan) and the history of its state
+  const uint16_t* qkv = nullptr;
+  const uint16_t* a = nullptr;
+  const uint16_t* b = nullptr;
+  const uint16_t* z = nullptr;
+  int64_t z_pitch = 0, gate_pitch = 0;
+  const float* a_log = nullptr;
+  const float* dt_bias = nullptr;
+  const uint16_t* norm_weight = nullptr;
+  const float* history = nullptr;
+  const uint16_t* d_out = nullptr;  // the adjoint of the mixer's output [rows, value_heads * 128] bf16
+  // scratch [rows, value_heads, 128] each: a value head's adjoints of its key head's q and k
+  float* d_q = nullptr;
+  float* d_k = nullptr;
+  float* d_v = nullptr;      // scratch [rows, value_heads * 128]
+  float* d_mixed = nullptr;  // out: the adjoint of qkv [rows, 2 * key_heads * 128 + value_heads * 128]
+  float* d_z = nullptr;      // out [rows, value_heads * 128]
+  float* d_b = nullptr;      // out [rows, value_heads]
+  float* d_a = nullptr;      // out [rows, value_heads]
+  float* d_norm = nullptr;   // out [value_heads, 128]: every head's part of the norm weight's gradient (written)
+  float* d_a_log = nullptr;  // out [value_heads] (written)
+  float* d_dt_bias = nullptr;
+  int64_t rows = 0, key_heads = 0, value_heads = 0;
+  float norm_eps = 1e-6f;
+};
+void gated_delta_backward_bf16(const GatedDeltaBackward& p);
+// causal_conv_silu_bf16's backward from an empty history: d_out the adjoint of its output [rows, channels] fp32;
+// d_x the adjoint of its input [rows, channels] (written); d_weight [channels, width] (added to).
+void causal_conv_silu_backward_bf16(const uint16_t* x, int64_t x_pitch, const uint16_t* weight, const float* d_out, float* d_x, float* d_weight, int64_t rows,
+                                    int64_t channels, int64_t width);
+
 }  // namespace flashrt_train::kernels

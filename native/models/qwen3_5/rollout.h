@@ -194,6 +194,7 @@ class Rollout {
   void lap(const char* name);
 
  private:
+  friend class Update;  // the backward of this forward (update.h) reads the shares' weights and the call's arrays
   using Pos = std::array<int64_t, 3>;
   struct Placed {  // a piece of a share's CallBuffers
     void* ptr = nullptr;
