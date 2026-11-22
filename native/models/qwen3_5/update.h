@@ -3,12 +3,14 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "core/arena.h"
+#include "core/blas.h"
 #include "core/cuda_buffer.h"
 #include "models/qwen3_5/rollout.h"
 
@@ -41,15 +43,20 @@
 // forward's paged kernel: the same sums in another order. Weight gradients are fp32 and per share: a share's slice
 // of a weight has its slice of the gradient, on the share's device.
 //
-// Memory: the stream at every boundary and the adjoint are kept for the whole trajectory on the first share's
-// device ((2 layers + 3) x rows x hidden fp32), which bounds a trajectory's length; keeping the stream at intervals
-// of layers and running the layers between again is the form for longer ones and is not here.
+// Memory. The adjoint is held for the whole trajectory on the first share's device (2 x rows x hidden fp32). The
+// stream: with stride 0 every boundary is kept on that device ((2 layers + 1) x rows x hidden fp32, the form for short
+// trajectories); with a stride k the forward keeps the input of every k-th layer and the last layer's output in host
+// memory, and the backward walks the spans of k layers from the last, computing each span's boundaries again from
+// its kept input (Rollout's span of the layers: the same bits as the whole forward) before the span's halves, so the
+// device holds (2 k + 1) boundaries at a time. The gradients are the same bits whatever the stride.
 namespace flashrt_train::qwen3_5 {
 
 class Update {
  public:
-  // chunk: the rows of a call, in the forward and in every half's backward.
-  explicit Update(Rollout& rollout, int64_t chunk = 256);
+  // chunk: the rows of a call, in the forward and in every half's backward. stride: the layers of a span (0: the
+  // stream at every boundary kept on the device).
+  explicit Update(Rollout& rollout, int64_t chunk = 256, int64_t stride = 0);
+  int64_t stride() const { return stride_; }
   ~Update();
   Update(const Update&) = delete;
   Update& operator=(const Update&) = delete;
@@ -71,7 +78,10 @@ class Update {
   // values[i] (each place once; the caller has p there from the scores): what a policy-gradient loss with a
   // centering term over a short list gives (flashrt_train/lm_rl/loss.py). Accumulates every gradient of the decoder.
   void backward(const std::vector<float>& dense, const std::vector<int32_t>& rows, const std::vector<int64_t>& tokens, const std::vector<float>& values);
-  // Its pieces, in the order backward() runs them; each takes the adjoint the update holds one step back.
+  // Its pieces, in the order backward() runs them; each takes the adjoint the update holds one step back. With a
+  // stride the boundaries a piece reads are on the device only for the span of the layers asked for last (span(l0,
+  // l1): layers l0 .. l1 - 1; the head reads the last layer's output, which the span that ends the model holds).
+  void span(int64_t first, int64_t last);
   void head(const std::vector<float>& dense, const std::vector<int32_t>& rows, const std::vector<int64_t>& tokens, const std::vector<float>& values);
   void mlp(int64_t layer);    // from a layer's output to the stream between its halves
   void mixer(int64_t layer);  // from there to the layer's input
@@ -87,6 +97,9 @@ class Update {
   // not fit its devices next to its weights runs with keep off and takes each group as it is settled (taken:
   // called with a gradient's share, name, device pointer and element count before it is freed).
   bool keep = true;
+  // The rows of a call in the halves whose rows are independent of each other (the head, the MLP): many at a time,
+  // so that a weight's gradient takes the sums of many rows at once (the token mixers' halves keep `chunk`).
+  int64_t wide_chunk = 2048;
   std::function<void(int64_t share, const std::string& name, const float* gradient, int64_t count)> taken;
   double squares() const { return squares_; }
   void clear_squares() { squares_ = 0.0; }
@@ -94,14 +107,23 @@ class Update {
  private:
   using Part = Rollout::Part;
   float* grad_buffer(Part& part, const std::string& name);
+  // A gradient's device memory: a buffer of the size from the share's pool of settled ones (a layer's gradients
+  // have the shapes of the layer before it of its kind), zeroed on the compute stream, or a new one.
+  DeviceBuffer take_buffer(Part& part, size_t nbytes);
   float* floats(Part& part, int64_t n);
   uint16_t* halves(Part& part, int64_t n);
   Arena& arena(Part& part) { return *arenas_[static_cast<size_t>(part.index)]; }
+  // The backward's products (weight gradients, input adjoints, the attention's): a share's own Blas, not pinned to
+  // the forward's reference algorithms, whose rows invariance a backward does not need. The forward's values a half
+  // computes again go through the rollout's products (Rollout::product): the forward's bits.
+  Blas& blas(Part& part) { return *blas_[static_cast<size_t>(part.index)]; }
   void reserve(Part& part, int64_t bytes);  // the share's arena, while nothing of it is in use
   void carry(Part& from, const void* src, Part& to, void* dst, size_t nbytes);
   // a boundary of the stream [rows, hidden] fp32 (the first share's device): 0 after the embeddings, 1 + 2 i between
   // layer i's halves, 2 + 2 i after layer i
-  float* tape(int64_t boundary) const { return static_cast<float*>(tape_[static_cast<size_t>(boundary)].data()); }
+  float* tape(int64_t boundary) const;
+  bool kept(int64_t boundary) const;  // with a stride: a boundary the forward keeps in host memory
+  void hold(int64_t boundary);        // a device buffer for a boundary
   float* layer_input(int64_t layer) const { return tape(layer == 0 ? 0 : 2 * layer); }
   void flip() { std::swap(adjoint_, spare_); }
   // a share's copies of a chunk's stream and adjoint rows, the half's input h = norm(x) and the adjoint of its output
@@ -121,12 +143,21 @@ class Update {
   Rollout& rollout_;
   int64_t chunk_;
   std::vector<std::unique_ptr<Arena>> arenas_;
+  std::vector<std::unique_ptr<Blas>> blas_;
   std::vector<std::unordered_map<std::string, DeviceBuffer>> grads_;
+  std::vector<std::multimap<size_t, DeviceBuffer>> pool_;  // per share: settled buffers, by size
+  std::vector<DeviceBuffer> sums_;                          // per share: a group's sums of squares (fp64), one a gradient
   // the trajectory
+  int64_t stride_;
+  bool plain_delta_ = false;  // the Gated DeltaNet's backward in the plain form (the reference)
   int64_t rows_ = 0;
+  int32_t session_ = 0;
+  std::vector<int64_t> input_ids_, input_pos_;  // the trajectory's rows as given (pos [3][rows])
   std::vector<int64_t> ids_;                  // -1: a row whose embedding was given
   std::vector<std::array<int64_t, 3>> pos_;
-  std::vector<DeviceBuffer> tape_;
+  std::vector<DeviceBuffer> tape_;            // [2 layers + 1]; with a stride only the span's are held
+  std::vector<std::unique_ptr<float[]>> host_tape_;  // [2 layers + 1]; with a stride the kept boundaries
+  int64_t span_first_ = -1, span_last_ = -1;  // the span whose boundaries the device holds
   DeviceBuffer adjoint_, spare_;              // [rows, hidden] fp32, the first share's device
   double squares_ = 0.0;
 };

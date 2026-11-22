@@ -654,7 +654,15 @@ struct GatedDeltaBackward {
   float* d_dt_bias = nullptr;
   int64_t rows = 0, key_heads = 0, value_heads = 0;
   float norm_eps = 1e-6f;
+  // The form. plain: the rule written plainly, a block per value head (the reference); it takes `history` (from
+  // gated_delta_history_bf16) and the scratch d_q, d_k, d_v. Otherwise the column form: the rows' parts outside the
+  // recurrence, the recurrence by column of the state (the forward's state, m, d and o as its bits); it takes
+  // `scratch` (gated_delta_backward_scratch_floats(rows, key_heads, value_heads) floats, the history first:
+  // [value_heads][rows][128][128]) and computes the history itself; d_v is not used and dv goes into d_mixed.
+  bool plain = false;
+  float* scratch = nullptr;
 };
+int64_t gated_delta_backward_scratch_floats(int64_t rows, int64_t key_heads, int64_t value_heads);
 void gated_delta_backward_bf16(const GatedDeltaBackward& p);
 // causal_conv_silu_bf16's backward for a call of one session's rows.
 struct CausalConvBackward {

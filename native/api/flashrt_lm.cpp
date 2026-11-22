@@ -265,11 +265,11 @@ int frt_lm_graphs(frt_lm* lm, int64_t* captured, int64_t* replayed, int64_t* giv
   });
 }
 
-int frt_lm_update_create(frt_lm* lm, int64_t chunk, frt_lm_update** out) {
+int frt_lm_update_create(frt_lm* lm, int64_t chunk, int64_t stride, frt_lm_update** out) {
   return guarded([&] {
     need(lm != nullptr && out != nullptr, "frt_lm_update_create: null argument");
     auto u = std::make_unique<frt_lm_update>();
-    u->update = std::make_unique<qwen3_5::Update>(*lm->rollout, chunk);
+    u->update = std::make_unique<qwen3_5::Update>(*lm->rollout, chunk, stride);
     u->hidden = lm->rollout->config().hidden;
     *out = u.release();
   });

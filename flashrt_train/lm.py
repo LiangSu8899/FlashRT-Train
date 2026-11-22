@@ -289,16 +289,17 @@ class Decoder:
 
 class Update:
     """An update's forward and backward over a trajectory (native/models/qwen3_5/update.h) on a decoder with the
-    fp32_stream profile. The decoder's sessions are the update's to use."""
+    fp32_stream profile. The decoder's sessions are the update's to use. stride 0: the stream at every boundary kept
+    on the device; k: the input of every k-th layer kept in host memory and each span of k layers computed again."""
 
-    def __init__(self, decoder: Decoder, chunk: int = 256) -> None:
+    def __init__(self, decoder: Decoder, chunk: int = 256, stride: int = 0) -> None:
         lib = decoder._lib
         lib.frt_lm_update_destroy.argtypes = [ctypes.c_void_p]
         lib.frt_lm_update_destroy.restype = None
         lib.frt_lm_update_zero.argtypes = [ctypes.c_void_p]
         lib.frt_lm_update_zero.restype = None
         handle = ctypes.c_void_p()
-        _check(lib.frt_lm_update_create(decoder._handle, ctypes.c_int64(chunk), ctypes.byref(handle)))
+        _check(lib.frt_lm_update_create(decoder._handle, ctypes.c_int64(chunk), ctypes.c_int64(stride), ctypes.byref(handle)))
         self._lib, self._handle, self._decoder = lib, handle, decoder
         self.rows = 0
 

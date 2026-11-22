@@ -12,7 +12,9 @@
 //   mlp       every layer's MLP half -> the adjoint between the layer's halves, the half's four gradients;
 //   mixer     every layer's attention or Gated DeltaNet half -> the layer's input adjoint, the half's gradients;
 // then the pieces in a chain from the loss to the token embeddings' gradient, and the chain's gradients of a
-// chunking against those of the whole trajectory a chunk (the same sums cut elsewhere).
+// chunking against those of the whole trajectory a chunk (the same sums cut elsewhere). Last, the stream kept every
+// k layers (k = 1, 2, 3, all of them) and each span's boundaries computed again: the chain's gradients and the
+// embeddings' adjoint are the same bits as with every boundary kept.
 // The numbers are rel-L2 distances. The scale they are read on is the distance of the host's own stream-profile
 // gradients from its fp32 ones, which the dump prints (and the third argument reads next to this backward's). The
 // bound (0.05) catches a wrong formula, which gives a distance near 1.
@@ -115,10 +117,19 @@ int main(int argc, char** argv) {
     Named whole_trajectory;  // the chain's gradients with the whole trajectory a chunk
     std::map<std::string, Named> whole_pieces;  // and every piece's
 
-    for (const int64_t chunk : {n, int64_t{32}, int64_t{40}}) {
-      const bool first_run = chunk == n;
-      std::printf("-- chunks of %lld rows\n", static_cast<long long>(chunk));
-      auto update = std::make_unique<qwen3_5::Update>(rollout, chunk);
+    // the chunkings with every boundary of the stream kept, then the strides of the stream kept every k layers
+    struct Run {
+      int64_t chunk, stride;
+    };
+    std::vector<Run> runs = {{n, 0}, {32, 0}, {40, 0}};
+    for (const int64_t stride : {int64_t{1}, int64_t{2}, int64_t{3}, L}) runs.push_back({32, stride});
+    Named chain32;  // the chain's gradients and the embeddings' adjoint with chunks of 32 rows and every boundary kept
+    std::vector<float> embed32;
+    for (const Run& run : runs) {
+      const int64_t chunk = run.chunk, stride = run.stride;
+      const bool first_run = chunk == n && stride == 0;
+      std::printf("-- chunks of %lld rows, stride %lld\n", static_cast<long long>(chunk), static_cast<long long>(stride));
+      auto update = std::make_unique<qwen3_5::Update>(rollout, chunk, stride);
       std::vector<float> lp, lph;
       update->forward(trajectory, targets, &lp, &head_ids, k, &lph);
 
@@ -272,6 +283,7 @@ int main(int argc, char** argv) {
         }
       };
       const std::string last = "g_layer_" + std::to_string(L - 1);
+      if (stride == 0) {
       update->head(dense, rows, tokens, values);
       report("head and final norm", rel_l2(update->adjoint(), floats(ref, last)),
              Named{{"lm_head.weight", whole("lm_head.weight", 0, c.vocab, H)}, {"norm.weight", update->grad_host(0, "norm.weight")}});
@@ -289,6 +301,7 @@ int main(int argc, char** argv) {
         std::snprintf(text, sizeof text, "pieces: %d of %d within the bound (the farthest number %.2e)", pieces_ok, pieces, piece_worst);
         expect(pieces_ok == pieces, text);
       }
+      }  // the pieces, with every boundary kept
 
       // the pieces in a chain, from the loss to the token embeddings
       update->zero();
@@ -329,7 +342,34 @@ int main(int argc, char** argv) {
       std::snprintf(text, sizeof text, "chain: the embeddings' adjoint rel-L2 %.2e; the %zu gradients together %.2e, the farthest %.2e (%s)", embed, all.size(),
                     std::sqrt(num / den), worst, worst_name.c_str());
       expect(embed < bound && std::sqrt(num / den) < bound && worst < 2 * bound, text);
-      if (first_run) {
+      if (stride != 0) {  // the stream kept every `stride` layers and the spans computed again: the same bits
+        size_t differ = 0, compared = 0;
+        for (size_t g = 0; g < all.size(); ++g) {
+          for (size_t j = 0; j < all[g].second.size(); ++j) differ += std::memcmp(&all[g].second[j], &chain32[g].second[j], 4) != 0;
+          compared += all[g].second.size();
+        }
+        const std::vector<float> adjoint = update->adjoint();
+        size_t adjoint_differ = 0;
+        for (size_t j = 0; j < adjoint.size(); ++j) adjoint_differ += std::memcmp(&adjoint[j], &embed32[j], 4) != 0;
+        std::snprintf(text, sizeof text, "stride %lld: the chain's gradients == with every boundary kept (%zu of %zu differ), the embeddings' adjoint (%zu of %zu differ)",
+                      static_cast<long long>(stride), differ, compared, adjoint_differ, adjoint.size());
+        expect(differ == 0 && adjoint_differ == 0, text);
+        if (stride == 2) {  // the gradients handed over as settled, their memory back to the pool: the same squares, twice
+          const double kept_squares = update->squares();
+          update->zero();  // the kept gradients would take the next trajectory's on top of them
+          update->keep = false;
+          double again[2];
+          for (double& sq : again) {
+            update->clear_squares();
+            std::vector<float> lp2, lph2;
+            update->forward(trajectory, targets, &lp2, &head_ids, k, &lph2);
+            update->backward(dense, rows, tokens, values);
+            sq = update->squares();
+          }
+          std::snprintf(text, sizeof text, "settled and pooled: the squares %.9g, twice %.9g and %.9g, == with the gradients kept", kept_squares, again[0], again[1]);
+          expect(std::memcmp(&again[0], &kept_squares, 8) == 0 && std::memcmp(&again[1], &kept_squares, 8) == 0, text);
+        }
+      } else if (first_run) {
         whole_trajectory = std::move(all);
       } else {  // the same trajectory cut elsewhere
         double a2 = 0.0, b2 = 0.0, far = 0.0;
@@ -346,6 +386,10 @@ int main(int argc, char** argv) {
         std::snprintf(text, sizeof text, "chunks: the chain's gradients against the whole trajectory a chunk, together %.2e, the farthest %.2e (%s)", std::sqrt(a2 / b2), far,
                       far_name.c_str());
         expect(std::sqrt(a2 / b2) < 1e-2 && far < bound, text);
+        if (chunk == 32) {
+          chain32 = all;
+          embed32 = update->adjoint();
+        }
       }
     }
   } catch (const std::exception& e) {

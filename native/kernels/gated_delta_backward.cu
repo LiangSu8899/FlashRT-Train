@@ -239,21 +239,22 @@ __global__ void rule_backward_kernel(const uint16_t* qkv, const uint16_t* a, con
     __syncthreads();
     const float* now = history + (static_cast<int64_t>(h) * rows + t) * kDim * kDim;
     const float* before = t > 0 ? now - kDim * kDim : (initial != nullptr ? initial + static_cast<int64_t>(h) * kDim * kDim : nullptr);
-    // the row's values of column i: m, d, o, c
-    float m = 0.0f, o = 0.0f;
+    // the row's values of column i: m, d, o, c, with the forward's sums (element k in sum k mod 8, ascending)
+    float pm[8] = {}, po[8] = {};
     for (int k = 0; k < kDim; ++k) {
-      if (before != nullptr) m = __fmaf_rn(before[k * kDim + i] * decay, ks[k], m);
-      o = __fmaf_rn(now[k * kDim + i], qs[k], o);
+      if (before != nullptr) pm[k & 7] = __fmaf_rn(__fmul_rn(before[k * kDim + i], decay), ks[k], pm[k & 7]);
+      po[k & 7] = __fmaf_rn(now[k * kDim + i], qs[k], po[k & 7]);
     }
+    const float m = combine8(pm), o = combine8(po);
     const float c = round_bf16(o);
     diff[i] = value - m;
     del[i] = (value - m) * beta;
     cs[i] = c;
     __syncthreads();
     if (i == 0) {
-      float sum = 0.0f;
-      for (int k = 0; k < kDim; ++k) sum = __fmaf_rn(cs[k], cs[k], sum);
-      red[2] = rsqrtf(sum / static_cast<float>(kDim) + norm_eps);
+      float ps[8] = {};
+      for (int k = 0; k < kDim; ++k) ps[k & 7] = __fmaf_rn(cs[k], cs[k], ps[k & 7]);
+      red[2] = rsqrtf(combine8(ps) / static_cast<float>(kDim) + norm_eps);
     }
     __syncthreads();
     const float r = red[2];
@@ -358,6 +359,340 @@ __global__ void gather_kernel(const float* d_q, const float* d_k, const float* d
   d_mixed[i] = sum;
 }
 
+// ---- the column form ------------------------------------------------------------------------------------------
+// What does not depend on the state is computed for every row at once, outside the recurrence: the rows' q' and k'
+// (by key head), their beta and decay, and, from the forward's outputs, the gated norm's backward (do). The
+// recurrence itself runs by column of the state, as the forward's scan_columns_kernel does (a column over four
+// threads, thread j holding the elements k = 4 i + j; the same operations in the same order, so the state, m, d and
+// o are the forward's bits): forward over the call's rows keeping the state after every row, then backward with the
+// state's adjoint in registers. A column's adjoint needs nothing of the other columns; what the rows' q' and k' take
+// from all the columns of a head is summed over a warp's eight columns there and written per warp, then the sixteen
+// warps' sums are added in order by row.
+constexpr int kSplit = 4;               // threads of a column
+constexpr int kOwn = kDim / kSplit;     // a thread's elements of a column
+constexpr int kBlockColumns = 32;       // columns of a block: four warps of eight
+constexpr int kGroups = kDim / kBlockColumns;
+constexpr int kWarpsPerHead = kDim / 8;  // the partial sums over columns a row and head has
+
+__device__ __forceinline__ float combine_column(float low, float high, int lane0) {
+  float p[8];
+#pragma unroll
+  for (int m = 0; m < kSplit; ++m) {
+    p[m] = __shfl_sync(0xffffffffu, low, lane0 + m);
+    p[kSplit + m] = __shfl_sync(0xffffffffu, high, lane0 + m);
+  }
+  return combine8(p);
+}
+
+// a row's q' and k' of a key head, as scan_columns_kernel computes them; and the norms' scales
+__global__ void norm_rows_kernel(const uint16_t* qkv, float* qn, float* kn, float* rq, float* rk, int key_heads, int channels) {
+  __shared__ float sq[kDim], sk[kDim], lanes[16], scal[2];
+  const int t = blockIdx.x, kh = blockIdx.y, i = threadIdx.x;
+  const int key_dim = key_heads * kDim;
+  const uint16_t* x = qkv + static_cast<int64_t>(t) * channels;
+  const float q = load_bf16(x[kh * kDim + i]), k = load_bf16(x[key_dim + kh * kDim + i]);
+  sq[i] = round_bf16(q * q);
+  sk[i] = round_bf16(k * k);
+  __syncthreads();
+  if (i < 8) {
+    float sum_q = 0.0f, sum_k = 0.0f;
+    for (int n = 0; n < kDim / 8; ++n) {
+      sum_q = __fadd_rn(sum_q, sq[i + 8 * n]);
+      sum_k = __fadd_rn(sum_k, sk[i + 8 * n]);
+    }
+    lanes[i] = sum_q;
+    lanes[8 + i] = sum_k;
+  }
+  __syncthreads();
+  if (i == 0) {
+    scal[0] = round_bf16(rsqrtf(round_bf16(round_bf16(combine8(lanes)) + kL2Eps)));
+    scal[1] = round_bf16(rsqrtf(round_bf16(round_bf16(combine8(lanes + 8)) + kL2Eps)));
+    rq[static_cast<int64_t>(t) * key_heads + kh] = scal[0];
+    rk[static_cast<int64_t>(t) * key_heads + kh] = scal[1];
+  }
+  __syncthreads();
+  const int64_t at = (static_cast<int64_t>(t) * key_heads + kh) * kDim + i;
+  qn[at] = round_bf16(q * scal[0]) * rsqrtf(static_cast<float>(kDim));
+  kn[at] = round_bf16(k * scal[1]);
+}
+
+__global__ void gates_rows_kernel(const uint16_t* a, const uint16_t* b, int gate_pitch, const float* a_log, const float* dt_bias, float* beta, float* decay, int value_heads,
+                                  int64_t count) {
+  const int64_t i = index_of();
+  if (i >= count) return;
+  const int64_t t = i / value_heads;
+  const int h = static_cast<int>(i - t * value_heads);
+  const float pre = load_bf16(a[t * gate_pitch + h]) + dt_bias[h];
+  beta[i] = round_bf16(1.0f / (1.0f + expf(-load_bf16(b[t * gate_pitch + h]))));
+  decay[i] = expf(-expf(a_log[h]) * (pre > kSoftplusThreshold ? pre : log1pf(expf(pre))));
+}
+
+// The rule forward over the call's rows from `initial`, a block per (value head, 32 columns): the state after every
+// row into history [value_heads][rows][128][128], and per row and column the memory m, the delta d and the output o
+// ([rows][value_heads][128] each).
+__global__ void __launch_bounds__(kBlockColumns * kSplit) history_columns_kernel(const uint16_t* qkv, const float* qn, const float* kn, const float* beta,
+                                                                                   const float* decay, const float* initial, float* history, float* m_out,
+                                                                                   float* d_out, float* o_out, int rows, int key_heads, int value_heads) {
+  const int h = blockIdx.x, tid = threadIdx.x;
+  const int v = blockIdx.y * kBlockColumns + tid / kSplit, j = tid % kSplit;
+  const int lane0 = (tid & 31) & ~(kSplit - 1);
+  const int kh = h / (value_heads / key_heads);
+  const int key_dim = key_heads * kDim, channels = 2 * key_dim + value_heads * kDim;
+  float e[kOwn];
+#pragma unroll
+  for (int i = 0; i < kOwn; ++i) e[i] = initial != nullptr ? initial[(static_cast<int64_t>(h) * kDim + kSplit * i + j) * kDim + v] : 0.0f;
+  for (int t = 0; t < rows; ++t) {
+    const float* kr = kn + (static_cast<int64_t>(t) * key_heads + kh) * kDim;
+    const float* qr = qn + (static_cast<int64_t>(t) * key_heads + kh) * kDim;
+    const int64_t hv = static_cast<int64_t>(t) * value_heads + h;
+    const float bt = beta[hv], dc = decay[hv];
+    const float value = load_bf16(qkv[static_cast<int64_t>(t) * channels + 2 * key_dim + h * kDim + v]);
+    float low = 0.0f, high = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kOwn; i += 2) {
+      e[i] = __fmul_rn(e[i], dc);
+      e[i + 1] = __fmul_rn(e[i + 1], dc);
+      low = __fmaf_rn(e[i], kr[kSplit * i + j], low);
+      high = __fmaf_rn(e[i + 1], kr[kSplit * (i + 1) + j], high);
+    }
+    const float memory = combine_column(low, high, lane0);
+    const float delta = (value - memory) * bt;
+    low = 0.0f;
+    high = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kOwn; i += 2) {
+      e[i] = __fmaf_rn(kr[kSplit * i + j], delta, e[i]);
+      e[i + 1] = __fmaf_rn(kr[kSplit * (i + 1) + j], delta, e[i + 1]);
+      low = __fmaf_rn(e[i], qr[kSplit * i + j], low);
+      high = __fmaf_rn(e[i + 1], qr[kSplit * (i + 1) + j], high);
+    }
+    const float o = combine_column(low, high, lane0);
+    float* out = history + ((static_cast<int64_t>(h) * rows + t) * kDim) * kDim;
+#pragma unroll
+    for (int i = 0; i < kOwn; ++i) out[(kSplit * i + j) * kDim + v] = e[i];
+    if (j == 0) {
+      m_out[hv * kDim + v] = memory;
+      d_out[hv * kDim + v] = delta;
+      o_out[hv * kDim + v] = o;
+    }
+  }
+}
+
+// The gated norm's backward, a block per (row, value head): from the forward's output o and the adjoint of y,
+// do = the adjoint of o, dz, and the norm weight's part of the row.
+__global__ void gate_norm_backward_kernel(const float* o_in, const uint16_t* z, int z_pitch, const uint16_t* norm_weight, const uint16_t* d_y, float* d_o, float* d_z,
+                                          float* dw_rows, int value_heads, float norm_eps) {
+  __shared__ float cs[kDim], lanes[8], red[2], prod[kDim];
+  const int t = blockIdx.x, h = blockIdx.y, v = threadIdx.x;
+  const int value_dim = value_heads * kDim;
+  const int64_t hv = (static_cast<int64_t>(t) * value_heads + h) * kDim + v;
+  const float c = round_bf16(o_in[hv]);
+  cs[v] = c;
+  __syncthreads();
+  if (v < 8) {
+    float sum = 0.0f;
+    for (int n = 0; n < kDim / 8; ++n) sum = __fmaf_rn(cs[v + 8 * n], cs[v + 8 * n], sum);
+    lanes[v] = sum;
+  }
+  __syncthreads();
+  if (v == 0) red[0] = rsqrtf(combine8(lanes) / static_cast<float>(kDim) + norm_eps);
+  __syncthreads();
+  const float r = red[0];
+  const float n = round_bf16(c * r), w = load_bf16(norm_weight[v]), wn = round_bf16(w * n);
+  const int64_t at = static_cast<int64_t>(t) * value_dim + h * kDim + v;
+  const float zz = load_bf16(z[static_cast<int64_t>(t) * z_pitch + h * kDim + v]);
+  const float dy = load_bf16(d_y[at]);
+  d_z[at] = dy * wn * silu_slope(zz);
+  const float d_wn = dy * silu(zz);
+  dw_rows[hv] = d_wn * n;
+  const float dn = d_wn * w;
+  prod[v] = c * dn;
+  __syncthreads();
+  for (int step = kDim / 2; step > 0; step >>= 1) {
+    if (v < step) prod[v] += prod[v + step];
+    __syncthreads();
+  }
+  d_o[hv] = r * dn - c * r * r * r * (prod[0] / static_cast<float>(kDim));
+}
+
+// Sums over a warp's eight columns of 32 values a thread (the thread's elements of its column), scattered: after it
+// a lane holds the sums of 4 of the 32, the elements base .. base + 3, base = 16 b0 + 8 b1 + 4 b2 with b the bits of
+// the lane's column in the warp. Pairs of columns first, then pairs of pairs: a fixed order.
+__device__ __forceinline__ void reduce_scatter8(const float (&x)[kOwn], float (&out)[4], int column) {
+  float a16[16], a8[8];
+  const bool b0 = column & 1, b1 = column & 2, b2 = column & 4;
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    const float send = b0 ? x[i] : x[16 + i], keep = b0 ? x[16 + i] : x[i];
+    a16[i] = keep + __shfl_xor_sync(0xffffffffu, send, 4);
+  }
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float send = b1 ? a16[i] : a16[8 + i], keep = b1 ? a16[8 + i] : a16[i];
+    a8[i] = keep + __shfl_xor_sync(0xffffffffu, send, 8);
+  }
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float send = b2 ? a8[i] : a8[4 + i], keep = b2 ? a8[4 + i] : a8[i];
+    out[i] = keep + __shfl_xor_sync(0xffffffffu, send, 16);
+  }
+}
+
+// The recurrence backward, a block per (value head, 32 columns), the rows from the last: the state's adjoint of the
+// thread's elements in registers. Per row and column: dv (into d_mixed), the column's parts of dbeta and of de; per
+// row and warp: the sums over its columns of what q' and k' take (dq', dk'), [rows][value_heads][16][128].
+__global__ void __launch_bounds__(kBlockColumns * kSplit) rule_columns_backward_kernel(
+    const uint16_t* qkv, const float* qn, const float* kn, const float* beta, const float* decay, const float* initial, const float* history, const float* m_in,
+    const float* d_in, const float* d_o, float* adjoint, float* d_mixed, float* dq_part, float* dk_part, float* dbeta_cols, float* de_cols, int rows, int key_heads,
+    int value_heads) {
+  const int h = blockIdx.x, tid = threadIdx.x;
+  const int column = tid / kSplit, v = blockIdx.y * kBlockColumns + column, j = tid % kSplit;
+  const int lane0 = (tid & 31) & ~(kSplit - 1);
+  const int warp = blockIdx.y * (kBlockColumns / 8) + tid / 32;  // of the head's sixteen
+  const int in_warp = column % 8;
+  const int kh = h / (value_heads / key_heads);
+  const int key_dim = key_heads * kDim, channels = 2 * key_dim + value_heads * kDim;
+  float* carried = adjoint != nullptr ? adjoint + static_cast<int64_t>(h) * kDim * kDim : nullptr;
+  float A[kOwn];
+#pragma unroll
+  for (int i = 0; i < kOwn; ++i) A[i] = carried != nullptr ? carried[(kSplit * i + j) * kDim + v] : 0.0f;
+  const int base = 16 * (in_warp & 1) + 8 * ((in_warp >> 1) & 1) + 4 * ((in_warp >> 2) & 1);
+  for (int t = rows - 1; t >= 0; --t) {
+    const float* kr = kn + (static_cast<int64_t>(t) * key_heads + kh) * kDim;
+    const float* qr = qn + (static_cast<int64_t>(t) * key_heads + kh) * kDim;
+    const int64_t hv = static_cast<int64_t>(t) * value_heads + h;
+    const float bt = beta[hv], dc = decay[hv];
+    const float m = m_in[hv * kDim + v], d = d_in[hv * kDim + v], dout = d_o[hv * kDim + v];
+    const float value = load_bf16(qkv[static_cast<int64_t>(t) * channels + 2 * key_dim + h * kDim + v]);
+    const float* prev = t > 0 ? history + ((static_cast<int64_t>(h) * rows + t - 1) * kDim) * kDim
+                              : (initial != nullptr ? initial + static_cast<int64_t>(h) * kDim * kDim : nullptr);
+    float sp[kOwn], x[kOwn];
+    float dd_low = 0.0f, dd_high = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kOwn; ++i) {
+      sp[i] = prev != nullptr ? prev[(kSplit * i + j) * kDim + v] : 0.0f;
+      const float kk = kr[kSplit * i + j];
+      const float st = __fmaf_rn(kk, d, __fmul_rn(sp[i], dc));  // the state after the row, as the forward made it
+      A[i] = __fmaf_rn(qr[kSplit * i + j], dout, A[i]);          // o = S^T q'
+      x[i] = st * dout;
+      if (i % 2 == 0) {
+        dd_low = __fmaf_rn(A[i], kk, dd_low);
+      } else {
+        dd_high = __fmaf_rn(A[i], kk, dd_high);
+      }
+    }
+    float part[4];
+    reduce_scatter8(x, part, in_warp);
+    float* dq_row = dq_part + (hv * kWarpsPerHead + warp) * kDim;
+#pragma unroll
+    for (int n = 0; n < 4; ++n) dq_row[kSplit * (base + n) + j] = part[n];
+    const float dd = combine_column(dd_low, dd_high, lane0);  // S_t = S~ + k' d^T: dd = A^T k'
+    const float dm = -dd * bt;
+    float de_low = 0.0f, de_high = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kOwn; ++i) {
+      const float kk = kr[kSplit * i + j];
+      const float tilde = __fmul_rn(sp[i], dc);
+      x[i] = __fmaf_rn(tilde, dm, A[i] * d);  // dk' = A d + S~ dm
+      A[i] = __fmaf_rn(kk, dm, A[i]);         // dS~ = A + k' dm^T
+      if (i % 2 == 0) {
+        de_low = __fmaf_rn(A[i], sp[i], de_low);
+      } else {
+        de_high = __fmaf_rn(A[i], sp[i], de_high);
+      }
+      A[i] = A[i] * dc;                       // S~ = e S_{t-1}
+    }
+    reduce_scatter8(x, part, in_warp);
+    float* dk_row = dk_part + (hv * kWarpsPerHead + warp) * kDim;
+#pragma unroll
+    for (int n = 0; n < 4; ++n) dk_row[kSplit * (base + n) + j] = part[n];
+    const float de = combine_column(de_low, de_high, lane0);
+    if (j == 0) {
+      d_mixed[static_cast<int64_t>(t) * channels + 2 * key_dim + h * kDim + v] = dd * bt;
+      dbeta_cols[hv * kDim + v] = dd * (value - m);
+      de_cols[hv * kDim + v] = de;
+    }
+  }
+  if (carried != nullptr) {
+#pragma unroll
+    for (int i = 0; i < kOwn; ++i) carried[(kSplit * i + j) * kDim + v] = A[i];
+  }
+}
+
+// A block per (row, key head): the warps' sums of dq' and dk' added in order for each of the key head's value heads,
+// the norms' backward per value head, the value heads' adjoints of q and k added in order into d_mixed; and per
+// (row, value head) the adjoints of b and a, and the rows' parts of the gradients of A_log and dt_bias.
+__global__ void finish_rows_kernel(const uint16_t* qkv, const float* rq, const float* rk, const float* dq_part, const float* dk_part, const float* dbeta_cols,
+                                   const float* de_cols, const uint16_t* a, const float* beta, const float* decay, int gate_pitch, const float* a_log, const float* dt_bias,
+                                   float* d_mixed, float* d_b, float* d_a, float* rate_rows, float* bias_rows, int key_heads, int value_heads) {
+  __shared__ float red[4][kDim];
+  const int t = blockIdx.x, kh = blockIdx.y, k = threadIdx.x;
+  const int ratio = value_heads / key_heads, key_dim = key_heads * kDim, channels = 2 * key_dim + value_heads * kDim;
+  const uint16_t* x = qkv + static_cast<int64_t>(t) * channels;
+  const float q_raw = load_bf16(x[kh * kDim + k]), k_raw = load_bf16(x[key_dim + kh * kDim + k]);
+  const float sq = rq[static_cast<int64_t>(t) * key_heads + kh], sk = rk[static_cast<int64_t>(t) * key_heads + kh];
+  const float scale = rsqrtf(static_cast<float>(kDim));
+  float dq_total = 0.0f, dk_total = 0.0f;
+  for (int r = 0; r < ratio; ++r) {
+    const int h = kh * ratio + r;
+    const int64_t hv = static_cast<int64_t>(t) * value_heads + h;
+    float dqp = 0.0f, dkp = 0.0f;
+    for (int w = 0; w < kWarpsPerHead; ++w) {
+      dqp += dq_part[(hv * kWarpsPerHead + w) * kDim + k];
+      dkp += dk_part[(hv * kWarpsPerHead + w) * kDim + k];
+    }
+    red[0][k] = q_raw * dqp;
+    red[1][k] = k_raw * dkp;
+    red[2][k] = dbeta_cols[hv * kDim + k];
+    red[3][k] = de_cols[hv * kDim + k];
+    __syncthreads();
+    for (int step = kDim / 2; step > 0; step >>= 1) {
+      if (k < step) {
+#pragma unroll
+        for (int n = 0; n < 4; ++n) red[n][k] += red[n][k + step];
+      }
+      __syncthreads();
+    }
+    dq_total += scale * (sq * dqp - q_raw * sq * sq * sq * red[0][0]);
+    dk_total += sk * dkp - k_raw * sk * sk * sk * red[1][0];
+    if (k == 0) {
+      const float bt = beta[hv], dc = decay[hv];
+      const float pre = load_bf16(a[static_cast<int64_t>(t) * gate_pitch + h]) + dt_bias[h];
+      const float neg_rate = -expf(a_log[h]);
+      const float g = neg_rate * (pre > kSoftplusThreshold ? pre : log1pf(expf(pre)));
+      const float dg = red[3][0] * dc;
+      const float d_pre = dg * neg_rate * (pre > kSoftplusThreshold ? 1.0f : sigmoid(pre));
+      d_b[hv] = red[2][0] * bt * (1.0f - bt);
+      d_a[hv] = d_pre;
+      bias_rows[hv] = d_pre;
+      rate_rows[hv] = dg * g;
+    }
+    __syncthreads();
+  }
+  d_mixed[static_cast<int64_t>(t) * channels + kh * kDim + k] = dq_total;
+  d_mixed[static_cast<int64_t>(t) * channels + key_dim + kh * kDim + k] = dk_total;
+}
+
+// The rows' parts summed in row order: d_norm [value_heads][128], d_a_log and d_dt_bias [value_heads].
+__global__ void rows_sum_kernel(const float* dw_rows, const float* rate_rows, const float* bias_rows, float* d_norm, float* d_a_log, float* d_dt_bias, int rows,
+                                int value_heads) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < value_heads * kDim) {
+    float sum = 0.0f;
+    for (int t = 0; t < rows; ++t) sum += dw_rows[static_cast<int64_t>(t) * value_heads * kDim + i];
+    d_norm[i] = sum;
+  }
+  if (i < value_heads) {
+    float rate = 0.0f, bias = 0.0f;
+    for (int t = 0; t < rows; ++t) {
+      rate += rate_rows[static_cast<int64_t>(t) * value_heads + i];
+      bias += bias_rows[static_cast<int64_t>(t) * value_heads + i];
+    }
+    d_a_log[i] = rate;
+    d_dt_bias[i] = bias;
+  }
+}
+
 cudaStream_t stream() { return static_cast<cudaStream_t>(compute_stream()); }
 
 template <typename Kernel>
@@ -381,8 +716,19 @@ void gated_delta_history_bf16(const uint16_t* qkv, const uint16_t* a, const uint
   check_launch("gated_delta_history_bf16");
 }
 
-void gated_delta_backward_bf16(const GatedDeltaBackward& p) {
-  if (p.rows == 0) return;
+int64_t gated_delta_backward_scratch_floats(int64_t rows, int64_t key_heads, int64_t value_heads) {
+  const int64_t per_head = rows * value_heads * kDim;
+  return value_heads * rows * kDim * kDim                    // the history
+         + 2 * rows * key_heads * kDim + 2 * rows * key_heads  // q', k', their norms' scales
+         + 2 * rows * value_heads                              // beta, decay
+         + 6 * per_head                                        // m, d, o, do, the columns' dbeta and de
+         + 2 * per_head * kWarpsPerHead                        // the warps' dq', dk'
+         + per_head + 2 * rows * value_heads;                  // the rows' parts of the norm weight's, A_log's, dt_bias's gradients
+}
+
+namespace {
+
+void backward_plain(const GatedDeltaBackward& p) {
   const int64_t key_dim = p.key_heads * kDim, value_dim = p.value_heads * kDim, channels = 2 * key_dim + value_dim;
   const size_t smem = static_cast<size_t>(kDim * kDim + 9 * kDim + 16) * 4;
   allow_shared(rule_backward_kernel, smem, "gated_delta_backward_bf16");
@@ -394,6 +740,81 @@ void gated_delta_backward_bf16(const GatedDeltaBackward& p) {
   const int64_t count = p.rows * channels;
   gather_kernel<<<grid_for(count), kThreads, 0, stream()>>>(p.d_q, p.d_k, p.d_v, p.d_mixed, static_cast<int>(p.key_heads), static_cast<int>(p.value_heads), count);
   check_launch("gated_delta_backward_bf16 (gather)");
+}
+
+void backward_columns(const GatedDeltaBackward& p) {
+  const int rows = static_cast<int>(p.rows), KH = static_cast<int>(p.key_heads), VH = static_cast<int>(p.value_heads);
+  const int key_dim = KH * kDim, value_dim = VH * kDim, channels = 2 * key_dim + value_dim;
+  const int z_pitch = static_cast<int>(p.z_pitch == 0 ? value_dim : p.z_pitch), gate_pitch = static_cast<int>(p.gate_pitch == 0 ? VH : p.gate_pitch);
+  if (VH % KH != 0) throw std::runtime_error("gated_delta_backward_bf16: value heads that are not a multiple of the key heads");
+  float* f = p.scratch;
+  const int64_t per_head = p.rows * VH * kDim;
+  float* history = f;
+  f += static_cast<int64_t>(VH) * rows * kDim * kDim;
+  float* qn = f;
+  f += p.rows * KH * kDim;
+  float* kn = f;
+  f += p.rows * KH * kDim;
+  float* rq = f;
+  f += p.rows * KH;
+  float* rk = f;
+  f += p.rows * KH;
+  float* beta = f;
+  f += p.rows * VH;
+  float* decay = f;
+  f += p.rows * VH;
+  float* m = f;
+  f += per_head;
+  float* d = f;
+  f += per_head;
+  float* o = f;
+  f += per_head;
+  float* d_o = f;
+  f += per_head;
+  float* dbeta_cols = f;
+  f += per_head;
+  float* de_cols = f;
+  f += per_head;
+  float* dq_part = f;
+  f += per_head * kWarpsPerHead;
+  float* dk_part = f;
+  f += per_head * kWarpsPerHead;
+  float* dw_rows = f;
+  f += per_head;
+  float* rate_rows = f;
+  f += p.rows * VH;
+  float* bias_rows = f;
+  norm_rows_kernel<<<dim3(static_cast<unsigned>(rows), static_cast<unsigned>(KH)), kDim, 0, stream()>>>(p.qkv, qn, kn, rq, rk, KH, channels);
+  check_launch("gated_delta_backward_bf16 (norms)");
+  gates_rows_kernel<<<grid_for(p.rows * VH), kThreads, 0, stream()>>>(p.a, p.b, gate_pitch, p.a_log, p.dt_bias, beta, decay, VH, p.rows * VH);
+  check_launch("gated_delta_backward_bf16 (gates)");
+  const dim3 columns(static_cast<unsigned>(VH), static_cast<unsigned>(kGroups));
+  history_columns_kernel<<<columns, kBlockColumns * kSplit, 0, stream()>>>(p.qkv, qn, kn, beta, decay, p.initial, history, m, d, o, rows, KH, VH);
+  check_launch("gated_delta_backward_bf16 (history)");
+  gate_norm_backward_kernel<<<dim3(static_cast<unsigned>(rows), static_cast<unsigned>(VH)), kDim, 0, stream()>>>(o, p.z, z_pitch, p.norm_weight, p.d_out, d_o, p.d_z,
+                                                                                                                dw_rows, VH, p.norm_eps);
+  check_launch("gated_delta_backward_bf16 (gated norm)");
+  rule_columns_backward_kernel<<<columns, kBlockColumns * kSplit, 0, stream()>>>(p.qkv, qn, kn, beta, decay, p.initial, history, m, d, d_o, p.adjoint, p.d_mixed,
+                                                                                 dq_part, dk_part, dbeta_cols, de_cols, rows, KH, VH);
+  check_launch("gated_delta_backward_bf16 (rule)");
+  finish_rows_kernel<<<dim3(static_cast<unsigned>(rows), static_cast<unsigned>(KH)), kDim, 0, stream()>>>(
+      p.qkv, rq, rk, dq_part, dk_part, dbeta_cols, de_cols, p.a, beta, decay, gate_pitch, p.a_log, p.dt_bias, p.d_mixed, p.d_b, p.d_a, rate_rows, bias_rows, KH, VH);
+  check_launch("gated_delta_backward_bf16 (finish)");
+  rows_sum_kernel<<<(VH * kDim + kThreads - 1) / kThreads, kThreads, 0, stream()>>>(dw_rows, rate_rows, bias_rows, p.d_norm, p.d_a_log, p.d_dt_bias, rows, VH);
+  check_launch("gated_delta_backward_bf16 (rows)");
+}
+
+}  // namespace
+
+void gated_delta_backward_bf16(const GatedDeltaBackward& p) {
+  if (p.rows == 0) return;
+  if (p.plain) {
+    if (p.history == nullptr || p.d_q == nullptr || p.d_k == nullptr || p.d_v == nullptr) throw std::runtime_error("gated_delta_backward_bf16: the plain form takes a history and its scratch");
+    backward_plain(p);
+  } else {
+    if (p.scratch == nullptr) throw std::runtime_error("gated_delta_backward_bf16: no scratch");
+    backward_columns(p);
+  }
 }
 
 void causal_conv_silu_backward_bf16(const CausalConvBackward& p) {

@@ -11,6 +11,8 @@
 
 #include "kernels/kernels.h"
 
+#include <cuda_runtime_api.h>
+
 namespace flashrt_train::qwen3_5 {
 namespace {
 
@@ -43,13 +45,21 @@ void products(Blas& blas, bool ta, const uint16_t* a, int64_t a_rows, int64_t a_
 
 }  // namespace
 
-Update::Update(Rollout& rollout, int64_t chunk) : rollout_(rollout), chunk_(chunk) {
+Update::Update(Rollout& rollout, int64_t chunk, int64_t stride) : rollout_(rollout), chunk_(chunk), stride_(stride) {
   if (rollout_.profile() != Profile::fp32_stream) throw std::runtime_error("update: the fp32_stream profile only");
   if (chunk_ <= 0) throw std::runtime_error("update: a chunk of no rows");
+  if (stride_ < 0) throw std::runtime_error("update: a negative stride");
+  if (const char* form = std::getenv("FRT_TRAIN_LM_DELTA_BACKWARD")) {
+    if (std::string(form) != "plain" && std::string(form) != "columns") throw std::runtime_error("FRT_TRAIN_LM_DELTA_BACKWARD: plain or columns");
+    plain_delta_ = std::string(form) == "plain";
+  }
   grads_.resize(rollout_.parts_.size());
+  pool_.resize(rollout_.parts_.size());
+  sums_.resize(rollout_.parts_.size());
   for (auto& owned : rollout_.parts_) {
     DeviceScope scope(owned->device);
     arenas_.push_back(std::make_unique<Arena>(size_t{64} << 20));
+    blas_.push_back(std::make_unique<Blas>());  // the backward's products: the heuristic's choice for each shape
   }
 }
 
@@ -57,13 +67,17 @@ Update::~Update() {
   {
     DeviceScope scope(rollout_.lead_part().device);
     tape_.clear();
+    host_tape_.clear();
     adjoint_.reset();
     spare_.reset();
   }
   for (auto& owned : rollout_.parts_) {
     DeviceScope scope(owned->device);
     grads_[static_cast<size_t>(owned->index)].clear();
+    pool_[static_cast<size_t>(owned->index)].clear();
+    sums_[static_cast<size_t>(owned->index)].reset();
     arenas_[static_cast<size_t>(owned->index)].reset();
+    blas_[static_cast<size_t>(owned->index)].reset();
   }
 }
 
@@ -79,10 +93,23 @@ float* Update::grad_buffer(Part& part, const std::string& name) {
   auto it = grads.find(name);
   if (it == grads.end()) {
     const Param& p = part.param(name);
-    it = grads.emplace(name, DeviceBuffer(static_cast<size_t>(numel(p.shape)) * 4)).first;
-    zero_device(it->second.data(), it->second.nbytes());
+    it = grads.emplace(name, take_buffer(part, static_cast<size_t>(numel(p.shape)) * 4)).first;
   }
   return static_cast<float*>(it->second.data());
+}
+
+DeviceBuffer Update::take_buffer(Part& part, size_t nbytes) {
+  auto& pool = pool_[static_cast<size_t>(part.index)];
+  DeviceBuffer b;
+  const auto found = pool.find(nbytes);
+  if (found != pool.end()) {
+    b = std::move(found->second);
+    pool.erase(found);
+  } else {
+    b = DeviceBuffer(nbytes);
+  }
+  check_cuda(cudaMemsetAsync(b.data(), 0, nbytes, static_cast<cudaStream_t>(compute_stream())), "cudaMemsetAsync");
+  return b;
 }
 
 const float* Update::grad(int64_t share, const std::string& name) const {
@@ -145,6 +172,23 @@ void Update::set_adjoint(const std::vector<float>& host) {
 
 // ---- the forward ---------------------------------------------------------------------------------------------
 
+bool Update::kept(int64_t boundary) const {
+  const int64_t L = rollout_.config().layers;
+  if (boundary == 0 || boundary == 2 * L) return true;
+  return boundary % 2 == 0 && (boundary / 2) % stride_ == 0;
+}
+
+float* Update::tape(int64_t boundary) const {
+  void* p = tape_.at(static_cast<size_t>(boundary)).data();
+  if (p == nullptr) throw std::runtime_error("update: boundary " + std::to_string(boundary) + " of the stream is not on the device (span() first)");
+  return static_cast<float*>(p);
+}
+
+void Update::hold(int64_t boundary) {
+  DeviceBuffer& b = tape_[static_cast<size_t>(boundary)];
+  if (b.data() == nullptr) b = DeviceBuffer(static_cast<size_t>(rows_ * rollout_.config().hidden) * 4);
+}
+
 void Update::forward(const SessionRows& rows, const std::vector<int64_t>& targets, std::vector<float>* log_probs, const std::vector<int64_t>* at_ids,
                      int64_t per_row, std::vector<float>* at_log_probs) {
   const Config& c = rollout_.config();
@@ -153,37 +197,60 @@ void Update::forward(const SessionRows& rows, const std::vector<int64_t>& target
   if (at_ids != nullptr && (per_row <= 0 || static_cast<int64_t>(at_ids->size()) != T * per_row)) throw std::runtime_error("update: per_row tokens for every row");
   Part& lead = rollout_.lead_part();
   rows_ = T;
+  session_ = rows.session;
+  input_ids_.assign(rows.ids, rows.ids + T);
+  input_pos_.assign(rows.pos, rows.pos + 3 * T);
   ids_.assign(rows.ids, rows.ids + T);
   pos_.resize(static_cast<size_t>(T));
   for (int64_t r = 0; r < T; ++r) {
     pos_[static_cast<size_t>(r)] = {rows.pos[r], rows.pos[T + r], rows.pos[2 * T + r]};
     if (rows.embed_at != nullptr && rows.embed_at[r] >= 0) ids_[static_cast<size_t>(r)] = -1;
   }
+  const size_t boundary_bytes = static_cast<size_t>(T * H) * 4;
   {
     DeviceScope scope(lead.device);
     tape_.clear();
-    for (int64_t i = 0; i < 2 * L + 1; ++i) tape_.emplace_back(static_cast<size_t>(T * H) * 4);
-    adjoint_ = DeviceBuffer(static_cast<size_t>(T * H) * 4);
-    spare_ = DeviceBuffer(static_cast<size_t>(T * H) * 4);
+    tape_.resize(static_cast<size_t>(2 * L + 1));
+    host_tape_.clear();
+    host_tape_.resize(static_cast<size_t>(2 * L + 1));
+    span_first_ = span_last_ = -1;
+    if (stride_ == 0) {
+      for (int64_t b = 0; b < 2 * L + 1; ++b) hold(b);
+    } else {
+      for (int64_t b = 0; b < 2 * L + 1; ++b)
+        if (kept(b)) host_tape_[static_cast<size_t>(b)].reset(new float[static_cast<size_t>(T * H)]);
+    }
+    adjoint_ = DeviceBuffer(boundary_bytes);
+    spare_ = DeviceBuffer(boundary_bytes);
     zero_device(adjoint_.data(), adjoint_.nbytes());
   }
   if (log_probs != nullptr) log_probs->assign(static_cast<size_t>(T), 0.0f);
   if (at_log_probs != nullptr) at_log_probs->assign(static_cast<size_t>(T * std::max<int64_t>(per_row, 0)), 0.0f);
 
   int64_t first = 0, count = 0;  // the chunk the tap is called for
+  // a boundary's rows of the chunk, as the forward gives them: on the device (stride 0) or into the kept host copy
+  auto store = [&](int64_t boundary, const void* data) {
+    const size_t at = static_cast<size_t>(first * H), bytes = static_cast<size_t>(count * H) * 4;
+    if (stride_ == 0) {
+      copy_device_to_device(tape(boundary) + at, data, bytes);
+    } else if (kept(boundary)) {
+      copy_device_to_host(host_tape_[static_cast<size_t>(boundary)].get() + at, data, bytes);
+    }
+  };
   rollout_.tap = [&](const std::string& name, const void* data, DType dtype, int64_t tap_rows, int64_t dim) {
     if (name == "final" || name == "logits") return;
     if (tap_rows != count || dim != H) throw std::runtime_error("update: a boundary of another shape than the chunk's");
     DeviceScope scope(lead.device);
-    const size_t at = static_cast<size_t>(first * H), bytes = static_cast<size_t>(count * H) * 4;
     if (name == "embed") {
       if (dtype != DType::F32) throw std::runtime_error("update: the stream is not fp32");
-      copy_device_to_device(tape(0) + at, data, bytes);
+      store(0, data);
     } else if (name.rfind("mix_", 0) == 0) {  // the stream between the layer's halves: its input + the mixer's output
+      if (stride_ != 0) return;                // with a stride, a span computes it again
       const int64_t i = std::stoll(name.substr(4));
+      const size_t at = static_cast<size_t>(first * H);
       kernels::add_f32_bf16(layer_input(i) + at, static_cast<const uint16_t*>(data), tape(1 + 2 * i) + at, count * H);
     } else if (name.rfind("layer_", 0) == 0) {
-      copy_device_to_device(tape(2 + 2 * std::stoll(name.substr(6))) + at, data, bytes);
+      store(2 + 2 * std::stoll(name.substr(6)), data);
     }
   };
   struct Untap {
@@ -222,6 +289,65 @@ void Update::forward(const SessionRows& rows, const std::vector<int64_t>& target
   }
   DeviceScope scope(lead.device);
   cuda_synchronize();
+}
+
+// The boundaries of the layers first .. last - 1 on the device: with a stride, computed again from the kept input of
+// the span's first layer by the rollout's span of those layers over the trajectory's rows, chunk by chunk, into a
+// session reset for it.
+void Update::span(int64_t first, int64_t last) {
+  const Config& c = rollout_.config();
+  const int64_t T = rows_, H = c.hidden, L = c.layers;
+  if (first < 0 || last <= first || last > L) throw std::runtime_error("update: a span of no layers or past the model's");
+  if (stride_ == 0 || (span_first_ == first && span_last_ == last)) return;
+  if (first % stride_ != 0) throw std::runtime_error("update: a span that does not start at a kept boundary");
+  Part& lead = rollout_.lead_part();
+  DeviceScope scope(lead.device);
+  cuda_synchronize();
+  for (DeviceBuffer& b : tape_) b.reset();
+  span_first_ = span_last_ = -1;
+  const int64_t in = first == 0 ? 0 : 2 * first;
+  hold(in);
+  copy_host_to_device(tape(in), host_tape_[static_cast<size_t>(in)].get(), static_cast<size_t>(T * H) * 4);
+  for (int64_t i = first; i < last; ++i) {
+    hold(1 + 2 * i);
+    if (i + 1 < last || last == L) hold(2 + 2 * i);  // the next layer's input in the span, or the model's output
+  }
+  int64_t row = 0, count = 0;  // the chunk the tap is called for
+  rollout_.tap = [&](const std::string& name, const void* data, DType dtype, int64_t tap_rows, int64_t dim) {
+    if (tap_rows != count || dim != H) throw std::runtime_error("update: a boundary of another shape than the chunk's");
+    DeviceScope tap_scope(lead.device);
+    const size_t at = static_cast<size_t>(row * H);
+    if (name.rfind("mix_", 0) == 0) {
+      const int64_t i = std::stoll(name.substr(4));
+      kernels::add_f32_bf16(layer_input(i) + at, static_cast<const uint16_t*>(data), tape(1 + 2 * i) + at, count * H);
+    } else if (name.rfind("layer_", 0) == 0) {
+      const int64_t b = 2 + 2 * std::stoll(name.substr(6));
+      if (tape_[static_cast<size_t>(b)].data() != nullptr) {
+        if (dtype != DType::F32) throw std::runtime_error("update: the stream is not fp32");
+        copy_device_to_device(tape(b) + at, data, static_cast<size_t>(count * H) * 4);
+      }
+    }
+  };
+  struct Restore {
+    Rollout& r;
+    ~Restore() {
+      r.tap = nullptr;
+      r.span_stream = nullptr;
+    }
+  } restore{rollout_};
+  rollout_.span_first = first;
+  rollout_.span_last = last;
+  rollout_.reset(session_);
+  for (row = 0; row < T; row += chunk_) {
+    count = std::min(chunk_, T - row);
+    std::vector<int64_t> pos(static_cast<size_t>(3 * count));
+    for (int axis = 0; axis < 3; ++axis) std::copy_n(input_pos_.begin() + axis * T + row, count, pos.begin() + axis * count);
+    rollout_.span_stream = tape(in) + row * H;
+    rollout_.append({SessionRows{session_, count, input_ids_.data() + row, pos.data()}});
+  }
+  cuda_synchronize();
+  span_first_ = first;
+  span_last_ = last;
 }
 
 // ---- pieces shared by the halves -------------------------------------------------------------------------------
@@ -302,16 +428,17 @@ void Update::head(const std::vector<float>& dense, const std::vector<int32_t>& r
   const size_t P = rollout_.parts_.size();
   if (static_cast<int64_t>(dense.size()) != T || rows.size() != tokens.size() || rows.size() != values.size()) throw std::runtime_error("update: the head's arguments do not fit the trajectory");
   Part& lead = rollout_.lead_part();
-  // the listed places by chunk
-  std::vector<std::vector<size_t>> places(static_cast<size_t>((T + chunk_ - 1) / chunk_));
-  for (size_t i = 0; i < rows.size(); ++i) places.at(static_cast<size_t>(rows[i] / chunk_)).push_back(i);
+  const int64_t wide = std::max(chunk_, wide_chunk);  // the head's rows are independent of each other: calls of many
+  // the listed places by call
+  std::vector<std::vector<size_t>> places(static_cast<size_t>((T + wide - 1) / wide));
+  for (size_t i = 0; i < rows.size(); ++i) places.at(static_cast<size_t>(rows[i] / wide)).push_back(i);
   int64_t widest = 0;
   for (auto& owned : rollout_.parts_) widest = std::max(widest, owned->vocab);
-  for (auto& owned : rollout_.parts_) reserve(*owned, chunk_ * (widest * 6 + H * 24) + (int64_t{8} << 20));
+  for (auto& owned : rollout_.parts_) reserve(*owned, wide * (widest * 6 + H * 24) + (int64_t{8} << 20));
   const float* x_last = tape(2 * L);
   float* g = static_cast<float*>(adjoint_.data());
-  for (int64_t first = 0; first < T; first += chunk_) {
-    const int64_t R = std::min(chunk_, T - first);
+  for (int64_t first = 0; first < T; first += wide) {
+    const int64_t R = std::min(wide, T - first);
     std::vector<size_t> marks;
     for (auto& owned : rollout_.parts_) marks.push_back(arena(*owned).mark());
     // the final states again (the forward's bits), the shares' logits, every row's log sum exp over the shares
@@ -365,7 +492,7 @@ void Update::head(const std::vector<float>& dense, const std::vector<int32_t>& r
       kernels::scaled_softmax_rows_f32_to_bf16(logits[p], lse_d, coef, dz, R, part.vocab);
       std::vector<int64_t> at;
       std::vector<uint16_t> put;
-      for (const size_t i : places[static_cast<size_t>(first / chunk_)]) {
+      for (const size_t i : places[static_cast<size_t>(first / wide)]) {
         const int64_t t = tokens[i] - part.vocab_first;
         if (t < 0 || t >= part.vocab) continue;
         at.push_back((static_cast<int64_t>(rows[i]) - first) * part.vocab + t);
@@ -378,9 +505,9 @@ void Update::head(const std::vector<float>& dense, const std::vector<int32_t>& r
         copy_host_to_device(put_d, put.data(), put.size() * 2);
         kernels::put_values_bf16(dz, at_d, put_d, static_cast<int64_t>(put.size()));
       }
-      weight_grad(*part.blas, dz, part.vocab, finals[p], H, R, grad_buffer(part, "lm_head.weight"));
+      weight_grad(blas(part), dz, part.vocab, finals[p], H, R, grad_buffer(part, "lm_head.weight"));
       float* dh = floats(part, R * H);
-      input_grad(*part.blas, dz, part.w("lm_head.weight"), dh, R, H, part.vocab, false);
+      input_grad(blas(part), dz, part.w("lm_head.weight"), dh, R, H, part.vocab, false);
       add_from(part, dh, g_final, R);
     }
     norm_backward("norm.weight", x_last + first * H, g_final, nullptr, g + first * H, R);
@@ -401,9 +528,10 @@ void Update::mlp(int64_t layer) {
   const float* x_mid = tape(1 + 2 * layer);
   const float* g_out = static_cast<const float*>(adjoint_.data());
   float* g_mid = static_cast<float*>(spare_.data());
-  for (auto& owned : rollout_.parts_) reserve(*owned, chunk_ * (H * 40 + owned->intermediate * 10) + (int64_t{8} << 20));
-  for (int64_t first = 0; first < T; first += chunk_) {
-    const int64_t R = std::min(chunk_, T - first);
+  const int64_t wide = std::max(chunk_, wide_chunk);  // the MLP's rows are independent of each other: calls of many
+  for (auto& owned : rollout_.parts_) reserve(*owned, wide * (H * 40 + owned->intermediate * 10) + (int64_t{8} << 20));
+  for (int64_t first = 0; first < T; first += wide) {
+    const int64_t R = std::min(wide, T - first);
     std::vector<size_t> marks;
     for (auto& owned : rollout_.parts_) marks.push_back(arena(*owned).mark());
     float* g_h = nullptr;  // the adjoint of the half's input (the norm's output), fp32 sums of the shares'
@@ -423,9 +551,9 @@ void Update::mlp(int64_t layer) {
       rollout_.product(part, k.h, wu, up, R, H, I, false);
       kernels::silu_mul_bf16(gate, up, act, R * I);
       // down [H, I]: its gradient, and the adjoint of act
-      weight_grad(*part.blas, k.gy, H, act, I, R, grad_buffer(part, layer_name(layer, "mlp.down_proj.weight")));
+      weight_grad(blas(part), k.gy, H, act, I, R, grad_buffer(part, layer_name(layer, "mlp.down_proj.weight")));
       uint16_t* d_act = act;  // act is read no more after the gradient above is queued
-      part.blas->linear_input_grad(DType::BF16, k.gy, wd, d_act, R, I, H);
+      blas(part).linear_input_grad(DType::BF16, k.gy, wd, d_act, R, I, H);
       // act = s up with s = bf16(silu(gate)): d_up = d_act s, d_gate = silu'(gate) (d_act up)
       uint16_t* s = halves(part, R * I);
       kernels::silu_bf16(gate, s, R * I);
@@ -434,11 +562,11 @@ void Update::mlp(int64_t layer) {
       uint16_t* d_gate = up;
       kernels::mul_bf16(d_act, up, d_gate, R * I);
       kernels::silu_backward_bf16(gate, d_gate, d_gate, R * I);
-      weight_grad(*part.blas, d_gate, I, k.h, H, R, grad_buffer(part, layer_name(layer, "mlp.gate_proj.weight")));
-      weight_grad(*part.blas, d_up, I, k.h, H, R, grad_buffer(part, layer_name(layer, "mlp.up_proj.weight")));
+      weight_grad(blas(part), d_gate, I, k.h, H, R, grad_buffer(part, layer_name(layer, "mlp.gate_proj.weight")));
+      weight_grad(blas(part), d_up, I, k.h, H, R, grad_buffer(part, layer_name(layer, "mlp.up_proj.weight")));
       float* dh = floats(part, R * H);
-      input_grad(*part.blas, d_gate, wg, dh, R, H, I, false);
-      input_grad(*part.blas, d_up, wu, dh, R, H, I, true);
+      input_grad(blas(part), d_gate, wg, dh, R, H, I, false);
+      input_grad(blas(part), d_up, wu, dh, R, H, I, true);
       add_from(part, dh, g_h, R);
     }
     norm_backward(norm, x_mid + first * H, g_h, g_out + first * H, g_mid + first * H, R);
@@ -560,7 +688,7 @@ void Update::attention(int64_t layer) {
       const int64_t gR = group * R;  // a key head's queries: its query heads' rows, one head after the other
       const Chunk k = open(part, norm, x_in + first * H, g_mid + first * H, R);
       DeviceScope scope(part.device);
-      Blas& blas = *part.blas;
+      Blas& blas = this->blas(part);
       const Rows rows = rows_of(part, k.h, first, R);
       const uint16_t* K = static_cast<const uint16_t*>(keys[p].data());
       const uint16_t* V = static_cast<const uint16_t*>(values[p].data());
@@ -683,7 +811,8 @@ void Update::delta(int64_t layer) {
     k.tail = DeviceBuffer(static_cast<size_t>((W - 1) * C) * 4);
     k.tail_next = DeviceBuffer(static_cast<size_t>((W - 1) * C) * 4);
     for (DeviceBuffer* b : {&k.state, &k.carry, &k.adjoint, &k.tail}) zero_device(b->data(), b->nbytes());
-    reserve(part, chunk_ * (H * 40 + pitch * 8 + C * 24 + part.value_dim() * 24 + VH * (128 * 128 * 4 + 128 * 8 + 64)) + state * 4 + carry * 2 + (int64_t{8} << 20));
+    reserve(part, chunk_ * (H * 40 + pitch * 8 + C * 24 + part.value_dim() * 24 + VH * (128 * 128 * 4 + 128 * 8 + 64)) + state * 4 + carry * 2 +
+                      kernels::gated_delta_backward_scratch_floats(chunk_, part.key_heads, VH) * 4 + (int64_t{8} << 20));
   }
   // a chunk's rows of a share from the session's state and carried inputs before it: the stacked projections, the
   // convolution's output and the rule's (the forward's kernels; `state` and `carry` are advanced)
@@ -775,7 +904,7 @@ void Update::delta(int64_t layer) {
       const int64_t KH = part.key_heads, VH = part.value_heads, vd = part.value_dim(), C = part.conv_channels(), pitch = C + vd + 2 * VH;
       const Chunk ch = open(part, norm, x_in + first * H, g_mid + first * H, R);
       DeviceScope scope(part.device);
-      Blas& blas = *part.blas;
+      Blas& blas = this->blas(part);
       const float* initial = static_cast<const float*>(k.states.data()) + index * VH * 128 * 128;
       const uint16_t* before = static_cast<const uint16_t*>(k.carried.data()) + index * C * (W - 1);
       float* state = floats(part, VH * 128 * 128);
@@ -791,10 +920,19 @@ void Update::delta(int64_t layer) {
       weight_grad(blas, ch.gy, H, rows.core, vd, R, grad_buffer(part, layer_name(layer, "linear_attn.out_proj.weight")));
       uint16_t* d_core = rows.core;
       blas.linear_input_grad(DType::BF16, ch.gy, w_out, d_core, R, vd, H);
-      // the rule back through the chunk's rows
-      float* history = floats(part, kernels::gated_delta_history_floats(R, VH));
-      kernels::gated_delta_history_bf16(rows.mixed, a, b, pitch, rows.a_log, rows.dt_bias, initial, history, R, KH, VH);
+      // the rule back through the chunk's rows (FRT_TRAIN_LM_DELTA_BACKWARD=plain: the plain kernels, the reference)
       kernels::GatedDeltaBackward back;
+      back.plain = plain_delta_;
+      if (back.plain) {
+        float* history = floats(part, kernels::gated_delta_history_floats(R, VH));
+        kernels::gated_delta_history_bf16(rows.mixed, a, b, pitch, rows.a_log, rows.dt_bias, initial, history, R, KH, VH);
+        back.history = history;
+        back.d_q = floats(part, R * VH * 128);
+        back.d_k = floats(part, R * VH * 128);
+        back.d_v = floats(part, R * vd);
+      } else {
+        back.scratch = floats(part, kernels::gated_delta_backward_scratch_floats(R, KH, VH));
+      }
       back.qkv = rows.mixed;
       back.a = a;
       back.b = b;
@@ -805,12 +943,8 @@ void Update::delta(int64_t layer) {
       back.dt_bias = rows.dt_bias;
       back.norm_weight = rows.norm_w;
       back.initial = initial;
-      back.history = history;
       back.adjoint = static_cast<float*>(k.adjoint.data());
       back.d_out = d_core;
-      back.d_q = floats(part, R * VH * 128);
-      back.d_k = floats(part, R * VH * 128);
-      back.d_v = floats(part, R * vd);
       back.d_mixed = floats(part, R * C);
       back.d_z = floats(part, R * vd);
       back.d_b = floats(part, R * VH);
@@ -910,35 +1044,39 @@ void Update::embeddings() {
   arena(lead).release(mark);
 }
 
-// The gradients whose names start with `prefix`: their squares counted, and without keep handed over and freed.
+// The gradients whose names start with `prefix`: their squares counted (one sum a gradient, in the gradients' name
+// order, each on the device in fp64 and added on the host in that order), and without keep handed over and their
+// memory put back in the pool.
 void Update::settle(const std::string& prefix) {
   for (auto& owned : rollout_.parts_) {
     Part& part = *owned;
-    auto& grads = grads_[static_cast<size_t>(part.index)];
+    const size_t p = static_cast<size_t>(part.index);
+    auto& grads = grads_[p];
+    std::vector<std::string> names;
+    for (const auto& [name, buffer] : grads)
+      if (name.rfind(prefix, 0) == 0) names.push_back(name);
+    if (names.empty()) continue;
+    std::sort(names.begin(), names.end());
     DeviceScope scope(part.device);
-    for (auto it = grads.begin(); it != grads.end();) {
-      if (it->first.rfind(prefix, 0) != 0) {
-        ++it;
-        continue;
-      }
-      const int64_t n = static_cast<int64_t>(it->second.nbytes() / 4);
-      const size_t mark = arena(part).mark();
-      int64_t* range = static_cast<int64_t*>(arena(part).alloc(16));
-      double* out = static_cast<double*>(arena(part).alloc(8));
-      const int64_t host_range[2] = {0, n};
-      copy_host_to_device(range, host_range, 16);
-      kernels::range_sum_squares_f32(static_cast<const float*>(it->second.data()), range, range + 1, out, 1);
-      cuda_synchronize();
-      double sum = 0.0;
-      copy_device_to_host(&sum, out, 8);
-      arena(part).release(mark);
-      squares_ += sum;
-      if (keep) {
-        ++it;
-        continue;
-      }
-      if (taken) taken(part.index, it->first, static_cast<const float*>(it->second.data()), n);
-      it = grads.erase(it);
+    if (sums_[p].nbytes() < names.size() * 8) sums_[p] = DeviceBuffer(std::max<size_t>(names.size(), 64) * 8);
+    double* sums = static_cast<double*>(sums_[p].data());
+    const size_t mark = arena(part).mark();
+    std::vector<int64_t> ranges(2 * names.size());
+    for (size_t g = 0; g < names.size(); ++g) ranges[2 * g + 1] = static_cast<int64_t>(grads.at(names[g]).nbytes() / 4);
+    int64_t* ranges_d = static_cast<int64_t*>(arena(part).alloc(ranges.size() * 8));
+    copy_host_to_device(ranges_d, ranges.data(), ranges.size() * 8);
+    for (size_t g = 0; g < names.size(); ++g)
+      kernels::range_sum_squares_f32(static_cast<const float*>(grads.at(names[g]).data()), ranges_d + 2 * g, ranges_d + 2 * g + 1, sums + g, 1);
+    std::vector<double> host(names.size());
+    copy_device_to_host(host.data(), sums, host.size() * 8);  // waits for the sums
+    arena(part).release(mark);
+    for (const double v : host) squares_ += v;
+    if (keep) continue;
+    for (const std::string& name : names) {
+      auto it = grads.find(name);
+      if (taken) taken(part.index, name, static_cast<const float*>(it->second.data()), static_cast<int64_t>(it->second.nbytes() / 4));
+      pool_[p].emplace(it->second.nbytes(), std::move(it->second));
+      grads.erase(it);
     }
   }
 }
@@ -953,25 +1091,37 @@ void Update::backward(const std::vector<float>& dense, const std::vector<int32_t
     seconds[kind] += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   };
   const Config& c = rollout_.config();
-  timed("head", [&] { head(dense, rows, tokens, values); });
-  timed("settle", [&] {
-    settle("lm_head.weight");
-    settle("norm.weight");
-  });
-  for (int64_t layer = c.layers - 1; layer >= 0; --layer) {
-    timed("mlp", [&] { mlp(layer); });
-    timed(c.full_attention[static_cast<size_t>(layer)] ? "attention" : "delta", [&] { mixer(layer); });
-    timed("settle", [&] { settle(layer_name(layer, "")); });
+  const int64_t L = c.layers, k = stride_ == 0 ? L : stride_, spans = (L + k - 1) / k;
+  for (int64_t s = spans - 1; s >= 0; --s) {
+    const int64_t first = s * k, last = std::min(L, first + k);
+    timed("span", [&] { span(first, last); });
+    if (last == L) {
+      timed("head", [&] { head(dense, rows, tokens, values); });
+      timed("settle", [&] {
+        settle("lm_head.weight");
+        settle("norm.weight");
+      });
+    }
+    for (int64_t layer = last - 1; layer >= first; --layer) {
+      timed("mlp", [&] { mlp(layer); });
+      timed(c.full_attention[static_cast<size_t>(layer)] ? "attention" : "delta", [&] { mixer(layer); });
+      timed("settle", [&] { settle(layer_name(layer, "")); });
+    }
   }
   timed("embeddings", [&] {
     embeddings();
     settle("embed_tokens.weight");
   });
+  if (stride_ != 0) {  // the span's boundaries are of no more use
+    DeviceScope scope(rollout_.lead_part().device);
+    for (DeviceBuffer& b : tape_) b.reset();
+    span_first_ = span_last_ = -1;
+  }
   if (report) {
     double total = 0.0;
-    for (const auto& [kind, s] : seconds) total += s;
-    std::fprintf(stderr, "update backward: %lld rows, %.2f s:", static_cast<long long>(rows_), total);
-    for (const auto& [kind, s] : seconds) std::fprintf(stderr, " %s %.2f", kind.c_str(), s);
+    for (const auto& [kind, sec] : seconds) total += sec;
+    std::fprintf(stderr, "update backward: %lld rows, stride %lld, %.2f s:", static_cast<long long>(rows_), static_cast<long long>(stride_), total);
+    for (const auto& [kind, sec] : seconds) std::fprintf(stderr, " %s %.2f", kind.c_str(), sec);
     std::fprintf(stderr, "\n");
   }
 }

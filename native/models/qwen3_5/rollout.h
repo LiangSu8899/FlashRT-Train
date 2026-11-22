@@ -182,6 +182,16 @@ class Rollout {
   // boundary is bf16 or fp32 as the profile holds it.
   std::function<void(const std::string& name, const void* data, DType dtype, int64_t rows, int64_t dim)> tap;
 
+  // A span of the forward, for an update that computes some layers of a trajectory again from the stream it kept
+  // (fp32_stream only). With span_stream set, a call takes the stream before layer span_first as given (fp32 rows
+  // [rows, hidden] of the call, on the first share's device) in place of the rows' embeddings, and runs the layers
+  // span_first .. span_last - 1 only: no final norm, no head, no draft head, so there are no logits to read
+  // afterwards. The session's bookkeeping is a whole call's (its caches and states of the span's layers are written
+  // as a whole call writes them). A row's result is the same bits as the whole forward's: the layers read nothing
+  // but the stream and the session's state of their own layers.
+  const float* span_stream = nullptr;
+  int64_t span_first = 0, span_last = 0;
+
   Blas& blas() { return *parts_[0]->blas; }
 
   // Where a call's time goes, when time_phases is set: every phase is followed by a synchronization and its wall time
@@ -417,6 +427,8 @@ class Rollout {
   std::vector<Pos> last_pos_;
 
   // the call in progress
+  void need_logits() const;  // the last call computed its logits (it was not a span)
+  bool spanned_ = false;     // the last call was a span
   int64_t rows_ = 0, sessions_ = 0, pieces_ = 0, piece_tokens_ = 0, total_keys_ = 0;
   int64_t piece_tokens_max_ = 1;  // the most tokens of a piece of this call: the attention's block holds no more rows than that needs
   std::vector<int32_t> row_begin_host_, slot_host_;

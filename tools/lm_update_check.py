@@ -1,8 +1,8 @@
 """An update's forward and backward over recorded trajectories, one at a time, without a host: what the forward scores
 against what the rollout recorded, and how long each takes.
 
-  lm_update_check.py --model DIR --run DIR [--devices 0,1] [--profile fp32_stream] [--chunk 256] [--limit 1]
-                     [--max-tokens 12000] [--min-tokens 0] [--vision native|host] [--pixel-dtype bf16] [--keep]
+  lm_update_check.py --model DIR --run DIR [--devices 0,1] [--profile fp32_stream] [--chunk 256] [--stride 8]
+                     [--limit 1] [--max-tokens 12000] [--min-tokens 0] [--vision native|host] [--pixel-dtype bf16] [--keep]
 
 A trajectory of the loop (flashrt_train.lm_rl.rollout --heads k --save-frames) is given to lm.Update's forward
 `--chunk` rows a call: the log-probabilities of its generated tokens and of the recorded heads' tokens are compared
@@ -11,8 +11,8 @@ with the trajectory alone in its batch and an advantage of one, and the backward
 --keep each group of gradients is freed when it is whole and only its squares are counted (a model whose gradients
 do not fit its devices). FRT_TRAIN_LM_UPDATE_REPORT=1 makes the library print the backward's time by kind of piece.
 
-The forward keeps the stream at every boundary of the model for the whole trajectory, which bounds --max-tokens by
-the first device's memory.
+--stride k keeps the input of every k-th layer in host memory and computes each span of k layers again in the
+backward (0: every boundary kept on the first device, which bounds --max-tokens by its memory).
 """
 import argparse
 import glob
@@ -34,6 +34,7 @@ def main():
     ap.add_argument("--profile", default="fp32_stream")
     ap.add_argument("--devices", default="")
     ap.add_argument("--chunk", type=int, default=256)
+    ap.add_argument("--stride", type=int, default=8)
     ap.add_argument("--limit", type=int, default=1)
     ap.add_argument("--max-tokens", type=int, default=12000)
     ap.add_argument("--min-tokens", type=int, default=0)
@@ -74,8 +75,9 @@ def main():
         def encode(frames):
             return tower.encode(list(frames), decoder.embed_dtype, a.pixel_dtype)
 
-    update = lm.Update(decoder, a.chunk)
-    print(f"profile {a.profile}, shares {decoder.shares}, tower {a.vision}, chunks of {a.chunk} rows, gradients {'kept' if a.keep else 'freed as settled'}")
+    update = lm.Update(decoder, a.chunk, a.stride)
+    print(f"profile {a.profile}, shares {decoder.shares}, tower {a.vision}, chunks of {a.chunk} rows, stride {a.stride}, "
+          f"gradients {'kept' if a.keep else 'freed as settled'}")
     for path in chosen:
         t = np.load(path)
         ids, prompt, mask = t["ids"].astype(np.int64), int(t["prompt"]), t["mask"].astype(bool)

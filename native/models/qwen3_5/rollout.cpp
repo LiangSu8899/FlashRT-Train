@@ -1092,8 +1092,20 @@ void Rollout::mlp(Part& part, int64_t layer) {
   lap("mlp: down projection");
 }
 
+void Rollout::need_logits() const {
+  if (spanned_) throw std::runtime_error("rollout: the last call was a span of the layers: it has no logits");
+}
+
 void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
   const Config& c = config_;
+  const bool spanned = span_stream != nullptr;
+  if (spanned) {
+    if (profile_ != Profile::fp32_stream) throw std::runtime_error("rollout: a span of the layers takes the fp32_stream profile");
+    if (span_first < 0 || span_last <= span_first || span_last > c.layers) throw std::runtime_error("rollout: a span of no layers or past the model's");
+    if (draws != nullptr) throw std::runtime_error("rollout: a span of the layers has no logits to draw from");
+  }
+  const int64_t layer_first = spanned ? span_first : 0, layer_last = spanned ? span_last : c.layers;
+  spanned_ = spanned;
   const auto queue_start = std::chrono::steady_clock::now();
   lap(nullptr);
   rebase();  // the call's sequences are counted from here: its launches take the same arguments as the last call's
@@ -1205,7 +1217,13 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
   const auto device_work = [&]() {
   // the residual stream x: bf16, or fp32 with the embedding widened. The first share looks the rows up; the other
   // takes its copy of the stream from it.
-  {
+  if (spanned) {  // the stream before the span's first layer, as given
+    DeviceScope scope(lead.device);
+    lead.x = nullptr;
+    lead.inv = static_cast<float*>(lead.arena->alloc(static_cast<size_t>(R) * 4));
+    lead.xf = lead.alloc_f32(R, c.hidden);
+    copy_device_to_device(lead.xf, span_stream, static_cast<size_t>(R * c.hidden) * 4);
+  } else {
     DeviceScope scope(lead.device);
     lead.x = lead.alloc(R, c.hidden);
     kernels::embedding_gather_bf16(lead.w("embed_tokens.weight"), static_cast<const int64_t*>(ids_.data()), lead.x, R, c.hidden);
@@ -1215,7 +1233,7 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
       lead.xf = lead.alloc_f32(R, c.hidden);
       kernels::cast_bf16_to_f32(lead.x, lead.xf, R * c.hidden);
     }
-    if (!given_rows.empty()) {
+    if (!given_rows.empty()) {  // (a span takes its stream as given: its rows' embeddings are not read)
       const Placed index{lead.inputs.put(given_rows)}, rows_given{lead.inputs.put(given)};
       if (stream) {
         kernels::scatter_rows_f32(lead.xf, static_cast<const int32_t*>(index.data()), static_cast<const float*>(rows_given.data()),
@@ -1276,7 +1294,7 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
       kernels::add_bf16(part.x, y, part.x, R * c.hidden);
     }
   };
-  if (tap) tap("embed", stream_ptr, stream_dtype, R, c.hidden);
+  if (tap && !spanned) tap("embed", stream_ptr, stream_dtype, R, c.hidden);
   each([&](Part& part) {
     part.h = part.alloc(R, c.hidden);
     part.mix = part.alloc(R, c.hidden);
@@ -1309,10 +1327,10 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
   };
   each([&](Part& part) { part.final = part.alloc(R, c.hidden); });
   if (fused) {
-    each([&](Part& part) { norm(part, layer_name(0, "input_layernorm.weight"), part.h); });
+    each([&](Part& part) { norm(part, layer_name(layer_first, "input_layernorm.weight"), part.h); });
     lap("layer: norms and residual adds");
   }
-  for (int64_t i = 0; i < c.layers; ++i) {
+  for (int64_t i = layer_first; i < layer_last; ++i) {
     if (fused) {
       each([&](Part& part) {
         marks[static_cast<size_t>(part.index)] = part.arena->mark();
@@ -1355,7 +1373,7 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
       lap("layer: norms and residual adds");
     });
   }
-  each([&](Part& part) {
+  if (!spanned) each([&](Part& part) {
     if (!fused) norm(part, "norm.weight", part.final);
     if (tap && part.index == 0) tap("final", part.final, DType::BF16, R, c.hidden);
     if (stream) {
@@ -1369,8 +1387,8 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
   });
   lap("call: final norm and head");
   };
-  const bool graphable = step_graphs_on_ && stream && !tap && !time_phases && kernels::add_norm_fits(c.hidden) && (!cut || direct_) && given_rows.empty() &&
-                         R <= 64 && parts_.size() <= 2;
+  const bool graphable = step_graphs_on_ && stream && !tap && !spanned && !time_phases && kernels::add_norm_fits(c.hidden) && (!cut || direct_) &&
+                         given_rows.empty() && R <= 64 && parts_.size() <= 2;
   if (!graphable) {
     device_work();
   } else {
@@ -1397,7 +1415,7 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
   drawn_.queued = false;
   if (draws != nullptr) queue_draws(*draws->seeds, *draws->positions, draws->temperature);
   queue_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - queue_start).count();  // the draft head's fill waits
-  if (has_draft_) {
+  if (has_draft_ && !spanned) {
     DeviceScope scope(lead.device);
     draft_fill_call(rows, before);
     for (size_t s = 0; s < rows.size(); ++s) {
@@ -1442,11 +1460,13 @@ void Rollout::accept(int32_t session, int64_t rows) {
 }
 
 const void* Rollout::logits() const {
+  need_logits();
   if (parts_.size() != 1) throw std::runtime_error("rollout: logits() is the uncut model's; logits_bytes() gathers the shares'");
   return parts_[0]->logits;
 }
 
 std::vector<uint8_t> Rollout::logits_bytes() {
+  need_logits();
   const size_t elem = dtype_size(logits_dtype());
   const int64_t V = config_.vocab;
   std::vector<uint8_t> all(static_cast<size_t>(rows_ * V) * elem);
@@ -1470,6 +1490,7 @@ void Rollout::set_heads(int64_t k) {
 }
 
 void Rollout::queue_draws(const std::vector<uint64_t>& seeds, const std::vector<int64_t>& positions, float temperature) {
+  need_logits();
   if (static_cast<int64_t>(seeds.size()) != rows_ || static_cast<int64_t>(positions.size()) != rows_) throw std::runtime_error("rollout: one seed and one position per row of the last call");
   const int64_t R = rows_;
   const std::vector<float> temps(static_cast<size_t>(R), temperature);
@@ -1603,6 +1624,7 @@ std::vector<int64_t> Rollout::sample(const std::vector<uint64_t>& seeds, const s
 }
 
 std::vector<float> Rollout::log_probs(const std::vector<int64_t>& targets) {
+  need_logits();
   if (static_cast<int64_t>(targets.size()) != rows_) throw std::runtime_error("rollout: one target per row of the last call");
   if (drawn_.queued && drawn_.read && targets == drawn_.tokens) {  // of the draws: computed with them
     lap("sampling: log-probabilities");
@@ -1664,6 +1686,7 @@ std::vector<float> Rollout::log_probs(const std::vector<int64_t>& targets) {
 }
 
 std::vector<float> Rollout::log_probs_at(const std::vector<int64_t>& ids, int64_t per_row) {
+  need_logits();
   if (per_row <= 0 || static_cast<int64_t>(ids.size()) != rows_ * per_row) throw std::runtime_error("rollout: per_row tokens for every row of the last call");
   const size_t R = static_cast<size_t>(rows_), K = static_cast<size_t>(per_row), P = parts_.size();
   const bool f32 = logits_dtype() == DType::F32;

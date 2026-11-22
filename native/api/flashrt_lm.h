@@ -122,10 +122,11 @@ int frt_lm_graphs(frt_lm* lm, int64_t* captured, int64_t* replayed, int64_t* giv
 
 /* An update's forward and backward over a trajectory (models/qwen3_5/update.h), on a decoder with the fp32_stream
  * profile. The decoder's sessions are the update's to use: forward resets the rows' session and gives it the
- * trajectory `chunk` rows a call. */
+ * trajectory `chunk` rows a call. stride 0: the stream at every boundary of the model kept on the device; k > 0: the
+ * input of every k-th layer kept in host memory, a span of k layers computed again at a time (the same bits). */
 typedef struct frt_lm_update frt_lm_update;
 
-int frt_lm_update_create(frt_lm* lm, int64_t chunk, frt_lm_update** out);
+int frt_lm_update_create(frt_lm* lm, int64_t chunk, int64_t stride, frt_lm_update** out);
 void frt_lm_update_destroy(frt_lm_update* update);
 /* The trajectory's rows scored: log_probs [count] at targets [count]; with at_ids [count][per_row] (-1: none),
  * at_log_probs likewise (both null: not asked). The stream is kept for the backward. */
