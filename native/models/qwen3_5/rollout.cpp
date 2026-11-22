@@ -107,7 +107,7 @@ Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, 
   }
   {
     const char* graphs = std::getenv("FRT_TRAIN_LM_GRAPH");
-    step_graphs_on_ = graphs != nullptr && std::string(graphs) == "1";
+    step_graphs_on_ = !(graphs != nullptr && std::string(graphs) == "0");
   }
   if (P == 2 && where[0] != where[1]) {
     const bool peers = enable_peer_access(where[0], where[1]);  // without it the driver stages the copies

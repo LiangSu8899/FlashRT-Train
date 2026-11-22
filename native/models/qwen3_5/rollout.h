@@ -315,7 +315,7 @@ class Rollout {
   int base_ = 0;
   const int* base_cell(Part& part) const;
   void rebase();
-  // A call's device work from the embedding to the head as a graph a device (FRT_TRAIN_LM_GRAPH=1), captured the
+  // A call's device work from the embedding to the head as a graph a device (FRT_TRAIN_LM_GRAPH=0 turns it off), captured the
   // second time a call of a shape comes and replayed from then on: a launch in a graph follows the one before it
   // sooner than one queued by itself. What a graph's launches take by value is the shape (StepKey); everything
   // else they read from device arrays filled before the graph is launched, at places that are part of the key.
