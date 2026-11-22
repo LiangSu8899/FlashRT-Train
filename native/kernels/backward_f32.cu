@@ -153,6 +153,49 @@ __global__ void rotary_backward_kernel(float* g, const float* cos_table, const f
   x[pair + half] = hi * c[pair + half] - lo * s[pair];
 }
 
+// The RMS norm out = x inv (1 + w) (inv = 1 / sqrt(mean x^2 + eps), given), backward. One block per row: the row's
+// sum of x (1 + w) g in a fixed tree, then gx = inv (1 + w) g - x inv^3 sum / dim.
+__global__ void rms_backward_dx_kernel(const float* x, const float* inv, const float* weight, const float* g, float* gx, int dim, int64_t rows) {
+  const int64_t row = static_cast<int64_t>(blockIdx.y) * gridDim.x + blockIdx.x;
+  if (row >= rows) return;
+  __shared__ float part[kThreads];
+  const float* xr = x + row * dim;
+  const float* gr = g + row * dim;
+  const int t = threadIdx.x;
+  float sum = 0.0f;
+  for (int i = t; i < dim; i += kThreads) sum = __fmaf_rn(xr[i] * (1.0f + weight[i]), gr[i], sum);
+  part[t] = sum;
+  __syncthreads();
+  for (int step = kThreads / 2; step > 0; step >>= 1) {
+    if (t < step) part[t] += part[t + step];
+    __syncthreads();
+  }
+  const float r = inv[row], k = r * r * r * part[0] / static_cast<float>(dim);
+  float* out = gx + row * dim;
+  for (int i = t; i < dim; i += kThreads) out[i] = r * (1.0f + weight[i]) * gr[i] - xr[i] * k;
+}
+
+// The weight's gradient, sum over rows of x inv g: a block per (group of rows, columns); each thread sums its column
+// over the group's rows in order, the groups' sums go to `partial` [groups][dim].
+constexpr int kNormGroup = 64;
+__global__ void rms_backward_dw_partial_kernel(const float* x, const float* inv, const float* g, float* partial, int dim, int64_t rows) {
+  const int c = blockIdx.x * kThreads + threadIdx.x;
+  const int64_t group = blockIdx.y;
+  if (c >= dim) return;
+  const int64_t first = group * kNormGroup, last = min(rows, first + kNormGroup);
+  float sum = 0.0f;
+  for (int64_t r = first; r < last; ++r) sum = __fmaf_rn(x[r * dim + c] * inv[r], g[r * dim + c], sum);
+  partial[group * dim + c] = sum;
+}
+
+__global__ void rms_backward_dw_combine_kernel(const float* partial, float* dw, int dim, int64_t groups, bool accumulate) {
+  const int c = blockIdx.x * kThreads + threadIdx.x;
+  if (c >= dim) return;
+  float sum = 0.0f;
+  for (int64_t k = 0; k < groups; ++k) sum += partial[k * dim + c];
+  dw[c] = accumulate ? dw[c] + sum : sum;
+}
+
 }  // namespace
 
 void cast_rows_bf16_to_f32(const uint16_t* in, int64_t in_pitch, float* out, int64_t out_pitch, int64_t rows, int64_t width) {
@@ -202,6 +245,22 @@ void partial_rotary_backward_f32(float* g, const float* cos_table, const float* 
   rotary_backward_kernel<<<grid_for(count), kThreads, 0, stream()>>>(g, cos_table, sin_table, static_cast<int>(heads), static_cast<int>(head_dim), static_cast<int>(rot),
                                                                     count);
   check_launch("partial_rotary_backward_f32");
+}
+
+int64_t rms_norm_backward_scratch_floats(int64_t rows, int64_t dim) { return ((rows + kNormGroup - 1) / kNormGroup) * dim; }
+
+void rms_norm_backward_f32(const float* x, const float* inv, const float* weight, const float* grad_out, float* grad_x, float* grad_weight, int64_t rows,
+                           int64_t dim, bool accumulate, float* scratch) {
+  if (rows == 0) return;
+  rms_backward_dx_kernel<<<rows_grid(rows), kThreads, 0, stream()>>>(x, inv, weight, grad_out, grad_x, static_cast<int>(dim), rows);
+  check_launch("rms_norm_backward_f32 (rows)");
+  const int64_t groups = (rows + kNormGroup - 1) / kNormGroup;
+  const dim3 grid(static_cast<unsigned>((dim + kThreads - 1) / kThreads), static_cast<unsigned>(groups));
+  rms_backward_dw_partial_kernel<<<grid, kThreads, 0, stream()>>>(x, inv, grad_out, scratch, static_cast<int>(dim), rows);
+  check_launch("rms_norm_backward_f32 (weight, partial)");
+  rms_backward_dw_combine_kernel<<<static_cast<unsigned>((dim + kThreads - 1) / kThreads), kThreads, 0, stream()>>>(scratch, grad_weight, static_cast<int>(dim), groups,
+                                                                                                                 accumulate);
+  check_launch("rms_norm_backward_f32 (weight)");
 }
 
 }  // namespace kernels

@@ -610,6 +610,14 @@ void softmax_backward_rows_f32(const float* p, float* g, int64_t rows, int64_t l
 // with s the forward's rounded sigmoid; d_a and d_gate fp32 [rows, width].
 void mul_sigmoid_backward_bf16(const uint16_t* a, const uint16_t* gate, int64_t gate_pitch, const uint16_t* d_out, float* d_a, float* d_gate, int64_t rows,
                                int64_t width);
+// The RMS norm's backward over an fp32 stream (out = x inv (1 + w), the Gemma form; inv the forward's 1 / rms), with
+// the reductions' partial sums in the caller's scratch (rms_norm_backward_scratch_floats(rows, dim) floats of the
+// current device) instead of the library's one scratch: what devices that run at once may call. grad_x is written;
+// grad_weight takes the sum over rows of x inv g (added to when `accumulate`), the rows summed in groups of 64 in
+// order, the groups in order.
+int64_t rms_norm_backward_scratch_floats(int64_t rows, int64_t dim);
+void rms_norm_backward_f32(const float* x, const float* inv, const float* weight, const float* grad_out, float* grad_x, float* grad_weight, int64_t rows,
+                           int64_t dim, bool accumulate, float* scratch);
 // The transpose of the partial rotary embedding (partial_rotary_f32_bf16), in place on an adjoint g [rows, heads,
 // head_dim] fp32 with the forward's tables [rows, rot].
 void partial_rotary_backward_f32(float* g, const float* cos_table, const float* sin_table, int64_t rows, int64_t heads, int64_t head_dim, int64_t rot);

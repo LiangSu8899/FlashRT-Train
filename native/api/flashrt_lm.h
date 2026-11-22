@@ -146,6 +146,34 @@ int frt_lm_update_adjoint(frt_lm_update* update, float* out, int64_t capacity);
 int frt_lm_update_gradient(frt_lm_update* update, int32_t share, const char* name, float* out, int64_t capacity, int64_t* count);
 void frt_lm_update_zero(frt_lm_update* update);
 
+/* The update's optimizer (models/qwen3_5/optimizer.h): torch.optim.AdamW's foreach step on fp32 masters of the
+ * decoder's parameters (the masters start as the checkpoint's values), after the gradients' global norm is clipped
+ * as clip_grad_norm_ clips it; a step rewrites the decoder's weights as the masters rounded. */
+typedef struct frt_lm_optimizer frt_lm_optimizer;
+
+typedef struct frt_lm_optimizer_config {
+  double beta1, beta2, eps, weight_decay;
+  double max_grad_norm; /* <= 0: no clipping */
+} frt_lm_optimizer_config;
+
+typedef struct frt_lm_optimizer_result {
+  double norm;       /* the accumulated gradients' global norm */
+  float coefficient; /* the clip coefficient they were multiplied by */
+  int32_t skipped;   /* a norm that is not finite: no update */
+  int64_t parameters;
+} frt_lm_optimizer_result;
+
+int frt_lm_optimizer_create(frt_lm* lm, const frt_lm_optimizer_config* config, frt_lm_optimizer** out);
+void frt_lm_optimizer_destroy(frt_lm_optimizer* optimizer);
+/* The update's gradients go to the optimizer as each group of them is settled in a backward with keep 0 (they are
+ * added to the step's there and freed on the devices). Null: none. */
+int frt_lm_update_set_optimizer(frt_lm_update* update, frt_lm_optimizer* optimizer);
+/* One step with the learning rate over every parameter that has a gradient; the accumulated gradients are cleared. */
+int frt_lm_optimizer_step(frt_lm_optimizer* optimizer, double lr, frt_lm_optimizer_result* result);
+/* The masters as a checkpoint directory a decoder can be made from (model.safetensors and the checkpoint's other
+ * files). */
+int frt_lm_optimizer_save(frt_lm_optimizer* optimizer, const char* dir);
+
 /* The family's image tower (models/qwen3_5/vision.h): images to the rows a session is given in place of its image
  * tokens' embeddings (frt_lm_rows.embeds of an fp32 decoder; a bf16 decoder takes them rounded). It is its own
  * object on one device, used from one thread at a time. */

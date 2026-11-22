@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <utility>
 #include <random>
 #include <string>
 #include <vector>
@@ -253,6 +254,34 @@ void check(int rows, bool initial, bool adjoint, uint32_t seed) {
   expect(ok, line + tag);
 }
 
+// The RMS norm's backward with the caller's scratch against the library's (the same values, other sums' order).
+void norm_check() {
+  std::mt19937 rng(5);
+  std::normal_distribution<float> normal(0.0f, 1.0f);
+  for (const auto& [rows, dim] : {std::pair<int64_t, int64_t>{1, 256}, {70, 256}, {3000, 256}, {129, 5120}}) {
+    std::vector<float> x(static_cast<size_t>(rows * dim)), g(x.size()), w(static_cast<size_t>(dim)), dw0(w.size());
+    for (auto& v : x) v = normal(rng);
+    for (auto& v : g) v = 0.1f * normal(rng);
+    for (auto& v : w) v = 0.2f * normal(rng);
+    for (auto& v : dw0) v = 0.01f * normal(rng);
+    const DeviceBuffer xd = upload(x), gd = upload(g), wd = upload(w);
+    DeviceBuffer inv(static_cast<size_t>(rows) * 4), gx_a(x.size() * 4), gx_b(x.size() * 4);
+    DeviceBuffer dw_a = upload(dw0), dw_b = upload(dw0);
+    DeviceBuffer scratch(static_cast<size_t>(kernels::rms_norm_backward_scratch_floats(rows, dim)) * 4);
+    kernels::row_inv_rms_f32(static_cast<const float*>(xd.data()), static_cast<float*>(inv.data()), 1e-6f, rows, dim);
+    kernels::rms_norm_backward_f32(static_cast<const float*>(xd.data()), static_cast<const float*>(inv.data()), static_cast<const float*>(wd.data()),
+                                   static_cast<const float*>(gd.data()), static_cast<float*>(gx_a.data()), static_cast<float*>(dw_a.data()), rows, dim, true);
+    kernels::rms_norm_backward_f32(static_cast<const float*>(xd.data()), static_cast<const float*>(inv.data()), static_cast<const float*>(wd.data()),
+                                   static_cast<const float*>(gd.data()), static_cast<float*>(gx_b.data()), static_cast<float*>(dw_b.data()), rows, dim, true,
+                                   static_cast<float*>(scratch.data()));
+    const double rx = rel_l2(download(gx_b, x.size()), download(gx_a, x.size())), rw = rel_l2(download(dw_b, w.size()), download(dw_a, w.size()));
+    char text[160];
+    std::snprintf(text, sizeof text, "norm: the caller-scratch RMS norm backward against the library's, %lld rows of %lld: grad_x rel-L2 %.1e, grad_weight %.1e",
+                  static_cast<long long>(rows), static_cast<long long>(dim), rx, rw);
+    expect(rx < 1e-5 && rw < 1e-5, text);
+  }
+}
+
 void bench() {
   const int R = 256, KH = 8, VH = 24;
   const Inputs in = make(R, KH, VH, true, true, 11);
@@ -276,6 +305,7 @@ int main(int argc, char** argv) {
       for (const bool initial : {false, true}) check(rows, initial, initial, seed++);
     check(70, true, false, seed++);
     check(70, false, true, seed++);
+    norm_check();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "error: %s\n", e.what());
     return 2;

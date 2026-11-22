@@ -10,13 +10,16 @@
 
 #include "core/cuda_buffer.h"
 #include "models/qwen3_5/decode.h"
+#include "models/qwen3_5/optimizer.h"
 #include "models/qwen3_5/update.h"
 #include "models/qwen3_5/vision.h"
 
 using namespace flashrt_train;
 
 struct frt_lm {
-  std::unique_ptr<qwen3_5::Rollout> rollout;
+  // shared with the updates and optimizers made from the decoder: the last of them to go takes it with it, whatever
+  // the order a host destroys them in
+  std::shared_ptr<qwen3_5::Rollout> rollout;
   std::unique_ptr<qwen3_5::Decoder> decoder;
   std::vector<qwen3_5::Stream> last;  // the streams of the last step, for propose
   std::vector<int32_t> head_ids;      // the heads of the last step's emitted tokens, stream after stream
@@ -25,8 +28,14 @@ struct frt_lm {
 };
 
 struct frt_lm_update {
+  std::shared_ptr<qwen3_5::Rollout> rollout;  // before the update: it goes after it
   std::unique_ptr<qwen3_5::Update> update;
   int64_t hidden = 0;
+};
+
+struct frt_lm_optimizer {
+  std::shared_ptr<qwen3_5::Rollout> rollout;
+  std::unique_ptr<qwen3_5::Optimizer> optimizer;
 };
 
 struct frt_lm_vision {
@@ -71,7 +80,7 @@ int frt_lm_create(const frt_lm_config* config, frt_lm** out) {
     std::vector<int> devices;
     for (int32_t i = 0; i < config->device_count; ++i) devices.push_back(config->devices[i]);
     auto lm = std::make_unique<frt_lm>();
-    lm->rollout = std::make_unique<qwen3_5::Rollout>(config->model_dir, config->max_sessions, config->max_len, config->layers,
+    lm->rollout = std::make_shared<qwen3_5::Rollout>(config->model_dir, config->max_sessions, config->max_len, config->layers,
                                                      profile == "fp32_stream" ? qwen3_5::Profile::fp32_stream : qwen3_5::Profile::bf16, devices,
                                                      config->pool_rows);
     lm->decoder = std::make_unique<qwen3_5::Decoder>(*lm->rollout);
@@ -269,6 +278,7 @@ int frt_lm_update_create(frt_lm* lm, int64_t chunk, int64_t stride, frt_lm_updat
   return guarded([&] {
     need(lm != nullptr && out != nullptr, "frt_lm_update_create: null argument");
     auto u = std::make_unique<frt_lm_update>();
+    u->rollout = lm->rollout;
     u->update = std::make_unique<qwen3_5::Update>(*lm->rollout, chunk, stride);
     u->hidden = lm->rollout->config().hidden;
     *out = u.release();
@@ -335,6 +345,47 @@ int frt_lm_update_gradient(frt_lm_update* update, int32_t share, const char* nam
 
 void frt_lm_update_zero(frt_lm_update* update) {
   if (update != nullptr) update->update->zero();
+}
+
+int frt_lm_optimizer_create(frt_lm* lm, const frt_lm_optimizer_config* config, frt_lm_optimizer** out) {
+  return guarded([&] {
+    need(lm != nullptr && config != nullptr && out != nullptr, "frt_lm_optimizer_create: null argument");
+    qwen3_5::Optimizer::Config c;
+    c.beta1 = config->beta1, c.beta2 = config->beta2, c.eps = config->eps, c.weight_decay = config->weight_decay, c.max_grad_norm = config->max_grad_norm;
+    auto o = std::make_unique<frt_lm_optimizer>();
+    o->rollout = lm->rollout;
+    o->optimizer = std::make_unique<qwen3_5::Optimizer>(*lm->rollout, c);
+    *out = o.release();
+  });
+}
+
+void frt_lm_optimizer_destroy(frt_lm_optimizer* optimizer) { delete optimizer; }
+
+int frt_lm_update_set_optimizer(frt_lm_update* update, frt_lm_optimizer* optimizer) {
+  return guarded([&] {
+    need(update != nullptr, "frt_lm_update_set_optimizer: null update");
+    if (optimizer == nullptr) {
+      update->update->taken = nullptr;
+      return;
+    }
+    qwen3_5::Optimizer* o = optimizer->optimizer.get();
+    update->update->taken = [o](int64_t share, const std::string& name, const float* gradient, int64_t count) { o->accumulate(share, name, gradient, count); };
+  });
+}
+
+int frt_lm_optimizer_step(frt_lm_optimizer* optimizer, double lr, frt_lm_optimizer_result* result) {
+  return guarded([&] {
+    need(optimizer != nullptr && result != nullptr, "frt_lm_optimizer_step: null argument");
+    const qwen3_5::Optimizer::Result r = optimizer->optimizer->step(lr);
+    *result = frt_lm_optimizer_result{r.norm, r.coefficient, r.skipped ? 1 : 0, r.parameters};
+  });
+}
+
+int frt_lm_optimizer_save(frt_lm_optimizer* optimizer, const char* dir) {
+  return guarded([&] {
+    need(optimizer != nullptr && dir != nullptr, "frt_lm_optimizer_save: null argument");
+    optimizer->optimizer->save(dir);
+  });
 }
 
 int frt_lm_vision_create(const char* model_dir, int32_t device, frt_lm_vision** out) {

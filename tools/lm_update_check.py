@@ -3,6 +3,7 @@ against what the rollout recorded, and how long each takes.
 
   lm_update_check.py --model DIR --run DIR [--devices 0,1] [--profile fp32_stream] [--chunk 256] [--stride 8]
                      [--limit 1] [--max-tokens 12000] [--min-tokens 0] [--vision native|host] [--pixel-dtype bf16] [--keep]
+                     [--twice]
 
 A trajectory of the loop (flashrt_train.lm_rl.rollout --heads k --save-frames) is given to lm.Update's forward
 `--chunk` rows a call: the log-probabilities of its generated tokens and of the recorded heads' tokens are compared
@@ -13,6 +14,9 @@ do not fit its devices). FRT_TRAIN_LM_UPDATE_REPORT=1 makes the library print th
 
 --stride k keeps the input of every k-th layer in host memory and computes each span of k layers again in the
 backward (0: every boundary kept on the first device, which bounds --max-tokens by its memory).
+
+--twice runs each trajectory's forward and backward a second time: the scores and the gradient's squares must be the
+same bits (the devices run the shares at once; a race between them shows here first).
 """
 import argparse
 import glob
@@ -41,6 +45,7 @@ def main():
     ap.add_argument("--vision", default="native", choices=["native", "host"])
     ap.add_argument("--pixel-dtype", default="bf16", choices=["bf16", "fp32"])
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--twice", action="store_true")
     a = ap.parse_args()
     devices = [int(d) for d in a.devices.split(",")] if a.devices else []
     with open(os.path.join(a.model, "config.json")) as f:
@@ -101,13 +106,23 @@ def main():
         t0 = time.time()
         update.backward(dense, scoring[terms.rows], terms.tokens, terms.values, keep=a.keep)
         backward = time.time() - t0
-        norm = float(np.sqrt(update.squares()))
+        squares = update.squares()  # (and cleared)
+        norm = float(np.sqrt(squares))
         given = np.abs(update.adjoint()[ids == image_token]).mean() if (ids == image_token).any() else 0.0
         print(f"{os.path.basename(path)}: {ids.size} rows, {len(images)} frames, {generated.size} generated; forward {forward:.1f} s ({ids.size / forward:.0f} rows/s): "
               f"log-probabilities {same} of {generated.size} the same bits, heads {head_same} of {recorded_heads.size}; loss {terms.loss:+.5f}; backward {backward:.1f} s "
               f"({ids.size / backward:.0f} rows/s); gradient norm {norm:.4f}; image rows' adjoint mean |.| {given:.3e}", flush=True)
         if a.keep:
             update.zero()
+        if a.twice:
+            first_squares = squares
+            lp2, lph2 = update.forward(rows, targets, at_ids)
+            update.backward(dense, scoring[terms.rows], terms.tokens, terms.values, keep=a.keep)
+            again = update.squares()
+            same = np.array_equal(lp2.view(np.uint32), lp.view(np.uint32)) and np.array_equal(lph2.view(np.uint32), lph.view(np.uint32)) and again == first_squares
+            print(f"{'ok  ' if same else 'FAIL'}  twice: the scores and the gradient's squares the same bits ({again!r} against {first_squares!r})", flush=True)
+            if a.keep:
+                update.zero()
 
 
 if __name__ == "__main__":

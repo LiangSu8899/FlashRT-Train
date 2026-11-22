@@ -101,6 +101,9 @@ class Update {
   // so that a weight's gradient takes the sums of many rows at once (the token mixers' halves keep `chunk`).
   int64_t wide_chunk = 2048;
   std::function<void(int64_t share, const std::string& name, const float* gradient, int64_t count)> taken;
+  // The sum over the shares of the squares of each share's settled gradients: the squared norm of a trajectory's
+  // gradient, but for a whole parameter several shares give parts of (the head norms), whose parts' squares are
+  // added rather than their sum's; the optimizer's norm is of the accumulated gradients.
   double squares() const { return squares_; }
   void clear_squares() { squares_ = 0.0; }
 
@@ -126,16 +129,32 @@ class Update {
   void hold(int64_t boundary);        // a device buffer for a boundary
   float* layer_input(int64_t layer) const { return tape(layer == 0 ? 0 : 2 * layer); }
   void flip() { std::swap(adjoint_, spare_); }
-  // a share's copies of a chunk's stream and adjoint rows, the half's input h = norm(x) and the adjoint of its output
-  struct Chunk {
-    const float* x = nullptr;
-    uint16_t* h = nullptr;
-    uint16_t* gy = nullptr;
+  // A half's arrays on every share, for the whole trajectory: its input h = the norm of the stream (the forward's
+  // bits) and the adjoint of its output gy rounded to bf16, [rows, hidden] bf16 each; dh, the share's part of h's
+  // adjoint, fp32; on the first share `peer`, another share's dh copied there. The first share computes h and gy,
+  // the others take copies queued behind its event; each share then queues its calls of the half with no wait of
+  // the host; the shares' dh come back to the first the same way. Also per share: the rows' rotary tables, the rows
+  // of a call 0 .. chunk - 1, a Gated DeltaNet call's session arrays (for a full call and for the last one), the
+  // attention's keys and values for the whole trajectory, and the Gated DeltaNet's states before every call: what
+  // a call reads besides the arena, set up before the calls are queued.
+  struct Lanes {
+    DeviceBuffer h, gy, dh, peer;
+    DeviceBuffer cos, sin, index, small_full, small_last;
+    DeviceBuffer keys, values, d_keys, d_values;
+    DeviceBuffer states, carried, state, carry, adjoint, tail, tail_next;
+    void* ready = nullptr;     // the first share: h and gy are computed / another share's dh is taken
+    void* copied = nullptr;    // a share: its copies of h and gy are made
+    void* finished = nullptr;  // a share: its calls of the half are done (dh is complete)
   };
-  Chunk open(Part& part, const std::string& norm, const float* x, const float* g, int64_t rows);
-  void add_from(Part& part, float* dh, float*& total, int64_t rows);  // the shares' input adjoints summed on the first
+  void lanes(int64_t rows);  // for a trajectory of `rows` rows
+  void begin_half(const std::string& norm, const float* x, const float* g);
+  // the shares' dh added on the first share, then the norm's backward over every row: g_x = g_through + the norm's
+  // input adjoint
+  void end_half(const std::string& norm, const float* x, const float* g_through, float* g_x);
+  void zero_async(void* p, size_t nbytes);  // on the current device's compute stream
+  // the head's: a share's input adjoint added on the first share (with waits: the head is one call a trajectory)
+  void add_from(Part& part, float* dh, float*& total, int64_t rows);
   void norm_backward(const std::string& weight, const float* x, const float* g_out, const float* g_through, float* g_x, int64_t rows);
-  void rotary(Part& part, int64_t first, int64_t rows, const float** cos, const float** sin);
   void attention(int64_t layer);
   void delta(int64_t layer);
   void settle(const std::string& prefix);
@@ -155,6 +174,7 @@ class Update {
   std::vector<int64_t> input_ids_, input_pos_;  // the trajectory's rows as given (pos [3][rows])
   std::vector<int64_t> ids_;                  // -1: a row whose embedding was given
   std::vector<std::array<int64_t, 3>> pos_;
+  std::vector<Lanes> lanes_;
   std::vector<DeviceBuffer> tape_;            // [2 layers + 1]; with a stride only the span's are held
   std::vector<std::unique_ptr<float[]>> host_tape_;  // [2 layers + 1]; with a stride the kept boundaries
   int64_t span_first_ = -1, span_last_ = -1;  // the span whose boundaries the device holds

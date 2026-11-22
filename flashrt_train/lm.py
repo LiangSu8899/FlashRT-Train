@@ -370,6 +370,54 @@ class Update:
     def zero(self) -> None:
         self._lib.frt_lm_update_zero(self._handle)
 
+    def set_optimizer(self, optimizer: Optional["Optimizer"]) -> None:
+        """The gradients of every backward with keep off go to the optimizer as they are settled."""
+        _check(self._lib.frt_lm_update_set_optimizer(self._handle, optimizer._handle if optimizer is not None else None))
+        self._optimizer = optimizer  # kept alive while the update hands gradients to it
+
+
+class _OptimizerConfig(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_double) for name in ("beta1", "beta2", "eps", "weight_decay", "max_grad_norm")]
+
+
+class _OptimizerResult(ctypes.Structure):
+    _fields_ = [("norm", ctypes.c_double), ("coefficient", ctypes.c_float), ("skipped", ctypes.c_int32), ("parameters", ctypes.c_int64)]
+
+
+class Optimizer:
+    """The update's optimizer (native/models/qwen3_5/optimizer.h): torch.optim.AdamW's foreach step on fp32 masters of
+    the decoder's parameters after the global norm is clipped; a step rewrites the decoder's weights. Defaults: the
+    recipe's (verl's actor optimizer as PEAR runs it)."""
+
+    def __init__(self, decoder: Decoder, beta1: float = 0.9, beta2: float = 0.999, eps: float = 1e-8, weight_decay: float = 0.01,
+                 max_grad_norm: float = 1.0) -> None:
+        lib = decoder._lib
+        lib.frt_lm_optimizer_destroy.argtypes = [ctypes.c_void_p]
+        lib.frt_lm_optimizer_destroy.restype = None
+        config = _OptimizerConfig(beta1, beta2, eps, weight_decay, max_grad_norm)
+        handle = ctypes.c_void_p()
+        _check(lib.frt_lm_optimizer_create(decoder._handle, ctypes.byref(config), ctypes.byref(handle)))
+        self._lib, self._handle, self._decoder = lib, handle, decoder
+
+    def close(self) -> None:
+        if self._handle:
+            self._lib.frt_lm_optimizer_destroy(self._handle)
+            self._handle = None
+
+    def __del__(self) -> None:  # pragma: no cover
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def step(self, lr: float) -> dict:
+        r = _OptimizerResult()
+        _check(self._lib.frt_lm_optimizer_step(self._handle, ctypes.c_double(lr), ctypes.byref(r)))
+        return {"norm": r.norm, "coefficient": r.coefficient, "skipped": bool(r.skipped), "parameters": r.parameters}
+
+    def save(self, directory: str) -> None:
+        _check(self._lib.frt_lm_optimizer_save(self._handle, directory.encode()))
+
 
 class _VisionInfo(ctypes.Structure):
     _fields_ = [(name, ctypes.c_int64) for name in ("patch", "temporal", "merge", "channels", "out_hidden")]
