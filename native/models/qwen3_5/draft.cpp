@@ -176,6 +176,7 @@ void Rollout::set_draft_list(const std::vector<int64_t>& ids) {
     if (ids[i] < 0 || ids[i] >= c.vocab || (i > 0 && ids[i] <= ids[i - 1])) throw std::runtime_error("rollout: a draft list is ascending token ids");
   sync();
   DeviceScope scope(lead_part().device);
+  draft_list_host_ = ids;
   draft_list_count_ = static_cast<int64_t>(ids.size());
   if (ids.empty()) {
     draft_list_ids_ = DeviceBuffer();

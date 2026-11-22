@@ -6,7 +6,9 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
+#include <functional>
 #include <stdexcept>
 
 namespace flashrt_train {
@@ -217,6 +219,58 @@ SafetensorsFile::~SafetensorsFile() {
 const SafetensorsEntry* SafetensorsFile::find(const std::string& name) const {
   const auto it = index_.find(name);
   return it == index_.end() ? nullptr : &entries_[it->second];
+}
+
+namespace {
+
+std::string json_string(const std::string& s) {
+  std::string out = "\"";
+  for (const char ch : s) {
+    if (ch == '"' || ch == '\\') out += '\\';
+    out += ch;
+  }
+  return out + "\"";
+}
+
+}  // namespace
+
+void write_safetensors(const std::string& path, const std::vector<SafetensorsTensor>& tensors, const std::map<std::string, std::string>& metadata,
+                       const std::function<void(size_t)>& produce) {
+  std::string header = "{";
+  bool first = true;
+  if (!metadata.empty()) {
+    header += "\"__metadata__\":{";
+    bool m_first = true;
+    for (const auto& [k, v] : metadata) {
+      header += (m_first ? "" : ",") + json_string(k) + ":" + json_string(v);
+      m_first = false;
+    }
+    header += "}";
+    first = false;
+  }
+  uint64_t offset = 0;
+  for (const SafetensorsTensor& t : tensors) {
+    const uint64_t nbytes = static_cast<uint64_t>(numel(t.shape)) * dtype_size(t.dtype);
+    header += (first ? "" : ",") + json_string(t.name) + ":{\"dtype\":\"" + dtype_name(t.dtype) + "\",\"shape\":[";
+    for (size_t d = 0; d < t.shape.size(); ++d) header += (d ? "," : "") + std::to_string(t.shape[d]);
+    header += "],\"data_offsets\":[" + std::to_string(offset) + "," + std::to_string(offset + nbytes) + "]}";
+    offset += nbytes;
+    first = false;
+  }
+  header += "}";
+  while (header.size() % 8 != 0) header += ' ';  // the data 8-byte aligned
+  std::FILE* f = std::fopen(path.c_str(), "wb");
+  if (f == nullptr) throw std::runtime_error("cannot write " + path);
+  const uint64_t n = header.size();
+  bool ok = std::fwrite(&n, 8, 1, f) == 1 && std::fwrite(header.data(), 1, header.size(), f) == header.size();
+  for (size_t i = 0; ok && i < tensors.size(); ++i) {
+    if (produce) produce(i);
+    const SafetensorsTensor& t = tensors[i];
+    const size_t nbytes = static_cast<size_t>(numel(t.shape)) * dtype_size(t.dtype);
+    ok = nbytes == 0 || std::fwrite(t.data, 1, nbytes, f) == nbytes;
+  }
+  ok = std::fclose(f) == 0 && ok;
+  if (!ok) throw std::runtime_error("writing " + path + " failed");
 }
 
 }  // namespace flashrt_train

@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <stdexcept>
 
 #include <cuda_runtime_api.h>
@@ -121,6 +122,7 @@ Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, 
       zero_device(part->marks.data(), 64);
     }
   }
+  model_dir_ = dir;
   load(dir);
   lengths_.assign(static_cast<size_t>(max_sessions_), 0);
   pending_.assign(static_cast<size_t>(max_sessions_), 0);
@@ -245,22 +247,46 @@ void Rollout::load(const std::string& dir) {
   }
   std::sort(files.begin(), files.end());
   if (files.empty()) throw std::runtime_error("rollout: no model*.safetensors in " + dir);
-  auto put = [&](Part& part, const std::string& name, const uint8_t* data, size_t nbytes, const std::vector<int64_t>& shape, DType dtype) {
+  auto put = [&](Part& part, const std::string& name, const uint8_t* data, size_t nbytes, const std::vector<int64_t>& shape, DType dtype,
+                 std::vector<Piece> pieces, bool whole) {
     DeviceScope scope(part.device);
-    part.params[name] = Param{upload(data, nbytes), shape, dtype};
+    part.params[name] = Param{upload(data, nbytes), shape, dtype, std::move(pieces), whole};
+  };
+  // The pieces of a parameter made of the rows `runs` (first, count) of a tensor whose row r is the source's row
+  // row_of(r), each with its `width` elements from the source's column `col`.
+  auto pieces_of = [](const std::string& source, const std::vector<std::pair<int64_t, int64_t>>& runs, const std::function<int64_t(int64_t)>& row_of, int64_t col,
+                      int64_t width) {
+    std::vector<Piece> out;
+    if (source.empty()) return out;  // a derived copy
+    int64_t at = 0;
+    for (const auto& [first, count] : runs) {
+      for (int64_t r = first; r < first + count; ++r, ++at) {
+        const int64_t from = row_of(r);
+        if (!out.empty() && out.back().source_row + out.back().rows == from && out.back().row + out.back().rows == at) {
+          ++out.back().rows;
+        } else {
+          out.push_back(Piece{source, from, col, 1, width, at});
+        }
+      }
+    }
+    return out;
   };
   // A parameter to the shares that read it. One share: all of it. Two: the draft head and the embedding table whole
   // on the first; a projection's rows (its outputs) or columns (an output projection's inner dimension) by the heads
   // or channels of each share; what every head reads, to both.
-  auto place = [&](const std::string& name, const std::vector<uint8_t>& host, const std::vector<int64_t>& shape, DType dtype) {
+  // source: the checkpoint's tensor the values are (empty: a derived copy); row_of: the source's row of a row of
+  // `host` (identity: null)
+  auto place = [&](const std::string& name, const std::vector<uint8_t>& host, const std::vector<int64_t>& shape, DType dtype, const std::string& source,
+                   const std::function<int64_t(int64_t)>& row_of_given) {
+    const std::function<int64_t(int64_t)> row_of = row_of_given ? row_of_given : [](int64_t r) { return r; };
+    const int64_t n0 = shape[0], row = numel(shape) / n0;  // elements per row of the first dimension
     // (the draft head's layer is cut as a layer of the model; the projection that fuses its inputs and the norms
     // before it are not)
     if (P == 1 || name == "mtp.fc.weight" || name.starts_with("mtp.pre_fc_norm") || name == "embed_tokens.weight") {
-      put(lead_part(), name, host.data(), host.size(), shape, dtype);
+      put(lead_part(), name, host.data(), host.size(), shape, dtype, pieces_of(source, {{0, n0}}, row_of, 0, row), true);
       return;
     }
     const size_t elem = dtype_size(dtype);
-    const int64_t n0 = shape[0], row = numel(shape) / n0;  // elements per row of the first dimension
     const int64_t hd = c.head_dim, kd = c.key_dim(), vd = c.value_dim();
     for (auto& owned : parts_) {
       Part& part = *owned;
@@ -302,14 +328,18 @@ void Rollout::load(const std::string& dir) {
         expect(1, c.heads * hd);
         col_first = p * part.heads * hd, col_count = part.heads * hd;
       } else if (name.ends_with("norm.weight") || name.ends_with("norm.weight.f32")) {
-        put(part, name, host.data(), host.size(), shape, dtype);  // the layer norms, the head norms, the final norm
+        // the layer norms, the head norms, the final norm
+        put(part, name, host.data(), host.size(), shape, dtype, pieces_of(source, {{0, n0}}, row_of, 0, row), true);
         continue;
       } else {
         throw std::runtime_error("rollout: no rule to cut " + name + " over the shares");
       }
       std::vector<uint8_t> cut;
       std::vector<int64_t> cut_shape = shape;
+      std::vector<Piece> pieces;
       if (col_first >= 0) {
+        if (row_of_given) throw std::runtime_error("rollout: a column cut of rows taken out of order: " + name);
+        if (!source.empty()) pieces = {Piece{source, 0, col_first, n0, col_count, 0}};
         const int64_t cols = shape.at(1);
         if (shape.size() != 2) throw std::runtime_error("rollout: unexpected shape of " + name);
         cut.resize(static_cast<size_t>(n0 * col_count) * elem);
@@ -325,8 +355,9 @@ void Rollout::load(const std::string& dir) {
           count += n;
         }
         cut_shape[0] = count;
+        pieces = pieces_of(source, rows, row_of, 0, row);
       }
-      put(part, name, cut.data(), cut.size(), cut_shape, dtype);
+      put(part, name, cut.data(), cut.size(), cut_shape, dtype, std::move(pieces), false);
     }
   };
   for (const std::string& path : files) {
@@ -376,8 +407,9 @@ void Rollout::load(const std::string& dir) {
           std::memcpy(gate.data() + static_cast<size_t>(h * hd * in) * 2, host.data() + static_cast<size_t>((h * 2 + 1) * hd * in) * 2, static_cast<size_t>(hd * in) * 2);
         }
         const std::string base = name.substr(0, name.size() - std::strlen("weight"));
-        place(base + "query", query, {config_.heads * hd, in}, DType::BF16);
-        place(base + "gate", gate, {config_.heads * hd, in}, DType::BF16);
+        // a head's query is the source's rows 2 h hd .. 2 h hd + hd, its gate the hd rows after them
+        place(base + "query", query, {config_.heads * hd, in}, DType::BF16, e.name, [hd](int64_t r) { return 2 * (r / hd) * hd + r % hd; });
+        place(base + "gate", gate, {config_.heads * hd, in}, DType::BF16, e.name, [hd](int64_t r) { return 2 * (r / hd) * hd + hd + r % hd; });
         continue;
       }
       if (profile_ == Profile::fp32_stream && (name.ends_with("layernorm.weight") || name == "norm.weight")) {
@@ -386,9 +418,9 @@ void Rollout::load(const std::string& dir) {
         const uint16_t* src = reinterpret_cast<const uint16_t*>(host.data());
         float* dst = reinterpret_cast<float*>(wide.data());
         for (int64_t i = 0; i < n; ++i) dst[i] = bf16_to_f32(src[i]);
-        place(name + ".f32", wide, e.shape, DType::F32);
+        place(name + ".f32", wide, e.shape, DType::F32, "", nullptr);
       }
-      place(name, host, e.shape, want);
+      place(name, host, e.shape, want, e.name, nullptr);
     }
   }
   lead_part().param("embed_tokens.weight");
@@ -415,15 +447,24 @@ void Rollout::load(const std::string& dir) {
       }
       DeviceBuffer stacked(static_cast<size_t>(rows * in) * 2);
       size_t at = 0;
+      int64_t first_row = 0;
+      std::vector<Piece> pieces;
+      bool whole = true;
       for (const std::string& name : names) {
         const std::string key = layer_name(i, name.c_str());
         const Param& p = part.param(key);
         const size_t nbytes = static_cast<size_t>(p.shape[0] * in) * 2;
         copy_device_to_device(static_cast<char*>(stacked.data()) + at, p.data.data(), nbytes);
         at += nbytes;
+        for (Piece piece : p.pieces) {  // the projection's rows from the stacked matrix's row first_row on
+          piece.row += first_row;
+          pieces.push_back(std::move(piece));
+        }
+        whole = whole && p.whole;
+        first_row += p.shape[0];
         part.params.erase(key);
       }
-      part.params[layer_name(i, full ? "self_attn.in_proj" : "linear_attn.in_proj")] = Param{std::move(stacked), {rows, in}, DType::BF16};
+      part.params[layer_name(i, full ? "self_attn.in_proj" : "linear_attn.in_proj")] = Param{std::move(stacked), {rows, in}, DType::BF16, std::move(pieces), whole};
     }
   }
 }

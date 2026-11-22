@@ -74,6 +74,7 @@ add_library(flashrt_train_native STATIC
   models/qwen3_5/draft.cpp
   models/qwen3_5/vision.cpp
   models/qwen3_5/update.cpp
+  models/qwen3_5/optimizer.cpp
 )
 target_include_directories(flashrt_train_native PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${FRT_TRAIN_CUBLAS_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 target_link_libraries(flashrt_train_native PUBLIC CUDA::cudart ${FRT_TRAIN_CUBLASLT_LIB} ${FRT_TRAIN_CUBLAS_LIB})

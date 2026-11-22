@@ -67,10 +67,25 @@ struct SessionRows {
 //                token mixers and the MLP are the bf16 ones.
 enum class Profile { bf16, fp32_stream };
 
+// Where a parameter's values come from in the checkpoint: rows [source_row, source_row + rows) and columns
+// [source_col, source_col + cols) of the checkpoint's tensor `source` (its first dimension the rows, the rest of a
+// row's elements the columns), at the parameter's rows [row, row + rows), all of their columns. A parameter is a
+// list of them: a share's slice (by heads or channels), the query and gate halves of q_proj's interleaved rows, the
+// projections of a layer stacked into one matrix.
+struct Piece {
+  std::string source;
+  int64_t source_row = 0, source_col = 0, rows = 0, cols = 0, row = 0;
+};
+
 struct Param {
   DeviceBuffer data;
   std::vector<int64_t> shape;
   DType dtype = DType::BF16;
+  // The checkpoint's values the parameter holds (none: a copy derived from another parameter, e.g. a norm's weight
+  // widened for the fp32 stream). whole: the share holds all of them (every share that holds the parameter holds a
+  // copy), not its slice of them.
+  std::vector<Piece> pieces;
+  bool whole = false;
 };
 
 // A row the draft head reads: the final state of row `row` of the last call, fused with the token after it.
@@ -157,6 +172,7 @@ class Rollout {
   // reads the list's rows of lm_head instead of all of them. A draft is a guess that the verify step checks against
   // the draw, so the list changes how often drafts are right and never what is generated.
   void set_draft_list(const std::vector<int64_t>& ids);
+  const std::string& model_dir() const { return model_dir_; }
   int64_t draft_list_size() const { return draft_list_count_; }
   // The draft head's attention looks at the last `rows` keys of a session (rounded up to the attention's chunk; 0:
   // all of them): on a long context the head's reads then stop growing with it. Like the list, a guess's business:
@@ -193,6 +209,8 @@ class Rollout {
   int64_t span_first = 0, span_last = 0;
 
   Blas& blas() { return *parts_[0]->blas; }
+  // Tests: the shares as they are (their parameters by name: Part::params).
+  const auto& parts_for_tests() const { return parts_; }
 
   // Where a call's time goes, when time_phases is set: every phase is followed by a synchronization and its wall time
   // added under its name (the synchronizations cost time of their own: the shares are the reading, not the total).
@@ -204,7 +222,8 @@ class Rollout {
   void lap(const char* name);
 
  private:
-  friend class Update;  // the backward of this forward (update.h) reads the shares' weights and the call's arrays
+  friend class Update;     // the backward of this forward (update.h) reads the shares' weights and the call's arrays
+  friend class Optimizer;  // the update's optimizer (optimizer.h) rewrites them
   using Pos = std::array<int64_t, 3>;
   struct Placed {  // a piece of a share's CallBuffers
     void* ptr = nullptr;
@@ -420,6 +439,8 @@ class Rollout {
   DeviceBuffer last_final_;
   DeviceBuffer draft_list_ids_, draft_list_head_;  // the list's token ids [count] and its rows of lm_head [count, hidden]
   int64_t draft_list_count_ = 0;
+  std::vector<int64_t> draft_list_host_;            // the list's ids: its rows of lm_head again after lm_head changes
+  std::string model_dir_;                           // the checkpoint the parameters were read from
   int64_t draft_window_ = 0;
   bool stream_linear_ = false;  // FRT_TRAIN_LM_LINEAR=stream
   bool draft_stream_ = true;    // the draft head's products by the stream kernel (guesses: their bits are free); FRT_TRAIN_LM_DRAFT_LINEAR=blas for the pinned GEMM
