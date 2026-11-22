@@ -111,6 +111,7 @@ void transfer(bool writing, int fd, void* buffer, int64_t bytes, int64_t offset)
   }
 }
 constexpr int64_t kBoundaryStage = int64_t{64} << 20;  // bytes of a boundary between the device and the file at a time
+constexpr int64_t kKeptRowsBytes = int64_t{2} << 30;    // a share's bytes of a Gated DeltaNet half's rows kept for its backward
 }  // namespace
 
 constexpr size_t kWriteStages = 16;  // the forward's writes in flight
@@ -1058,14 +1059,22 @@ void Update::delta(int64_t layer) {
     const float* dt_bias = nullptr;
     const uint16_t* norm_w = nullptr;
   };
-  auto rows_of = [&](Part& part, const uint16_t* h, int64_t R, float* state, uint16_t* carry) {
+  // (into `kept`'s place for the call when given: [rows][pitch] stacked, then [rows][C] mixed, then [rows][vd] core,
+  // each part's start aligned to 128 elements: the products' operands stay aligned whatever the rows)
+  auto region = [&](const Part& part, int which) {
+    const int64_t C = part.conv_channels(), vd = part.value_dim(), pitch = C + vd + 2 * part.value_heads;
+    auto up = [](int64_t n) { return (n + 127) / 128 * 128; };
+    const int64_t mixed_at = up(rows_ * pitch), core_at = mixed_at + up(rows_ * C);
+    return which == 0 ? int64_t{0} : which == 1 ? mixed_at : which == 2 ? core_at : core_at + up(rows_ * vd);
+  };
+  auto rows_of = [&](Part& part, const uint16_t* h, int64_t R, float* state, uint16_t* carry, uint16_t* kept = nullptr, int64_t first = 0) {
     const Lanes& l = lanes_[static_cast<size_t>(part.index)];
     const int64_t KH = part.key_heads, VH = part.value_heads, vd = part.value_dim(), C = part.conv_channels(), pitch = C + vd + 2 * VH;
     Rows out;
-    out.stacked = halves(part, R * pitch);
+    out.stacked = kept != nullptr ? kept + first * pitch : halves(part, R * pitch);
     rollout_.product(part, h, part.w(layer_name(layer, "linear_attn.in_proj")), out.stacked, R, H, pitch, false);
     const int32_t* small = static_cast<const int32_t*>((R == chunk_ ? l.small_full : l.small_last).data());  // row_session | slot | row_begin | commit
-    out.mixed = halves(part, R * C);
+    out.mixed = kept != nullptr ? kept + region(part, 1) + first * C : halves(part, R * C);
     kernels::CausalConv conv;
     conv.x = out.stacked;
     conv.x_pitch = pitch;
@@ -1084,7 +1093,7 @@ void Update::delta(int64_t layer) {
     out.a_log = static_cast<const float*>(part.param(layer_name(layer, "linear_attn.A_log")).data.data());
     out.dt_bias = static_cast<const float*>(part.param(layer_name(layer, "linear_attn.dt_bias")).data.data());
     out.norm_w = part.w(layer_name(layer, "linear_attn.norm.weight"));
-    out.core = halves(part, R * vd);
+    out.core = kept != nullptr ? kept + region(part, 2) + first * vd : halves(part, R * vd);
     kernels::GatedDeltaScan scan;
     scan.qkv = out.mixed;
     scan.z = out.stacked + C;
@@ -1107,17 +1116,27 @@ void Update::delta(int64_t layer) {
     kernels::gated_delta_scan_bf16(scan);
     return out;
   };
-  // the mixer over the calls, the state and the carried inputs before each kept
+  // the mixer over the calls, the state and the carried inputs before each kept; and, when they fit, every call's
+  // rows (the stacked projections, the convolution's output and the rule's), which the calls' backward would
+  // otherwise compute again from the same state: the same bits
+  const int64_t kept_bytes = region(rollout_.lead_part(), 3) * 2;
+  static const bool keep_allowed = [] {  // FRT_TRAIN_LM_DELTA_KEEP_ROWS=0: always computed again (the reference form)
+    const char* how = std::getenv("FRT_TRAIN_LM_DELTA_KEEP_ROWS");
+    return how == nullptr || std::string(how) != "0";
+  }();
+  const bool keep_rows = keep_allowed && kept_bytes <= kKeptRowsBytes;
   for (int64_t index = 0; index < chunks; ++index) {
     const int64_t first = index * chunk_, R = std::min(chunk_, T - first);
     for (auto& owned : rollout_.parts_) {
       Part& part = *owned;
       Lanes& l = lanes_[static_cast<size_t>(part.index)];
       DeviceScope scope(part.device);
+      if (keep_rows && l.gdn_rows.nbytes() != static_cast<size_t>(kept_bytes)) l.gdn_rows = DeviceBuffer(static_cast<size_t>(kept_bytes));
       const size_t mark = arena(part).mark();
       copy_device_to_device(static_cast<char*>(l.states.data()) + static_cast<size_t>(index) * l.state.nbytes(), l.state.data(), l.state.nbytes());
       copy_device_to_device(static_cast<char*>(l.carried.data()) + static_cast<size_t>(index) * l.carry.nbytes(), l.carry.data(), l.carry.nbytes());
-      rows_of(part, static_cast<const uint16_t*>(l.h.data()) + first * H, R, static_cast<float*>(l.state.data()), static_cast<uint16_t*>(l.carry.data()));
+      rows_of(part, static_cast<const uint16_t*>(l.h.data()) + first * H, R, static_cast<float*>(l.state.data()), static_cast<uint16_t*>(l.carry.data()),
+              keep_rows ? static_cast<uint16_t*>(l.gdn_rows.data()) : nullptr, first);
       arena(part).release(mark);
     }
   }
@@ -1135,11 +1154,22 @@ void Update::delta(int64_t layer) {
       const uint16_t* gy = static_cast<const uint16_t*>(l.gy.data()) + first * H;
       const float* initial = static_cast<const float*>(l.states.data()) + index * VH * 128 * 128;
       const uint16_t* before = static_cast<const uint16_t*>(l.carried.data()) + index * C * (W - 1);
-      float* state = floats(part, VH * 128 * 128);
-      uint16_t* carry = halves(part, C * (W - 1));
-      copy_device_to_device(state, initial, l.state.nbytes());
-      copy_device_to_device(carry, before, l.carry.nbytes());
-      const Rows rows = rows_of(part, h, R, state, carry);
+      Rows rows;
+      if (keep_rows) {  // the pass over the calls computed them
+        uint16_t* kept = static_cast<uint16_t*>(l.gdn_rows.data());
+        rows.stacked = kept + first * pitch;
+        rows.mixed = kept + region(part, 1) + first * C;
+        rows.core = kept + region(part, 2) + first * vd;
+        rows.a_log = static_cast<const float*>(part.param(layer_name(layer, "linear_attn.A_log")).data.data());
+        rows.dt_bias = static_cast<const float*>(part.param(layer_name(layer, "linear_attn.dt_bias")).data.data());
+        rows.norm_w = part.w(layer_name(layer, "linear_attn.norm.weight"));
+      } else {
+        float* state = floats(part, VH * 128 * 128);
+        uint16_t* carry = halves(part, C * (W - 1));
+        copy_device_to_device(state, initial, l.state.nbytes());
+        copy_device_to_device(carry, before, l.carry.nbytes());
+        rows = rows_of(part, h, R, state, carry);
+      }
       const uint16_t* z = rows.stacked + C;
       const uint16_t* b = z + vd;
       const uint16_t* a = b + VH;

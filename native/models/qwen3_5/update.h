@@ -158,6 +158,7 @@ class Update {
     DeviceBuffer cos, sin, index, small_full, small_last;
     DeviceBuffer keys, values, d_keys, d_values;
     DeviceBuffer states, carried, state, carry, adjoint, tail, tail_next;
+    DeviceBuffer gdn_rows;  // a Gated DeltaNet half's rows of every call, kept from the pass over the calls (when they fit)
     void* ready = nullptr;     // the first share: h and gy are computed / another share's dh is taken
     void* copied = nullptr;    // a share: its copies of h and gy are made
     void* finished = nullptr;  // a share: its calls of the half are done (dh is complete)
