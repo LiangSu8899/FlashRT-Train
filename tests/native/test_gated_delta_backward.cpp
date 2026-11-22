@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <utility>
@@ -224,15 +225,30 @@ void check(int rows, bool initial, bool adjoint, uint32_t seed) {
   const Outputs plain = run(in, true), columns = run(in, false);
   char tag[96];
   std::snprintf(tag, sizeof tag, " [%d rows, %s state, %s adjoint after]", rows, initial ? "a given" : "an empty", adjoint ? "an" : "no");
-  size_t differ = 0;
-  for (size_t i = 0; i < plain.history.size(); ++i) differ += std::memcmp(&plain.history[i], &columns.history[i], 4) != 0;
+  // the column form keeps the state after every `every`-th row (FRT_TRAIN_LM_DELTA_EVERY; slot s: after row
+  // (s + 1) every - 1), the plain form after every row
+  const int every = [] {
+    const char* how = std::getenv("FRT_TRAIN_LM_DELTA_EVERY");
+    const char* ahead = std::getenv("FRT_TRAIN_LM_DELTA_AHEAD");
+    return how != nullptr && !(ahead != nullptr && std::string(ahead) == "1") ? std::max(1, std::atoi(how)) : 1;
+  }();
+  const size_t square = static_cast<size_t>(kD) * kD;
+  size_t differ = 0, compared = 0;
+  for (int h = 0; h < VH; ++h)
+    for (int slot = 0; (slot + 1) * every <= rows; ++slot) {
+      const size_t at = (static_cast<size_t>(h) * rows + slot) * square, want = (static_cast<size_t>(h) * rows + (slot + 1) * every - 1) * square;
+      for (size_t e = 0; e < square; ++e) differ += std::memcmp(&plain.history[want + e], &columns.history[at + e], 4) != 0;
+      compared += square;
+    }
   const std::vector<float> fwd = forward_state(in);
   size_t fwd_differ = 0;
-  for (int h = 0; h < VH; ++h)
-    for (int e = 0; e < kD * kD; ++e)
-      fwd_differ += std::memcmp(&fwd[static_cast<size_t>(h) * kD * kD + e], &columns.history[(static_cast<size_t>(h) * rows + rows - 1) * kD * kD + e], 4) != 0;
-  expect(differ == 0 && fwd_differ == 0, "history: the column form's == the plain form's (" + std::to_string(differ) + " of " + std::to_string(plain.history.size()) +
-                                             " differ), its last row == the forward's state (" + std::to_string(fwd_differ) + " differ)" + tag);
+  if (rows % every == 0)
+    for (int h = 0; h < VH; ++h)
+      for (size_t e = 0; e < square; ++e)
+        fwd_differ += std::memcmp(&fwd[static_cast<size_t>(h) * square + e], &columns.history[(static_cast<size_t>(h) * rows + rows / every - 1) * square + e], 4) != 0;
+  expect(differ == 0 && fwd_differ == 0, "history: the column form's kept states == the plain form's (" + std::to_string(differ) + " of " + std::to_string(compared) +
+                                             " differ, every " + std::to_string(every) + " rows), its last == the forward's state (" + std::to_string(fwd_differ) +
+                                             " differ)" + tag);
   struct Item {
     const char* name;
     const std::vector<float>& got;
