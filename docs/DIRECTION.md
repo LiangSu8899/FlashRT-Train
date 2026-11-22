@@ -114,7 +114,7 @@ one engine, the replay check zero in every iteration ([POLICY.md](POLICY.md),
 [RL.md](RL.md)). The language-model policy is the same idea on a second
 model family.
 
-## Order of work: a language-model policy's rollout
+## Order of work: a language-model policy
 
 | | Stage | Accepted by |
 |---|---|---|
@@ -122,11 +122,14 @@ model family.
 | L1 | one session, native prefill and decode, one target | every position of the replay set against the oracle, at the noise floor |
 | L2 | sessions that own their state; the sampler with its records; speculative decoding with sampled drafts | a session alone equals the session among others; verify equals decode; the output distribution equals the target's; computed prefill equals the new tokens of each turn |
 | L3 | behind the call a trainer framework makes to its engine; real episodes | the same episodes on the host engine at matched state: rate, outcomes |
-| L4 | joined to the update | the agreement invariant |
-| L5 | the next hardware class | the same gates on a new bundle |
+| L4 | a loop of our own around the rollout, the image tower native | the same episodes' trajectories scored again with the run's tower: the records' bits |
+| L5 | the update step in this engine: the rollout's own forward, the backward layer by layer, the tower's backward, the optimizer, the weights handed back | the gradients against a host's on small models; the optimizer against torch's; a saved step loaded as a new rollout; the scores of a run's trajectories against its records, bits |
+| L6 | the update joined to the loop on the first target, a scaled-down recipe | a step's change of the loss against its first-order prediction; the next rollout on the new weights |
+| L7 | the recipe's scale on the first target: long trajectories' memory and the attention backward's cost | the same gates at the recipe's lengths; the step's time by part |
+| L8 | the next hardware class | the same gates on a new bundle |
 
-Later, in no fixed order: idle session state off the device; the update step
-of the language model in this engine; a thin loop of our own around it.
+The pipeline as built: [LM.md](LM.md). Later, in no fixed order: idle session
+state off the device; several trajectories through a layer together.
 
 A stage that does not hold against the host engine at matched state is
 reported as that, and the plan is read again before the next stage starts.
@@ -145,8 +148,15 @@ reported as that, and the plan is read again before the next stage starts.
   made by measurement. More than two shares, and a host thread per share, are
   not built.
 - **How much of FlashRT's pipeline for the family carries over** to the
-  training precision and hardware classes: the recurrent-layer kernels do;
-  the projections, the sampler and the vision tower are to be written.
+  training precision and hardware classes: the recurrent-layer kernels did;
+  the projections, the sampler and the vision tower were written here.
+- **The update over the recipe's lengths.** A trajectory that runs out of its
+  budget is the longest of its group and is in every group with a reward that
+  varies. Its stream does not fit a device at the stride a short one takes, nor
+  host memory beside the optimizer's gradients: the stride follows the length,
+  the kept boundaries can go to a local disk, and the rollout's attention
+  caches give their memory to the update for its time. The attention half's
+  backward grows with the square of the length; a fused form is not built.
 - **The cost of owning the runtime.** The class of defect found in a host's
   cache becomes this project's to prevent. The answer here is a narrow
   workload and accounting tools that compute, from a run's own trajectories,

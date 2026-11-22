@@ -1,0 +1,142 @@
+# The language-model policy's pipeline
+
+One native pipeline for a vision-language model that acts by writing text (the
+Qwen3.5 family: Gated DeltaNet layers with a full attention layer every few, a
+multi-token-prediction draft head, an fp32 image tower), trained on its own
+rollouts in simulation. Rollout, update and the loop between them are this
+repository's code; the simulators and the tasks' protocol are the environment
+family's. The recipe implemented is one published recipe's (GRPO groups, the
+DAPO filter, REINFORCE with score centering, AdamW), with no trainer framework
+around it. Why the project owns this layer: [DIRECTION.md](DIRECTION.md).
+
+```
+        Collector (flashrt_train/lm_rl/rollout.py)           update_step (lm_rl/update.py)
+ sims <-> chat/protocol <-> Server <-> Rollout  --trajectories-->  Update -> Optimizer -> Rollout's weights
+                                       (native/models/qwen3_5)                            (the next rollout)
+```
+
+## Arithmetic
+
+The profile is `fp32_stream`: the residual stream is fp32, every half layer's
+output is bf16 and is added to it in fp32, products take bf16 operands and sum
+in fp32, norms and softmaxes sum in a fixed order. The image tower computes in
+fp32 from fp32 weights. A row's result depends on the row and its session only:
+the products run one algorithm per shape whatever the rows of a call (width
+invariance), so a trajectory scored again, alone or in other company, gets the
+bits it was sampled with.
+
+A model can be cut in two shares, one per device (heads, the MLP's width and the
+vocabulary halved); the cut is part of the arithmetic, the devices are not: two
+shares on one device give the bits of two devices.
+
+## Rollout
+
+`Rollout` (`native/models/qwen3_5/rollout.h`) holds sessions. A session owns its
+state: the attention layers' keys and values in blocks of a shared pool, the
+Gated DeltaNet layers' recurrent state and convolution carry. A call gives rows
+to sessions (a piece of a prompt, the next token of a stream) and samples the
+streams' next tokens; a turn computes its new tokens and nothing else. The
+sampler draws by Gumbel maxima from addressed randomness (a session's seed and a
+token's position), and keeps per token the k most probable tokens of its
+distribution and their log-probabilities (the head the update's score centering
+reads). The draft head proposes tokens that the next call verifies with sampled
+drafts; what is emitted is distributed as the model's own tokens. Calls of a
+recurring shape are captured as graphs and replayed.
+
+`lm_serve.Server` is the loop's view of the sessions: requests, prefix reuse
+across a conversation's turns, the room in the pool. `lm_vision.Tower` is the
+processor in numpy and the native tower (`vision.h`).
+
+## The update step
+
+`Update` (`update.h`) computes the gradient of a trajectory's loss through every
+weight, a trajectory at a time.
+
+- **Forward.** The trajectory is given to an empty session through the rollout's
+  own forward, a chunk at a time, with taps at the stream's boundaries; it
+  scores the sampled tokens and the sampler's head's tokens. With a stride k only
+  every k-th layer's input is kept, in host memory or in a file
+  (`set_boundary_dir`), and each span of k layers is computed again in the
+  backward by the rollout's span mode: the same bits as the whole forward, so the
+  gradients do not depend on the stride.
+- **Loss** (`lm_rl/loss.py`). Advantages within a group, `(r - mean) / (std + eps)`;
+  groups whose rewards do not vary are dropped; every generated token of the batch
+  weighs the same. Per generated token the loss is
+  `A (-log p(a) + sum_h sg[q_h - rho p_h] log p_h) / N` over the sampler's head
+  (q the sampler's probabilities, p the scored ones, rho the tails' ratio). Its
+  gradient at the logits is a multiple of the distribution plus a few places,
+  the form the head's backward takes. When the scores carry the sampler's bits,
+  the centering's residuals are zero.
+- **Backward.** From the head through every layer from the last, a half layer at
+  a time: the stream's adjoint fp32, a half's output adjoint rounded to bf16 as
+  its output was, products of bf16 operands with fp32 sums. The MLP half chunk by
+  chunk; the attention half with the layer's keys and values for the whole
+  trajectory and the chunks from the last; the Gated DeltaNet half from its state
+  kept before every chunk, the recurrence's backward by state column in the
+  forward's sum order. The shares run at once and meet once per half layer
+  through events. A layer's gradients, once whole, are summed for the global
+  norm and handed to the optimizer, and their memory reused.
+- **The tower.** The image rows' adjoint goes back through the tower
+  (`Vision::backward`): its forward again a few images at a time with every
+  block's input kept, then every block's inside again in its backward, the
+  position table's gradient through the grid's bilinear weights.
+
+## The optimizer
+
+`Optimizer` (`optimizer.h`) is AdamW as torch's foreach implementation runs it,
+every operation rounded to fp32, on fp32 masters, after the gradients' global
+norm is clipped. Every parameter keeps its provenance in the checkpoint (which
+tensor, which rows and columns, where in the rollout's stacked or cut layout),
+so the masters are read from the checkpoint exactly and a step's result can be
+saved as a checkpoint a new rollout loads to the same weights. A step writes the
+masters back rounded as the rollout holds them (bf16 to nearest even; the norms'
+fp32 copies; the draft head's rows of the output projection). The tower's
+parameters are fp32 and are their own masters.
+
+Where the states live: the gradients accumulate in host memory (a host thread
+adds them as their copies arrive from the devices); the masters and the two
+moments in host memory or in files on a local disk, read and written a slice at
+a time with direct I/O while the devices compute the slices. A step reports its
+first-order change of the loss (the gradients times the change of the weights
+the rollout computes with), which a check reads against the batch scored again.
+
+## The loop
+
+`flashrt_train.lm_rl.train`: a `Collector` runs a step's groups of trajectories
+to their ends (the simulators in processes of their own; a trajectory's episode
+is replayed from its native actions, so a lost call restarts that trajectory
+only); the server forgets its sessions; `update_step` runs the update on the
+same decoder; the server forgets again and the next step's rollouts run the new
+weights. The rollout's records and the update's scores are one forward, so
+nothing is scored twice for an old policy.
+
+## What lives where
+
+| | |
+|---|---|
+| each device | its share's weights; the attention caches (made again, for the update's time, for its longest trajectory); the update's arrays: `2 k + 1` stream boundaries, the adjoint, a half layer's inputs and adjoints, a layer's gradients |
+| host memory | the gradient accumulators; with a stride, the kept boundaries of a trajectory that fits |
+| a local disk | the optimizer's masters and moments when they do not fit host memory; the kept boundaries of a long trajectory |
+
+A trajectory longer than a threshold takes a shorter stride, the device holding
+fewer boundaries, and its kept boundaries go to the disk.
+
+## Checks
+
+| Check | What it compares |
+|---|---|
+| `tests/native/test_lm_update` | every piece of the backward and the chain against a host's fp32 gradients on a small model; chunkings; strides and the boundaries in a file, as bits |
+| `tests/native/test_lm_optimizer` | masters against the checkpoint; two steps against torch's AdamW in fp64; the weights handed back; a rollout made from the saved masters; the states in files against host memory, as bits |
+| `tests/native/test_lm_vision` | the tower's stages and gradients against an fp64 reference (`tools/dump_reference_lm_vision.py`, with an fp32 host's reading beside it); an image alone against a call of many |
+| `tools/lm_step_check.py` | the update phase on trajectories a small decoder samples: scores against the sampler's bits; the step's change against its prediction; the tower trained; the long path; the attention caches made again |
+| `tools/lm_update_check.py` | recorded trajectories of a real run: scores against the records, the backward's time, two runs against each other (a race between the shares), a step of a batch |
+| `tools/lm_score_check.py`, `tools/lm_rl_replay_check.py` | the rollout's scores against a host's; a run's trajectories scored again |
+
+## Not built
+
+- A fused attention backward: the attention half materializes a chunk's
+  probabilities against every key, which grows with the square of a long
+  trajectory.
+- Several trajectories through a layer together (the layer's gradients summed on
+  the device before they go to the host).
+- More than two shares; a target bundle for another hardware class.
