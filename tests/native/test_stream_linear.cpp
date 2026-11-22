@@ -103,7 +103,8 @@ void checks() {
     for (size_t i = 0; i < all.size(); ++i) diff += all[i] != to_bf16(all32[i]);
     expect(diff == 0, "output: bf16 == the fp32 sums rounded (" + std::to_string(diff) + " differ)" + tag);
 
-    // a row alone, and in calls of other sizes that start elsewhere
+    // a row alone, and in calls of other sizes that start elsewhere (the sizes take the kernel's three layouts:
+    // up to 16 rows, 17 to 32, more)
     diff = 0;
     size_t compared = 0;
     for (const int64_t count : {int64_t{1}, int64_t{2}, int64_t{17}, int64_t{33}}) {

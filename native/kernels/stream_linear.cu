@@ -313,6 +313,154 @@ __global__ void k_stream_linear_across(const Args a, int row0) {
   }
 }
 
+// The same products once more, their operands taken from shared memory. A block owns some slabs of 16 output columns
+// (the weights the products' 16-row operand, as in the layout above); a unit is a slab's segment and has a warp. The
+// block goes through the segments in chunks of kTileSteps steps: a chunk of every unit's 16 weight rows and of the
+// call's rows of every segment comes in through cp.async, kDepth chunks on their way, laid out by step so that a
+// lane's 16 bytes of a step are where the layout above reads them from memory: the products and their operands are
+// the same, bit for bit. What changes is how the bytes arrive: a load is whole lines of a weight row, nothing waits
+// in registers, and the call's rows are read once a block instead of once a warp. The addresses of a thread's loads
+// are computed once and stepped: what a chunk costs a multiprocessor besides its bytes is what bounds this kernel.
+
+__device__ __forceinline__ void copy_16_async(uint32_t shared, const void* global) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(shared), "l"(global));
+}
+
+template <int kRows, int kDepth, int kTileSteps>
+__global__ void k_stream_linear_tiles(const Args a, int row0, int block_slabs) {
+  constexpr int kRowBytes = 64 * kTileSteps;        // a chunk of a row
+  constexpr int kRowPieces = kRowBytes / 16;
+  constexpr int kUnit = 16 * kRowBytes;             // a chunk of a unit's weights
+  constexpr int kCall = kRows * 8 * kRowBytes;      // a chunk of the call's rows of this pass, of one segment
+  constexpr int kFloats = kRows * 4;
+  constexpr int kLoads = 16 * kRowBytes / 512, kCallLoads = 8 * kRows * kRowBytes / 512;  // a lane's, of a chunk
+  // [kDepth][units] chunks of weights, then [kDepth + 1][segments] chunks of the call's rows; at a turn's end the
+  // segments' sums [unit][lane][kFloats] lie over them
+  extern __shared__ __align__(16) unsigned char ring[];
+  const int unit = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  const int units = block_slabs * a.segments, segment = unit % a.segments, slab = unit / a.segments;
+  const uint32_t ring_shared = static_cast<uint32_t>(__cvta_generic_to_shared(ring));
+  const uint32_t unit_shared = ring_shared + static_cast<uint32_t>(unit) * kUnit;                 // + slot * units * kUnit
+  const uint32_t call_shared = ring_shared + static_cast<uint32_t>(kDepth) * units * kUnit + static_cast<uint32_t>(segment) * kCall;  // + slot * segments * kCall
+  const int64_t slabs = (a.out + 15) / 16;
+  const int64_t lo = slabs * blockIdx.x / gridDim.x, hi = slabs * (blockIdx.x + 1) / gridDim.x;
+  const int turns = static_cast<int>((hi - lo + block_slabs - 1) / block_slabs);
+  const int chunks = static_cast<int>(a.in / 32) / a.segments / kTileSteps;
+  const int64_t row_bytes = a.in * 2, segment_bytes = row_bytes / a.segments;
+  // A chunk in 512-byte loads: a load takes kPerLoad rows' chunk, a lane the q-th 16 bytes of row kPerLoad i +
+  // (lane / kRowPieces); where a lane's bytes of a step lie is fixed by the products (row * 64 + 16 (q mod 4) into
+  // the step q / 4).
+  constexpr int kPerLoad = 32 / kRowPieces;
+  const int q = lane % kRowPieces, first = lane / kRowPieces;
+  const uint32_t weights_to = static_cast<uint32_t>((q >> 2) * 1024 + first * 64 + (q & 3) * 16);
+  const uint32_t call_to = static_cast<uint32_t>((q >> 2) * (kRows * 512) + first * 64 + (q & 3) * 16);
+  const int64_t stride = kPerLoad * row_bytes;
+  constexpr uint32_t kToStride = kPerLoad * 64;
+  // the call's rows of a segment are loaded by the warp of the block's first slab (spread over the segment's warps
+  // they come no sooner); past the call's rows: whatever lies there, no one's operand
+  const int call_loads = slab == 0 ? max(0, min(kCallLoads, (a.rows - row0 - first + kPerLoad - 1) / kPerLoad)) : 0;
+  const unsigned char* const call_from = reinterpret_cast<const unsigned char*>(a.x) + (row0 + first) * row_bytes + segment * segment_bytes + q * 16;
+  for (int turn = 0; turn < turns; ++turn) {
+    const int64_t n0 = (lo + static_cast<int64_t>(turn) * block_slabs + slab) * 16;
+    const bool live = n0 < hi * 16;
+    float acc[kRows][4];
+#pragma unroll
+    for (int r = 0; r < kRows; ++r)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) acc[r][i] = 0.0f;
+    const int loads = live ? static_cast<int>(max(int64_t{0}, min(int64_t{kLoads}, (a.out - n0 - first + kPerLoad - 1) / kPerLoad))) : 0;
+    const unsigned char* from = reinterpret_cast<const unsigned char*>(a.w) + (n0 + first) * row_bytes + segment * segment_bytes + q * 16;
+    const unsigned char* rows_from = call_from;
+    // chunk c: the unit's weights into the unit's place of slot c mod kDepth, the call's rows into slot c mod
+    // (kDepth + 1): the slot of chunk c - kDepth - 1, which every warp is past when any issues this. One group a
+    // thread and chunk, empty past the last.
+    auto issue = [&](int c, int call_slot) {
+      if (c < chunks) {
+        const uint32_t slot = unit_shared + static_cast<uint32_t>(c & (kDepth - 1)) * units * kUnit + weights_to;
+#pragma unroll
+        for (int i = 0; i < kLoads; ++i)
+          if (i < loads) copy_16_async(slot + i * kToStride, from + i * stride);
+        const uint32_t rows_slot = call_shared + static_cast<uint32_t>(call_slot) * a.segments * kCall + call_to;
+#pragma unroll
+        for (int i = 0; i < kCallLoads; ++i)
+          if (i < call_loads) copy_16_async(rows_slot + i * kToStride, rows_from + i * stride);
+        from += kRowBytes;
+        rows_from += kRowBytes;
+      }
+      asm volatile("cp.async.commit_group;\n" ::);
+    };
+    int issued_slot = 0;  // the next chunk's slot of the call's rows: chunk mod (kDepth + 1)
+#pragma unroll
+    for (int c = 0; c < kDepth; ++c) {
+      issue(c, issued_slot);
+      issued_slot = issued_slot == kDepth ? 0 : issued_slot + 1;
+    }
+    int read_slot = 0;
+    for (int c = 0; c < chunks; ++c) {
+      asm volatile("cp.async.wait_group %0;\n" ::"n"(kDepth - 1));
+      __syncthreads();
+      if (live) {
+        const uint4* ws = reinterpret_cast<const uint4*>(ring + static_cast<size_t>(unit) * kUnit + static_cast<size_t>(c & (kDepth - 1)) * units * kUnit);
+        const uint4* xs = reinterpret_cast<const uint4*>(ring + static_cast<size_t>(kDepth) * units * kUnit + (static_cast<size_t>(read_slot) * a.segments + segment) * kCall);
+#pragma unroll
+        for (int s = 0; s < kTileSteps; ++s) {
+          const uint4 w0 = ws[s * 64 + lane], w1 = ws[s * 64 + 32 + lane];
+#pragma unroll
+          for (int r = 0; r < kRows; ++r) {
+            const uint4 xv = xs[s * (kRows * 32) + r * 32 + lane];
+            mma_bf16(acc[r], w0.x, w1.x, w0.y, w1.y, xv.x, xv.y);
+            mma_bf16(acc[r], w0.z, w1.z, w0.w, w1.w, xv.z, xv.w);
+          }
+        }
+      }
+      read_slot = read_slot == kDepth ? 0 : read_slot + 1;
+      issue(c + kDepth, issued_slot);
+      issued_slot = issued_slot == kDepth ? 0 : issued_slot + 1;
+    }
+    __syncthreads();  // every warp is through the chunks: the sums may lie over them
+    if (a.segments > 1) {  // the segments' sums, added in order by the warp of the slab's first segment
+      float* sums = reinterpret_cast<float*>(ring);
+      if (live) {
+#pragma unroll
+        for (int r = 0; r < kRows; ++r)
+#pragma unroll
+          for (int i = 0; i < 4; ++i) sums[((unit * 32 + lane) * kRows + r) * 4 + i] = acc[r][i];
+      }
+      __syncthreads();
+      if (live && segment == 0) {
+        for (int other = 1; other < a.segments; ++other) {
+#pragma unroll
+          for (int r = 0; r < kRows; ++r)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) acc[r][i] += sums[(((unit + other) * 32 + lane) * kRows + r) * 4 + i];
+        }
+      }
+    }
+    if (live && segment == 0) {
+      // the lane holds rows 2t, 2t + 1 of every row tile for its two columns
+#pragma unroll
+      for (int r = 0; r < kRows; ++r)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const int64_t n = n0 + 8 * h + g;
+          if (n >= a.out) continue;
+#pragma unroll
+          for (int e = 0; e < 2; ++e) {
+            const int64_t row = row0 + 8 * r + 2 * t + e;
+            if (row >= a.rows) continue;
+            const float v = acc[r][2 * h + e];
+            if (a.f32_out) {
+              static_cast<float*>(a.y)[row * a.out + n] = v;
+            } else {
+              static_cast<uint16_t*>(a.y)[row * a.out + n] = __bfloat16_as_ushort(__float2bfloat16_rn(v));
+            }
+          }
+        }
+    }
+    __syncthreads();  // the next turn's first chunks go where this turn's sums and last chunks may still be read
+  }
+}
+
 // A kernel of the two layouts: its slab of output columns, the fp32 sums a lane keeps, and the function.
 template <int kRowTiles, int kTiles, int kDepth>
 struct Down {
@@ -428,6 +576,65 @@ void launch_across(const Args& a, int row0, int warps, int depth, int spread, cu
   }
 }
 
+// The layout from shared memory: `spread` blocks a multiprocessor (as far as there are slabs), a block the slabs of
+// its even share as far as its shared memory holds their chunks and a multiprocessor's registers their warps (more
+// slabs: more turns). False: no block of this pass can be launched (the caller takes another layout).
+template <int kRows, int kDepth, int kTileSteps>
+bool launch_tiles_of(const Args& a, int row0, int most_slabs, int spread, cudaStream_t stream) {
+  if ((a.in / 32 / a.segments) % kTileSteps != 0) return false;
+  const Device device = device_shape();
+  const int64_t slabs = (a.out + 15) / 16;
+  const size_t unit = 16 * 64 * kTileSteps, call = static_cast<size_t>(kRows) * 8 * 64 * kTileSteps;
+  const int64_t blocks = std::min<int64_t>(slabs, static_cast<int64_t>(device.multiprocessors) * std::max(1, spread));
+  const size_t budget = device.shared / static_cast<size_t>(std::max(1, spread));
+  const size_t rows_ring = static_cast<size_t>(kDepth + 1) * a.segments * call, slab_ring = static_cast<size_t>(kDepth) * a.segments * unit;
+  static const int most_warps = [] {  // by the registers of a multiprocessor
+    cudaFuncAttributes attributes;
+    const int count = cudaFuncGetAttributes(&attributes, k_stream_linear_tiles<kRows, kDepth, kTileSteps>) == cudaSuccess ? std::max(1, attributes.numRegs) : 255;
+    return std::max(1, std::min(32, 65536 / (32 * ((count + 7) / 8 * 8))));
+  }();
+  const int block_warps = std::max(1, most_warps / std::max(1, spread));
+  if (budget < rows_ring + slab_ring + 2048 || block_warps < a.segments) return false;
+  int64_t block_slabs = std::min<int64_t>(block_warps / a.segments, static_cast<int64_t>((budget - 2048 - rows_ring) / slab_ring));
+  if (most_slabs > 0) block_slabs = std::min<int64_t>(block_slabs, most_slabs);
+  block_slabs = std::max<int64_t>(1, std::min(block_slabs, (slabs + blocks - 1) / blocks));
+  const int units = static_cast<int>(block_slabs) * a.segments;
+  const size_t smem = std::max(static_cast<size_t>(block_slabs) * slab_ring + rows_ring, static_cast<size_t>(units) * 32 * kRows * 16);
+  if (smem > (48u << 10)) {
+    static size_t reserved[64] = {};  // the attribute belongs to a device's context: per device, the most asked so far
+    int at = 0;
+    cudaGetDevice(&at);
+    if (at < 0 || at >= 64 || reserved[at] < smem) {
+      if (cudaFuncSetAttribute(k_stream_linear_tiles<kRows, kDepth, kTileSteps>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)) != cudaSuccess)
+        throw std::runtime_error("stream linear: cannot reserve " + std::to_string(smem) + " bytes of shared memory");
+      if (at >= 0 && at < 64) reserved[at] = smem;
+    }
+  }
+  k_stream_linear_tiles<kRows, kDepth, kTileSteps><<<static_cast<unsigned>(blocks), static_cast<unsigned>(units) * 32, smem, stream>>>(a, row0, static_cast<int>(block_slabs));
+  return true;
+}
+
+template <int kRows>
+bool launch_tiles(const Args& a, int row0, int slabs, int depth, int spread, cudaStream_t stream) {
+  static const int steps = env_int("FRT_STREAM_LINEAR_STEPS", 2);  // of a chunk: 2, or 4 where a segment is whole chunks of 4
+  if (steps == 4) {
+    bool fits = false;
+    switch (depth) {
+      case 1: fits = launch_tiles_of<kRows, 1, 4>(a, row0, slabs, spread, stream); break;
+      case 2: fits = launch_tiles_of<kRows, 2, 4>(a, row0, slabs, spread, stream); break;
+      case 4: fits = launch_tiles_of<kRows, 4, 4>(a, row0, slabs, spread, stream); break;
+      default: throw std::runtime_error("stream linear: no kernel of depth " + std::to_string(depth));
+    }
+    if (fits) return true;
+  }
+  switch (depth) {
+    case 1: return launch_tiles_of<kRows, 1, 2>(a, row0, slabs, spread, stream);
+    case 2: return launch_tiles_of<kRows, 2, 2>(a, row0, slabs, spread, stream);
+    case 4: return launch_tiles_of<kRows, 4, 2>(a, row0, slabs, spread, stream);
+    default: throw std::runtime_error("stream linear: no kernel of depth " + std::to_string(depth));
+  }
+}
+
 }  // namespace
 
 bool stream_linear_fits(int64_t in, int64_t out, int64_t segments) {
@@ -456,17 +663,59 @@ void stream_linear_bf16(const uint16_t* x, const uint16_t* w, void* y, int64_t r
   static const int forced_tiles = env_int("FRT_STREAM_LINEAR_TILES", 0), forced_depth = env_int("FRT_STREAM_LINEAR_DEPTH", 0);
   static const int spread = env_int("FRT_STREAM_LINEAR_SPREAD", 1);  // blocks per multiprocessor; 0: blocks of `warps` warps
   // The weights as the products' 16-row operand ("across") for calls of up to 16 rows, as their 8-column operand
-  // ("down") for more: the same products of the same operands either way. FRT_STREAM_LINEAR_LAYOUT=across|down forces one.
+  // ("down") for more, and from shared memory ("tiles") in between: the same products of the same operands every
+  // way. FRT_STREAM_LINEAR_LAYOUT=across|down|tiles forces one.
   static const int forced_layout = [] {
     const char* v = std::getenv("FRT_STREAM_LINEAR_LAYOUT");
     if (v == nullptr) return 0;
-    return std::string(v) == "across" ? 1 : (std::string(v) == "down" ? 2 : 0);
+    return std::string(v) == "across" ? 1 : (std::string(v) == "down" ? 2 : (std::string(v) == "tiles" ? 3 : 0));
   }();
-  const bool across = forced_layout != 0 ? forced_layout == 1 : rows <= 16;
+  // Calls of 17 to 32 rows take the layout from shared memory, one pass, where a block of it fits (a segment of whole
+  // chunks, the device's shared memory): beside the other two a row tile costs it little.
+  if (forced_layout == 0 && rows > 16 && rows <= 32) {
+    const bool fits = rows <= 24 ? launch_tiles<3>(a, 0, 0, 2, 1, static_cast<cudaStream_t>(stream)) : launch_tiles<4>(a, 0, 0, 2, 1, static_cast<cudaStream_t>(stream));
+    if (fits) {
+      const cudaError err = cudaGetLastError();
+      if (err != cudaSuccess) throw std::runtime_error(std::string("stream linear launch failed: ") + cudaGetErrorString(err));
+      return;
+    }
+  }
+  const bool tiles_layout = forced_layout == 3;
+  const bool across = !tiles_layout && (forced_layout != 0 ? forced_layout == 1 : rows <= 16);
   int warps = forced_warps > 0 ? forced_warps : 8;
   warps = std::max(static_cast<int>(segments), warps / static_cast<int>(segments) * static_cast<int>(segments));
   const int64_t steps = in / segments / 32;
   const cudaStream_t s = static_cast<cudaStream_t>(stream);
+  for (int64_t row0 = 0; tiles_layout && row0 < rows;) {
+    const int64_t left = rows - row0;
+    int tiles = static_cast<int>(std::min<int64_t>(8, (left + 7) / 8));  // of 8 rows: 1, 2, 3, 4, 6 or 8 a pass
+    if (forced_rows > 0) tiles = std::max(tiles, std::min(8, (forced_rows + 7) / 8));
+    if (tiles == 5) tiles = 6;
+    if (tiles == 7) tiles = 8;
+    const int depth = forced_depth > 0 ? forced_depth : 2;
+    const int at = static_cast<int>(row0);
+    bool fits = false;
+    switch (tiles) {
+      case 1: fits = launch_tiles<1>(a, at, forced_warps, depth, spread, s); break;
+      case 2: fits = launch_tiles<2>(a, at, forced_warps, depth, spread, s); break;
+      case 3: fits = launch_tiles<3>(a, at, forced_warps, depth, spread, s); break;
+      case 4: fits = launch_tiles<4>(a, at, forced_warps, depth, spread, s); break;
+      case 6: fits = launch_tiles<6>(a, at, forced_warps, depth, spread, s); break;
+      default: fits = launch_tiles<8>(a, at, forced_warps, depth, spread, s); break;
+    }
+    if (!fits) {  // the same products from memory
+      const int across_depth = steps % 2 == 0 ? 2 : 1;
+      switch (tiles) {
+        case 1: launch_across<1>(a, at, warps, across_depth, 1, s); break;
+        case 2: launch_across<2>(a, at, warps, across_depth, 1, s); break;
+        case 3: launch_across<3>(a, at, warps, across_depth, 1, s); break;
+        case 4: launch_across<4>(a, at, warps, across_depth, 1, s); break;
+        case 6: launch_across<6>(a, at, warps, across_depth, 1, s); break;
+        default: launch_across<8>(a, at, warps, across_depth, 1, s); break;
+      }
+    }
+    row0 += 8 * tiles;
+  }
   for (int64_t row0 = 0; across && row0 < rows;) {
     const int64_t left = rows - row0;
     int tiles = static_cast<int>(std::min<int64_t>(8, (left + 7) / 8));  // of 8 rows: 1, 2, 3, 4, 6 or 8 a pass
@@ -486,7 +735,7 @@ void stream_linear_bf16(const uint16_t* x, const uint16_t* w, void* y, int64_t r
     }
     row0 += 8 * tiles;
   }
-  for (int64_t row0 = 0; !across && row0 < rows;) {
+  for (int64_t row0 = 0; !across && !tiles_layout && row0 < rows;) {
     const int64_t left = rows - row0;
     int pass = left > 32 ? 64 : (left > 16 ? 32 : 16);
     if (forced_rows > 0) pass = std::max(pass, forced_rows);
