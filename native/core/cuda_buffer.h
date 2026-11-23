@@ -63,6 +63,9 @@ void event_destroy(void* event);
 void event_record(void* event);
 void stream_wait_event(void* event);
 void event_synchronize(void* event);  // the host waits for the event's last mark (from any thread)
+// An event that keeps time (event_create's do not), and the milliseconds between two of their marks (both complete).
+void* event_timed_create();
+float event_elapsed_ms(void* start, void* end);
 // Device memory to device memory across devices, queued on the current device's compute stream (the destination's,
 // by convention); copy_peer is complete on return. enable_peer_access lets the two devices copy directly when the
 // machine allows it (otherwise the driver stages the copy).

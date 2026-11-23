@@ -1067,7 +1067,21 @@ void Update::delta(int64_t layer) {
                       kernels::gated_delta_backward_scratch_floats(chunk_, part.key_heads, VH) * 4 + (int64_t{8} << 20));
     for (DeviceBuffer* b : {&l.state, &l.carry, &l.adjoint, &l.tail}) zero_async(b->data(), b->nbytes());
   }
-  begin_half(norm, x_in, g_mid);
+  // with the report on: events on the first share's stream at the half's parts (the second share's run alongside)
+  std::vector<std::pair<std::string, std::array<void*, 2>>> marks;
+  auto mark = [&](Part& part, const char* name, int edge) {
+    if (!report_ || part.index != 0) return;
+    if (edge == 0) marks.push_back({name, {event_timed_create(), nullptr}});
+    else marks.back().second[1] = event_timed_create();
+    event_record(marks.back().second[static_cast<size_t>(edge)]);
+  };
+  {
+    Part& lead = rollout_.lead_part();
+    DeviceScope scope(lead.device);
+    mark(lead, "halves", 0);
+    begin_half(norm, x_in, g_mid);
+    mark(lead, "halves", 1);
+  }
   // a call's rows of a share from the session's state and carried inputs before it: the stacked projections, the
   // convolution's output and the rule's (the forward's kernels; `state` and `carry` are advanced)
   struct Rows {
@@ -1147,12 +1161,14 @@ void Update::delta(int64_t layer) {
       Lanes& l = lanes_[static_cast<size_t>(part.index)];
       DeviceScope scope(part.device);
       if (keep_rows && l.gdn_rows.nbytes() != static_cast<size_t>(kept_bytes)) l.gdn_rows = DeviceBuffer(static_cast<size_t>(kept_bytes));
-      const size_t mark = arena(part).mark();
+      mark(part, "states", 0);
+      const size_t mark_at = arena(part).mark();
       copy_device_to_device(static_cast<char*>(l.states.data()) + static_cast<size_t>(index) * l.state.nbytes(), l.state.data(), l.state.nbytes());
       copy_device_to_device(static_cast<char*>(l.carried.data()) + static_cast<size_t>(index) * l.carry.nbytes(), l.carry.data(), l.carry.nbytes());
       rows_of(part, static_cast<const uint16_t*>(l.h.data()) + first * H, R, static_cast<float*>(l.state.data()), static_cast<uint16_t*>(l.carry.data()),
               keep_rows ? static_cast<uint16_t*>(l.gdn_rows.data()) : nullptr, first);
-      arena(part).release(mark);
+      arena(part).release(mark_at);
+      mark(part, "states", 1);
     }
   }
   // the calls from the last
@@ -1163,12 +1179,13 @@ void Update::delta(int64_t layer) {
       Lanes& l = lanes_[static_cast<size_t>(part.index)];
       const int64_t KH = part.key_heads, VH = part.value_heads, vd = part.value_dim(), C = part.conv_channels(), pitch = C + vd + 2 * VH;
       DeviceScope scope(part.device);
-      const size_t mark = arena(part).mark();
+      const size_t mark_at = arena(part).mark();
       Blas& blas = this->blas(part);
       const uint16_t* h = static_cast<const uint16_t*>(l.h.data()) + first * H;
       const uint16_t* gy = static_cast<const uint16_t*>(l.gy.data()) + first * H;
       const float* initial = static_cast<const float*>(l.states.data()) + index * VH * 128 * 128;
       const uint16_t* before = static_cast<const uint16_t*>(l.carried.data()) + index * C * (W - 1);
+      mark(part, "recompute", 0);
       Rows rows;
       if (keep_rows) {  // the pass over the calls computed them
         uint16_t* kept = static_cast<uint16_t*>(l.gdn_rows.data());
@@ -1185,14 +1202,18 @@ void Update::delta(int64_t layer) {
         copy_device_to_device(carry, before, l.carry.nbytes());
         rows = rows_of(part, h, R, state, carry);
       }
+      mark(part, "recompute", 1);
       const uint16_t* z = rows.stacked + C;
       const uint16_t* b = z + vd;
       const uint16_t* a = b + VH;
       // the output projection [H, vd]
+      mark(part, "out_proj", 0);
       const uint16_t* w_out = part.w(layer_name(layer, "linear_attn.out_proj.weight"));
       weight_grad(blas, gy, H, rows.core, vd, R, grad_buffer(part, layer_name(layer, "linear_attn.out_proj.weight")));
       uint16_t* d_core = rows.core;
       blas.linear_input_grad(DType::BF16, gy, w_out, d_core, R, vd, H);
+      mark(part, "out_proj", 1);
+      mark(part, "rule", 0);
       // the rule back through the call's rows (FRT_TRAIN_LM_DELTA_BACKWARD=plain: the plain kernels, the reference)
       kernels::GatedDeltaBackward back;
       back.plain = plain_delta_;
@@ -1238,6 +1259,8 @@ void Update::delta(int64_t layer) {
       float* g_dt_bias = grad_buffer(part, layer_name(layer, "linear_attn.dt_bias"));
       kernels::add_f32(g_a_log, back.d_a_log, g_a_log, VH);
       kernels::add_f32(g_dt_bias, back.d_dt_bias, g_dt_bias, VH);
+      mark(part, "rule", 1);
+      mark(part, "conv", 0);
       // the convolution, with the adjoints the call after this one left for the rows it reads
       float* d_conv_in = floats(part, R * C);
       kernels::CausalConvBackward conv;
@@ -1261,12 +1284,29 @@ void Update::delta(int64_t layer) {
       kernels::cast_f32_to_bf16_rows(back.d_z, vd, d_stacked + C, pitch, R, vd);
       kernels::cast_f32_to_bf16_rows(back.d_b, VH, d_stacked + C + vd, pitch, R, VH);
       kernels::cast_f32_to_bf16_rows(back.d_a, VH, d_stacked + C + vd + VH, pitch, R, VH);
+      mark(part, "conv", 1);
+      mark(part, "in_proj", 0);
       weight_grad(blas, d_stacked, pitch, h, H, R, grad_buffer(part, layer_name(layer, "linear_attn.in_proj")));
       input_grad(blas, d_stacked, part.w(layer_name(layer, "linear_attn.in_proj")), static_cast<float*>(l.dh.data()) + first * H, R, H, pitch, false);
-      arena(part).release(mark);
+      mark(part, "in_proj", 1);
+      arena(part).release(mark_at);
     }
   }
-  end_half(norm, x_in, g_mid, g_in);
+  {
+    Part& lead = rollout_.lead_part();
+    DeviceScope scope(lead.device);
+    mark(lead, "halves", 0);
+    end_half(norm, x_in, g_mid, g_in);
+    mark(lead, "halves", 1);
+    if (report_) {  // the parts' times on the first device, summed by part
+      synchronize_device(lead.device);
+      for (auto& [name, ev] : marks) {
+        report_parts_[name] += event_elapsed_ms(ev[0], ev[1]) / 1000.0;
+        event_destroy(ev[0]);
+        event_destroy(ev[1]);
+      }
+    }
+  }
 }
 
 // ---- the token embeddings and the whole --------------------------------------------------------------------------
@@ -1369,6 +1409,8 @@ void Update::settle(const std::string& prefix) {
 void Update::backward(const std::vector<float>& dense, const std::vector<int32_t>& rows, const std::vector<int64_t>& tokens, const std::vector<float>& values) {
   // FRT_TRAIN_LM_UPDATE_REPORT=1: where the backward's time goes, by kind of piece (every piece ends synchronized)
   const bool report = std::getenv("FRT_TRAIN_LM_UPDATE_REPORT") != nullptr;
+  report_ = report;
+  report_parts_.clear();
   std::map<std::string, double> seconds;
   // (with the report on, every piece ends with the devices synchronized: a piece's time is its devices', at the
   // cost of the overlap of one piece's end with the next one's start)
@@ -1410,6 +1452,10 @@ void Update::backward(const std::vector<float>& dense, const std::vector<int32_t
     for (const auto& [kind, sec] : seconds) total += sec;
     std::fprintf(stderr, "update backward: %lld rows, stride %lld, %.2f s:", static_cast<long long>(rows_), static_cast<long long>(stride_), total);
     for (const auto& [kind, sec] : seconds) std::fprintf(stderr, " %s %.2f", kind.c_str(), sec);
+    if (!report_parts_.empty()) {  // inside the Gated DeltaNet halves, the first share's device's time by part
+      std::fprintf(stderr, " | delta's parts on the first device:");
+      for (const auto& [kind, sec] : report_parts_) std::fprintf(stderr, " %s %.2f", kind.c_str(), sec);
+    }
     std::fprintf(stderr, "\n");
   }
 }

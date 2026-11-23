@@ -176,6 +176,18 @@ void stream_wait_event(void* event) { check_cuda(cudaStreamWaitEvent(static_cast
 
 void event_synchronize(void* event) { check_cuda(cudaEventSynchronize(static_cast<cudaEvent_t>(event)), "cudaEventSynchronize"); }
 
+void* event_timed_create() {
+  cudaEvent_t e = nullptr;
+  check_cuda(cudaEventCreate(&e), "cudaEventCreate");
+  return e;
+}
+
+float event_elapsed_ms(void* start, void* end) {
+  float ms = 0.0f;
+  check_cuda(cudaEventElapsedTime(&ms, static_cast<cudaEvent_t>(start), static_cast<cudaEvent_t>(end)), "cudaEventElapsedTime");
+  return ms;
+}
+
 void copy_peer_async(void* dst, int dst_device, const void* src, int src_device, size_t nbytes) {
   if (nbytes) check_cuda(cudaMemcpyPeerAsync(dst, dst_device, src, src_device, nbytes, static_cast<cudaStream_t>(compute_stream())), "cudaMemcpyPeerAsync");
 }
