@@ -228,6 +228,11 @@ class Update {
   std::mutex write_mu_;
   std::condition_variable write_cv_;
   std::thread writer_;
+  // the backward's reads: the next span's input read by a thread into a page-locked buffer while a span is computed
+  PinnedBuffer prefetch_buffer_;
+  int64_t prefetched_ = -1;  // the boundary the buffer holds (or is being read into)
+  std::thread prefetch_;
+  std::exception_ptr prefetch_error_;
   void boundary_write(int64_t boundary, int64_t first_row, const void* device, int64_t rows);
   void boundary_read(int64_t boundary, void* device);
   void flush_writes();

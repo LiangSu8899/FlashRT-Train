@@ -87,6 +87,9 @@ void Update::set_stride(int64_t stride) {
 
 void Update::set_boundary_dir(const std::string& dir) {
   flush_writes();
+  if (prefetch_.joinable()) prefetch_.join();
+  prefetch_error_ = nullptr;
+  prefetched_ = -1;
   if (boundary_fd_ >= 0) ::close(std::exchange(boundary_fd_, -1));
   boundary_dir_ = dir;
   if (dir.empty()) return;
@@ -201,6 +204,7 @@ void Update::boundary_read(int64_t boundary, void* device) {
 }
 
 Update::~Update() {
+  if (prefetch_.joinable()) prefetch_.join();
   if (writer_.joinable()) {
     {
       std::lock_guard<std::mutex> lock(write_mu_);
@@ -389,6 +393,9 @@ void Update::forward(const SessionRows& rows, const std::vector<int64_t>& target
       for (int64_t b = 0; b < 2 * L + 1; ++b) hold(b);
     } else if (boundary_fd_ >= 0) {  // a place in the file for every kept boundary, each padded to 4 KiB
       flush_writes();                 // the last trajectory's, before the file changes size
+      if (prefetch_.joinable()) prefetch_.join();
+      prefetch_error_ = nullptr;
+      prefetched_ = -1;
       int64_t at = 0;
       for (int64_t b = 0; b < 2 * L + 1; ++b)
         if (kept(b)) {
@@ -492,7 +499,28 @@ void Update::span(int64_t first, int64_t last) {
   const int64_t in = first == 0 ? 0 : 2 * first;
   hold(in);
   if (boundary_fd_ >= 0) {
-    boundary_read(in, tape(in));
+    if (prefetch_.joinable()) prefetch_.join();
+    if (prefetch_error_) std::rethrow_exception(std::exchange(prefetch_error_, nullptr));
+    if (prefetched_ == in) {  // read while the span before was computed: one copy to the device
+      copy_host_to_device(tape(in), prefetch_buffer_.data(), static_cast<size_t>(T * H) * 4);
+    } else {
+      boundary_read(in, tape(in));
+    }
+    prefetched_ = -1;
+    // the next span's input (the spans go from the last), read from the file while this one is computed
+    if (first >= stride_) {
+      const int64_t next = first - stride_ == 0 ? 0 : 2 * (first - stride_);
+      const size_t bytes = static_cast<size_t>(aligned(T * H * 4) + kAlign);
+      if (prefetch_buffer_.nbytes() < bytes) prefetch_buffer_ = PinnedBuffer(bytes);
+      prefetched_ = next;
+      prefetch_ = std::thread([this, next, T, H] {
+        try {
+          transfer(false, boundary_fd_, prefetch_buffer_.data(), aligned(T * H * 4), boundary_at_[static_cast<size_t>(next)]);
+        } catch (...) {
+          prefetch_error_ = std::current_exception();
+        }
+      });
+    }
   } else {
     copy_host_to_device(tape(in), host_tape_[static_cast<size_t>(in)].get(), static_cast<size_t>(T * H) * 4);
   }
