@@ -56,7 +56,7 @@ Update::Update(Rollout& rollout, int64_t chunk, int64_t stride) : rollout_(rollo
   if (rollout_.profile() != Profile::fp32_stream) throw std::runtime_error("update: the fp32_stream profile only");
   if (chunk_ <= 0) throw std::runtime_error("update: a chunk of no rows");
   if (stride_ < 0) throw std::runtime_error("update: a negative stride");
-  if (const char* how = std::getenv("FRT_TRAIN_LM_ATTENTION_SOFTMAX")) {  // a candidate until timed on the target
+  if (const char* how = std::getenv("FRT_TRAIN_LM_ATTENTION_SOFTMAX")) {  // fused by default (timed on the target: faster, the same bits)
     if (std::string(how) != "fused" && std::string(how) != "split") throw std::runtime_error("FRT_TRAIN_LM_ATTENTION_SOFTMAX: fused or split");
     fused_softmax_ = std::string(how) == "fused";
   }

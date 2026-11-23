@@ -187,7 +187,7 @@ class Update {
   // the trajectory
   int64_t stride_;
   bool plain_delta_ = false;  // the Gated DeltaNet's backward in the plain form (the reference)
-  bool fused_softmax_ = false;  // the attention's softmaxes and their bf16 casts in one pass each (the same bits)
+  bool fused_softmax_ = true;   // the attention's softmaxes and their bf16 casts in one pass each (the same bits; split: two)
   bool keep_rows_ = true;        // a Gated DeltaNet half's rows kept from the pass over the calls when they fit
   int history_every_ = 1;        // the column form's history every so many rows
   bool rule_ahead_ = false;      // the column form's rule reading a row ahead
