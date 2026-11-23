@@ -50,6 +50,8 @@ __device__ __forceinline__ void cp_async_16(void* smem, const void* gmem, bool v
 }
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 __device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
+template <int kPending>
+__device__ __forceinline__ void cp_async_wait_group() { asm volatile("cp.async.wait_group %0;\n" ::"n"(kPending)); }
 __device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], const void* p) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(smem_u32(p)));
 }
@@ -324,7 +326,7 @@ __global__ void __launch_bounds__(kWarps * 32, 1) causal_backward_kv_kernel(cons
           float p[2], ds[2];
 #pragma unroll
           for (int e = 0; e < 2; ++e) {
-            float v = exp2f(st[n][2 * r + e] * c - lse_s[q_l + e]);
+            float v = exp2f(fmaf(st[n][2 * r + e], c, -lse_s[q_l + e]));  // (one rounding, as the query backward's: the same p)
             if (diagonal && q0 + q_l + e < k0 + key_l) v = 0.0f;
             p[e] = v;
             ds[e] = v * (dpt[n][2 * r + e] - delta_s[q_l + e]);
@@ -422,15 +424,24 @@ __global__ void __launch_bounds__(kWarps * 32, 1) causal_backward_q_kernel(const
 #pragma unroll
     for (int i = 0; i < 4; ++i) dq[n][i] = 0.0f;
   const float c = a.scale * kLog2e;
-  const int64_t last = (q0 + kQs < end ? q0 + kQs : end) - 1;
+  const int64_t last = (q0 + kQs < end ? q0 + kQs : end) - 1, key_blocks = last / kKeys + 1;
   const int kn0 = wn * (kKeys / S::kWN);
-  for (int64_t kb = 0; kb <= last / kKeys; ++kb) {
+  // The key blocks' loads behind the products: a block's V first (dP reads it), then its K (S and dQ read it); the
+  // next block's V is read while this one's S, dS and dQ are computed, its K while its dP is. The warp's queries'
+  // fragments stay in registers for every block. (The products and their sums are the same: the same bits.)
+  load_tile<kKeys, S::kThreads>(vs, V, 0, T);
+  cp_async_commit();
+  load_tile<kKeys, S::kThreads>(ks, K, 0, T);
+  cp_async_commit();
+  cp_async_wait_group<2>();  // the queries and their output's adjoint
+  __syncthreads();
+  uint32_t qreg[kD / 16][4];
+#pragma unroll
+  for (int kk = 0; kk < kD / 16; ++kk) ldsm_x4(qreg[kk], a_at(qs, kStride, wm * 16, kk * 16, lane));
+  for (int64_t kb = 0; kb < key_blocks; ++kb) {
     const int64_t k0 = kb * kKeys;
-    __syncthreads();  // the last block's readers of ks, vs, dss are done
-    load_tile<kKeys, S::kThreads>(ks, K, k0, T);
-    load_tile<kKeys, S::kThreads>(vs, V, k0, T);
-    cp_async_commit();
-    cp_async_wait_all();
+    const bool more = kb + 1 < key_blocks;
+    cp_async_wait_group<1>();  // this block's V (its K may still be on its way)
     __syncthreads();
     float s[S::kSN][4], dp[S::kSN][4];
 #pragma unroll
@@ -439,18 +450,29 @@ __global__ void __launch_bounds__(kWarps * 32, 1) causal_backward_q_kernel(const
       for (int i = 0; i < 4; ++i) s[n][i] = dp[n][i] = 0.0f;
 #pragma unroll 2
     for (int kk = 0; kk < kD / 16; ++kk) {
-      uint32_t qa[4], oa[4];
-      ldsm_x4(qa, a_at(qs, kStride, wm * 16, kk * 16, lane));
+      uint32_t oa[4];
       ldsm_x4(oa, a_at(dos, kStride, wm * 16, kk * 16, lane));
 #pragma unroll
       for (int n2 = 0; n2 < S::kSN / 2; ++n2) {
-        uint32_t kf[4], vf[4];
-        ldsm_x4(kf, bn_at(ks, kStride, kn0 + n2 * 16, kk * 16, lane));
+        uint32_t vf[4];
         ldsm_x4(vf, bn_at(vs, kStride, kn0 + n2 * 16, kk * 16, lane));
-        mma(s[2 * n2], qa, kf[0], kf[1]);
-        mma(s[2 * n2 + 1], qa, kf[2], kf[3]);
         mma(dp[2 * n2], oa, vf[0], vf[1]);
         mma(dp[2 * n2 + 1], oa, vf[2], vf[3]);
+      }
+    }
+    __syncthreads();  // every warp done with this block's V
+    if (more) load_tile<kKeys, S::kThreads>(vs, V, k0 + kKeys, T);
+    cp_async_commit();  // (an empty group past the last block: the waits count the same)
+    cp_async_wait_group<1>();  // this block's K
+    __syncthreads();
+#pragma unroll
+    for (int kk = 0; kk < kD / 16; ++kk) {
+#pragma unroll
+      for (int n2 = 0; n2 < S::kSN / 2; ++n2) {
+        uint32_t kf[4];
+        ldsm_x4(kf, bn_at(ks, kStride, kn0 + n2 * 16, kk * 16, lane));
+        mma(s[2 * n2], qreg[kk], kf[0], kf[1]);
+        mma(s[2 * n2 + 1], qreg[kk], kf[2], kf[3]);
       }
     }
     const bool diagonal = k0 + kKeys - 1 > q0;  // some key of the block after some query
@@ -462,7 +484,8 @@ __global__ void __launch_bounds__(kWarps * 32, 1) causal_backward_q_kernel(const
         float ds[2];
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
-          float p = exp2f(s[n][2 * r + e] * c - lse[r]);
+          float p = exp2f(fmaf(s[n][2 * r + e], c, -lse[r]));  // (the multiply and add in one rounding, written out: the
+                                                                // compiler's contraction of "s * c - lse" follows the code around it)
           if (diagonal && k0 + key_l + e > row[r]) p = 0.0f;
           ds[e] = p * (dp[n][2 * r + e] - delta[r]);
         }
@@ -481,6 +504,9 @@ __global__ void __launch_bounds__(kWarps * 32, 1) causal_backward_q_kernel(const
         mma(dq[2 * d2 + 1], da, kf[2], kf[3]);
       }
     }
+    __syncthreads();  // every warp done with this block's K and dS
+    if (more) load_tile<kKeys, S::kThreads>(ks, K, k0 + kKeys, T);
+    cp_async_commit();
   }
 #pragma unroll
   for (int r = 0; r < 2; ++r) {

@@ -213,6 +213,15 @@ void check(int T, int Hq, int Hk, uint32_t seed) {
   const bool same = download<uint16_t>(d.out, out_b.size()) == out_b && download<float>(d.lse, lse.size()) == lse && download<float>(d.delta, delta.size()) == delta &&
                     download<float>(d.d_q, dq.size()) == dq && download<float>(d.d_k, dk.size()) == dk && download<float>(d.d_v, dv.size()) == dv;
   expect(same, "bits: the same call twice, every output the same bits (" + std::to_string(T) + " rows)");
+  // the outputs' digests (FNV-1a over their bits): a kernel's variants read side by side on the same inputs
+  auto digest = [](const auto& x) {
+    const auto* p = reinterpret_cast<const uint8_t*>(x.data());
+    unsigned long long h = 1469598103934665603ull;
+    for (size_t i = 0; i < x.size() * sizeof(x[0]); ++i) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+  };
+  std::printf("      digests (%d rows, %d on %d): out %016llx lse %016llx delta %016llx d_q %016llx d_k %016llx d_v %016llx\n", T, Hq, Hk, digest(out_b), digest(lse),
+              digest(delta), digest(dq), digest(dk), digest(dv));
   if (T < 2) return;
   const int cut = T / 2 + 3;  // off every tile's edge
   size_t differ = 0;
@@ -246,25 +255,30 @@ void bench() {
     void* e0 = event_timed_create();
     void* e1 = event_timed_create();
     void* e2 = event_timed_create();
-    double fwd = 0.0, bwd = 0.0;
+    void* e3 = event_timed_create();
+    double fwd = 0.0, kv = 0.0, qb = 0.0;
     const int rounds = 3;
     for (int r = 0; r < rounds; ++r) {
       event_record(e0);
       kernels::causal_attention_forward_bf16(d.a);
       event_record(e1);
-      kernels::causal_attention_backward_bf16(d.a);
+      kernels::causal_attention_backward_kv_bf16(d.a);
       event_record(e2);
-      event_synchronize(e2);
+      kernels::causal_attention_backward_q_bf16(d.a);
+      event_record(e3);
+      event_synchronize(e3);
       fwd += event_elapsed_ms(e0, e1);
-      bwd += event_elapsed_ms(e1, e2);
+      kv += event_elapsed_ms(e1, e2);
+      qb += event_elapsed_ms(e2, e3);
     }
-    fwd /= rounds, bwd /= rounds;
+    fwd /= rounds, kv /= rounds, qb /= rounds;
     const double pairs = static_cast<double>(T) * (T + 1) / 2.0 * Hq;  // the (row, key) pairs a head sees, every head
-    std::printf("bench %d rows, %d query heads on %d: forward %.2f ms (%.0f TFLOP/s at 2 products), backward %.2f ms (%.0f TFLOP/s at 7)\n", T, Hq, Hk, fwd,
-                pairs * 2 * 2 * kD / fwd / 1e9, bwd, pairs * 7 * 2 * kD / bwd / 1e9);
+    std::printf("bench %d rows, %d query heads on %d: forward %.2f ms (%.0f TFLOP/s, 2 products), keys %.2f ms (%.0f, 4), queries %.2f ms (%.0f, 3)\n", T, Hq, Hk,
+                fwd, pairs * 2 * 2 * kD / fwd / 1e9, kv, pairs * 4 * 2 * kD / kv / 1e9, qb, pairs * 3 * 2 * kD / qb / 1e9);
     event_destroy(e0);
     event_destroy(e1);
     event_destroy(e2);
+    event_destroy(e3);
   }
 }
 
