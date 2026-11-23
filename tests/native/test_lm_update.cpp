@@ -96,7 +96,13 @@ int main(int argc, char** argv) {
     const std::string dir = argv[1];
     const int shares = argc > 2 ? std::atoi(argv[2]) : 1;
     const double bound = 0.05;
-    SafetensorsFile ref(dir + "/reference_grads_stream_bfloat16.safetensors");
+    // a real checkpoint's first layers (FRT_TEST_LM_LAYERS, the references of dump_gradients_qwen3_5.py --layers in
+    // FRT_TEST_LM_REFERENCE_DIR): the backward on the real weights
+    const char* layers_env = std::getenv("FRT_TEST_LM_LAYERS");
+    const char* ref_env = std::getenv("FRT_TEST_LM_REFERENCE_DIR");
+    const int64_t layers = layers_env != nullptr ? std::atoll(layers_env) : 0;
+    const std::string ref_dir = ref_env != nullptr ? ref_env : dir;
+    SafetensorsFile ref(ref_dir + "/reference_grads_stream_bfloat16.safetensors");
     const std::vector<int64_t> ids = ints(ref, "input_ids"), pos4 = ints(ref, "position_ids"), targets = ints(ref, "targets"), head_ids = ints(ref, "head_ids");
     const std::vector<float> advantages = floats(ref, "advantages"), head_lq = floats(ref, "head_log_probs");
     const int64_t n = static_cast<int64_t>(ids.size()), k = static_cast<int64_t>(head_ids.size()) / n;
@@ -104,7 +110,7 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> generated(static_cast<size_t>(n));
     std::memcpy(generated.data(), ref.data(*ge), generated.size());
     const std::vector<int> devices = shares == 2 ? std::vector<int>{current_device(), current_device()} : std::vector<int>{};
-    qwen3_5::Rollout rollout(dir, 1, 1024, 0, qwen3_5::Profile::fp32_stream, devices);
+    qwen3_5::Rollout rollout(dir, 1, 1024, layers, qwen3_5::Profile::fp32_stream, devices);
     const qwen3_5::Config& c = rollout.config();
     const int64_t H = c.hidden, L = c.layers;
     std::printf("shares %lld, %lld rows, %lld layers, a head of %lld\n", static_cast<long long>(rollout.shares()), static_cast<long long>(n), static_cast<long long>(L),

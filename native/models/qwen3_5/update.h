@@ -169,6 +169,8 @@ class Update {
     void* side_in[2] = {nullptr, nullptr};    // the call's rows are ready and its scratch is free (the compute stream)
     void* side_out[2] = {nullptr, nullptr};   // the call's history phase is done (the side stream)
     DeviceBuffer delta_scratch[2], delta_rows[2];
+    DeviceBuffer wide_stacked;  // with wide gradients: the stacked projections' adjoint of a group of calls
+    DeviceBuffer wide_gated;    // and the attention's gated output (the output projection's input) of a group
     // a Gated DeltaNet layer's states and carried inputs before every call and its rows, taken from the span that
     // computed the layer again (by layer, until the layer's backward reads them)
     struct Taken {
@@ -209,6 +211,8 @@ class Update {
   bool prefetch_on_ = true;      // with the boundaries in a file: the next span's input read while a span is computed
   bool mixer_last_ = true;       // a span's last layer computed again through its mixer half only (its output is kept)
   bool delta_overlap_ = true;    // the Gated DeltaNet backward's history phase of a call beside the rule phase of the next
+  bool wide_grads_ = true;       // the attention's and Gated DeltaNet halves' projections' gradients over groups of calls
+                                 // (wide_chunk rows a product: a sum order of its own, as the MLP's and the head's)
   bool span_take_ = true;        // a span's Gated DeltaNet layers' states and rows taken for their backward (when they fit)
   int64_t forward_rows_ = -1;     // the forward's rows a call (-1: 1024 with the boundaries in memory, else the chunk; 0: the chunk)
   bool keep_mix_ = true;         // the spans' last attention layers' mixer outputs kept by the forward

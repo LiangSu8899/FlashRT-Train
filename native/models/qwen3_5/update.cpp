@@ -67,6 +67,9 @@ Update::Update(Rollout& rollout, int64_t chunk, int64_t stride) : rollout_(rollo
   if (const char* how = std::getenv("FRT_TRAIN_LM_SPAN_MIXER_LAST")) mixer_last_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_OVERLAP")) delta_overlap_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_SPAN_TAKE")) span_take_ = std::string(how) != "0";
+  if (const char* how = std::getenv("FRT_TRAIN_LM_WIDE_GRADS")) wide_grads_ = std::string(how) != "0";
+  if (const char* how = std::getenv("FRT_TRAIN_LM_WIDE_PIECES")) rollout_.wide_pieces = std::string(how) != "0";  // (the rollout's, from here on)
+  if (const char* rows = std::getenv("FRT_TRAIN_LM_WIDE_CHUNK")) wide_chunk = std::max<int64_t>(chunk_, std::atoll(rows));  // (the MLP's and the head's rows a call, the wide gradients' groups)
   if (const char* how = std::getenv("FRT_TRAIN_LM_ATTENTION_FUSED")) fused_attention_ = std::string(how) != "0";
   if (const char* rows = std::getenv("FRT_TRAIN_LM_FORWARD_ROWS")) forward_rows_ = std::max<int64_t>(-1, std::atoll(rows));  // -1: by where the boundaries go
   if (const char* how = std::getenv("FRT_TRAIN_LM_SPAN_ATTENTION_MIX")) keep_mix_ = std::string(how) != "0";
@@ -536,6 +539,13 @@ void Update::forward(const SessionRows& rows, const std::vector<int64_t>& target
   } untap{rollout_};
 
   rollout_.reset(rows.session);
+  // FRT_TRAIN_LM_FORWARD_PHASES=1 (a diagnosis): the rollout's phases timed through the forward, printed at its end
+  // (every phase synchronized: the shares are the reading, not the total)
+  const bool phases = std::getenv("FRT_TRAIN_LM_FORWARD_PHASES") != nullptr;
+  if (phases) {
+    rollout_.time_phases = true;
+    rollout_.profile_seconds.clear();
+  }
   const size_t given_bytes = static_cast<size_t>(H) * 4;
   // the forward's calls: a row's bits do not depend on its call's rows (the scores against the rollout's records, the
   // gradients against the chunk's calls: the same bits), larger calls take more device memory (the head's rows): 1024
@@ -570,6 +580,12 @@ void Update::forward(const SessionRows& rows, const std::vector<int64_t>& target
   }
   DeviceScope scope(lead.device);
   cuda_synchronize();
+  if (phases) {
+    rollout_.time_phases = false;
+    std::fprintf(stderr, "update forward: %lld rows, the rollout's phases:", static_cast<long long>(T));
+    for (const auto& [name, sec] : rollout_.profile_seconds) std::fprintf(stderr, " [%s] %.2f", name.c_str(), sec);
+    std::fprintf(stderr, "\n");
+  }
 }
 
 // The boundaries of the layers first .. last - 1 on the device: with a stride, computed again from the kept input of
@@ -639,6 +655,7 @@ void Update::span(int64_t first, int64_t last) {
     hold(1 + 2 * i);
     if (i + 1 < last || last == L) hold(2 + 2 * i);  // the next layer's input in the span, or the model's output
   }
+  tape_spare_.clear();  // what this span does not hold is not kept for later (the last span holds one more)
   int64_t row = 0, count = 0;  // the chunk the tap is called for
   rollout_.tap = [&](const std::string& name, const void* data, DType dtype, int64_t tap_rows, int64_t dim) {
     if (tap_rows != count || dim != H) throw std::runtime_error("update: a boundary of another shape than the chunk's");
@@ -1239,6 +1256,10 @@ void Update::attention(int64_t layer) {
   // trajectory's d_k and d_v (complete for the call's rows: the calls after it are done, or the fused backward), back
   // to rows, the rotation's transpose, the norms of the raw queries and keys, the stacked projections' adjoint
   // [query | gate | key | value] rounded to bf16 as their output is, the input projection's gradients
+  // with wide gradients (the fused path): the projections' gradients over a group of calls (wide_chunk rows): the
+  // calls' stacked adjoints and gated outputs gathered, the products when the group's last call is done
+  int64_t wide_first = -1, wide_end = -1;  // the group of the call in hand (-1: a call at a time)
+  bool wide_done = false;                  // the call in hand ends its group
   auto back_rows = [&](Part& part, const Rows& rows, int64_t first, int64_t R, const float* dq_heads, int64_t tokens, int64_t at, const float* d_gate) {
     Lanes& l = lanes_[static_cast<size_t>(part.index)];
     const int64_t Hq = part.heads, Hk = part.kv_heads, q_row = Hq * hd, kv_row = Hk * hd, pitch = 2 * q_row + 2 * kv_row;
@@ -1266,12 +1287,17 @@ void Update::attention(int64_t layer) {
     };
     const float* dq_raw = head_norm_backward(layer_name(layer, "self_attn.q_norm.weight"), 0, Hq, dq);
     const float* dk_raw = head_norm_backward(layer_name(layer, "self_attn.k_norm.weight"), 2 * q_row, Hk, dk);
-    uint16_t* d_stacked = halves(part, R * pitch);
+    uint16_t* d_stacked = wide_first >= 0 ? static_cast<uint16_t*>(l.wide_stacked.data()) + (first - wide_first) * pitch : halves(part, R * pitch);
     kernels::cast_f32_to_bf16_rows(dq_raw, q_row, d_stacked, pitch, R, q_row);
     kernels::cast_f32_to_bf16_rows(d_gate, q_row, d_stacked + q_row, pitch, R, q_row);
     kernels::cast_f32_to_bf16_rows(dk_raw, kv_row, d_stacked + 2 * q_row, pitch, R, kv_row);
     kernels::cast_f32_to_bf16_rows(dv, kv_row, d_stacked + 2 * q_row + kv_row, pitch, R, kv_row);
-    weight_grad(blas, d_stacked, pitch, h, H, R, grad_buffer(part, layer_name(layer, "self_attn.in_proj")));
+    if (wide_first < 0) {
+      weight_grad(blas, d_stacked, pitch, h, H, R, grad_buffer(part, layer_name(layer, "self_attn.in_proj")));
+    } else if (wide_done) {
+      weight_grad(blas, static_cast<const uint16_t*>(l.wide_stacked.data()), pitch, static_cast<const uint16_t*>(l.h.data()) + wide_first * H, H, wide_end - wide_first,
+                  grad_buffer(part, layer_name(layer, "self_attn.in_proj")));
+    }
     input_grad(blas, d_stacked, part.w(layer_name(layer, "self_attn.in_proj")), static_cast<float*>(l.dh.data()) + first * H, R, H, pitch, false);
   };
   // the gate of a call and the output projection [H, q_row]: the projection's gradient, the gate's adjoint (d_gate)
@@ -1281,14 +1307,31 @@ void Update::attention(int64_t layer) {
     Blas& blas = this->blas(part);
     const uint16_t* gy = static_cast<const uint16_t*>(l.gy.data()) + first * H;
     const uint16_t* gate = rows.stacked + q_row;
-    uint16_t* gated = halves(part, R * q_row);
+    uint16_t* gated = wide_first >= 0 ? static_cast<uint16_t*>(l.wide_gated.data()) + (first - wide_first) * q_row : halves(part, R * q_row);
     kernels::mul_sigmoid_rows_bf16(att, gate, pitch, gated, R, q_row);
     const uint16_t* wo = part.w(layer_name(layer, "self_attn.o_proj.weight"));
-    weight_grad(blas, gy, H, gated, q_row, R, grad_buffer(part, layer_name(layer, "self_attn.o_proj.weight")));
     uint16_t* d_gated = gated;
+    if (wide_first < 0) {
+      weight_grad(blas, gy, H, gated, q_row, R, grad_buffer(part, layer_name(layer, "self_attn.o_proj.weight")));
+    } else {
+      if (wide_done)  // the group's gated outputs whole: its gradient, then this call's adjoint in a place of its own
+        weight_grad(blas, static_cast<const uint16_t*>(l.gy.data()) + wide_first * H, H, static_cast<const uint16_t*>(l.wide_gated.data()), q_row, wide_end - wide_first,
+                    grad_buffer(part, layer_name(layer, "self_attn.o_proj.weight")));
+      d_gated = halves(part, R * q_row);
+    }
     blas.linear_input_grad(DType::BF16, gy, wo, d_gated, R, q_row, H);
     kernels::mul_sigmoid_backward_bf16(att, gate, pitch, d_gated, d_att, d_gate, R, q_row);
   };
+  if (fused_attention_ && wide_grads_ && wide_chunk > chunk_) {
+    for (auto& owned : rollout_.parts_) {
+      Lanes& l = lanes_[static_cast<size_t>(owned->index)];
+      DeviceScope scope(owned->device);
+      const int64_t q_row = owned->heads * hd, pitch = 2 * q_row + 2 * owned->kv_heads * hd;
+      const int64_t rows = wide_chunk / chunk_ * chunk_;
+      if (l.wide_stacked.nbytes() < static_cast<size_t>(rows * pitch) * 2) l.wide_stacked = DeviceBuffer(static_cast<size_t>(rows * pitch) * 2);
+      if (l.wide_gated.nbytes() < static_cast<size_t>(rows * q_row) * 2) l.wide_gated = DeviceBuffer(static_cast<size_t>(rows * q_row) * 2);
+    }
+  }
   if (fused_attention_) {
     // the attention of every row in three launches a share: the forward (the output, lse, delta), the keys' and
     // values' adjoints, then a group of rows' query adjoints and the back of their calls, from the last group
@@ -1346,6 +1389,12 @@ void Update::attention(int64_t layer) {
       }
       for (int64_t first = g0 + ((gn - 1) / chunk_) * chunk_; first >= g0; first -= chunk_) {  // the group's calls from the last
         const int64_t R = std::min(chunk_, g0 + gn - first);
+        if (wide_grads_ && wide_chunk > chunk_) {  // groups of calls (a group may straddle two of d_q's: its calls still go from the last)
+          const int64_t calls = wide_chunk / chunk_;
+          wide_first = first / chunk_ / calls * calls * chunk_;
+          wide_end = std::min(T, wide_first + calls * chunk_);
+          wide_done = first == wide_first;
+        }
         for (auto& owned : rollout_.parts_) {
           Part& part = *owned;
           Lanes& l = lanes_[static_cast<size_t>(part.index)];
@@ -1695,8 +1744,20 @@ void Update::delta(int64_t layer) {
       arena(part).release(mark_at);  // (the arena serves the compute stream only: the side stream reads the kept or the parity's buffers)
     }
   }
+  // with wide gradients the projections' gradients take a group of calls at a time (their sums over more rows a
+  // product: the fp32 gradient read and written once a group, not once a call): the output projection's when the
+  // group's first call (its last rows) begins, from the kept rows; the input projection's when its last call is done
+  const int64_t group_calls = wide_grads_ ? std::max<int64_t>(1, wide_chunk / chunk_) : 1;
+  for (auto& owned : rollout_.parts_) {
+    Lanes& l = lanes_[static_cast<size_t>(owned->index)];
+    const size_t need = static_cast<size_t>(group_calls * chunk_ * (owned->conv_channels() + owned->value_dim() + 2 * owned->value_heads)) * 2;
+    DeviceScope scope(owned->device);
+    if (group_calls > 1 && l.wide_stacked.nbytes() < need) l.wide_stacked = DeviceBuffer(need);
+  }
   for (int64_t index = chunks - 1; index >= 0; --index) {
     const int64_t first = index * chunk_, R = std::min(chunk_, T - first);
+    const int64_t group = index / group_calls, g0 = group * group_calls * chunk_, g_end = std::min(T, g0 + group_calls * chunk_);
+    const bool group_begins = index == std::min(chunks - 1, (group + 1) * group_calls - 1), group_ends = index == group * group_calls;
     for (auto& owned : rollout_.parts_) {
       Part& part = *owned;
       Lanes& l = lanes_[static_cast<size_t>(part.index)];
@@ -1720,7 +1781,14 @@ void Update::delta(int64_t layer) {
       // the output projection [H, vd]
       mark(part, "out_proj", 0);
       const uint16_t* w_out = part.w(layer_name(layer, "linear_attn.out_proj.weight"));
-      weight_grad(blas, gy, H, rows.core, vd, R, grad_buffer(part, layer_name(layer, "linear_attn.out_proj.weight")));
+      if (group_calls > 1 && keep_rows) {
+        if (group_begins) {  // the group's rows of the kept output of the rule, before any of them is overwritten below
+          const Rows at = placed(part, static_cast<uint16_t*>(l.gdn_rows.data()), rows_, g0);
+          weight_grad(blas, static_cast<const uint16_t*>(l.gy.data()) + g0 * H, H, at.core, vd, g_end - g0, grad_buffer(part, layer_name(layer, "linear_attn.out_proj.weight")));
+        }
+      } else {
+        weight_grad(blas, gy, H, rows.core, vd, R, grad_buffer(part, layer_name(layer, "linear_attn.out_proj.weight")));
+      }
       uint16_t* d_core = rows.core;
       blas.linear_input_grad(DType::BF16, gy, w_out, d_core, R, vd, H);
       mark(part, "out_proj", 1);
@@ -1777,14 +1845,19 @@ void Update::delta(int64_t layer) {
       kernels::causal_conv_silu_backward_bf16(conv);
       std::swap(l.tail, l.tail_next);
       // the stacked projections' adjoint [qkv | z | b | a], rounded to bf16 as their output is
-      uint16_t* d_stacked = halves(part, R * pitch);
+      uint16_t* d_stacked = group_calls > 1 ? static_cast<uint16_t*>(l.wide_stacked.data()) + (first - g0) * pitch : halves(part, R * pitch);
       kernels::cast_f32_to_bf16_rows(d_conv_in, C, d_stacked, pitch, R, C);
       kernels::cast_f32_to_bf16_rows(back.d_z, vd, d_stacked + C, pitch, R, vd);
       kernels::cast_f32_to_bf16_rows(back.d_b, VH, d_stacked + C + vd, pitch, R, VH);
       kernels::cast_f32_to_bf16_rows(back.d_a, VH, d_stacked + C + vd + VH, pitch, R, VH);
       mark(part, "conv", 1);
       mark(part, "in_proj", 0);
-      weight_grad(blas, d_stacked, pitch, h, H, R, grad_buffer(part, layer_name(layer, "linear_attn.in_proj")));
+      if (group_calls == 1) {
+        weight_grad(blas, d_stacked, pitch, h, H, R, grad_buffer(part, layer_name(layer, "linear_attn.in_proj")));
+      } else if (group_ends) {
+        weight_grad(blas, static_cast<const uint16_t*>(l.wide_stacked.data()), pitch, static_cast<const uint16_t*>(l.h.data()) + g0 * H, H, g_end - g0,
+                    grad_buffer(part, layer_name(layer, "linear_attn.in_proj")));
+      }
       input_grad(blas, d_stacked, part.w(layer_name(layer, "linear_attn.in_proj")), static_cast<float*>(l.dh.data()) + first * H, R, H, pitch, false);
       mark(part, "in_proj", 1);
       arena(part).release(mark_at);

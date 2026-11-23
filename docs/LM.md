@@ -62,7 +62,12 @@ weight, a trajectory at a time.
   its mixer half only (its output is the next span's kept input); the next span's
   input is read from the file while a span is computed; the span's Gated
   DeltaNet layers hand their states before every call and their rows to the
-  backward, which then has no pass over the calls of its own.
+  backward, which then has no pass over the calls of its own. With the
+  boundaries in a file the forward also keeps the mixer output of an attention
+  layer that ends a span, so the span does not compute that layer again (its
+  middle boundary is its input plus the kept output, the forward's own add). The
+  forward's calls take more rows when the boundaries stay in memory (a row's bits
+  do not depend on its call's rows).
 - **Loss** (`lm_rl/loss.py`). Advantages within a group, `(r - mean) / (std + eps)`;
   groups whose rewards do not vary are dropped; every generated token of the batch
   weighs the same. Per generated token the loss is
@@ -82,7 +87,10 @@ weight, a trajectory at a time.
   The attention runs in three fused kernels (the forward of every row
   with its log-sum-exp and the row's sum of the output times its adjoint, then
   the keys' and values' adjoints by key block, the queries' by query block),
-  without the [heads, rows, keys] arrays, every sum in a fixed order. The shares run at once and meet once per half layer
+  without the [heads, rows, keys] arrays, every sum in a fixed order. The
+  projections' weight gradients take a group of calls a product (the MLP's and
+  the head's calls are that wide; the attention's and the Gated DeltaNet's
+  adjoints of a group are gathered first). The shares run at once and meet once per half layer
   through events. A layer's gradients, once whole, are summed for the global
   norm and handed to the optimizer, and their memory reused.
 - **The tower.** The image rows' adjoint goes back through the tower
