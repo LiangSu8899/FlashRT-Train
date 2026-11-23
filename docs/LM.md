@@ -58,7 +58,11 @@ weight, a trajectory at a time.
   every k-th layer's input is kept, in host memory or in a file
   (`set_boundary_dir`), and each span of k layers is computed again in the
   backward by the rollout's span mode: the same bits as the whole forward, so the
-  gradients do not depend on the stride.
+  gradients do not depend on the stride. A span's last layer is computed through
+  its mixer half only (its output is the next span's kept input); the next span's
+  input is read from the file while a span is computed; the span's Gated
+  DeltaNet layers hand their states before every call and their rows to the
+  backward, which then has no pass over the calls of its own.
 - **Loss** (`lm_rl/loss.py`). Advantages within a group, `(r - mean) / (std + eps)`;
   groups whose rewards do not vary are dropped; every generated token of the batch
   weighs the same. Per generated token the loss is
@@ -73,7 +77,12 @@ weight, a trajectory at a time.
   chunk; the attention half with the layer's keys and values for the whole
   trajectory and the chunks from the last; the Gated DeltaNet half from its state
   kept before every chunk, the recurrence's backward by state column in the
-  forward's sum order. The shares run at once and meet once per half layer
+  forward's sum order, a chunk's history (the part that reads only its rows and
+  its state before) on a second stream while the chunk after it runs its rule.
+  The attention can instead run in three fused kernels (the forward of every row
+  with its log-sum-exp and the row's sum of the output times its adjoint, then
+  the keys' and values' adjoints by key block, the queries' by query block),
+  without the [heads, rows, keys] arrays, every sum in a fixed order. The shares run at once and meet once per half layer
   through events. A layer's gradients, once whole, are summed for the global
   norm and handed to the optimizer, and their memory reused.
 - **The tower.** The image rows' adjoint goes back through the tower
@@ -137,9 +146,8 @@ fewer boundaries, and its kept boundaries go to the disk.
 
 ## Not built
 
-- A fused attention backward: the attention half materializes a chunk's
-  probabilities against every key, which grows with the square of a long
-  trajectory.
+- The fused attention as the default: it is a switch until its readings on the
+  target hardware are in.
 - Several trajectories through a layer together (the layer's gradients summed on
   the device before they go to the host).
 - More than two shares; a target bundle for another hardware class.

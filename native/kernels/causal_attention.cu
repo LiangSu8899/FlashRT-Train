@@ -107,9 +107,9 @@ __global__ void __launch_bounds__(kWarps * 32, 1) causal_forward_kernel(const Ca
   uint16_t* ks = qs + F::kRows * kStride;  // [2][kKeys][kStride]
   uint16_t* vs = ks + 2 * F::kTile;
   const int64_t T = a.rows;
-  const int group = static_cast<int>(a.q_heads / a.kv_heads), h = static_cast<int>(blockIdx.y), kh = h / group;
+  const int group = static_cast<int>(a.q_heads / a.kv_heads), h = static_cast<int>(blockIdx.x), kh = h / group;
   const int64_t blocks = (T + F::kRows - 1) / F::kRows;
-  const int64_t q0 = (blocks - 1 - static_cast<int64_t>(blockIdx.x)) * F::kRows;  // the rows that see the most keys first
+  const int64_t q0 = (blocks - 1 - static_cast<int64_t>(blockIdx.y)) * F::kRows;  // every head's rows that see the most keys first
   const uint16_t* Q = a.q + static_cast<int64_t>(h) * T * kD;
   const uint16_t* K = a.k + static_cast<int64_t>(kh) * T * kD;
   const uint16_t* V = a.v + static_cast<int64_t>(kh) * T * kD;
@@ -260,8 +260,8 @@ __global__ void __launch_bounds__(kWarps * 32, 1) causal_backward_kv_kernel(cons
   float* lse_s = reinterpret_cast<float*>(dst + kKeys * S::kPStride);
   float* delta_s = lse_s + kQs;
   const int64_t T = a.rows;
-  const int group = static_cast<int>(a.q_heads / a.kv_heads), kh = static_cast<int>(blockIdx.y);
-  const int64_t k0 = static_cast<int64_t>(blockIdx.x) * kKeys;  // block 0, which every query sees, first
+  const int group = static_cast<int>(a.q_heads / a.kv_heads), kh = static_cast<int>(blockIdx.x);
+  const int64_t k0 = static_cast<int64_t>(blockIdx.y) * kKeys;  // every head's block 0, which every query sees, first
   const int warp = static_cast<int>(threadIdx.x >> 5), lane = static_cast<int>(threadIdx.x & 31), g = lane >> 2, t = lane & 3;
   const int wm = warp % S::kWM, wn = warp / S::kWM, am = warp % S::kAM, an = warp / S::kAM;
   load_tile<kKeys, S::kThreads>(ks, a.k + static_cast<int64_t>(kh) * T * kD, k0, T);
@@ -397,10 +397,10 @@ __global__ void __launch_bounds__(kWarps * 32, 1) causal_backward_q_kernel(const
   uint16_t* vs = ks + kKeys * kStride;
   uint16_t* dss = vs + kKeys * kStride;  // dS [kQs][kSStride]
   const int64_t T = a.rows;
-  const int group = static_cast<int>(a.q_heads / a.kv_heads), h = static_cast<int>(blockIdx.y), kh = h / group;
+  const int group = static_cast<int>(a.q_heads / a.kv_heads), h = static_cast<int>(blockIdx.x), kh = h / group;
   const int64_t count = a.q_count > 0 ? a.q_count : T - a.q_first, end = a.q_first + count;  // the rows of d_q
   const int64_t blocks = (count + kQs - 1) / kQs;
-  const int64_t q0 = a.q_first + (blocks - 1 - static_cast<int64_t>(blockIdx.x)) * kQs;  // the rows that see the most keys first
+  const int64_t q0 = a.q_first + (blocks - 1 - static_cast<int64_t>(blockIdx.y)) * kQs;  // every head's rows that see the most keys first
   const int warp = static_cast<int>(threadIdx.x >> 5), lane = static_cast<int>(threadIdx.x & 31), g = lane >> 2, t = lane & 3;
   const int wm = warp % S::kWM, wn = warp / S::kWM;
   const uint16_t* K = a.k + static_cast<int64_t>(kh) * T * kD;
@@ -534,7 +534,7 @@ void forward_with(const CausalAttention& a) {
   using F = Fwd<kWarps, kKeys>;
   static unsigned devices = 0;
   allow(causal_forward_kernel<kWarps, kKeys>, F::kSmem, devices, "causal_attention_forward_bf16");
-  const dim3 grid(static_cast<unsigned>((a.rows + F::kRows - 1) / F::kRows), static_cast<unsigned>(a.q_heads));
+  const dim3 grid(static_cast<unsigned>(a.q_heads), static_cast<unsigned>((a.rows + F::kRows - 1) / F::kRows));
   causal_forward_kernel<kWarps, kKeys><<<grid, F::kThreads, F::kSmem, stream_now()>>>(a);
   check("causal_attention_forward_bf16");
 }
@@ -543,7 +543,7 @@ void backward_kv_with(const CausalAttention& a) {
   using S = Kv<kKeys, kQs, kWarps>;
   static unsigned devices = 0;
   allow(causal_backward_kv_kernel<kKeys, kQs, kWarps>, S::kSmem, devices, "causal_attention_backward_bf16 (keys)");
-  const dim3 grid(static_cast<unsigned>((a.rows + kKeys - 1) / kKeys), static_cast<unsigned>(a.kv_heads));
+  const dim3 grid(static_cast<unsigned>(a.kv_heads), static_cast<unsigned>((a.rows + kKeys - 1) / kKeys));
   causal_backward_kv_kernel<kKeys, kQs, kWarps><<<grid, S::kThreads, S::kSmem, stream_now()>>>(a);
   check("causal_attention_backward_bf16 (keys)");
 }
@@ -553,7 +553,7 @@ void backward_q_with(const CausalAttention& a) {
   static unsigned devices = 0;
   allow(causal_backward_q_kernel<kQs, kKeys, kWarps>, S::kSmem, devices, "causal_attention_backward_bf16 (queries)");
   const int64_t count = a.q_count > 0 ? a.q_count : a.rows - a.q_first;
-  const dim3 grid(static_cast<unsigned>((count + kQs - 1) / kQs), static_cast<unsigned>(a.q_heads));
+  const dim3 grid(static_cast<unsigned>(a.q_heads), static_cast<unsigned>((count + kQs - 1) / kQs));
   causal_backward_q_kernel<kQs, kKeys, kWarps><<<grid, S::kThreads, S::kSmem, stream_now()>>>(a);
   check("causal_attention_backward_bf16 (queries)");
 }
