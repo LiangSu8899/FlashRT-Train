@@ -74,7 +74,8 @@ def _rows_of(decoder: lm.Decoder, s: Sample, image_token: int):
 
 def update_step(decoder: lm.Decoder, optimizer: lm.Optimizer, samples: Sequence[Sample], lr: float, image_token: int, chunk: int = 256, stride: int = 8,
                 check: bool = False, log: Callable[[str], None] = print, tower=None, pixel_dtype: str = "bf16", long_rows: int = 40000, long_stride: int = 2,
-                boundary_dir: Optional[str] = None, short_rows: int = 12000, longest_rows: int = 100000, longest_stride: int = 1) -> dict:
+                boundary_dir: Optional[str] = None, short_rows: int = 12000, longest_rows: int = 100000, longest_stride: int = 1,
+                train_decoder: bool = True) -> dict:
     """One update with the batch of samples. tower: the image tower (lm_vision.Tower) whose parameters the optimizer
     trains too (Optimizer.add_vision), given its samples' frames as the rollout gave them (pixel_dtype). Returns what
     it measured (see the keys)."""
@@ -101,7 +102,8 @@ def update_step(decoder: lm.Decoder, optimizer: lm.Optimizer, samples: Sequence[
         if resized:
             decoder.resize_pool(need)
         update = lm.Update(decoder, chunk, stride)
-        update.set_optimizer(optimizer)
+        if train_decoder:  # (off: the decoder's gradients are not handed over, the step moves the tower alone; checks)
+            update.set_optimizer(optimizer)
 
         def fit(s: Sample) -> None:  # the stride and the boundaries' place for the trajectory's length
             long = s.ids.size > long_rows

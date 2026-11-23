@@ -39,6 +39,7 @@ def main() -> int:
     ap.add_argument("--tower", action="store_true")
     ap.add_argument("--long", action="store_true")
     ap.add_argument("--state-dir", default=None)
+    ap.add_argument("--frozen-decoder", action="store_true", help="with --tower: the step moves the tower alone")
     a = ap.parse_args()
     failures = 0
 
@@ -132,14 +133,17 @@ def main() -> int:
     extra = {}
     if a.long:
         extra = dict(long_rows=0, long_stride=1, boundary_dir=tempfile.mkdtemp(prefix="frt_lm_step_check_"), short_rows=0)
-    out = update_mod.update_step(dec, opt, samples, a.lr, image_token, chunk=32, stride=2, check=True, tower=tower, pixel_dtype="fp32", **extra)
+    out = update_mod.update_step(dec, opt, samples, a.lr, image_token, chunk=32, stride=2, check=True, tower=tower, pixel_dtype="fp32",
+                                 train_decoder=not a.frozen_decoder, **extra)
     expect(out["same_bits"] == out["compared"] and out["head_same_bits"] == out["head_compared"],
            f"scores: the sampled tokens {out['same_bits']} of {out['compared']}, the heads' {out['head_same_bits']} of {out['head_compared']} the sampler's bits")
     ratio = out["measured"] / out["predicted"] if out["predicted"] else float("nan")
     text = (f"step: {out['kept']} of {out['samples']} trajectories in {out['kept_groups']} of {out['groups']} groups; lr {a.lr:g}, norm {out['norm']:.4f}, "
             f"{out['parameters']} states, {out['changed']} weights changed; the loss {out['loss']:+.6e} -> {out['loss_after']:+.6e}: change {out['measured']:+.4e}, "
             f"predicted {out['predicted']:+.4e} (ratio {ratio:.3f}; the tower's part {out['predicted_tower']:+.4e}, {out['changed_tower']} weights)")
-    if a.lr >= 1e-4:
+    if a.frozen_decoder:
+        print("note  " + text + " (the tower alone)")
+    elif a.lr >= 1e-4:
         expect(out["kept"] == 12 and out["kept_groups"] == 3 and out["measured"] < 0 and out["predicted"] < 0 and abs(ratio - 1.0) <= 0.2, text)
     else:
         print("note  " + text + " (not judged at this lr)")
