@@ -60,7 +60,8 @@ weight, a trajectory at a time.
   backward by the rollout's span mode: the same bits as the whole forward, so the
   gradients do not depend on the stride. A span's last layer is computed through
   its mixer half only (its output is the next span's kept input); the next span's
-  input is read from the file while a span is computed; the span's Gated
+  input is read from the file while a span is computed, and goes to the device a
+  call's rows at a time beside the span's calls; the span's Gated
   DeltaNet layers hand their states before every call and their rows to the
   backward, which then has no pass over the calls of its own. With the
   boundaries in a file the forward also keeps the mixer output of an attention

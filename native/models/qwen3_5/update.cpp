@@ -66,6 +66,7 @@ Update::Update(Rollout& rollout, int64_t chunk, int64_t stride) : rollout_(rollo
   if (const char* how = std::getenv("FRT_TRAIN_LM_BOUNDARY_PREFETCH")) prefetch_on_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_SPAN_MIXER_LAST")) mixer_last_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_OVERLAP")) delta_overlap_ = std::string(how) != "0";
+  if (const char* how = std::getenv("FRT_TRAIN_LM_SPAN_INPUT_ASYNC")) input_async_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_SPAN_TAKE")) span_take_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_WIDE_GRADS")) wide_grads_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_WIDE_PIECES")) rollout_.wide_pieces = std::string(how) != "0";  // (the rollout's, from here on)
@@ -247,6 +248,11 @@ Update::~Update() {
     DeviceScope scope(rollout_.lead_part().device);
     for (WriteStage& st : write_stages_)
       if (st.event != nullptr) event_destroy(st.event);
+    if (input_stream_ != nullptr) {
+      synchronize_device(rollout_.lead_part().device);
+      for (void* e : input_events_) event_destroy(e);
+      stream_destroy(input_stream_);
+    }
   }
   if (boundary_fd_ >= 0) ::close(boundary_fd_);
   {
@@ -612,12 +618,18 @@ void Update::span(int64_t first, int64_t last) {
   hold(in);
   const auto t_held = Clock::now();
   auto t_read = t_held;
+  // the layers the rollout computes again: the span's, but an attention layer that ends it with its mixer output kept
+  // (its middle boundary is its input plus that output, the add the tap makes; the layer before is computed whole)
+  const bool mixed = mix_kept(last - 1);
+  const int64_t computed = mixed ? last - 1 : last;
+  const float* held = nullptr;  // the span's input read ahead into page-locked memory, not on the device yet
   if (boundary_fd_ >= 0) {
     if (prefetch_.joinable()) prefetch_.join();
     if (prefetch_error_) std::rethrow_exception(std::exchange(prefetch_error_, nullptr));
     t_read = Clock::now();
-    if (prefetched_ == in) {  // read while the span before was computed: one copy to the device
-      copy_host_to_device(tape(in), prefetch_buffer_.data(), static_cast<size_t>(T * H) * 4);
+    if (prefetched_ == in) {  // read while the span before was computed: to the device below (the thread reads the other buffer)
+      std::swap(prefetch_buffer_, prefetch_held_);
+      held = static_cast<const float*>(prefetch_held_.data());
     } else {
       boundary_read(in, tape(in));
     }
@@ -651,6 +663,10 @@ void Update::span(int64_t first, int64_t last) {
   } else {
     copy_host_to_device(tape(in), host_tape_[static_cast<size_t>(in)].get(), static_cast<size_t>(T * H) * 4);
   }
+  // the input read ahead goes to the device beside the calls when there are calls (each waits for its own rows: they
+  // read nothing else of it), else at once
+  const bool by_calls = held != nullptr && input_async_ && computed > first;
+  if (held != nullptr && !by_calls) copy_host_to_device(tape(in), held, static_cast<size_t>(T * H) * 4);
   for (int64_t i = first; i < last; ++i) {
     hold(1 + 2 * i);
     if (i + 1 < last || last == L) hold(2 + 2 * i);  // the next layer's input in the span, or the model's output
@@ -748,20 +764,30 @@ void Update::span(int64_t first, int64_t last) {
       }
     };
   }
-  // the layers the rollout computes again: the span's, but an attention layer that ends it with its mixer output kept
-  // (its middle boundary is its input plus that output, the add the tap makes; the layer before is computed whole)
-  const bool mixed = mix_kept(last - 1);
-  const int64_t computed = mixed ? last - 1 : last;
   rollout_.span_first = first;
   rollout_.span_last = computed;
   rollout_.span_mixer_last = !mixed && mixer_last_ && last < L;  // the last layer's output is the next span's kept input
   if (computed > first) rollout_.reset(session_);
   if (report_) cuda_synchronize();
   const auto t_input = Clock::now();
+  if (by_calls) {  // every call's rows queued on the copy stream, an event after each (complete at the span's end: it synchronizes the device)
+    const int64_t calls = (T + chunk_ - 1) / chunk_;
+    if (input_stream_ == nullptr) input_stream_ = stream_create_nonblocking();
+    while (static_cast<int64_t>(input_events_.size()) < calls) input_events_.push_back(event_create());
+    void* compute = compute_stream();
+    set_compute_stream(input_stream_);
+    for (int64_t k = 0; k < calls; ++k) {
+      const int64_t r0 = k * chunk_, n = std::min(chunk_, T - r0);
+      copy_host_to_device_async(tape(in) + r0 * H, held + r0 * H, static_cast<size_t>(n * H) * 4);
+      event_record(input_events_[static_cast<size_t>(k)]);
+    }
+    set_compute_stream(compute);
+  }
   for (row = 0; computed > first && row < T; row += chunk_) {
     count = std::min(chunk_, T - row);
     std::vector<int64_t> pos(static_cast<size_t>(3 * count));
     for (int axis = 0; axis < 3; ++axis) std::copy_n(input_pos_.begin() + axis * T + row, count, pos.begin() + axis * count);
+    if (by_calls) stream_wait_event(input_events_[static_cast<size_t>(row / chunk_)]);
     rollout_.span_stream = tape(in) + row * H;
     rollout_.append({SessionRows{session_, count, input_ids_.data() + row, pos.data()}});
   }

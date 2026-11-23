@@ -211,6 +211,7 @@ class Update {
   bool prefetch_on_ = true;      // with the boundaries in a file: the next span's input read while a span is computed
   bool mixer_last_ = true;       // a span's last layer computed again through its mixer half only (its output is kept)
   bool delta_overlap_ = true;    // the Gated DeltaNet backward's history phase of a call beside the rule phase of the next
+  bool input_async_ = true;      // with the boundaries in a file: a span's input copied to the device beside its calls
   bool wide_grads_ = true;       // the attention's and Gated DeltaNet halves' projections' gradients over groups of calls
                                  // (wide_chunk rows a product: a sum order of its own, as the MLP's and the head's)
   bool span_take_ = true;        // a span's Gated DeltaNet layers' states and rows taken for their backward (when they fit)
@@ -260,6 +261,11 @@ class Update {
   // the backward's reads: the next span's input read by a thread into a page-locked buffer while a span is computed
   PinnedBuffer prefetch_buffer_;
   int64_t prefetched_ = -1;  // the boundary the buffer holds (or is being read into)
+  PinnedBuffer prefetch_held_;  // the span's own input (the buffer read the span before), while it goes to the device
+  // with input_async_: the span's input to the device a call's rows at a time on a stream beside the compute stream
+  // (an event a call: the call waits for its rows only), the copies queued at once behind the span's start
+  void* input_stream_ = nullptr;
+  std::vector<void*> input_events_;
   // the kept mixer outputs read with the boundaries, two in turn (a span reads its own while the next one's is read)
   PinnedBuffer prefetch_mix_[2];
   int64_t prefetched_mix_[2] = {-1, -1};  // the layer each holds
