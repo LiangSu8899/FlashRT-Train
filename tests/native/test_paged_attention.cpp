@@ -114,6 +114,18 @@ Seq decode_view(const Geometry& g, const Seq& s, int i) {
   return d;
 }
 
+// Query tokens a .. b - 1 of s as a sequence of their own: the cache up to the last one's keys.
+Seq part_of(const Geometry& g, const Seq& s, int a, int b) {
+  Seq d;
+  d.len = s.len - (s.n_q - b);
+  d.n_q = b - a;
+  d.k.assign(s.k.begin(), s.k.begin() + static_cast<size_t>(d.len) * g.kv_heads * kD);
+  d.v.assign(s.v.begin(), s.v.begin() + static_cast<size_t>(d.len) * g.kv_heads * kD);
+  const size_t row = static_cast<size_t>(g.q_heads()) * kD;
+  d.q.assign(s.q.begin() + a * row, s.q.begin() + b * row);
+  return d;
+}
+
 struct Run {
   int chunk = 1024;
   unsigned block_seed = 1;  // the physical placement
@@ -399,6 +411,37 @@ void checks() {
           }
         }
         expect(differ == 0, "block rows 16 / 24 / 32 / 64, one or two tiles, a group on one or two warps: " + std::to_string(shapes) + " shapes == the launch's pick" + tag);
+      }
+
+      {  // a long piece (21 query tokens, 126 rows: the 128-row block) == the same tokens in pieces of at most 10 (the
+         // 64-row block) and decoded one at a time; the 128-row block with one tile and, where it fits, two
+        const Seq longp = random_seq(g, 2 * chunk + 333, 21, rng);
+        const std::vector<uint16_t> whole = run(g, {&longp}, r, scale);
+        size_t pieces = 0, decoded = 0, tiles = 0;
+        for (int a = 0; a < 21; a += 10) {
+          const Seq piece = part_of(g, longp, a, std::min(21, a + 10));
+          const std::vector<uint16_t> out = run(g, {&piece}, r, scale);
+          pieces += differing(out.data(), whole.data() + a * row, out.size());
+        }
+        for (int i = 0; i < 21; ++i) {
+          const Seq d = decode_view(g, longp, i);
+          const std::vector<uint16_t> out = run(g, {&d}, r, scale);
+          decoded += differing(out.data(), whole.data() + i * row, out.size());
+        }
+        int smem = 0;
+        cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0);
+        int shapes = 0;
+        for (const int buffers : {1, 2}) {
+          if (buffers == 2 && smem < 135168) continue;  // (the two-tile 128-row block: 132 KiB)
+          Run shaped = r;
+          shaped.block_rows = 128;
+          shaped.buffers = buffers;
+          tiles += differing(run(g, {&longp}, shaped, scale).data(), whole.data(), whole.size());
+          ++shapes;
+        }
+        expect(pieces == 0 && decoded == 0 && tiles == 0, "a piece of 126 rows == in pieces of 10 tokens (" + std::to_string(pieces) + " codes differ), decoded alone (" +
+                                                              std::to_string(decoded) + "), the 128-row block in " + std::to_string(shapes) + " tile counts (" +
+                                                              std::to_string(tiles) + ")" + tag);
       }
 
       if (chunk == 1024) {

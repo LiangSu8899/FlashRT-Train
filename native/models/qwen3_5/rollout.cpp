@@ -19,6 +19,7 @@ namespace {
 
 const char* const kPrefix = "model.language_model.";
 constexpr int64_t kChunk = Rollout::kAttentionChunk;
+constexpr int64_t kWidePieceKeys = 8 * kChunk;  // a session's keys from which its calls' pieces take 128 rows
 
 std::string layer_name(int64_t layer, const char* rest) { return "layers." + std::to_string(layer) + "." + rest; }
 
@@ -1254,9 +1255,11 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
       cache_at.push_back(static_cast<int32_t>(cache_row(r.session, length + t)));
     }
     // the attention takes a few query tokens per sequence: a session's rows go in as consecutive pieces over the
-    // same cache, each seeing the keys up to its last token
-    for (int64_t from = 0; from < r.count; from += piece_tokens_) {
-      const int64_t to = std::min(r.count, from + piece_tokens_);
+    // same cache, each seeing the keys up to its last token. Over a long context a piece takes twice the tokens (a
+    // block of 128 rows): the cache is read once a piece, and a row's result does not depend on its piece
+    const int64_t piece = wide_pieces && length >= kWidePieceKeys ? std::max<int64_t>(1, 128 / group) : piece_tokens_;
+    for (int64_t from = 0; from < r.count; from += piece) {
+      const int64_t to = std::min(r.count, from + piece);
       q_begin.push_back(q_begin.back() + static_cast<int32_t>(to - from));
       seq_len.push_back(static_cast<int32_t>(length + to));
       piece_tokens_max_ = std::max(piece_tokens_max_, to - from);

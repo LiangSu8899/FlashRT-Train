@@ -215,8 +215,8 @@ __global__ void k_paged_attention_plan(const Args a) {
 }
 
 template <int kRows, int kBuffers>
-struct Shape {
-  static constexpr int kWarps = 4, kThreads = kWarps * 32, kQElems = kRows * kSmemStride;
+struct Shape {  // four warps to 64 rows; a warp each 16 rows past that (a prefill's long pieces: 128 rows, 8 warps)
+  static constexpr int kWarps = kRows <= 64 ? 4 : kRows / 16, kThreads = kWarps * 32, kQElems = kRows * kSmemStride;
   static constexpr size_t kSmemBytes = static_cast<size_t>(kQElems + 2 * kBuffers * kTileElems) * 2;
 };
 
@@ -732,6 +732,20 @@ void launch_pair(const Args& args, cudaStream_t stream) {
   k_paged_attention_pair<kRows, kBuffers><<<grid, PairShape<kRows, kBuffers>::kThreads, kSmemBytes, stream>>>(args);
 }
 
+// The shared memory a block of the current device may take.
+size_t max_smem_per_block() {
+  static int64_t known[64] = {};
+  int device = 0;
+  cudaGetDevice(&device);
+  if (device < 0 || device >= 64) return 0;
+  if (known[device] == 0) {
+    int bytes = 0;
+    cudaDeviceGetAttribute(&bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+    known[device] = bytes;
+  }
+  return static_cast<size_t>(known[device]);
+}
+
 // The blocks of `block_bytes` of shared memory the current device runs at once (0: unknown).
 int64_t blocks_at_once(size_t block_bytes) {
   static int64_t processors[64] = {}, shared[64] = {};  // per device
@@ -792,7 +806,7 @@ void paged_attention_bf16(const PagedAttention& p) {
   if (p.head_dim != kHeadDim) throw std::runtime_error("paged attention: head_dim must be 256");
   if (p.kv_heads <= 0 || p.q_heads % p.kv_heads != 0) throw std::runtime_error("paged attention: q_heads must be a multiple of kv_heads");
   const int64_t group = p.q_heads / p.kv_heads, max_rows = p.max_q * group;
-  if (p.max_q <= 0 || max_rows > 64) throw std::runtime_error("paged attention: at most 64 query rows per key/value head (query tokens x group)");
+  if (p.max_q <= 0 || max_rows > 128) throw std::runtime_error("paged attention: at most 128 query rows per key/value head (query tokens x group)");
   if (p.chunk < kKeysPerTile || (p.chunk & (p.chunk - 1)) != 0) throw std::runtime_error("paged attention: chunk must be a power of two, at least 32");
   if (p.block_size < kKeysPerTile) throw std::runtime_error("paged attention: block_size must be at least 32");
   if (p.max_total_keys <= 0 || work_bound(p.sequences, p.max_total_keys, p.chunk) > (1ll << 30)) {
@@ -880,14 +894,18 @@ void paged_attention_bf16(const PagedAttention& p) {
       if (two > 0 && blocks * 10 > two * 11 && one >= 2 * two) buffers = 1;
     }
     // with two tiles the 64-row block is the faster one for 17 to 32 rows as well; with one, the 32-row block
-    shape = max_rows <= 16 ? 16 : (max_rows <= 32 && buffers == 1 ? 32 : 64);
-    if ((forced_rows == 16 || forced_rows == 32 || forced_rows == 64) && forced_rows >= max_rows) shape = forced_rows;
+    shape = max_rows <= 16 ? 16 : (max_rows <= 32 && buffers == 1 ? 32 : max_rows <= 64 ? 64 : 128);
+    if ((forced_rows == 16 || forced_rows == 32 || forced_rows == 64 || forced_rows == 128) && forced_rows >= max_rows) shape = forced_rows;
+    // the 128-row block's two tiles where a block may take their shared memory (the 64-row block's rule otherwise)
+    if (shape == 128 && forced_buffers != 1 && forced_buffers != 2) buffers = blocks_at_once(Shape<128, 2>::kSmemBytes) > 0 && max_smem_per_block() >= Shape<128, 2>::kSmemBytes ? 2 : 1;
     if (shape == 16) {
       buffers == 1 ? launch<16, 1>(a, stream) : launch<16, 2>(a, stream);
     } else if (shape == 32) {
       buffers == 1 ? launch<32, 1>(a, stream) : launch<32, 2>(a, stream);
-    } else {
+    } else if (shape == 64) {
       buffers == 1 ? launch<64, 1>(a, stream) : launch<64, 2>(a, stream);
+    } else {
+      buffers == 1 ? launch<128, 1>(a, stream) : launch<128, 2>(a, stream);
     }
   }
   const dim3 grid(static_cast<unsigned>(max_rows), static_cast<unsigned>(p.sequences * p.kv_heads));

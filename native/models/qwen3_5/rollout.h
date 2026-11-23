@@ -214,6 +214,9 @@ class Rollout {
   const float* span_stream = nullptr;
   int64_t span_first = 0, span_last = 0;
   bool span_mixer_last = false;
+  // Over a long context a call's pieces take 128 rows of the attention block (half the cache reads; a row's bits do
+  // not depend on its piece). false: 64 rows everywhere.
+  bool wide_pieces = true;
 
   Blas& blas() { return *parts_[0]->blas; }
   // Tests: the shares as they are (their parameters by name: Part::params).
