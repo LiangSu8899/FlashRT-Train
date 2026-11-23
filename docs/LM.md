@@ -79,7 +79,7 @@ weight, a trajectory at a time.
   kept before every chunk, the recurrence's backward by state column in the
   forward's sum order, a chunk's history (the part that reads only its rows and
   its state before) on a second stream while the chunk after it runs its rule.
-  The attention can instead run in three fused kernels (the forward of every row
+  The attention runs in three fused kernels (the forward of every row
   with its log-sum-exp and the row's sum of the output times its adjoint, then
   the keys' and values' adjoints by key block, the queries' by query block),
   without the [heads, rows, keys] arrays, every sum in a fixed order. The shares run at once and meet once per half layer
@@ -146,8 +146,6 @@ fewer boundaries, and its kept boundaries go to the disk.
 
 ## Not built
 
-- The fused attention as the default: it is a switch until its readings on the
-  target hardware are in.
 - Several trajectories through a layer together (the layer's gradients summed on
   the device before they go to the host).
 - More than two shares; a target bundle for another hardware class.

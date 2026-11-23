@@ -206,7 +206,7 @@ class Update {
   bool mixer_last_ = true;       // a span's last layer computed again through its mixer half only (its output is kept)
   bool delta_overlap_ = true;    // the Gated DeltaNet backward's history phase of a call beside the rule phase of the next
   bool span_take_ = true;        // a span's Gated DeltaNet layers' states and rows taken for their backward (when they fit)
-  bool fused_attention_ = false; // the attention half's attention in the fused kernels (causal_attention.cu), not products and softmaxes
+  bool fused_attention_ = true;  // the attention half's attention in the fused kernels (causal_attention.cu); 0: products and softmaxes
   int history_every_ = 1;        // the column form's history every so many rows
   bool rule_ahead_ = false;      // the column form's rule reading a row ahead
   int64_t attention_bytes_ = 0;  // the attention backward's budget for a call's probabilities (0: the default)

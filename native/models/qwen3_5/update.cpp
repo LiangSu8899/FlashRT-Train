@@ -66,7 +66,7 @@ Update::Update(Rollout& rollout, int64_t chunk, int64_t stride) : rollout_(rollo
   if (const char* how = std::getenv("FRT_TRAIN_LM_SPAN_MIXER_LAST")) mixer_last_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_OVERLAP")) delta_overlap_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_SPAN_TAKE")) span_take_ = std::string(how) != "0";
-  if (const char* how = std::getenv("FRT_TRAIN_LM_ATTENTION_FUSED")) fused_attention_ = std::string(how) == "1";
+  if (const char* how = std::getenv("FRT_TRAIN_LM_ATTENTION_FUSED")) fused_attention_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_EVERY")) history_every_ = std::max(1, std::atoi(how));
   if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_AHEAD")) rule_ahead_ = std::string(how) == "1";
   if (const char* bytes = std::getenv("FRT_TRAIN_LM_ATTENTION_BYTES")) attention_bytes_ = std::atoll(bytes);
