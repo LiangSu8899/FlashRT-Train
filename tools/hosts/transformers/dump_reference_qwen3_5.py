@@ -183,7 +183,8 @@ def load_layers(ckpt, layers, hold):
     """The truncated model with its parameters in `hold` (assigned, not copied twice), the head, and the values of the
     parameters the checkpoint stores in fp32."""
     config = json.load(open(os.path.join(ckpt, "config.json")))["text_config"]
-    config = {k: v for k, v in config.items() if k in Qwen3_5TextConfig.__dataclass_fields__ or k == "rope_parameters"}
+    fields = getattr(Qwen3_5TextConfig, "__dataclass_fields__", None) or Qwen3_5TextConfig().to_dict()  # (a dataclass or not, by version)
+    config = {k: v for k, v in config.items() if k in fields or k == "rope_parameters"}
     config["num_hidden_layers"] = layers
     config["layer_types"] = config["layer_types"][:layers]
     cfg = Qwen3_5TextConfig(**config)
@@ -249,7 +250,8 @@ def keep_stream_fp32(model):
     def layer_forward(self, hidden_states, position_embeddings, attention_mask=None, position_ids=None, past_key_values=None, **kwargs):
         mixed = self.input_layernorm(hidden_states).to(torch.bfloat16)  # the norm of the fp32 stream, rounded once
         if self.layer_type == "linear_attention":
-            mixed = self.linear_attn(hidden_states=mixed, cache_params=past_key_values, attention_mask=attention_mask, **kwargs)
+            # (only what the mixer takes: the layer's other keywords, such as use_cache, are not its own in every version)
+            mixed = self.linear_attn(hidden_states=mixed, cache_params=past_key_values, cache_position=kwargs.get("cache_position"), attention_mask=attention_mask)
         else:
             mixed, _ = self.self_attn(hidden_states=mixed, attention_mask=attention_mask, position_ids=position_ids,
                                       past_key_values=past_key_values, position_embeddings=position_embeddings, **kwargs)

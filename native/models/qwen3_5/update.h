@@ -142,6 +142,10 @@ class Update {
   // layer i's halves, 2 + 2 i after layer i
   float* tape(int64_t boundary) const;
   bool kept(int64_t boundary) const;  // with a stride: a boundary the forward keeps in host memory
+  // with a stride: an attention layer that ends a span (not the last layer) whose mixer output the forward keeps, so
+  // that the span does not compute it again (its middle boundary is its input plus the kept output: the same add)
+  bool mix_kept(int64_t layer) const;
+  void mix_add(int64_t layer, const float* x, float* mid);  // mid = x + the kept mixer output, every row
   void hold(int64_t boundary);        // a device buffer for a boundary
   float* layer_input(int64_t layer) const { return tape(layer == 0 ? 0 : 2 * layer); }
   void flip() { std::swap(adjoint_, spare_); }
@@ -206,6 +210,8 @@ class Update {
   bool mixer_last_ = true;       // a span's last layer computed again through its mixer half only (its output is kept)
   bool delta_overlap_ = true;    // the Gated DeltaNet backward's history phase of a call beside the rule phase of the next
   bool span_take_ = true;        // a span's Gated DeltaNet layers' states and rows taken for their backward (when they fit)
+  int64_t forward_rows_ = -1;     // the forward's rows a call (-1: 1024 with the boundaries in memory, else the chunk; 0: the chunk)
+  bool keep_mix_ = true;         // the spans' last attention layers' mixer outputs kept by the forward
   bool fused_attention_ = true;  // the attention half's attention in the fused kernels (causal_attention.cu); 0: products and softmaxes
   int history_every_ = 1;        // the column form's history every so many rows
   bool rule_ahead_ = false;      // the column form's rule reading a row ahead
@@ -219,6 +225,7 @@ class Update {
   std::vector<std::array<int64_t, 3>> pos_;
   std::vector<Lanes> lanes_;
   std::vector<DeviceBuffer> tape_;            // [2 layers + 1]; with a stride only the span's are held
+  std::vector<DeviceBuffer> tape_spare_;      // a span's boundaries' memory for the next span's (no frees between spans)
   std::vector<std::unique_ptr<float[]>> host_tape_;  // [2 layers + 1]; with a stride the kept boundaries
   // the kept boundaries in a file (set_boundary_dir): its descriptor, each kept boundary's byte offset, a page-locked
   // stage for the copies between the device and the file
@@ -249,10 +256,19 @@ class Update {
   // the backward's reads: the next span's input read by a thread into a page-locked buffer while a span is computed
   PinnedBuffer prefetch_buffer_;
   int64_t prefetched_ = -1;  // the boundary the buffer holds (or is being read into)
+  // the kept mixer outputs read with the boundaries, two in turn (a span reads its own while the next one's is read)
+  PinnedBuffer prefetch_mix_[2];
+  int64_t prefetched_mix_[2] = {-1, -1};  // the layer each holds
+  int mix_turn_ = 0;
   std::thread prefetch_;
   std::exception_ptr prefetch_error_;
   void boundary_write(int64_t boundary, int64_t first_row, const void* device, int64_t rows);
   void boundary_read(int64_t boundary, void* device);
+  // rows of row_bytes at a file offset (a 4 KiB multiple): written behind the compute stream, read a piece at a time
+  void file_write(int64_t offset, int64_t first_row, const void* device, int64_t rows, int64_t row_bytes);
+  std::vector<int64_t> mix_at_;                         // [layers]: the kept mixer output's place in the file, -1: none
+  std::vector<std::unique_ptr<uint16_t[]>> host_mix_;  // [layers]: or in host memory
+  DeviceBuffer mix_stage_;                              // a piece of a kept mixer output on the device
   void flush_writes();
   int64_t span_first_ = -1, span_last_ = -1;  // the span whose boundaries the device holds
   DeviceBuffer adjoint_, spare_;              // [rows, hidden] fp32, the first share's device

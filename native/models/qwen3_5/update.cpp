@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <numeric>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -67,6 +68,8 @@ Update::Update(Rollout& rollout, int64_t chunk, int64_t stride) : rollout_(rollo
   if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_OVERLAP")) delta_overlap_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_SPAN_TAKE")) span_take_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_ATTENTION_FUSED")) fused_attention_ = std::string(how) != "0";
+  if (const char* rows = std::getenv("FRT_TRAIN_LM_FORWARD_ROWS")) forward_rows_ = std::max<int64_t>(-1, std::atoll(rows));  // -1: by where the boundaries go
+  if (const char* how = std::getenv("FRT_TRAIN_LM_SPAN_ATTENTION_MIX")) keep_mix_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_EVERY")) history_every_ = std::max(1, std::atoi(how));
   if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_AHEAD")) rule_ahead_ = std::string(how) == "1";
   if (const char* bytes = std::getenv("FRT_TRAIN_LM_ATTENTION_BYTES")) attention_bytes_ = std::atoll(bytes);
@@ -95,6 +98,7 @@ void Update::set_boundary_dir(const std::string& dir) {
   if (prefetch_.joinable()) prefetch_.join();
   prefetch_error_ = nullptr;
   prefetched_ = -1;
+  prefetched_mix_[0] = prefetched_mix_[1] = -1;
   if (boundary_fd_ >= 0) ::close(std::exchange(boundary_fd_, -1));
   boundary_dir_ = dir;
   if (dir.empty()) return;
@@ -146,7 +150,13 @@ constexpr int64_t kWriteStage = int64_t{8} << 20;
 // a chunk's rows of a kept boundary into its place in the file, through a stage of the ring (the rows' offset is a
 // multiple of the chunk's bytes; the tail of a write past the rows lands in the boundary's padding)
 void Update::boundary_write(int64_t boundary, int64_t first_row, const void* device, int64_t rows) {
-  const int64_t H = rollout_.config().hidden, row_bytes = H * 4;
+  file_write(boundary_at_[static_cast<size_t>(boundary)], first_row, device, rows, rollout_.config().hidden * 4);
+}
+
+void Update::file_write(int64_t offset, int64_t first_row, const void* device, int64_t rows, int64_t row_bytes) {
+  // a piece's rows: a multiple of the rows that make 4 KiB (direct I/O), as many as a stage holds
+  const int64_t unit = kAlign / std::gcd(row_bytes, kAlign), per_stage = std::max<int64_t>(unit, kWriteStage / row_bytes / unit * unit);
+  if ((first_row * row_bytes) % kAlign != 0) throw std::runtime_error("update: a write of the kept rows off the file's 4 KiB pages");
   if (write_stages_.empty()) {
     write_stages_.resize(kWriteStages);
     for (WriteStage& st : write_stages_) {
@@ -181,7 +191,7 @@ void Update::boundary_write(int64_t boundary, int64_t first_row, const void* dev
   }
   const char* src = static_cast<const char*>(device);
   for (int64_t done = 0; done < rows;) {
-    const int64_t n = std::min(rows - done, kWriteStage / row_bytes);
+    const int64_t n = std::min(rows - done, per_stage);
     size_t k;
     {
       std::unique_lock<std::mutex> lock(write_mu_);
@@ -196,7 +206,7 @@ void Update::boundary_write(int64_t boundary, int64_t first_row, const void* dev
     event_record(write_stages_[k].event);
     {
       std::lock_guard<std::mutex> lock(write_mu_);
-      writes_.push_back(Write{k, boundary_at_[static_cast<size_t>(boundary)] + (first_row + done) * row_bytes, n * row_bytes});
+      writes_.push_back(Write{k, offset + (first_row + done) * row_bytes, n * row_bytes});
     }
     write_cv_.notify_all();
     done += n;
@@ -239,6 +249,7 @@ Update::~Update() {
   {
     DeviceScope scope(rollout_.lead_part().device);
     tape_.clear();
+    tape_spare_.clear();
     host_tape_.clear();
     adjoint_.reset();
     spare_.reset();
@@ -365,6 +376,34 @@ void Update::set_adjoint(const std::vector<float>& host) {
 
 // ---- the forward ---------------------------------------------------------------------------------------------
 
+bool Update::mix_kept(int64_t layer) const {
+  const Config& c = rollout_.config();
+  // (with the boundaries in host memory the spans are short and the copies cost the forward more than they save)
+  if (!keep_mix_ || !mixer_last_ || stride_ == 0 || boundary_fd_ < 0 || layer + 1 >= c.layers || !c.full_attention[static_cast<size_t>(layer)]) return false;
+  return (layer + 1) % stride_ == 0;  // the last layer of its span
+}
+
+void Update::mix_add(int64_t layer, const float* x, float* mid) {
+  const int64_t T = rows_, H = rollout_.config().hidden, row_bytes = H * 2;
+  const int64_t unit = kAlign / std::gcd(row_bytes, kAlign), per_piece = std::max<int64_t>(unit, kBoundaryStage / row_bytes / unit * unit);
+  if (mix_stage_.nbytes() < static_cast<size_t>(per_piece * row_bytes)) mix_stage_ = DeviceBuffer(static_cast<size_t>(per_piece * row_bytes));
+  if (mix_at_[static_cast<size_t>(layer)] >= 0) flush_writes();
+  const int slot = prefetched_mix_[0] == layer ? 0 : prefetched_mix_[1] == layer ? 1 : -1;
+  for (int64_t first = 0; first < T; first += per_piece) {
+    const int64_t n = std::min(per_piece, T - first);
+    if (slot >= 0) {  // read with the span's input while the span before was computed
+      copy_host_to_device(mix_stage_.data(), static_cast<const char*>(prefetch_mix_[slot].data()) + first * row_bytes, static_cast<size_t>(n * row_bytes));
+    } else if (mix_at_[static_cast<size_t>(layer)] >= 0) {
+      transfer(false, boundary_fd_, boundary_stage_.data(), aligned(n * row_bytes), mix_at_[static_cast<size_t>(layer)] + first * row_bytes);
+      copy_host_to_device(mix_stage_.data(), boundary_stage_.data(), static_cast<size_t>(n * row_bytes));
+    } else {
+      copy_host_to_device(mix_stage_.data(), host_mix_[static_cast<size_t>(layer)].get() + first * H, static_cast<size_t>(n * row_bytes));
+    }
+    kernels::add_f32_bf16(x + first * H, static_cast<const uint16_t*>(mix_stage_.data()), mid + first * H, n * H);
+  }
+  if (slot >= 0) prefetched_mix_[slot] = -1;
+}
+
 bool Update::kept(int64_t boundary) const {
   const int64_t L = rollout_.config().layers;
   if (boundary == 0 || boundary == 2 * L) return true;
@@ -379,7 +418,14 @@ float* Update::tape(int64_t boundary) const {
 
 void Update::hold(int64_t boundary) {
   DeviceBuffer& b = tape_[static_cast<size_t>(boundary)];
-  if (b.data() == nullptr) b = DeviceBuffer(static_cast<size_t>(rows_ * rollout_.config().hidden) * 4);
+  if (b.data() != nullptr) return;
+  const size_t bytes = static_cast<size_t>(rows_ * rollout_.config().hidden) * 4;
+  if (!tape_spare_.empty() && tape_spare_.back().nbytes() == bytes) {
+    b = std::move(tape_spare_.back());
+    tape_spare_.pop_back();
+  } else {
+    b = DeviceBuffer(bytes);
+  }
 }
 
 void Update::forward(const SessionRows& rows, const std::vector<int64_t>& targets, std::vector<float>* log_probs, const std::vector<int64_t>* at_ids,
@@ -403,11 +449,15 @@ void Update::forward(const SessionRows& rows, const std::vector<int64_t>& target
   {
     DeviceScope scope(lead.device);
     tape_.clear();
+    tape_spare_.clear();
     tape_.resize(static_cast<size_t>(2 * L + 1));
     host_tape_.clear();
     host_tape_.resize(static_cast<size_t>(2 * L + 1));
     span_first_ = span_last_ = -1;
     boundary_at_.assign(static_cast<size_t>(2 * L + 1), -1);
+    mix_at_.assign(static_cast<size_t>(L), -1);
+    host_mix_.clear();
+    host_mix_.resize(static_cast<size_t>(L));
     if (stride_ == 0) {
       for (int64_t b = 0; b < 2 * L + 1; ++b) hold(b);
     } else if (boundary_fd_ >= 0) {  // a place in the file for every kept boundary, each padded to 4 KiB
@@ -415,17 +465,25 @@ void Update::forward(const SessionRows& rows, const std::vector<int64_t>& target
       if (prefetch_.joinable()) prefetch_.join();
       prefetch_error_ = nullptr;
       prefetched_ = -1;
+      prefetched_mix_[0] = prefetched_mix_[1] = -1;
       int64_t at = 0;
       for (int64_t b = 0; b < 2 * L + 1; ++b)
         if (kept(b)) {
           boundary_at_[static_cast<size_t>(b)] = at;
           at += aligned(T * H * 4) + kAlign;  // the room a write of a chunk's rows may take past the rows
         }
+      for (int64_t i = 0; i < L; ++i)
+        if (mix_kept(i)) {
+          mix_at_[static_cast<size_t>(i)] = at;
+          at += aligned(T * H * 2) + kAlign;
+        }
       if (::ftruncate(boundary_fd_, at) != 0) throw std::runtime_error(std::string("update: cannot size the boundaries' file: ") + std::strerror(errno));
       if (boundary_stage_.data() == nullptr) boundary_stage_ = PinnedBuffer(static_cast<size_t>(kBoundaryStage + kAlign));
     } else {
       for (int64_t b = 0; b < 2 * L + 1; ++b)
         if (kept(b)) host_tape_[static_cast<size_t>(b)].reset(new float[static_cast<size_t>(T * H)]);
+      for (int64_t i = 0; i < L; ++i)
+        if (mix_kept(i)) host_mix_[static_cast<size_t>(i)].reset(new uint16_t[static_cast<size_t>(T * H)]);
     }
     adjoint_ = DeviceBuffer(boundary_bytes);
     spare_ = DeviceBuffer(boundary_bytes);
@@ -455,8 +513,17 @@ void Update::forward(const SessionRows& rows, const std::vector<int64_t>& target
       if (dtype != DType::F32) throw std::runtime_error("update: the stream is not fp32");
       store(0, data);
     } else if (name.rfind("mix_", 0) == 0) {  // the stream between the layer's halves: its input + the mixer's output
-      if (stride_ != 0) return;                // with a stride, a span computes it again
       const int64_t i = std::stoll(name.substr(4));
+      if (stride_ != 0) {  // with a stride, a span computes it again, or the span's last attention layer reads it kept
+        if (!mix_kept(i)) return;
+        if (dtype != DType::BF16) throw std::runtime_error("update: a mixer output that is not bf16");
+        if (mix_at_[static_cast<size_t>(i)] >= 0) {
+          file_write(mix_at_[static_cast<size_t>(i)], first, data, count, H * 2);
+        } else {
+          copy_device_to_host(host_mix_[static_cast<size_t>(i)].get() + first * H, data, static_cast<size_t>(count * H) * 2);
+        }
+        return;
+      }
       const size_t at = static_cast<size_t>(first * H);
       kernels::add_f32_bf16(layer_input(i) + at, static_cast<const uint16_t*>(data), tape(1 + 2 * i) + at, count * H);
     } else if (name.rfind("layer_", 0) == 0) {
@@ -470,8 +537,12 @@ void Update::forward(const SessionRows& rows, const std::vector<int64_t>& target
 
   rollout_.reset(rows.session);
   const size_t given_bytes = static_cast<size_t>(H) * 4;
-  for (first = 0; first < T; first += chunk_) {
-    count = std::min(chunk_, T - first);
+  // the forward's calls: a row's bits do not depend on its call's rows (the scores against the rollout's records, the
+  // gradients against the chunk's calls: the same bits), larger calls take more device memory (the head's rows): 1024
+  // rows when the kept boundaries are not in a file (FRT_TRAIN_LM_FORWARD_ROWS: so many; 0: the chunk)
+  const int64_t call_rows = forward_rows_ > 0 ? forward_rows_ : forward_rows_ == 0 || boundary_fd_ >= 0 ? chunk_ : std::max<int64_t>(chunk_, 1024);
+  for (first = 0; first < T; first += call_rows) {
+    count = std::min(call_rows, T - first);
     std::vector<int64_t> pos(static_cast<size_t>(3 * count));
     for (int axis = 0; axis < 3; ++axis) std::copy_n(rows.pos + axis * T + first, count, pos.begin() + axis * count);
     SessionRows piece{rows.session, count, rows.ids + first, pos.data()};
@@ -513,13 +584,22 @@ void Update::span(int64_t first, int64_t last) {
   Part& lead = rollout_.lead_part();
   DeviceScope scope(lead.device);
   cuda_synchronize();
-  for (DeviceBuffer& b : tape_) b.reset();
+  using Clock = std::chrono::steady_clock;
+  const auto t_start = Clock::now();
+  for (DeviceBuffer& b : tape_)  // (the devices are done with them: their memory for this span's)
+    if (b.data() != nullptr) {
+      if (b.nbytes() == static_cast<size_t>(T * H) * 4) tape_spare_.push_back(std::move(b));
+      b.reset();
+    }
   span_first_ = span_last_ = -1;
   const int64_t in = first == 0 ? 0 : 2 * first;
   hold(in);
+  const auto t_held = Clock::now();
+  auto t_read = t_held;
   if (boundary_fd_ >= 0) {
     if (prefetch_.joinable()) prefetch_.join();
     if (prefetch_error_) std::rethrow_exception(std::exchange(prefetch_error_, nullptr));
+    t_read = Clock::now();
     if (prefetched_ == in) {  // read while the span before was computed: one copy to the device
       copy_host_to_device(tape(in), prefetch_buffer_.data(), static_cast<size_t>(T * H) * 4);
     } else {
@@ -532,9 +612,21 @@ void Update::span(int64_t first, int64_t last) {
       const size_t bytes = static_cast<size_t>(aligned(T * H * 4) + kAlign);
       if (prefetch_buffer_.nbytes() < bytes) prefetch_buffer_ = PinnedBuffer(bytes);
       prefetched_ = next;
-      prefetch_ = std::thread([this, next, T, H] {
+      // and the kept mixer output of the next span's last layer (the spans go from the last: it ends at this one's first)
+      const int64_t mix_layer = mix_kept(first - 1) && mix_at_[static_cast<size_t>(first - 1)] >= 0 ? first - 1 : -1;
+      const size_t mix_bytes = static_cast<size_t>(aligned(T * H * 2) + kAlign);
+      int turn = -1;
+      if (mix_layer >= 0) {  // the slot that does not hold this span's own
+        turn = prefetched_mix_[mix_turn_] == last - 1 ? 1 - mix_turn_ : mix_turn_;
+        mix_turn_ = 1 - turn;
+        if (prefetch_mix_[turn].nbytes() < mix_bytes) prefetch_mix_[turn] = PinnedBuffer(mix_bytes);
+        prefetched_mix_[turn] = mix_layer;
+        flush_writes();
+      }
+      prefetch_ = std::thread([this, next, T, H, mix_layer, turn] {
         try {
           transfer(false, boundary_fd_, prefetch_buffer_.data(), aligned(T * H * 4), boundary_at_[static_cast<size_t>(next)]);
+          if (mix_layer >= 0) transfer(false, boundary_fd_, prefetch_mix_[turn].data(), aligned(T * H * 2), mix_at_[static_cast<size_t>(mix_layer)]);
         } catch (...) {
           prefetch_error_ = std::current_exception();
         }
@@ -639,18 +731,35 @@ void Update::span(int64_t first, int64_t last) {
       }
     };
   }
+  // the layers the rollout computes again: the span's, but an attention layer that ends it with its mixer output kept
+  // (its middle boundary is its input plus that output, the add the tap makes; the layer before is computed whole)
+  const bool mixed = mix_kept(last - 1);
+  const int64_t computed = mixed ? last - 1 : last;
   rollout_.span_first = first;
-  rollout_.span_last = last;
-  rollout_.span_mixer_last = mixer_last_ && last < L;  // the last layer's output is the next span's kept input
-  rollout_.reset(session_);
-  for (row = 0; row < T; row += chunk_) {
+  rollout_.span_last = computed;
+  rollout_.span_mixer_last = !mixed && mixer_last_ && last < L;  // the last layer's output is the next span's kept input
+  if (computed > first) rollout_.reset(session_);
+  if (report_) cuda_synchronize();
+  const auto t_input = Clock::now();
+  for (row = 0; computed > first && row < T; row += chunk_) {
     count = std::min(chunk_, T - row);
     std::vector<int64_t> pos(static_cast<size_t>(3 * count));
     for (int axis = 0; axis < 3; ++axis) std::copy_n(input_pos_.begin() + axis * T + row, count, pos.begin() + axis * count);
     rollout_.span_stream = tape(in) + row * H;
     rollout_.append({SessionRows{session_, count, input_ids_.data() + row, pos.data()}});
   }
+  if (mixed) mix_add(last - 1, layer_input(last - 1), tape(1 + 2 * (last - 1)));
+  const auto t_queued = Clock::now();
   cuda_synchronize();
+  if (report_) {  // the span's input (read, copied), its calls' host queueing and their whole time, by the last layer's kind
+    auto sec = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); };
+    const std::string kind = c.full_attention[static_cast<size_t>(last - 1)] ? "span_att" : "span_delta";
+    report_parts_["span_input"] += sec(t_start, t_input);
+    report_parts_["span_input_hold"] += sec(t_start, t_held);
+    report_parts_["span_input_wait"] += sec(t_held, t_read);
+    report_parts_[kind + "_queue"] += sec(t_input, t_queued);
+    report_parts_[kind + "_calls"] += sec(t_input, Clock::now());
+  }
   span_first_ = first;
   span_last_ = last;
 }
@@ -1842,6 +1951,7 @@ void Update::backward(const std::vector<float>& dense, const std::vector<int32_t
   if (stride_ != 0) {  // the span's boundaries are of no more use
     DeviceScope scope(rollout_.lead_part().device);
     for (DeviceBuffer& b : tape_) b.reset();
+    tape_spare_.clear();
     span_first_ = span_last_ = -1;
   }
   for (auto& owned : rollout_.parts_) {  // nor the Gated DeltaNet layers' taken arrays (the next trajectory's forward has their memory)
