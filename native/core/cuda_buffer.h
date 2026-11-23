@@ -17,6 +17,10 @@ void* compute_stream();
 // null when the region held something that cannot be captured), graph_instantiate, then graph_launch as often as
 // wanted. The captured launches keep their arguments: the memory they name must still be the same.
 void* stream_create();
+// A stream that does not wait for the legacy default stream nor it for this one (work beside the compute stream,
+// ordered by events only), and its release.
+void* stream_create_nonblocking();
+void stream_destroy(void* stream);
 void capture_begin(void* stream);
 void* capture_end(void* stream);
 void* graph_instantiate(void* graph);

@@ -64,6 +64,7 @@ add_library(flashrt_train_native STATIC
   kernels/gated_delta_backward.cu
   kernels/temporal.cu
   kernels/vision_attention.cu
+  kernels/causal_attention.cu
   models/pi05/inputs.cpp
   models/pi05/flow_matching.cpp
   models/pi05/objectives.cpp

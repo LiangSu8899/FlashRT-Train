@@ -208,9 +208,12 @@ class Rollout {
   // span_first .. span_last - 1 only: no final norm, no head, no draft head, so there are no logits to read
   // afterwards. The session's bookkeeping is a whole call's (its caches and states of the span's layers are written
   // as a whole call writes them). A row's result is the same bits as the whole forward's: the layers read nothing
-  // but the stream and the session's state of their own layers.
+  // but the stream and the session's state of their own layers. With span_mixer_last (and a tap, which reads the
+  // span) the last layer is computed through its mixer half only: its "mix_" boundary is tapped, its MLP half not
+  // computed and no "layer_" boundary of it tapped (an update that keeps the next layer's input does not read it).
   const float* span_stream = nullptr;
   int64_t span_first = 0, span_last = 0;
+  bool span_mixer_last = false;
 
   Blas& blas() { return *parts_[0]->blas; }
   // Tests: the shares as they are (their parameters by name: Part::params).
@@ -278,6 +281,19 @@ class Rollout {
     uint16_t* alloc(int64_t rows, int64_t dim) { return static_cast<uint16_t*>(arena->alloc(static_cast<size_t>(rows * dim) * 2)); }
     float* alloc_f32(int64_t rows, int64_t dim) { return static_cast<float*>(arena->alloc(static_cast<size_t>(rows * dim) * 4)); }
   };
+  // Called, when set, by a Gated DeltaNet layer of a call for each share (the update's span reads a layer's states
+  // and rows from it): before the call's convolution and rule advance the sessions' carried inputs and states
+  // (`stacked` null), and after them with the call's stacked projections, convolution output and rule output (in
+  // the call's arena: copied before the call ends).
+  struct DeltaTap {
+    int64_t layer = 0;
+    const float* states = nullptr;      // the layer's states of every session [max_sessions, value_heads, 128, 128]
+    const uint16_t* carried = nullptr;  // its carried inputs [max_sessions, channels, width - 1]
+    const uint16_t* stacked = nullptr;  // [rows, channels + value_dim + 2 value_heads]
+    const uint16_t* mixed = nullptr;    // [rows, channels]
+    const uint16_t* core = nullptr;     // [rows, value_dim]
+  };
+  std::function<void(Part& part, const DeltaTap& t)> delta_tap_;
   Part& lead_part() { return *parts_[0]; }
   const Param& param(const std::string& name) const { return parts_[0]->param(name); }
   const uint16_t* w(const std::string& name) const { return parts_[0]->w(name); }

@@ -36,6 +36,14 @@ void* stream_create() {
   check_cuda(cudaStreamCreate(&stream), "cudaStreamCreate");
   return stream;
 }
+void* stream_create_nonblocking() {
+  cudaStream_t stream = nullptr;
+  check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "cudaStreamCreateWithFlags");
+  return stream;
+}
+void stream_destroy(void* stream) {
+  if (stream != nullptr) cudaStreamDestroy(static_cast<cudaStream_t>(stream));
+}
 void capture_begin(void* stream) {
   check_cuda(cudaStreamBeginCapture(static_cast<cudaStream_t>(stream), cudaStreamCaptureModeRelaxed), "cudaStreamBeginCapture");
 }

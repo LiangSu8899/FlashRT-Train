@@ -62,6 +62,11 @@ Update::Update(Rollout& rollout, int64_t chunk, int64_t stride) : rollout_(rollo
   }
   // the candidates' switches, read when an update is made (a process can make updates of several)
   if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_KEEP_ROWS")) keep_rows_ = std::string(how) != "0";
+  if (const char* how = std::getenv("FRT_TRAIN_LM_BOUNDARY_PREFETCH")) prefetch_on_ = std::string(how) != "0";
+  if (const char* how = std::getenv("FRT_TRAIN_LM_SPAN_MIXER_LAST")) mixer_last_ = std::string(how) != "0";
+  if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_OVERLAP")) delta_overlap_ = std::string(how) != "0";
+  if (const char* how = std::getenv("FRT_TRAIN_LM_SPAN_TAKE")) span_take_ = std::string(how) != "0";
+  if (const char* how = std::getenv("FRT_TRAIN_LM_ATTENTION_FUSED")) fused_attention_ = std::string(how) == "1";
   if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_EVERY")) history_every_ = std::max(1, std::atoi(how));
   if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_AHEAD")) rule_ahead_ = std::string(how) == "1";
   if (const char* bytes = std::getenv("FRT_TRAIN_LM_ATTENTION_BYTES")) attention_bytes_ = std::atoll(bytes);
@@ -120,7 +125,19 @@ void transfer(bool writing, int fd, void* buffer, int64_t bytes, int64_t offset)
 }
 constexpr int64_t kBoundaryStage = int64_t{64} << 20;  // bytes of a boundary between the device and the file at a time
 constexpr int64_t kKeptRowsBytes = int64_t{2} << 30;    // a share's bytes of a Gated DeltaNet half's rows kept for its backward
+constexpr int64_t kTakeBytes = int64_t{12} << 30;       // a share's bytes of the Gated DeltaNet layers' states and rows taken from a span
+constexpr int64_t kTakeMargin = int64_t{2} << 30;       // the device memory left free after them
+// where a Gated DeltaNet call's rows go in an array of `rows` rows: [rows][pitch] stacked, then [rows][C] mixed, then
+// [rows][vd] core, each part's start aligned to 128 elements (the products' operands stay aligned whatever the rows);
+// which 3: the array's elements
+int64_t gdn_region(int64_t C, int64_t vd, int64_t value_heads, int which, int64_t rows) {
+  const int64_t pitch = C + vd + 2 * value_heads;
+  auto up = [](int64_t n) { return (n + 127) / 128 * 128; };
+  const int64_t mixed_at = up(rows * pitch), core_at = mixed_at + up(rows * C);
+  return which == 0 ? int64_t{0} : which == 1 ? mixed_at : which == 2 ? core_at : core_at + up(rows * vd);
+}
 constexpr int64_t kAttentionBytes = int64_t{3} << 30;   // a share's bytes of an attention call's probabilities in the backward
+constexpr int64_t kFusedQueryRows = 16384;              // the fused attention backward's rows of d_q at a time
 }  // namespace
 
 constexpr size_t kWriteStages = 16;  // the forward's writes in flight
@@ -230,8 +247,10 @@ Update::~Update() {
     DeviceScope scope(owned->device);
     if (static_cast<size_t>(owned->index) < lanes_.size()) {
       Lanes& l = lanes_[static_cast<size_t>(owned->index)];
-      for (void* e : {l.ready, l.copied, l.finished})
+      if (l.side != nullptr) synchronize_device(owned->device);
+      for (void* e : {l.ready, l.copied, l.finished, l.side_in[0], l.side_in[1], l.side_out[0], l.side_out[1]})
         if (e != nullptr) event_destroy(e);
+      stream_destroy(l.side);
       l = Lanes{};
     }
     grads_[static_cast<size_t>(owned->index)].clear();
@@ -508,7 +527,7 @@ void Update::span(int64_t first, int64_t last) {
     }
     prefetched_ = -1;
     // the next span's input (the spans go from the last), read from the file while this one is computed
-    if (first >= stride_) {
+    if (prefetch_on_ && first >= stride_) {
       const int64_t next = first - stride_ == 0 ? 0 : 2 * (first - stride_);
       const size_t bytes = static_cast<size_t>(aligned(T * H * 4) + kAlign);
       if (prefetch_buffer_.nbytes() < bytes) prefetch_buffer_ = PinnedBuffer(bytes);
@@ -544,15 +563,85 @@ void Update::span(int64_t first, int64_t last) {
       }
     }
   };
+  // the span's Gated DeltaNet layers whose states before every call and rows are taken for their backward (which then
+  // has no pass over the calls of its own: the same kernels on the same rows and states, the same bits), from the
+  // last (the first the backward reaches) while they fit
+  const int64_t chunks = (T + chunk_ - 1) / chunk_, W = c.conv_width;
+  std::vector<char> taking(static_cast<size_t>(L), 0);
+  if (span_take_ && !plain_delta_) {
+    auto bytes = [&](const Part& part) {
+      return static_cast<int64_t>(chunks * part.value_heads * 128 * 128 * 4 + chunks * part.conv_channels() * (W - 1) * 2 +
+                                  gdn_region(part.conv_channels(), part.value_dim(), part.value_heads, 3, T) * 2);
+    };
+    int64_t budget = kTakeBytes, used = 0;
+    for (auto& owned : rollout_.parts_) {
+      DeviceScope free_scope(owned->device);
+      const Lanes& l = lanes_[static_cast<size_t>(owned->index)];
+      int64_t spare = 0;  // the spare arrays of this trajectory's sizes are taken again
+      for (const Lanes::Taken& t : l.spare) spare += static_cast<int64_t>(t.states.nbytes() + t.carried.nbytes() + t.rows.nbytes());
+      budget = std::min(budget, static_cast<int64_t>(cuda_free_bytes()) + spare - kTakeMargin);
+    }
+    for (int64_t i = last - 1; i >= first; --i) {
+      if (c.full_attention[static_cast<size_t>(i)]) continue;
+      int64_t need = 0;
+      for (auto& owned : rollout_.parts_) need = std::max(need, bytes(*owned));
+      if (used + need > budget) break;
+      used += need;
+      taking[static_cast<size_t>(i)] = 1;
+      for (auto& owned : rollout_.parts_) {
+        Part& part = *owned;
+        DeviceScope take_scope(part.device);
+        Lanes& l = lanes_[static_cast<size_t>(part.index)];
+        const size_t states = static_cast<size_t>(chunks * part.value_heads * 128 * 128) * 4, carried = static_cast<size_t>(chunks * part.conv_channels() * (W - 1)) * 2,
+                     rows = static_cast<size_t>(gdn_region(part.conv_channels(), part.value_dim(), part.value_heads, 3, T)) * 2;
+        Lanes::Taken t;
+        for (size_t k = 0; k < l.spare.size(); ++k) {
+          if (l.spare[k].states.nbytes() == states && l.spare[k].carried.nbytes() == carried && l.spare[k].rows.nbytes() == rows) {
+            t = std::move(l.spare[k]);  // (its last readers are queued before this span's copies on the compute stream)
+            l.spare.erase(l.spare.begin() + static_cast<std::ptrdiff_t>(k));
+            break;
+          }
+        }
+        if (t.rows.nbytes() == 0) {
+          l.spare.clear();  // another trajectory's sizes
+          t.states = DeviceBuffer(states);
+          t.carried = DeviceBuffer(carried);
+          t.rows = DeviceBuffer(rows);
+        }
+        l.taken[i] = std::move(t);
+      }
+    }
+  }
   struct Restore {
     Rollout& r;
     ~Restore() {
       r.tap = nullptr;
       r.span_stream = nullptr;
+      r.span_mixer_last = false;
+      r.delta_tap_ = nullptr;
     }
   } restore{rollout_};
+  if (std::find(taking.begin(), taking.end(), 1) != taking.end()) {
+    rollout_.delta_tap_ = [&](Part& part, const Rollout::DeltaTap& t) {
+      if (!taking[static_cast<size_t>(t.layer)]) return;
+      Lanes::Taken& into = lanes_[static_cast<size_t>(part.index)].taken.at(t.layer);
+      DeviceScope take_scope(part.device);
+      const int64_t index = row / chunk_, S = part.value_heads * 128 * 128, Cc = part.conv_channels() * (W - 1);
+      if (t.stacked == nullptr) {  // the session's state and carried inputs before the call
+        copy_device_to_device(static_cast<float*>(into.states.data()) + index * S, t.states + static_cast<int64_t>(session_) * S, static_cast<size_t>(S) * 4);
+        copy_device_to_device(static_cast<uint16_t*>(into.carried.data()) + index * Cc, t.carried + static_cast<int64_t>(session_) * Cc, static_cast<size_t>(Cc) * 2);
+      } else {
+        const int64_t C = part.conv_channels(), vd = part.value_dim(), VH = part.value_heads, pitch = C + vd + 2 * VH;
+        uint16_t* base = static_cast<uint16_t*>(into.rows.data());
+        copy_device_to_device(base + row * pitch, t.stacked, static_cast<size_t>(count * pitch) * 2);
+        copy_device_to_device(base + gdn_region(C, vd, VH, 1, T) + row * C, t.mixed, static_cast<size_t>(count * C) * 2);
+        copy_device_to_device(base + gdn_region(C, vd, VH, 2, T) + row * vd, t.core, static_cast<size_t>(count * vd) * 2);
+      }
+    };
+  }
   rollout_.span_first = first;
   rollout_.span_last = last;
+  rollout_.span_mixer_last = mixer_last_ && last < L;  // the last layer's output is the next span's kept input
   rollout_.reset(session_);
   for (row = 0; row < T; row += chunk_) {
     count = std::min(chunk_, T - row);
@@ -627,6 +716,13 @@ void Update::lanes(int64_t rows) {
       l.ready = event_create();
       l.copied = event_create();
       l.finished = event_create();
+    }
+    if (delta_overlap_ && !plain_delta_ && l.side == nullptr) {
+      l.side = stream_create_nonblocking();
+      for (int k = 0; k < 2; ++k) {
+        l.side_in[k] = event_create();
+        l.side_out[k] = event_create();
+      }
     }
   }
   (void)rot;
@@ -908,11 +1004,26 @@ void Update::attention(int64_t layer) {
     Lanes& l = lanes_[static_cast<size_t>(part.index)];
     const int64_t Hq = part.heads, pitch = 2 * Hq * hd + 2 * part.kv_heads * hd;
     DeviceScope scope(part.device);
-    reserve(part, chunk_ * (H * 4 + pitch * 8 + Hq * hd * 64) + attention_rows(T, Hq) * Hq * T * 12 + T * (H / 16 + 16) + (int64_t{8} << 20));
+    const int64_t quadratic = fused_attention_ ? 3 * T * Hq * hd * 2 + 2 * Hq * T * 4 + Hq * std::min(T, kFusedQueryRows) * hd * 4 : attention_rows(T, Hq) * Hq * T * 12;
+    reserve(part, chunk_ * (H * 4 + pitch * 8 + Hq * hd * 64) + quadratic + T * (H / 16 + 16) + (int64_t{8} << 20));
     zero_async(l.d_keys.data(), l.d_keys.nbytes());
     zero_async(l.d_values.data(), l.d_values.nbytes());
   }
-  begin_half(norm, x_in, g_mid);
+  // with the report on: events on the first share's stream at the half's parts (the second share's run alongside)
+  std::vector<std::pair<std::string, std::array<void*, 2>>> marks;
+  auto mark = [&](Part& part, const char* name, int edge) {
+    if (!report_ || part.index != 0) return;
+    if (edge == 0) marks.push_back({name, {event_timed_create(), nullptr}});
+    else marks.back().second[1] = event_timed_create();
+    event_record(marks.back().second[static_cast<size_t>(edge)]);
+  };
+  {
+    Part& lead = rollout_.lead_part();
+    DeviceScope scope(lead.device);
+    mark(lead, "att_halves", 0);
+    begin_half(norm, x_in, g_mid);
+    mark(lead, "att_halves", 1);
+  }
   // a call's rows of a share: the stacked projections and, normalized and rotated, its queries, keys and values
   struct Rows {
     uint16_t* stacked = nullptr;
@@ -956,124 +1067,302 @@ void Update::attention(int64_t layer) {
     kernels::attention_rows_bf16(rows);
     return out;
   };
-  // the keys and values of every row, head-major
+  // the fused path's arrays of the whole trajectory, a share's (the arena, for the half): the queries and the
+  // adjoint of the attention's output head-major, the output, the rows' lse and delta, d_q of a group of rows
+  struct Whole {
+    uint16_t* q = nullptr;
+    uint16_t* d_o = nullptr;
+    uint16_t* out = nullptr;
+    float* lse = nullptr;
+    float* delta = nullptr;
+    float* d_q = nullptr;
+  };
+  std::vector<Whole> whole(rollout_.parts_.size());
+  std::vector<size_t> whole_marks(rollout_.parts_.size());
+  if (fused_attention_) {
+    for (auto& owned : rollout_.parts_) {
+      Part& part = *owned;
+      DeviceScope scope(part.device);
+      const int64_t Hq = part.heads;
+      Whole& w = whole[static_cast<size_t>(part.index)];
+      whole_marks[static_cast<size_t>(part.index)] = arena(part).mark();
+      w.q = halves(part, Hq * T * hd);
+      w.d_o = halves(part, Hq * T * hd);
+      w.out = halves(part, T * Hq * hd);
+      w.lse = floats(part, Hq * T);
+      w.delta = floats(part, Hq * T);
+      w.d_q = floats(part, Hq * std::min(T, kFusedQueryRows) * hd);
+    }
+  }
+  // the keys and values of every row, head-major (and for the fused path the queries and the output's adjoint: the
+  // gate's backward reads the gate and the projection's input adjoint only)
   for (int64_t first = 0; first < T; first += chunk_) {
     const int64_t R = std::min(chunk_, T - first);
     for (auto& owned : rollout_.parts_) {
       Part& part = *owned;
       Lanes& l = lanes_[static_cast<size_t>(part.index)];
       DeviceScope scope(part.device);
-      const size_t mark = arena(part).mark();
+      const size_t mark_at = arena(part).mark();
+      mark(part, "att_kv", 0);
       const Rows rows = rows_of(part, static_cast<const uint16_t*>(l.h.data()) + first * H, first, R);
       kernels::rows_to_heads_bf16(rows.k, static_cast<uint16_t*>(l.keys.data()), T, first, R, part.kv_heads, hd);
       kernels::rows_to_heads_bf16(rows.v, static_cast<uint16_t*>(l.values.data()), T, first, R, part.kv_heads, hd);
-      arena(part).release(mark);
+      if (fused_attention_) {
+        const int64_t Hq = part.heads, q_row = Hq * hd, pitch = 2 * q_row + 2 * part.kv_heads * hd;
+        Whole& w = whole[static_cast<size_t>(part.index)];
+        kernels::rows_to_heads_bf16(rows.q, w.q, T, first, R, Hq, hd);
+        uint16_t* d_gated = halves(part, R * q_row);
+        blas(part).linear_input_grad(DType::BF16, static_cast<const uint16_t*>(l.gy.data()) + first * H, part.w(layer_name(layer, "self_attn.o_proj.weight")), d_gated,
+                                     R, q_row, H);
+        float* d_att = floats(part, R * q_row);
+        float* unused = floats(part, R * q_row);
+        // d_att = d_gated s, s the gate's rounded sigmoid (the first argument, the attention's output, only enters d_gate)
+        kernels::mul_sigmoid_backward_bf16(d_gated, rows.stacked + q_row, pitch, d_gated, d_att, unused, R, q_row);
+        uint16_t* d_att_b = halves(part, R * q_row);
+        kernels::cast_f32_to_bf16(d_att, d_att_b, R * q_row);
+        kernels::rows_to_heads_bf16(d_att_b, w.d_o, T, first, R, Hq, hd);
+      }
+      mark(part, "att_kv", 1);
+      arena(part).release(mark_at);
     }
   }
-  // the calls from the last: a call's queries see every key up to its own rows (a long trajectory's calls take fewer
-  // queries: their probabilities against every key are the half's largest array)
-  const int64_t q_rows = attention_rows(T, rollout_.lead_part().heads);
-  const int64_t chunks = (T + q_rows - 1) / q_rows;
-  for (int64_t index = chunks - 1; index >= 0; --index) {
-    const int64_t first = index * q_rows, R = std::min(q_rows, T - first), seen = first + R;
+  // the back of a call (either path): d_q (head-major fp32 [heads][tokens][hd], the call's rows from `at`), the
+  // trajectory's d_k and d_v (complete for the call's rows: the calls after it are done, or the fused backward), back
+  // to rows, the rotation's transpose, the norms of the raw queries and keys, the stacked projections' adjoint
+  // [query | gate | key | value] rounded to bf16 as their output is, the input projection's gradients
+  auto back_rows = [&](Part& part, const Rows& rows, int64_t first, int64_t R, const float* dq_heads, int64_t tokens, int64_t at, const float* d_gate) {
+    Lanes& l = lanes_[static_cast<size_t>(part.index)];
+    const int64_t Hq = part.heads, Hk = part.kv_heads, q_row = Hq * hd, kv_row = Hk * hd, pitch = 2 * q_row + 2 * kv_row;
+    Blas& blas = this->blas(part);
+    const uint16_t* h = static_cast<const uint16_t*>(l.h.data()) + first * H;
+    float* dq = floats(part, R * q_row);
+    float* dk = floats(part, R * kv_row);
+    float* dv = floats(part, R * kv_row);
+    kernels::heads_to_rows_range_f32(dq_heads, dq, tokens, at, R, Hq, hd);
+    kernels::heads_to_rows_range_f32(static_cast<const float*>(l.d_keys.data()), dk, T, first, R, Hk, hd);
+    kernels::heads_to_rows_range_f32(static_cast<const float*>(l.d_values.data()), dv, T, first, R, Hk, hd);
+    kernels::partial_rotary_backward_f32(dq, rows.cos, rows.sin, R, Hq, hd, rot);
+    kernels::partial_rotary_backward_f32(dk, rows.cos, rows.sin, R, Hk, hd, rot);
+    auto head_norm_backward = [&](const std::string& weight, int64_t offset, int64_t heads, float* grad_out) {
+      float* raw = floats(part, R * heads * hd);
+      float* inv_h = floats(part, R * heads);
+      float* w32 = floats(part, hd);
+      float* out = floats(part, R * heads * hd);
+      kernels::cast_rows_bf16_to_f32(rows.stacked + offset, pitch, raw, heads * hd, R, heads * hd);
+      kernels::row_inv_rms_f32(raw, inv_h, c.norm_eps, R * heads, hd);
+      kernels::cast_bf16_to_f32(part.w(weight), w32, hd);
+      float* norm_scratch = floats(part, kernels::rms_norm_backward_scratch_floats(R * heads, hd));
+      kernels::rms_norm_backward_f32(raw, inv_h, w32, grad_out, out, grad_buffer(part, weight), R * heads, hd, true, norm_scratch);
+      return out;
+    };
+    const float* dq_raw = head_norm_backward(layer_name(layer, "self_attn.q_norm.weight"), 0, Hq, dq);
+    const float* dk_raw = head_norm_backward(layer_name(layer, "self_attn.k_norm.weight"), 2 * q_row, Hk, dk);
+    uint16_t* d_stacked = halves(part, R * pitch);
+    kernels::cast_f32_to_bf16_rows(dq_raw, q_row, d_stacked, pitch, R, q_row);
+    kernels::cast_f32_to_bf16_rows(d_gate, q_row, d_stacked + q_row, pitch, R, q_row);
+    kernels::cast_f32_to_bf16_rows(dk_raw, kv_row, d_stacked + 2 * q_row, pitch, R, kv_row);
+    kernels::cast_f32_to_bf16_rows(dv, kv_row, d_stacked + 2 * q_row + kv_row, pitch, R, kv_row);
+    weight_grad(blas, d_stacked, pitch, h, H, R, grad_buffer(part, layer_name(layer, "self_attn.in_proj")));
+    input_grad(blas, d_stacked, part.w(layer_name(layer, "self_attn.in_proj")), static_cast<float*>(l.dh.data()) + first * H, R, H, pitch, false);
+  };
+  // the gate of a call and the output projection [H, q_row]: the projection's gradient, the gate's adjoint (d_gate)
+  auto gate_back = [&](Part& part, const Rows& rows, int64_t first, int64_t R, const uint16_t* att, float* d_att, float* d_gate) {
+    Lanes& l = lanes_[static_cast<size_t>(part.index)];
+    const int64_t Hq = part.heads, q_row = Hq * hd, pitch = 2 * q_row + 2 * part.kv_heads * hd;
+    Blas& blas = this->blas(part);
+    const uint16_t* gy = static_cast<const uint16_t*>(l.gy.data()) + first * H;
+    const uint16_t* gate = rows.stacked + q_row;
+    uint16_t* gated = halves(part, R * q_row);
+    kernels::mul_sigmoid_rows_bf16(att, gate, pitch, gated, R, q_row);
+    const uint16_t* wo = part.w(layer_name(layer, "self_attn.o_proj.weight"));
+    weight_grad(blas, gy, H, gated, q_row, R, grad_buffer(part, layer_name(layer, "self_attn.o_proj.weight")));
+    uint16_t* d_gated = gated;
+    blas.linear_input_grad(DType::BF16, gy, wo, d_gated, R, q_row, H);
+    kernels::mul_sigmoid_backward_bf16(att, gate, pitch, d_gated, d_att, d_gate, R, q_row);
+  };
+  if (fused_attention_) {
+    // the attention of every row in three launches a share: the forward (the output, lse, delta), the keys' and
+    // values' adjoints, then a group of rows' query adjoints and the back of their calls, from the last group
     for (auto& owned : rollout_.parts_) {
       Part& part = *owned;
       Lanes& l = lanes_[static_cast<size_t>(part.index)];
-      const int64_t Hq = part.heads, Hk = part.kv_heads, group = Hq / Hk, q_row = Hq * hd, kv_row = Hk * hd, pitch = 2 * q_row + 2 * kv_row;
-      const int64_t gR = group * R;  // a key head's queries: its query heads' rows, one head after the other
       DeviceScope scope(part.device);
-      const size_t mark = arena(part).mark();
-      Blas& blas = this->blas(part);
-      const uint16_t* h = static_cast<const uint16_t*>(l.h.data()) + first * H;
-      const uint16_t* gy = static_cast<const uint16_t*>(l.gy.data()) + first * H;
-      const Rows rows = rows_of(part, h, first, R);
-      const uint16_t* K = static_cast<const uint16_t*>(l.keys.data());
-      const uint16_t* V = static_cast<const uint16_t*>(l.values.data());
-      float* dK = static_cast<float*>(l.d_keys.data());
-      float* dV = static_cast<float*>(l.d_values.data());
-      // P = softmax(scale q K^T) over the keys a row sees; the attention's output P V
-      uint16_t* qh = halves(part, R * q_row);
-      kernels::rows_to_heads_bf16(rows.q, qh, R, 0, R, Hq, hd);
-      float* probs = floats(part, Hq * R * seen);
-      products(blas, false, qh, gR, hd, gR * hd, true, K, seen, hd, T * hd, probs, seen, gR * seen, Hk);
-      uint16_t* probs_b = halves(part, Hq * R * seen);
-      if (fused_softmax_) {
-        kernels::softmax_rows_causal_f32_bf16(probs, probs_b, scale, Hq * R, R, seen, first);
-      } else {
-        kernels::softmax_rows_causal_f32(probs, scale, Hq * R, R, seen, first);
-        kernels::cast_f32_to_bf16(probs, probs_b, Hq * R * seen);
+      const Whole& w = whole[static_cast<size_t>(part.index)];
+      kernels::CausalAttention fa;
+      fa.q = w.q;
+      fa.k = static_cast<const uint16_t*>(l.keys.data());
+      fa.v = static_cast<const uint16_t*>(l.values.data());
+      fa.d_o = w.d_o;
+      fa.rows = T;
+      fa.q_heads = part.heads;
+      fa.kv_heads = part.kv_heads;
+      fa.scale = scale;
+      fa.out = w.out;
+      fa.lse = w.lse;
+      fa.delta = w.delta;
+      fa.d_k = static_cast<float*>(l.d_keys.data());
+      fa.d_v = static_cast<float*>(l.d_values.data());
+      mark(part, "att_fused_forward", 0);
+      kernels::causal_attention_forward_bf16(fa);
+      mark(part, "att_fused_forward", 1);
+      mark(part, "att_fused_kv", 0);
+      kernels::causal_attention_backward_kv_bf16(fa);
+      mark(part, "att_fused_kv", 1);
+    }
+    const int64_t group_rows = std::min(T, kFusedQueryRows), groups = (T + group_rows - 1) / group_rows;
+    for (int64_t gi = groups - 1; gi >= 0; --gi) {
+      const int64_t g0 = gi * group_rows, gn = std::min(group_rows, T - g0);
+      for (auto& owned : rollout_.parts_) {
+        Part& part = *owned;
+        Lanes& l = lanes_[static_cast<size_t>(part.index)];
+        DeviceScope scope(part.device);
+        const Whole& w = whole[static_cast<size_t>(part.index)];
+        kernels::CausalAttention fa;
+        fa.q = w.q;
+        fa.k = static_cast<const uint16_t*>(l.keys.data());
+        fa.v = static_cast<const uint16_t*>(l.values.data());
+        fa.d_o = w.d_o;
+        fa.rows = T;
+        fa.q_heads = part.heads;
+        fa.kv_heads = part.kv_heads;
+        fa.scale = scale;
+        fa.lse = w.lse;
+        fa.delta = w.delta;
+        fa.d_q = w.d_q;
+        fa.q_first = g0;
+        fa.q_count = gn;
+        mark(part, "att_fused_q", 0);
+        kernels::causal_attention_backward_q_bf16(fa);
+        mark(part, "att_fused_q", 1);
       }
-      float* att_h = floats(part, R * q_row);
-      products(blas, false, probs_b, gR, seen, gR * seen, false, V, seen, hd, T * hd, att_h, hd, gR * hd, Hk);
-      float* att_r = floats(part, R * q_row);
-      kernels::heads_to_rows_range_f32(att_h, att_r, R, 0, R, Hq, hd);
-      uint16_t* att = halves(part, R * q_row);
-      kernels::cast_f32_to_bf16(att_r, att, R * q_row);
-      // the gate and the output projection [H, q_row]
-      const uint16_t* gate = rows.stacked + q_row;
-      uint16_t* gated = halves(part, R * q_row);
-      kernels::mul_sigmoid_rows_bf16(att, gate, pitch, gated, R, q_row);
-      const uint16_t* wo = part.w(layer_name(layer, "self_attn.o_proj.weight"));
-      weight_grad(blas, gy, H, gated, q_row, R, grad_buffer(part, layer_name(layer, "self_attn.o_proj.weight")));
-      uint16_t* d_gated = gated;
-      blas.linear_input_grad(DType::BF16, gy, wo, d_gated, R, q_row, H);
-      float* d_att = floats(part, R * q_row);
-      float* d_gate = floats(part, R * q_row);
-      kernels::mul_sigmoid_backward_bf16(att, gate, pitch, d_gated, d_att, d_gate, R, q_row);
-      // the attention's backward: the adjoint of P, of the logits, then of the queries, the keys and the values
-      uint16_t* d_att_b = halves(part, R * q_row);
-      kernels::cast_f32_to_bf16(d_att, d_att_b, R * q_row);
-      uint16_t* d_att_h = halves(part, R * q_row);
-      kernels::rows_to_heads_bf16(d_att_b, d_att_h, R, 0, R, Hq, hd);
-      float* d_logits = floats(part, Hq * R * seen);
-      products(blas, false, d_att_h, gR, hd, gR * hd, true, V, seen, hd, T * hd, d_logits, seen, gR * seen, Hk);
-      uint16_t* d_logits_b = halves(part, Hq * R * seen);
-      if (fused_softmax_) {
-        kernels::softmax_backward_rows_f32_bf16(probs, d_logits, d_logits_b, Hq * R, seen);
-      } else {
-        kernels::softmax_backward_rows_f32(probs, d_logits, Hq * R, seen);
-        kernels::cast_f32_to_bf16(d_logits, d_logits_b, Hq * R * seen);
+      for (int64_t first = g0 + ((gn - 1) / chunk_) * chunk_; first >= g0; first -= chunk_) {  // the group's calls from the last
+        const int64_t R = std::min(chunk_, g0 + gn - first);
+        for (auto& owned : rollout_.parts_) {
+          Part& part = *owned;
+          Lanes& l = lanes_[static_cast<size_t>(part.index)];
+          DeviceScope scope(part.device);
+          const size_t mark_at = arena(part).mark();
+          const int64_t q_row = part.heads * hd;
+          const Whole& w = whole[static_cast<size_t>(part.index)];
+          mark(part, "att_rows", 0);
+          const Rows rows = rows_of(part, static_cast<const uint16_t*>(l.h.data()) + first * H, first, R);
+          mark(part, "att_rows", 1);
+          mark(part, "att_gate", 0);
+          float* d_att = floats(part, R * q_row);
+          float* d_gate = floats(part, R * q_row);
+          gate_back(part, rows, first, R, w.out + first * q_row, d_att, d_gate);
+          mark(part, "att_gate", 1);
+          mark(part, "att_back_rows", 0);
+          back_rows(part, rows, first, R, w.d_q, gn, first - g0, d_gate);
+          mark(part, "att_back_rows", 1);
+          arena(part).release(mark_at);
+        }
       }
-      float* dq_h = floats(part, R * q_row);
-      products(blas, false, d_logits_b, gR, seen, gR * seen, false, K, seen, hd, T * hd, dq_h, hd, gR * hd, Hk, scale);
-      products(blas, true, d_logits_b, gR, seen, gR * seen, false, qh, gR, hd, gR * hd, dK, hd, T * hd, Hk, scale, 1.0f);
-      products(blas, true, probs_b, gR, seen, gR * seen, false, d_att_h, gR, hd, gR * hd, dV, hd, T * hd, Hk, 1.0f, 1.0f);
-      // the call's own keys and values have now every query's part: back to rows, the rotation's transpose, the
-      // norms of the raw queries and keys
-      float* dq = floats(part, R * q_row);
-      float* dk = floats(part, R * kv_row);
-      float* dv = floats(part, R * kv_row);
-      kernels::heads_to_rows_range_f32(dq_h, dq, R, 0, R, Hq, hd);
-      kernels::heads_to_rows_range_f32(dK, dk, T, first, R, Hk, hd);
-      kernels::heads_to_rows_range_f32(dV, dv, T, first, R, Hk, hd);
-      kernels::partial_rotary_backward_f32(dq, rows.cos, rows.sin, R, Hq, hd, rot);
-      kernels::partial_rotary_backward_f32(dk, rows.cos, rows.sin, R, Hk, hd, rot);
-      auto head_norm_backward = [&](const std::string& weight, int64_t offset, int64_t heads, float* grad_out) {
-        float* raw = floats(part, R * heads * hd);
-        float* inv_h = floats(part, R * heads);
-        float* w32 = floats(part, hd);
-        float* out = floats(part, R * heads * hd);
-        kernels::cast_rows_bf16_to_f32(rows.stacked + offset, pitch, raw, heads * hd, R, heads * hd);
-        kernels::row_inv_rms_f32(raw, inv_h, c.norm_eps, R * heads, hd);
-        kernels::cast_bf16_to_f32(part.w(weight), w32, hd);
-        float* norm_scratch = floats(part, kernels::rms_norm_backward_scratch_floats(R * heads, hd));
-        kernels::rms_norm_backward_f32(raw, inv_h, w32, grad_out, out, grad_buffer(part, weight), R * heads, hd, true, norm_scratch);
-        return out;
-      };
-      const float* dq_raw = head_norm_backward(layer_name(layer, "self_attn.q_norm.weight"), 0, Hq, dq);
-      const float* dk_raw = head_norm_backward(layer_name(layer, "self_attn.k_norm.weight"), 2 * q_row, Hk, dk);
-      // the stacked projections' adjoint [query | gate | key | value], rounded to bf16 as their output is
-      uint16_t* d_stacked = halves(part, R * pitch);
-      kernels::cast_f32_to_bf16_rows(dq_raw, q_row, d_stacked, pitch, R, q_row);
-      kernels::cast_f32_to_bf16_rows(d_gate, q_row, d_stacked + q_row, pitch, R, q_row);
-      kernels::cast_f32_to_bf16_rows(dk_raw, kv_row, d_stacked + 2 * q_row, pitch, R, kv_row);
-      kernels::cast_f32_to_bf16_rows(dv, kv_row, d_stacked + 2 * q_row + kv_row, pitch, R, kv_row);
-      weight_grad(blas, d_stacked, pitch, h, H, R, grad_buffer(part, layer_name(layer, "self_attn.in_proj")));
-      input_grad(blas, d_stacked, part.w(layer_name(layer, "self_attn.in_proj")), static_cast<float*>(l.dh.data()) + first * H, R, H, pitch, false);
-      arena(part).release(mark);
+    }
+    for (auto& owned : rollout_.parts_) {
+      DeviceScope scope(owned->device);
+      arena(*owned).release(whole_marks[static_cast<size_t>(owned->index)]);
+    }
+  } else {
+    // the calls from the last: a call's queries see every key up to its own rows (a long trajectory's calls take fewer
+    // queries: their probabilities against every key are the half's largest array)
+    const int64_t q_rows = attention_rows(T, rollout_.lead_part().heads);
+    const int64_t chunks = (T + q_rows - 1) / q_rows;
+    for (int64_t index = chunks - 1; index >= 0; --index) {
+      const int64_t first = index * q_rows, R = std::min(q_rows, T - first), seen = first + R;
+      for (auto& owned : rollout_.parts_) {
+        Part& part = *owned;
+        Lanes& l = lanes_[static_cast<size_t>(part.index)];
+        const int64_t Hq = part.heads, Hk = part.kv_heads, group = Hq / Hk, q_row = Hq * hd;
+        const int64_t gR = group * R;  // a key head's queries: its query heads' rows, one head after the other
+        DeviceScope scope(part.device);
+        const size_t mark_at = arena(part).mark();
+        Blas& blas = this->blas(part);
+        const uint16_t* h = static_cast<const uint16_t*>(l.h.data()) + first * H;
+        mark(part, "att_rows", 0);
+        const Rows rows = rows_of(part, h, first, R);
+        const uint16_t* K = static_cast<const uint16_t*>(l.keys.data());
+        const uint16_t* V = static_cast<const uint16_t*>(l.values.data());
+        float* dK = static_cast<float*>(l.d_keys.data());
+        float* dV = static_cast<float*>(l.d_values.data());
+        // P = softmax(scale q K^T) over the keys a row sees; the attention's output P V
+        uint16_t* qh = halves(part, R * q_row);
+        kernels::rows_to_heads_bf16(rows.q, qh, R, 0, R, Hq, hd);
+        mark(part, "att_rows", 1);
+        mark(part, "att_logits", 0);
+        float* probs = floats(part, Hq * R * seen);
+        products(blas, false, qh, gR, hd, gR * hd, true, K, seen, hd, T * hd, probs, seen, gR * seen, Hk);
+        mark(part, "att_logits", 1);
+        mark(part, "att_softmax", 0);
+        uint16_t* probs_b = halves(part, Hq * R * seen);
+        if (fused_softmax_) {
+          kernels::softmax_rows_causal_f32_bf16(probs, probs_b, scale, Hq * R, R, seen, first);
+        } else {
+          kernels::softmax_rows_causal_f32(probs, scale, Hq * R, R, seen, first);
+          kernels::cast_f32_to_bf16(probs, probs_b, Hq * R * seen);
+        }
+        mark(part, "att_softmax", 1);
+        mark(part, "att_values", 0);
+        float* att_h = floats(part, R * q_row);
+        products(blas, false, probs_b, gR, seen, gR * seen, false, V, seen, hd, T * hd, att_h, hd, gR * hd, Hk);
+        float* att_r = floats(part, R * q_row);
+        kernels::heads_to_rows_range_f32(att_h, att_r, R, 0, R, Hq, hd);
+        uint16_t* att = halves(part, R * q_row);
+        kernels::cast_f32_to_bf16(att_r, att, R * q_row);
+        mark(part, "att_values", 1);
+        mark(part, "att_gate", 0);
+        float* d_att = floats(part, R * q_row);
+        float* d_gate = floats(part, R * q_row);
+        gate_back(part, rows, first, R, att, d_att, d_gate);
+        // the attention's backward: the adjoint of P, of the logits, then of the queries, the keys and the values
+        uint16_t* d_att_b = halves(part, R * q_row);
+        kernels::cast_f32_to_bf16(d_att, d_att_b, R * q_row);
+        uint16_t* d_att_h = halves(part, R * q_row);
+        kernels::rows_to_heads_bf16(d_att_b, d_att_h, R, 0, R, Hq, hd);
+        mark(part, "att_gate", 1);
+        mark(part, "att_dlogits", 0);
+        float* d_logits = floats(part, Hq * R * seen);
+        products(blas, false, d_att_h, gR, hd, gR * hd, true, V, seen, hd, T * hd, d_logits, seen, gR * seen, Hk);
+        mark(part, "att_dlogits", 1);
+        mark(part, "att_softmax_back", 0);
+        uint16_t* d_logits_b = halves(part, Hq * R * seen);
+        if (fused_softmax_) {
+          kernels::softmax_backward_rows_f32_bf16(probs, d_logits, d_logits_b, Hq * R, seen);
+        } else {
+          kernels::softmax_backward_rows_f32(probs, d_logits, Hq * R, seen);
+          kernels::cast_f32_to_bf16(d_logits, d_logits_b, Hq * R * seen);
+        }
+        mark(part, "att_softmax_back", 1);
+        mark(part, "att_dq", 0);
+        float* dq_h = floats(part, R * q_row);
+        products(blas, false, d_logits_b, gR, seen, gR * seen, false, K, seen, hd, T * hd, dq_h, hd, gR * hd, Hk, scale);
+        mark(part, "att_dq", 1);
+        mark(part, "att_dk", 0);
+        products(blas, true, d_logits_b, gR, seen, gR * seen, false, qh, gR, hd, gR * hd, dK, hd, T * hd, Hk, scale, 1.0f);
+        mark(part, "att_dk", 1);
+        mark(part, "att_dv", 0);
+        products(blas, true, probs_b, gR, seen, gR * seen, false, d_att_h, gR, hd, gR * hd, dV, hd, T * hd, Hk, 1.0f, 1.0f);
+        mark(part, "att_dv", 1);
+        mark(part, "att_back_rows", 0);
+        back_rows(part, rows, first, R, dq_h, R, 0, d_gate);
+        mark(part, "att_back_rows", 1);
+        arena(part).release(mark_at);
+      }
     }
   }
+  Part& lead = rollout_.lead_part();
+  DeviceScope scope(lead.device);
+  mark(lead, "att_halves", 0);
   end_half(norm, x_in, g_mid, g_in);
+  mark(lead, "att_halves", 1);
+  if (report_) {  // the parts' times on the first device, summed by part
+    synchronize_device(lead.device);
+    for (auto& [name, ev] : marks) {
+      report_parts_[name] += event_elapsed_ms(ev[0], ev[1]) / 1000.0;
+      event_destroy(ev[0]);
+      event_destroy(ev[1]);
+    }
+  }
 }
 
 // ---- the Gated DeltaNet half -----------------------------------------------------------------------------------
@@ -1092,7 +1381,7 @@ void Update::delta(int64_t layer) {
     const int64_t VH = part.value_heads, C = part.conv_channels(), pitch = C + part.value_dim() + 2 * VH;
     DeviceScope scope(part.device);
     reserve(part, chunk_ * (H * 4 + pitch * 8 + C * 24 + part.value_dim() * 24 + VH * 64) + T * (H / 16 + 16) + static_cast<int64_t>(l.state.nbytes() + l.carry.nbytes()) +
-                      kernels::gated_delta_backward_scratch_floats(chunk_, part.key_heads, VH) * 4 + (int64_t{8} << 20));
+                      (delta_overlap_ && !plain_delta_ ? 0 : kernels::gated_delta_backward_scratch_floats(chunk_, part.key_heads, VH) * 4) + (int64_t{8} << 20));
     for (DeviceBuffer* b : {&l.state, &l.carry, &l.adjoint, &l.tail}) zero_async(b->data(), b->nbytes());
   }
   // with the report on: events on the first share's stream at the half's parts (the second share's run alongside)
@@ -1120,22 +1409,26 @@ void Update::delta(int64_t layer) {
     const float* dt_bias = nullptr;
     const uint16_t* norm_w = nullptr;
   };
-  // (into `kept`'s place for the call when given: [rows][pitch] stacked, then [rows][C] mixed, then [rows][vd] core,
-  // each part's start aligned to 128 elements: the products' operands stay aligned whatever the rows)
-  auto region = [&](const Part& part, int which) {
+  // where a call's rows go: [rows][pitch] stacked, then [rows][C] mixed, then [rows][vd] core, each part's start
+  // aligned to 128 elements (the products' operands stay aligned whatever the rows), in an array of `rows` rows
+  auto region = [&](const Part& part, int which, int64_t rows) { return gdn_region(part.conv_channels(), part.value_dim(), part.value_heads, which, rows); };
+  auto placed = [&](const Part& part, uint16_t* base, int64_t rows, int64_t first) {  // a call's places in such an array
     const int64_t C = part.conv_channels(), vd = part.value_dim(), pitch = C + vd + 2 * part.value_heads;
-    auto up = [](int64_t n) { return (n + 127) / 128 * 128; };
-    const int64_t mixed_at = up(rows_ * pitch), core_at = mixed_at + up(rows_ * C);
-    return which == 0 ? int64_t{0} : which == 1 ? mixed_at : which == 2 ? core_at : core_at + up(rows_ * vd);
+    Rows at;
+    at.stacked = base + first * pitch;
+    at.mixed = base + region(part, 1, rows) + first * C;
+    at.core = base + region(part, 2, rows) + first * vd;
+    return at;
   };
-  auto rows_of = [&](Part& part, const uint16_t* h, int64_t R, float* state, uint16_t* carry, uint16_t* kept = nullptr, int64_t first = 0) {
+  // into: where the rows go (null: the arena)
+  auto rows_of = [&](Part& part, const uint16_t* h, int64_t R, float* state, uint16_t* carry, const Rows* into = nullptr) {
     const Lanes& l = lanes_[static_cast<size_t>(part.index)];
     const int64_t KH = part.key_heads, VH = part.value_heads, vd = part.value_dim(), C = part.conv_channels(), pitch = C + vd + 2 * VH;
     Rows out;
-    out.stacked = kept != nullptr ? kept + first * pitch : halves(part, R * pitch);
+    out.stacked = into != nullptr ? into->stacked : halves(part, R * pitch);
     rollout_.product(part, h, part.w(layer_name(layer, "linear_attn.in_proj")), out.stacked, R, H, pitch, false);
     const int32_t* small = static_cast<const int32_t*>((R == chunk_ ? l.small_full : l.small_last).data());  // row_session | slot | row_begin | commit
-    out.mixed = kept != nullptr ? kept + region(part, 1) + first * C : halves(part, R * C);
+    out.mixed = into != nullptr ? into->mixed : halves(part, R * C);
     kernels::CausalConv conv;
     conv.x = out.stacked;
     conv.x_pitch = pitch;
@@ -1154,7 +1447,7 @@ void Update::delta(int64_t layer) {
     out.a_log = static_cast<const float*>(part.param(layer_name(layer, "linear_attn.A_log")).data.data());
     out.dt_bias = static_cast<const float*>(part.param(layer_name(layer, "linear_attn.dt_bias")).data.data());
     out.norm_w = part.w(layer_name(layer, "linear_attn.norm.weight"));
-    out.core = kept != nullptr ? kept + region(part, 2) + first * vd : halves(part, R * vd);
+    out.core = into != nullptr ? into->core : halves(part, R * vd);
     kernels::GatedDeltaScan scan;
     scan.qkv = out.mixed;
     scan.z = out.stacked + C;
@@ -1180,9 +1473,22 @@ void Update::delta(int64_t layer) {
   // the mixer over the calls, the state and the carried inputs before each kept; and, when they fit, every call's
   // rows (the stacked projections, the convolution's output and the rule's), which the calls' backward would
   // otherwise compute again from the same state: the same bits
-  const int64_t kept_bytes = region(rollout_.lead_part(), 3) * 2;
-  const bool keep_rows = keep_rows_ && kept_bytes <= kKeptRowsBytes;  // FRT_TRAIN_LM_DELTA_KEEP_ROWS=0: computed again
-  for (int64_t index = 0; index < chunks; ++index) {
+  // (or, taken from the span that computed the layer again, the states, the carried inputs and the rows are there)
+  bool taken = true;
+  for (auto& owned : rollout_.parts_) taken = taken && lanes_[static_cast<size_t>(owned->index)].taken.count(layer) > 0;
+  auto swap_taken = [&]() {
+    for (auto& owned : rollout_.parts_) {
+      Lanes& l = lanes_[static_cast<size_t>(owned->index)];
+      Lanes::Taken& t = l.taken.at(layer);
+      std::swap(l.states, t.states);
+      std::swap(l.carried, t.carried);
+      std::swap(l.gdn_rows, t.rows);
+    }
+  };
+  if (taken) swap_taken();
+  const int64_t kept_bytes = region(rollout_.lead_part(), 3, rows_) * 2;
+  const bool keep_rows = taken || (keep_rows_ && kept_bytes <= kKeptRowsBytes);  // FRT_TRAIN_LM_DELTA_KEEP_ROWS=0: computed again
+  for (int64_t index = 0; index < (taken ? 0 : chunks); ++index) {
     const int64_t first = index * chunk_, R = std::min(chunk_, T - first);
     for (auto& owned : rollout_.parts_) {
       Part& part = *owned;
@@ -1193,13 +1499,93 @@ void Update::delta(int64_t layer) {
       const size_t mark_at = arena(part).mark();
       copy_device_to_device(static_cast<char*>(l.states.data()) + static_cast<size_t>(index) * l.state.nbytes(), l.state.data(), l.state.nbytes());
       copy_device_to_device(static_cast<char*>(l.carried.data()) + static_cast<size_t>(index) * l.carry.nbytes(), l.carry.data(), l.carry.nbytes());
+      const Rows into = keep_rows ? placed(part, static_cast<uint16_t*>(l.gdn_rows.data()), rows_, first) : Rows{};
       rows_of(part, static_cast<const uint16_t*>(l.h.data()) + first * H, R, static_cast<float*>(l.state.data()), static_cast<uint16_t*>(l.carry.data()),
-              keep_rows ? static_cast<uint16_t*>(l.gdn_rows.data()) : nullptr, first);
+              keep_rows ? &into : nullptr);
       arena(part).release(mark_at);
       mark(part, "states", 1);
     }
   }
-  // the calls from the last
+  // the calls from the last. With the overlap (the column form): a call's history phase (the launches that read
+  // only its rows and its state before) is queued on the share's side stream a call ahead, so that it runs while
+  // the call after it computes its rule phase on the compute stream; it writes the scratch of the call's parity,
+  // and rows that are not kept are computed again (on the compute stream, a call ahead) into the buffers of the
+  // call's parity. The same launches with the same arguments: the same bits.
+  const bool overlap = delta_overlap_ && !plain_delta_;
+  auto call_rows = [&](Part& part, int64_t index, bool ring) {
+    Lanes& l = lanes_[static_cast<size_t>(part.index)];
+    const int64_t first = index * chunk_, R = std::min(chunk_, T - first), C = part.conv_channels(), VH = part.value_heads;
+    if (keep_rows) {  // the pass over the calls computed them
+      Rows rows = placed(part, static_cast<uint16_t*>(l.gdn_rows.data()), rows_, first);
+      rows.a_log = static_cast<const float*>(part.param(layer_name(layer, "linear_attn.A_log")).data.data());
+      rows.dt_bias = static_cast<const float*>(part.param(layer_name(layer, "linear_attn.dt_bias")).data.data());
+      rows.norm_w = part.w(layer_name(layer, "linear_attn.norm.weight"));
+      return rows;
+    }
+    float* state = floats(part, VH * 128 * 128);
+    uint16_t* carry = halves(part, C * (W - 1));
+    copy_device_to_device(state, static_cast<const float*>(l.states.data()) + index * VH * 128 * 128, l.state.nbytes());
+    copy_device_to_device(carry, static_cast<const uint16_t*>(l.carried.data()) + index * C * (W - 1), l.carry.nbytes());
+    const uint16_t* h = static_cast<const uint16_t*>(l.h.data()) + first * H;
+    if (!ring) return rows_of(part, h, R, state, carry);
+    const Rows into = placed(part, static_cast<uint16_t*>(l.delta_rows[index % 2].data()), chunk_, 0);
+    return rows_of(part, h, R, state, carry, &into);
+  };
+  auto arguments = [&](Part& part, const Rows& rows, int64_t index, int64_t R) {  // a call's arguments of either phase
+    const int64_t KH = part.key_heads, VH = part.value_heads, vd = part.value_dim(), C = part.conv_channels(), pitch = C + vd + 2 * VH;
+    kernels::GatedDeltaBackward back;
+    back.plain = plain_delta_;
+    back.history_every = history_every_;
+    back.ahead = rule_ahead_;
+    back.qkv = rows.mixed;
+    back.z = rows.stacked + C;
+    back.b = back.z + vd;
+    back.a = back.b + VH;
+    back.z_pitch = pitch;
+    back.gate_pitch = pitch;
+    back.a_log = rows.a_log;
+    back.dt_bias = rows.dt_bias;
+    back.norm_weight = rows.norm_w;
+    back.initial = static_cast<const float*>(lanes_[static_cast<size_t>(part.index)].states.data()) + index * VH * 128 * 128;
+    back.rows = R;
+    back.key_heads = KH;
+    back.value_heads = VH;
+    back.norm_eps = c.norm_eps;
+    return back;
+  };
+  std::vector<Rows> ahead(rollout_.parts_.size());  // with the overlap: the next call's rows, its history phase queued
+  auto queue_history = [&](Part& part, int64_t index) {
+    Lanes& l = lanes_[static_cast<size_t>(part.index)];
+    const int64_t R = std::min(chunk_, T - index * chunk_);
+    const Rows rows = call_rows(part, index, true);
+    event_record(l.side_in[index % 2]);  // the rows are computed and the call two later is done with the parity's scratch
+    kernels::GatedDeltaBackward back = arguments(part, rows, index, R);
+    back.scratch = static_cast<float*>(l.delta_scratch[index % 2].data());
+    back.phase = 1;
+    void* compute = compute_stream();
+    set_compute_stream(l.side);
+    stream_wait_event(l.side_in[index % 2]);
+    kernels::gated_delta_backward_bf16(back);
+    event_record(l.side_out[index % 2]);
+    set_compute_stream(compute);
+    ahead[static_cast<size_t>(part.index)] = rows;
+  };
+  if (overlap) {
+    for (auto& owned : rollout_.parts_) {
+      Part& part = *owned;
+      Lanes& l = lanes_[static_cast<size_t>(part.index)];
+      DeviceScope scope(part.device);
+      const size_t scratch = static_cast<size_t>(kernels::gated_delta_backward_scratch_floats(chunk_, part.key_heads, part.value_heads)) * 4;
+      const size_t ring = keep_rows ? 0 : static_cast<size_t>(region(part, 3, chunk_)) * 2;
+      for (int k = 0; k < 2; ++k) {
+        if (l.delta_scratch[k].nbytes() != scratch) l.delta_scratch[k] = DeviceBuffer(scratch);
+        if (l.delta_rows[k].nbytes() != ring) l.delta_rows[k] = ring > 0 ? DeviceBuffer(ring) : DeviceBuffer();
+      }
+      const size_t mark_at = arena(part).mark();
+      queue_history(part, chunks - 1);
+      arena(part).release(mark_at);  // (the arena serves the compute stream only: the side stream reads the kept or the parity's buffers)
+    }
+  }
   for (int64_t index = chunks - 1; index >= 0; --index) {
     const int64_t first = index * chunk_, R = std::min(chunk_, T - first);
     for (auto& owned : rollout_.parts_) {
@@ -1215,25 +1601,13 @@ void Update::delta(int64_t layer) {
       const uint16_t* before = static_cast<const uint16_t*>(l.carried.data()) + index * C * (W - 1);
       mark(part, "recompute", 0);
       Rows rows;
-      if (keep_rows) {  // the pass over the calls computed them
-        uint16_t* kept = static_cast<uint16_t*>(l.gdn_rows.data());
-        rows.stacked = kept + first * pitch;
-        rows.mixed = kept + region(part, 1) + first * C;
-        rows.core = kept + region(part, 2) + first * vd;
-        rows.a_log = static_cast<const float*>(part.param(layer_name(layer, "linear_attn.A_log")).data.data());
-        rows.dt_bias = static_cast<const float*>(part.param(layer_name(layer, "linear_attn.dt_bias")).data.data());
-        rows.norm_w = part.w(layer_name(layer, "linear_attn.norm.weight"));
+      if (overlap) {
+        rows = ahead[static_cast<size_t>(part.index)];
+        if (index > 0) queue_history(part, index - 1);
       } else {
-        float* state = floats(part, VH * 128 * 128);
-        uint16_t* carry = halves(part, C * (W - 1));
-        copy_device_to_device(state, initial, l.state.nbytes());
-        copy_device_to_device(carry, before, l.carry.nbytes());
-        rows = rows_of(part, h, R, state, carry);
+        rows = call_rows(part, index, false);
       }
       mark(part, "recompute", 1);
-      const uint16_t* z = rows.stacked + C;
-      const uint16_t* b = z + vd;
-      const uint16_t* a = b + VH;
       // the output projection [H, vd]
       mark(part, "out_proj", 0);
       const uint16_t* w_out = part.w(layer_name(layer, "linear_attn.out_proj.weight"));
@@ -1243,30 +1617,21 @@ void Update::delta(int64_t layer) {
       mark(part, "out_proj", 1);
       mark(part, "rule", 0);
       // the rule back through the call's rows (FRT_TRAIN_LM_DELTA_BACKWARD=plain: the plain kernels, the reference)
-      kernels::GatedDeltaBackward back;
-      back.plain = plain_delta_;
-      back.history_every = history_every_;
-      back.ahead = rule_ahead_;
+      kernels::GatedDeltaBackward back = arguments(part, rows, index, R);
       if (back.plain) {
         float* history = floats(part, kernels::gated_delta_history_floats(R, VH));
-        kernels::gated_delta_history_bf16(rows.mixed, a, b, pitch, rows.a_log, rows.dt_bias, initial, history, R, KH, VH);
+        kernels::gated_delta_history_bf16(rows.mixed, back.a, back.b, pitch, rows.a_log, rows.dt_bias, initial, history, R, KH, VH);
         back.history = history;
         back.d_q = floats(part, R * VH * 128);
         back.d_k = floats(part, R * VH * 128);
         back.d_v = floats(part, R * vd);
+      } else if (overlap) {
+        back.scratch = static_cast<float*>(l.delta_scratch[index % 2].data());
+        back.phase = 2;
+        stream_wait_event(l.side_out[index % 2]);
       } else {
         back.scratch = floats(part, kernels::gated_delta_backward_scratch_floats(R, KH, VH));
       }
-      back.qkv = rows.mixed;
-      back.a = a;
-      back.b = b;
-      back.z = z;
-      back.z_pitch = pitch;
-      back.gate_pitch = pitch;
-      back.a_log = rows.a_log;
-      back.dt_bias = rows.dt_bias;
-      back.norm_weight = rows.norm_w;
-      back.initial = initial;
       back.adjoint = static_cast<float*>(l.adjoint.data());
       back.d_out = d_core;
       back.d_mixed = floats(part, R * C);
@@ -1276,10 +1641,6 @@ void Update::delta(int64_t layer) {
       back.d_norm = floats(part, VH * 128);
       back.d_a_log = floats(part, VH);
       back.d_dt_bias = floats(part, VH);
-      back.rows = R;
-      back.key_heads = KH;
-      back.value_heads = VH;
-      back.norm_eps = c.norm_eps;
       kernels::gated_delta_backward_bf16(back);
       float* g_norm = grad_buffer(part, layer_name(layer, "linear_attn.norm.weight"));
       for (int64_t i = 0; i < VH; ++i) kernels::add_f32(g_norm, back.d_norm + i * 128, g_norm, 128);
@@ -1318,6 +1679,14 @@ void Update::delta(int64_t layer) {
       input_grad(blas, d_stacked, part.w(layer_name(layer, "linear_attn.in_proj")), static_cast<float*>(l.dh.data()) + first * H, R, H, pitch, false);
       mark(part, "in_proj", 1);
       arena(part).release(mark_at);
+    }
+  }
+  if (taken) {  // the taken arrays to the spares: the next span's copies queue behind the calls that read them
+    swap_taken();
+    for (auto& owned : rollout_.parts_) {
+      Lanes& l = lanes_[static_cast<size_t>(owned->index)];
+      l.spare.push_back(std::move(l.taken.at(layer)));
+      l.taken.erase(layer);
     }
   }
   {
@@ -1475,13 +1844,19 @@ void Update::backward(const std::vector<float>& dense, const std::vector<int32_t
     for (DeviceBuffer& b : tape_) b.reset();
     span_first_ = span_last_ = -1;
   }
+  for (auto& owned : rollout_.parts_) {  // nor the Gated DeltaNet layers' taken arrays (the next trajectory's forward has their memory)
+    DeviceScope scope(owned->device);
+    Lanes& l = lanes_[static_cast<size_t>(owned->index)];
+    l.taken.clear();
+    l.spare.clear();
+  }
   if (report) {
     double total = 0.0;
     for (const auto& [kind, sec] : seconds) total += sec;
     std::fprintf(stderr, "update backward: %lld rows, stride %lld, %.2f s:", static_cast<long long>(rows_), static_cast<long long>(stride_), total);
     for (const auto& [kind, sec] : seconds) std::fprintf(stderr, " %s %.2f", kind.c_str(), sec);
     if (!report_parts_.empty()) {  // inside the Gated DeltaNet halves, the first share's device's time by part
-      std::fprintf(stderr, " | delta's parts on the first device:");
+      std::fprintf(stderr, " | the halves' parts on the first device:");
       for (const auto& [kind, sec] : report_parts_) std::fprintf(stderr, " %s %.2f", kind.c_str(), sec);
     }
     std::fprintf(stderr, "\n");

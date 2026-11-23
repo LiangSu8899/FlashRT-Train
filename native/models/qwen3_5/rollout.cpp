@@ -1129,6 +1129,13 @@ void Rollout::delta_layer(Part& part, int64_t layer) {
   conv.staged = static_cast<uint16_t*>(part.conv_stage[static_cast<size_t>(layer)].data());
   conv.apply = apply;
   conv.stage_rows = kStageRows;
+  if (delta_tap_) {
+    DeltaTap t;
+    t.layer = layer;
+    t.states = static_cast<const float*>(part.state[static_cast<size_t>(layer)].data());
+    t.carried = conv.carried;
+    delta_tap_(part, t);
+  }
   kernels::causal_conv_silu_bf16(conv);
   lap("delta: convolution");
   uint16_t* core = part.alloc(R, part.value_dim());
@@ -1155,6 +1162,14 @@ void Rollout::delta_layer(Part& part, int64_t layer) {
   g.apply = apply;
   g.stage_rows = kStageRows;
   kernels::gated_delta_scan_bf16(g);
+  if (delta_tap_) {
+    DeltaTap t;
+    t.layer = layer;
+    t.stacked = stacked;
+    t.mixed = mixed;
+    t.core = core;
+    delta_tap_(part, t);
+  }
   lap("delta: rule");
   output_projection(part, core, layer_name(layer, "linear_attn.out_proj.weight"));
   lap("delta: output projection");
@@ -1184,6 +1199,7 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
     if (profile_ != Profile::fp32_stream) throw std::runtime_error("rollout: a span of the layers takes the fp32_stream profile");
     if (span_first < 0 || span_last <= span_first || span_last > c.layers) throw std::runtime_error("rollout: a span of no layers or past the model's");
     if (draws != nullptr) throw std::runtime_error("rollout: a span of the layers has no logits to draw from");
+    if (span_mixer_last && !tap) throw std::runtime_error("rollout: a span through the last layer's mixer is read through a tap");
   }
   const int64_t layer_first = spanned ? span_first : 0, layer_last = spanned ? span_last : c.layers;
   spanned_ = spanned;
@@ -1439,17 +1455,21 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
       }
     });
     join();
+    const bool mixer_only = spanned && span_mixer_last && i + 1 == layer_last;
     each([&](Part& part) {
       if (tap && part.index == 0) tap("mix_" + std::to_string(i), part.mix, DType::BF16, R, c.hidden);
+      if (mixer_only) return;
       add(part, part.mix);
       norm(part, layer_name(i, "post_attention_layernorm.weight"), part.h);
       lap("layer: norms and residual adds");
       mlp(part, i);
     });
-    join();
+    join();  // also without the MLP: the shares' exchanges keep their count and alternation (the sum is not read then)
     each([&](Part& part) {
-      add(part, part.mix);
-      if (tap && part.index == 0) tap("layer_" + std::to_string(i), stream_ptr, stream_dtype, R, c.hidden);
+      if (!mixer_only) {
+        add(part, part.mix);
+        if (tap && part.index == 0) tap("layer_" + std::to_string(i), stream_ptr, stream_dtype, R, c.hidden);
+      }
       part.arena->release(marks[static_cast<size_t>(part.index)]);  // the next layer's launches queue behind this layer's: no wait
       lap("layer: norms and residual adds");
     });

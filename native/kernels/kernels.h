@@ -193,6 +193,32 @@ struct PagedAttention {
 };
 int64_t paged_attention_scratch_bytes(int64_t sequences, int64_t kv_heads, int64_t group, int64_t max_q, int64_t max_total_keys, int64_t chunk);
 void paged_attention_bf16(const PagedAttention& p);
+// Causal attention over a trajectory's rows, fused, forward and backward (causal_attention.cu): no [heads, rows, keys]
+// logits or probabilities in memory. q, d_o [q_heads][rows][256] bf16 and k, v [kv_heads][rows][256] bf16 (query head
+// h reads key/value head h / (q_heads / kv_heads)); row t sees the keys 0 .. t. The forward writes out [rows][q_heads *
+// 256] bf16 (token-major), lse [q_heads][rows] (log2 of the row's sum of exp2(s scale log2 e)) and delta [q_heads][rows]
+// (the row's sum of d_o times its fp32 output); the backward reads them and writes d_q [q_heads][rows][256], d_k and d_v
+// [kv_heads][rows][256] fp32 (scale applied to d_q and d_k). Every sum in a fixed order: a call's bits are its inputs'.
+struct CausalAttention {
+  const uint16_t* q = nullptr;
+  const uint16_t* k = nullptr;
+  const uint16_t* v = nullptr;
+  const uint16_t* d_o = nullptr;
+  int64_t rows = 0, q_heads = 0, kv_heads = 0;
+  float scale = 0.0f;
+  uint16_t* out = nullptr;
+  float* lse = nullptr;
+  float* delta = nullptr;
+  float* d_q = nullptr;
+  float* d_k = nullptr;
+  float* d_v = nullptr;
+  // the query backward's rows: q_first .. q_first + q_count - 1 (0: to the last), d_q [q_heads][those rows][256]
+  int64_t q_first = 0, q_count = 0;
+};
+void causal_attention_forward_bf16(const CausalAttention& a);
+void causal_attention_backward_kv_bf16(const CausalAttention& a);  // d_k, d_v
+void causal_attention_backward_q_bf16(const CausalAttention& a);   // d_q of the rows asked
+void causal_attention_backward_bf16(const CausalAttention& a);     // both
 // ---- A linear over a few rows that only reads its weights (stream_linear.cu) -------------------------------------
 // y[rows, out] = x[rows, in] w[out, in]^T: bf16 operands, fp32 accumulation, y bf16 or (f32_out) the fp32 sums.
 // A row's result depends on the row, the weights and `segments` (the cut of `in` whose sums are added in order: part
@@ -699,6 +725,11 @@ struct GatedDeltaBackward {
   // the rest forward), or the rule reads each row's inputs a row ahead (ahead; it keeps every state)
   int history_every = 1;
   bool ahead = false;
+  // The column form in two calls (the same launches, the same bits): phase 1 the launches that read only the
+  // forward's inputs and `initial` (the rows' norms and gates, the history; into `scratch`), phase 2 the rest on the
+  // scratch a phase 1 of the same arguments filled (the gated norm, the rule, the rows' sums). A call's phase 1 does
+  // not wait for the adjoint: it can run on another stream while the call after it computes its phase 2. 0: both.
+  int phase = 0;
 };
 int64_t gated_delta_backward_scratch_floats(int64_t rows, int64_t key_heads, int64_t value_heads);
 void gated_delta_backward_bf16(const GatedDeltaBackward& p);

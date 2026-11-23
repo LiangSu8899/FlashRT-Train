@@ -939,23 +939,27 @@ void backward_columns(const GatedDeltaBackward& p) {
   float* rate_rows = f;
   f += p.rows * VH;
   float* bias_rows = f;
-  ColumnTimes& timing = column_times();
-  timing.mark(0);
-  norm_rows_kernel<<<dim3(static_cast<unsigned>(rows), static_cast<unsigned>(KH)), kDim, 0, stream()>>>(p.qkv, qn, kn, rq, rk, KH, channels);
-  check_launch("gated_delta_backward_bf16 (norms)");
-  timing.mark(1);
-  gates_rows_kernel<<<grid_for(p.rows * VH), kThreads, 0, stream()>>>(p.a, p.b, gate_pitch, p.a_log, p.dt_bias, beta, decay, VH, p.rows * VH);
-  check_launch("gated_delta_backward_bf16 (gates)");
-  timing.mark(2);
+  ColumnTimes& timing = column_times();  // (a call of both phases only)
+  const bool timed = p.phase == 0;
   const dim3 columns(static_cast<unsigned>(VH), static_cast<unsigned>(kGroups));
   const int kept_every = p.ahead ? 1 : std::max(1, p.history_every);  // the ahead form reads every row's
-  history_columns_kernel<<<columns, kBlockColumns * kSplit, 0, stream()>>>(p.qkv, qn, kn, beta, decay, p.initial, history, m, d, o, rows, KH, VH, kept_every);
-  check_launch("gated_delta_backward_bf16 (history)");
-  timing.mark(3);
+  if (p.phase != 2) {
+    if (timed) timing.mark(0);
+    norm_rows_kernel<<<dim3(static_cast<unsigned>(rows), static_cast<unsigned>(KH)), kDim, 0, stream()>>>(p.qkv, qn, kn, rq, rk, KH, channels);
+    check_launch("gated_delta_backward_bf16 (norms)");
+    if (timed) timing.mark(1);
+    gates_rows_kernel<<<grid_for(p.rows * VH), kThreads, 0, stream()>>>(p.a, p.b, gate_pitch, p.a_log, p.dt_bias, beta, decay, VH, p.rows * VH);
+    check_launch("gated_delta_backward_bf16 (gates)");
+    if (timed) timing.mark(2);
+    history_columns_kernel<<<columns, kBlockColumns * kSplit, 0, stream()>>>(p.qkv, qn, kn, beta, decay, p.initial, history, m, d, o, rows, KH, VH, kept_every);
+    check_launch("gated_delta_backward_bf16 (history)");
+  }
+  if (p.phase == 1) return;
+  if (timed) timing.mark(3);
   gate_norm_backward_kernel<<<dim3(static_cast<unsigned>(rows), static_cast<unsigned>(VH)), kDim, 0, stream()>>>(o, p.z, z_pitch, p.norm_weight, p.d_out, d_o, p.d_z,
                                                                                                                 dw_rows, VH, p.norm_eps);
   check_launch("gated_delta_backward_bf16 (gated norm)");
-  timing.mark(4);
+  if (timed) timing.mark(4);
   if (p.ahead) {
     rule_columns_backward_ahead_kernel<<<columns, kBlockColumns * kSplit, 0, stream()>>>(p.qkv, qn, kn, beta, decay, p.initial, history, m, d, d_o, p.adjoint,
                                                                                        p.d_mixed, dq_part, dk_part, dbeta_cols, de_cols, rows, KH, VH);
@@ -964,22 +968,26 @@ void backward_columns(const GatedDeltaBackward& p) {
                                                                                    dq_part, dk_part, dbeta_cols, de_cols, rows, KH, VH, kept_every);
   }
   check_launch("gated_delta_backward_bf16 (rule)");
-  timing.mark(5);
+  if (timed) timing.mark(5);
   finish_rows_kernel<<<dim3(static_cast<unsigned>(rows), static_cast<unsigned>(KH)), kDim, 0, stream()>>>(
       p.qkv, rq, rk, dq_part, dk_part, dbeta_cols, de_cols, p.a, beta, decay, gate_pitch, p.a_log, p.dt_bias, p.d_mixed, p.d_b, p.d_a, rate_rows, bias_rows, KH, VH);
   check_launch("gated_delta_backward_bf16 (finish)");
-  timing.mark(6);
+  if (timed) timing.mark(6);
   rows_sum_kernel<<<(VH * kDim + kThreads - 1) / kThreads, kThreads, 0, stream()>>>(dw_rows, rate_rows, bias_rows, p.d_norm, p.d_a_log, p.d_dt_bias, rows, VH);
   check_launch("gated_delta_backward_bf16 (rows)");
-  timing.mark(7);
-  timing.done();
+  if (timed) {
+    timing.mark(7);
+    timing.done();
+  }
 }
 
 }  // namespace
 
 void gated_delta_backward_bf16(const GatedDeltaBackward& p) {
   if (p.rows == 0) return;
+  if (p.phase < 0 || p.phase > 2) throw std::runtime_error("gated_delta_backward_bf16: phase 0, 1 or 2");
   if (p.plain) {
+    if (p.phase != 0) throw std::runtime_error("gated_delta_backward_bf16: the plain form is one call");
     if (p.history == nullptr || p.d_q == nullptr || p.d_k == nullptr || p.d_v == nullptr) throw std::runtime_error("gated_delta_backward_bf16: the plain form takes a history and its scratch");
     backward_plain(p);
   } else {

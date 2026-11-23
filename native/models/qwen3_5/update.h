@@ -159,6 +159,19 @@ class Update {
     DeviceBuffer keys, values, d_keys, d_values;
     DeviceBuffer states, carried, state, carry, adjoint, tail, tail_next;
     DeviceBuffer gdn_rows;  // a Gated DeltaNet half's rows of every call, kept from the pass over the calls (when they fit)
+    // the Gated DeltaNet backward's two streams: the history phase of a call on `side` while the call after it runs
+    // its rule phase; scratch and (when computed again) the call's rows for two calls in turn, by the call's parity
+    void* side = nullptr;
+    void* side_in[2] = {nullptr, nullptr};    // the call's rows are ready and its scratch is free (the compute stream)
+    void* side_out[2] = {nullptr, nullptr};   // the call's history phase is done (the side stream)
+    DeviceBuffer delta_scratch[2], delta_rows[2];
+    // a Gated DeltaNet layer's states and carried inputs before every call and its rows, taken from the span that
+    // computed the layer again (by layer, until the layer's backward reads them)
+    struct Taken {
+      DeviceBuffer states, carried, rows;
+    };
+    std::map<int64_t, Taken> taken;
+    std::vector<Taken> spare;  // read and done with: their memory for the next span's (no frees between the halves)
     void* ready = nullptr;     // the first share: h and gy are computed / another share's dh is taken
     void* copied = nullptr;    // a share: its copies of h and gy are made
     void* finished = nullptr;  // a share: its calls of the half are done (dh is complete)
@@ -189,6 +202,11 @@ class Update {
   bool plain_delta_ = false;  // the Gated DeltaNet's backward in the plain form (the reference)
   bool fused_softmax_ = true;   // the attention's softmaxes and their bf16 casts in one pass each (the same bits; split: two)
   bool keep_rows_ = true;        // a Gated DeltaNet half's rows kept from the pass over the calls when they fit
+  bool prefetch_on_ = true;      // with the boundaries in a file: the next span's input read while a span is computed
+  bool mixer_last_ = true;       // a span's last layer computed again through its mixer half only (its output is kept)
+  bool delta_overlap_ = true;    // the Gated DeltaNet backward's history phase of a call beside the rule phase of the next
+  bool span_take_ = true;        // a span's Gated DeltaNet layers' states and rows taken for their backward (when they fit)
+  bool fused_attention_ = false; // the attention half's attention in the fused kernels (causal_attention.cu), not products and softmaxes
   int history_every_ = 1;        // the column form's history every so many rows
   bool rule_ahead_ = false;      // the column form's rule reading a row ahead
   int64_t attention_bytes_ = 0;  // the attention backward's budget for a call's probabilities (0: the default)
