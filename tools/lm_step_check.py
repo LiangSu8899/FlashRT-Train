@@ -1,7 +1,7 @@
 """An update step on a small model, end to end through the Python path, without simulators: the decoder samples its
 own trajectories, the update phase (flashrt_train.lm_rl.update) runs on them, and the step is read.
 
-  lm_step_check.py --model DIR [--shares 1|2] [--lr 1e-4] [--tower] [--long] [--state-dir DIR]
+  lm_step_check.py --model DIR [--shares 1|2] [--lr 1e-4] [--tower] [--long | --file] [--state-dir DIR]
 
 The trajectories: three groups of four, each trajectory two turns (a prompt, an answer, an injected turn, an
 answer) with mixed rewards in every group, the sampler's top-8 heads kept; a fourth group of two with one reward
@@ -17,7 +17,9 @@ answer) with mixed rewards in every group, the sampler's top-8 heads kept; a fou
 --tower: a model with an image tower (config.json's vision_config and image_token_id; a small one can be made with
 tools/dump_reference_lm_vision.py --make-tiny --out-hidden <the decoder's width> merged into a decoder's checkpoint):
 every turn shows an image and the tower is trained too. --long: every trajectory takes the long path (stride 1, the
-kept boundaries in a file, the caches made for the update). --state-dir: the optimizer's states in files there.
+kept boundaries in a file, the caches made for the update). --file: every trajectory takes stride 2 with its kept
+boundaries in a file (the place of a trajectory with a stride when a boundary directory is given). --state-dir: the
+optimizer's states in files there.
 """
 import argparse
 import json
@@ -38,6 +40,7 @@ def main() -> int:
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--tower", action="store_true")
     ap.add_argument("--long", action="store_true")
+    ap.add_argument("--file", action="store_true")
     ap.add_argument("--state-dir", default=None)
     ap.add_argument("--frozen-decoder", action="store_true", help="with --tower: the step moves the tower alone")
     a = ap.parse_args()
@@ -133,6 +136,8 @@ def main() -> int:
     extra = {}
     if a.long:
         extra = dict(long_rows=0, long_stride=1, boundary_dir=tempfile.mkdtemp(prefix="frt_lm_step_check_"), short_rows=0)
+    elif a.file:
+        extra = dict(boundary_dir=tempfile.mkdtemp(prefix="frt_lm_step_check_"), short_rows=0)
     out = update_mod.update_step(dec, opt, samples, a.lr, image_token, chunk=32, stride=2, check=True, tower=tower, pixel_dtype="fp32",
                                  train_decoder=not a.frozen_decoder, **extra)
     expect(out["same_bits"] == out["compared"] and out["head_same_bits"] == out["head_compared"],

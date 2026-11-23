@@ -16,8 +16,9 @@ what its sessions held (lm_serve.Server.forget) before and after. For its time t
 longest trajectory alone (the rollout's are made again after it): a long trajectory's update needs that memory. The
 stride follows a trajectory's length (the bits do not): up to short_rows rows every boundary of the stream stays on
 the device and no span is computed again (stride 0); longer, the stride `stride`; longer than long_rows, long_stride,
-and longer than longest_rows, longest_stride (the device holds 2 stride + 1 boundaries), with a boundary_dir the
-kept boundaries of those in a file there.
+and longer than longest_rows, longest_stride (the device holds 2 stride + 1 boundaries); with a boundary_dir the
+kept boundaries of every trajectory with a stride go to a file there (staged through pinned memory, written and read
+back beside the computation; host memory otherwise, copied at the computation's pace).
 """
 from __future__ import annotations
 
@@ -110,7 +111,7 @@ def update_step(decoder: lm.Decoder, optimizer: lm.Optimizer, samples: Sequence[
             want = 0 if s.ids.size <= short_rows else (longest_stride if s.ids.size > longest_rows else long_stride) if long else stride
             if want != update.stride:
                 update.set_stride(want)
-            where = boundary_dir if long and boundary_dir else ""
+            where = boundary_dir if want > 0 and boundary_dir else ""
             if where != update._where:
                 update.set_boundary_dir(where)
 

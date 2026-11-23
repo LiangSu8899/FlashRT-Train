@@ -15,7 +15,8 @@ do not fit its devices). FRT_TRAIN_LM_UPDATE_REPORT=1 makes the library print th
 
 --stride k keeps the input of every k-th layer in host memory and computes each span of k layers again in the
 backward (0: every boundary kept on the first device, which bounds --max-tokens by its memory). A trajectory of more
-than --long-rows rows takes --long-stride instead, and with --boundary-dir its kept boundaries go to a file there.
+than --long-rows rows takes --long-stride instead; with --boundary-dir the kept boundaries of every trajectory with a
+stride go to a file there (as flashrt_train.lm_rl.update places them).
 
 --twice runs each trajectory's forward and backward a second time: the scores and the gradient's squares must be the
 same bits (the devices run the shares at once; a race between them shows here first).
@@ -53,8 +54,8 @@ def ab(a, decoder, first, rows, targets, at_ids, ids, prompt, mask, t, name):
         u = lm.Update(decoder, a.chunk, a.stride)
         if ids.size > a.long_rows:
             u.set_stride(a.longest_stride if ids.size > a.longest_rows else a.long_stride)
-            if a.boundary_dir:
-                u.set_boundary_dir(a.boundary_dir)
+        if a.boundary_dir and u.stride > 0:
+            u.set_boundary_dir(a.boundary_dir)
         return u
 
     ref = made()
@@ -186,8 +187,9 @@ def main():
         want = (a.longest_stride if ids.size > a.longest_rows else a.long_stride) if long else a.stride
         if want != update.stride:
             update.set_stride(want)
-        if (a.boundary_dir if long and a.boundary_dir else "") != update._where:
-            update.set_boundary_dir(a.boundary_dir if long and a.boundary_dir else "")
+        where = a.boundary_dir if want > 0 and a.boundary_dir else ""
+        if where != update._where:
+            update.set_boundary_dir(where)
         images = encode(t["frames"])
         rows, _, _ = lm_serve.prompt_rows(0, ids, 0, 0, image_token, decoder.hidden, lambda i: images[i])
         generated = prompt + np.flatnonzero(mask)  # indices into ids; token j is scored by row j - 1

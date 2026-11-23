@@ -135,11 +135,13 @@ beside the optimizer's gradients.
 | | |
 |---|---|
 | each device | its share's weights; the attention caches (made again, for the update's time, for its longest trajectory); the update's arrays: `2 k + 1` stream boundaries, the adjoint, a half layer's inputs and adjoints, a layer's gradients |
-| host memory | the gradient accumulators; with a stride, the kept boundaries of a trajectory that fits; the batch's frames |
-| a local disk | the optimizer's masters and moments when they do not fit host memory; the kept boundaries of a long trajectory |
+| host memory | the gradient accumulators; the batch's frames; with a stride and no boundary directory, the kept boundaries |
+| a local disk | the optimizer's masters and moments when they do not fit host memory; with a boundary directory, the kept boundaries of every trajectory with a stride |
 
 A trajectory longer than a threshold takes a shorter stride, the device holding
-fewer boundaries, and its kept boundaries go to the disk.
+fewer boundaries. Kept boundaries in a file go through pinned staging buffers,
+written and read back beside the computation (and the file keeps the spans' last
+attention outputs too); in host memory they are copied at the computation's pace.
 
 ## Checks
 
