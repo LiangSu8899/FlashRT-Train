@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
+#include <cstdio>
 #include <cmath>
 #include <cstdlib>
 #include <condition_variable>
@@ -164,6 +166,9 @@ void fill(const Sources& sources, const std::vector<Piece>& pieces, int64_t widt
 }  // namespace
 
 Optimizer::Optimizer(Rollout& rollout, const Config& config) : rollout_(rollout), config_(config) {
+  if (const char* how = std::getenv("FRT_TRAIN_LM_OPTIMIZER_PARALLEL_IO")) parallel_io_ = std::string(how) != "0";
+  if (const char* how = std::getenv("FRT_TRAIN_LM_OPTIMIZER_KEEP_BUFFERS")) keep_buffers_ = std::string(how) != "0";
+  report_ = std::getenv("FRT_TRAIN_LM_UPDATE_REPORT") != nullptr;
   // the trained parameters, by name then share; a whole one once with every share that holds it
   std::map<std::string, std::vector<int64_t>> holders;
   for (auto& owned : rollout_.parts_)
@@ -488,8 +493,24 @@ void Optimizer::write_back(State& s, const float* before, const float* after, in
   // the weight the rollout computes with: the master rounded (bf16 parameters, and fp32 ones under fp32_stream,
   // which the rollout holds rounded through bf16), or the master
   const bool rounded = bf16 || rollout_.profile() == Profile::fp32_stream;
-  std::vector<uint16_t> halves(static_cast<size_t>(n));
-  std::vector<float> values(static_cast<size_t>(n));  // the weights as fp32: an fp32 parameter's values, a norm's widened copy
+  std::vector<uint16_t> fresh_halves;
+  std::vector<float> fresh_values;
+  uint16_t* halves;
+  float* values;  // the weights as fp32: an fp32 parameter's values, a norm's widened copy
+  if (keep_buffers_) {  // (every element is written below before it is read)
+    if (!back_halves_) {
+      back_halves_.reset(new uint16_t[static_cast<size_t>(kSlice)]);
+      back_values_.reset(new float[static_cast<size_t>(kSlice)]);
+    }
+    if (n > kSlice) throw std::runtime_error("optimizer: a slice of more than kSlice elements");
+    halves = back_halves_.get();
+    values = back_values_.get();
+  } else {
+    fresh_halves.resize(static_cast<size_t>(n));
+    fresh_values.resize(static_cast<size_t>(n));
+    halves = fresh_halves.data();
+    values = fresh_values.data();
+  }
   const int64_t pieces = (n + kGrain - 1) / kGrain;
   std::vector<double> predicted(static_cast<size_t>(std::max<int64_t>(pieces, 1)), 0.0);
   std::vector<int64_t> changed(predicted.size(), 0);
@@ -520,24 +541,31 @@ void Optimizer::write_back(State& s, const float* before, const float* after, in
     DeviceScope scope(part.device);
     Param& p = part.params.at(s.name);
     if (bf16) {
-      copy_host_to_device(static_cast<uint16_t*>(p.data.data()) + first, halves.data(), static_cast<size_t>(n) * 2);
+      copy_host_to_device(static_cast<uint16_t*>(p.data.data()) + first, halves, static_cast<size_t>(n) * 2);
       const auto wide = part.params.find(s.name + ".f32");
-      if (wide != part.params.end()) copy_host_to_device(static_cast<float*>(wide->second.data.data()) + first, values.data(), static_cast<size_t>(n) * 4);
+      if (wide != part.params.end()) copy_host_to_device(static_cast<float*>(wide->second.data.data()) + first, values, static_cast<size_t>(n) * 4);
     } else {
-      copy_host_to_device(static_cast<float*>(p.data.data()) + first, values.data(), static_cast<size_t>(n) * 4);
+      copy_host_to_device(static_cast<float*>(p.data.data()) + first, values, static_cast<size_t>(n) * 4);
     }
   }
 }
 
 Optimizer::Result Optimizer::step(double lr) {
   Result r;
+  using Clock = std::chrono::steady_clock;
+  auto sec = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); };
+  const auto t_start = Clock::now();
   flush();
   take_tower_gradients();
+  const auto t_flushed = Clock::now();
   // the global norm: a parameter's sum of squares in fp64, the parameters' in their order
   double squares = 0.0;
   for (const State& s : states_)
     if (s.has_grad) squares += sum_squares(s.grad.data(), static_cast<int64_t>(s.grad.size()));
   r.norm = std::sqrt(squares);
+  const auto t_norm = Clock::now();
+  double read_busy = 0.0, write_busy = 0.0, in_copies = 0.0, step_out = 0.0, back_busy = 0.0;  // (the report's)
+  size_t slices = 0;
   if (!std::isfinite(r.norm)) {
     r.skipped = true;
   } else if (config_.max_grad_norm > 0.0) {
@@ -590,14 +618,39 @@ Optimizer::Result Optimizer::step(double lr) {
       }
       cv.notify_all();
     };
+    // a slice's three arrays: one after another, or (files and parallel_io_) at once, a thread each
+    auto three = [&](auto&& each) {
+      if (!parallel_io_ || files_[0] < 0) {
+        for (int k = 0; k < 3; ++k) each(k);
+        return;
+      }
+      std::exception_ptr failed[3];
+      std::thread others[2];
+      for (int k = 1; k < 3; ++k)
+        others[k - 1] = std::thread([&, k] {
+          try {
+            each(k);
+          } catch (...) {
+            failed[k] = std::current_exception();
+          }
+        });
+      try {
+        each(0);
+      } catch (...) {
+        failed[0] = std::current_exception();
+      }
+      for (auto& t : others) t.join();
+      for (const auto& e : failed)
+        if (e) std::rethrow_exception(e);
+    };
     std::thread reader([&] {
       try {
         for (size_t j = 0; j < jobs.size(); ++j) {
           if (!wait_for([&] { return j < written + kSets; })) return;  // the set's last slice written back
           const Job& job = jobs[j];
-          read(kMaster, *job.s, job.first, job.n, host(j, 0));
-          read(kExpAvg, *job.s, job.first, job.n, host(j, 2));
-          read(kExpAvgSq, *job.s, job.first, job.n, host(j, 3));
+          const auto t0 = Clock::now();
+          three([&](int k) { read(static_cast<Kind>(k), *job.s, job.first, job.n, host(j, k == 0 ? 0 : k + 1)); });
+          read_busy += sec(t0, Clock::now());
           advance(read_count);
         }
       } catch (...) {
@@ -609,9 +662,9 @@ Optimizer::Result Optimizer::step(double lr) {
         for (size_t j = 0; j < jobs.size(); ++j) {
           if (!wait_for([&] { return j < computed; })) return;
           const Job& job = jobs[j];
-          write(kMaster, *job.s, job.first, job.n, host(j, 1));
-          write(kExpAvg, *job.s, job.first, job.n, host(j, 2));
-          write(kExpAvgSq, *job.s, job.first, job.n, host(j, 3));
+          const auto t0 = Clock::now();
+          three([&](int k) { write(static_cast<Kind>(k), *job.s, job.first, job.n, host(j, k + 1)); });
+          write_busy += sec(t0, Clock::now());
           advance(written);
         }
       } catch (...) {
@@ -630,16 +683,23 @@ Optimizer::Result Optimizer::step(double lr) {
         if (b[0].data() == nullptr)
           for (auto& buffer : b) buffer = DeviceBuffer(bytes_max);
         const size_t bytes = static_cast<size_t>(job.n) * 4;
+        const auto t0 = Clock::now();
         copy_host_to_device(b[0].data(), host(j, 0), bytes);
         copy_host_to_device(b[1].data(), s.grad.data() + job.first, bytes);
         copy_host_to_device(b[2].data(), host(j, 2), bytes);
         copy_host_to_device(b[3].data(), host(j, 3), bytes);
+        const auto t1 = Clock::now();
         kernels::adamw_step_foreach(DType::F32, b[0].data(), b[1].data(), b[2].data(), b[3].data(), job.n, r.coefficient, lr, config_.beta1, config_.beta2,
                                     config_.eps, config_.weight_decay, s.step);
         copy_device_to_host(host(j, 1), b[0].data(), bytes);
         copy_device_to_host(host(j, 2), b[2].data(), bytes);
         copy_device_to_host(host(j, 3), b[3].data(), bytes);
+        const auto t2 = Clock::now();
         write_back(s, host(j, 0), host(j, 1), job.first, job.n, r);
+        in_copies += sec(t0, t1);
+        step_out += sec(t1, t2);
+        back_busy += sec(t2, Clock::now());
+        ++slices;
         advance(computed);
       }
     } catch (...) {
@@ -650,6 +710,12 @@ Optimizer::Result Optimizer::step(double lr) {
     if (error) std::rethrow_exception(error);
     if (!rollout_.draft_list_host_.empty()) rollout_.set_draft_list(std::vector<int64_t>(rollout_.draft_list_host_));  // its rows of lm_head
   }
+  if (report_)
+    std::fprintf(stderr,
+                 "optimizer step: %.2f s: flush %.2f, norm %.2f, %zu slices %.2f (reads %.2f, writes %.2f, busy: in copies %.2f, step and out %.2f, "
+                 "write back %.2f)%s%s\n",
+                 sec(t_start, Clock::now()), sec(t_start, t_flushed), sec(t_flushed, t_norm), slices, sec(t_norm, Clock::now()), read_busy, write_busy, in_copies,
+                 step_out, back_busy, parallel_io_ ? "" : " [one array at a time]", keep_buffers_ ? "" : " [buffers each slice]");
   for (State& s : states_) s.has_grad = false;
   if (tower_ != nullptr) tower_->zero_grads();
   return r;

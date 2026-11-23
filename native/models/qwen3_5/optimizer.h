@@ -158,6 +158,15 @@ class Optimizer {
   int64_t steps_ = 0;
   int files_[3] = {-1, -1, -1};  // master, exp_avg, exp_avg_sq (state_dir)
   bool direct_ = false;          // the files are opened for direct I/O
+  // a slice's three arrays read (and written back) at once, a thread each: the disk takes more at once than one
+  // stream of requests gives it (FRT_TRAIN_LM_OPTIMIZER_PARALLEL_IO=0: one after another)
+  bool parallel_io_ = true;
+  // write_back's arrays kept from slice to slice (FRT_TRAIN_LM_OPTIMIZER_KEEP_BUFFERS=0: made for each slice, their
+  // pages faulted in and zeroed every time)
+  bool keep_buffers_ = true;
+  std::unique_ptr<uint16_t[]> back_halves_;
+  std::unique_ptr<float[]> back_values_;
+  bool report_ = false;  // FRT_TRAIN_LM_UPDATE_REPORT: the step's stages timed, printed at its end
   int64_t file_bytes_ = 0;       // the files' size
   Vision* tower_ = nullptr;
   void take_tower_gradients();
