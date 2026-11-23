@@ -152,6 +152,8 @@ Outputs run(const Inputs& in, bool plain, double* ms = nullptr, int reps = 0) {
   p.d_dt_bias = static_cast<float*>(d_dt_bias.data());
   p.rows = R, p.key_heads = KH, p.value_heads = VH;
   p.plain = plain;
+  if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_EVERY")) p.history_every = std::max(1, std::atoi(how));
+  if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_AHEAD")) p.ahead = std::string(how) == "1";
   p.scratch = static_cast<float*>(scratch.data());
   auto once = [&] {
     if (in.has_adjoint) copy_device_to_device(adjoint.data(), in.adjoint_in.data(), state * 4);

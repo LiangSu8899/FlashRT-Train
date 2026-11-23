@@ -854,14 +854,6 @@ void backward_plain(const GatedDeltaBackward& p) {
   check_launch("gated_delta_backward_bf16 (gather)");
 }
 
-bool ahead_rule() {  // a candidate until timed on the target: FRT_TRAIN_LM_DELTA_AHEAD=1
-  static const bool ahead = [] {
-    const char* how = std::getenv("FRT_TRAIN_LM_DELTA_AHEAD");
-    return how != nullptr && std::string(how) == "1";
-  }();
-  return ahead;
-}
-
 // FRT_TRAIN_LM_DELTA_TIMING=1: every launch of the column form timed with events (the host waits after each call),
 // the means printed at exit by kernel. For a bench on one device: on a profiler-less machine, what each kernel takes.
 struct ColumnTimes {
@@ -956,11 +948,7 @@ void backward_columns(const GatedDeltaBackward& p) {
   check_launch("gated_delta_backward_bf16 (gates)");
   timing.mark(2);
   const dim3 columns(static_cast<unsigned>(VH), static_cast<unsigned>(kGroups));
-  static const int every = [] {  // a candidate until timed on the target: FRT_TRAIN_LM_DELTA_EVERY=g keeps every g-th state
-    const char* how = std::getenv("FRT_TRAIN_LM_DELTA_EVERY");
-    return how != nullptr ? std::max(1, std::atoi(how)) : 1;
-  }();
-  const int kept_every = ahead_rule() ? 1 : every;  // the ahead form reads every row's
+  const int kept_every = p.ahead ? 1 : std::max(1, p.history_every);  // the ahead form reads every row's
   history_columns_kernel<<<columns, kBlockColumns * kSplit, 0, stream()>>>(p.qkv, qn, kn, beta, decay, p.initial, history, m, d, o, rows, KH, VH, kept_every);
   check_launch("gated_delta_backward_bf16 (history)");
   timing.mark(3);
@@ -968,7 +956,7 @@ void backward_columns(const GatedDeltaBackward& p) {
                                                                                                                 dw_rows, VH, p.norm_eps);
   check_launch("gated_delta_backward_bf16 (gated norm)");
   timing.mark(4);
-  if (ahead_rule()) {
+  if (p.ahead) {
     rule_columns_backward_ahead_kernel<<<columns, kBlockColumns * kSplit, 0, stream()>>>(p.qkv, qn, kn, beta, decay, p.initial, history, m, d, d_o, p.adjoint,
                                                                                        p.d_mixed, dq_part, dk_part, dbeta_cols, de_cols, rows, KH, VH);
   } else {

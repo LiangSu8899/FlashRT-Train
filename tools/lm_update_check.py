@@ -4,7 +4,7 @@ against what the rollout recorded, and how long each takes.
   lm_update_check.py --model DIR --run DIR [--devices 0,1] [--profile fp32_stream] [--chunk 256] [--stride 8]
                      [--limit 1] [--max-tokens 12000] [--min-tokens 0] [--vision native|host] [--pixel-dtype bf16] [--keep]
                      [--twice] [--step [--lr 1e-6] [--state-dir DIR] [--group-by all|index] [--rewards 1,0,...]]
-                     [--long-rows 40000 --long-stride 2 --boundary-dir DIR]
+                     [--long-rows 40000 --long-stride 2 --boundary-dir DIR] [--ab "VAR=a,VAR2=b;VAR=c" --rounds 2]
 
 A trajectory of the loop (flashrt_train.lm_rl.rollout --heads k --save-frames) is given to lm.Update's forward
 `--chunk` rows a call: the log-probabilities of its generated tokens and of the recorded heads' tokens are compared
@@ -26,6 +26,10 @@ its states in --state-dir or host memory), scores the batch again after the step
 to the step's first-order prediction. --rewards gives the chosen trajectories (in their order, shortest first) other
 rewards than their success: a check of the step's arithmetic on trajectories whose groups would have no variance.
 With the native tower the step trains it too (its backward from the image rows' adjoint), unless --frozen-tower.
+
+--ab runs each chosen trajectory's forward and backward once per variant and round in this one process (the model
+and the images loaded once): a variant is a comma-separated list of environment settings, the variants separated
+by ';', set before an update is made (the update reads its switches then). The rounds alternate the variants.
 """
 import argparse
 import glob
@@ -38,6 +42,44 @@ import numpy as np
 
 from flashrt_train import lm, lm_serve, lm_vision
 from flashrt_train.lm_rl import loss, update as update_step
+
+
+def ab(a, decoder, first, rows, targets, at_ids, ids, prompt, mask, t, name):
+    """The trajectory's forward and backward once per variant and round (see --ab)."""
+    variants = [dict(kv.split("=", 1) for kv in v.split(",") if kv) for v in a.ab.split(";")]
+    generated = prompt + np.flatnonzero(mask)
+    scoring = generated - 1
+    def made():  # an update for the trajectory's length, its switches read now
+        u = lm.Update(decoder, a.chunk, a.stride)
+        if ids.size > a.long_rows:
+            u.set_stride(a.longest_stride if ids.size > a.longest_rows else a.long_stride)
+            if a.boundary_dir:
+                u.set_boundary_dir(a.boundary_dir)
+        return u
+
+    ref = made()
+    lp, lph = ref.forward(rows, targets, at_ids)
+    ref.close()
+    recorded, recorded_heads = t["log_probs"][mask], t["head_log_probs"]
+    terms = loss.head_terms(lp[scoring], lph[scoring], recorded, recorded_heads, ids[generated], t["head_ids"], np.ones(generated.size), generated.size)
+    dense = np.zeros(ids.size, dtype=np.float32)
+    dense[scoring] = terms.dense
+    for round_ in range(1, a.rounds + 1):
+        for v in variants:
+            os.environ.update(v)
+            update = made()
+            t0 = time.time()
+            lp2, lph2 = update.forward(rows, targets, at_ids)
+            t1 = time.time()
+            update.backward(dense, scoring[terms.rows], terms.tokens, terms.values, keep=False)
+            t2 = time.time()
+            squares = update.squares()
+            same = np.array_equal(lp2.view(np.uint32), lp.view(np.uint32)) and np.array_equal(lph2.view(np.uint32), lph.view(np.uint32))
+            print(f"AB round {round_} {','.join(f'{k}={x}' for k, x in v.items()) or 'default'}: {name} {ids.size} rows, stride {update.stride}; forward {t1 - t0:.2f} s, "
+                  f"backward {t2 - t1:.2f} s ({ids.size / (t2 - t1):.0f} rows/s); squares {squares!r}; scores the same bits {same}", flush=True)
+            update.close()
+            for k in v:
+                os.environ.pop(k, None)
 
 
 def main():
@@ -65,6 +107,8 @@ def main():
     ap.add_argument("--long-stride", type=int, default=2)
     ap.add_argument("--boundary-dir", default=None)
     ap.add_argument("--short-rows", type=int, default=0, help="--step: a trajectory of at most so many rows takes stride 0 (0: none)")
+    ap.add_argument("--ab", default=None)
+    ap.add_argument("--rounds", type=int, default=2)
     ap.add_argument("--longest-rows", type=int, default=100000)
     ap.add_argument("--longest-stride", type=int, default=1)
     a = ap.parse_args()
@@ -152,6 +196,9 @@ def main():
         at_ids = np.full((ids.size, k), -1, dtype=np.int64)
         at_ids[scoring] = t["head_ids"]
         targets = np.append(ids[1:], ids[-1])
+        if a.ab:
+            ab(a, decoder, update, rows, targets, at_ids, ids, prompt, mask, t, os.path.basename(path))
+            continue
         t0 = time.time()
         lp, lph = update.forward(rows, targets, at_ids)
         forward = time.time() - t0

@@ -60,6 +60,11 @@ Update::Update(Rollout& rollout, int64_t chunk, int64_t stride) : rollout_(rollo
     if (std::string(how) != "fused" && std::string(how) != "split") throw std::runtime_error("FRT_TRAIN_LM_ATTENTION_SOFTMAX: fused or split");
     fused_softmax_ = std::string(how) == "fused";
   }
+  // the candidates' switches, read when an update is made (a process can make updates of several)
+  if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_KEEP_ROWS")) keep_rows_ = std::string(how) != "0";
+  if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_EVERY")) history_every_ = std::max(1, std::atoi(how));
+  if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_AHEAD")) rule_ahead_ = std::string(how) == "1";
+  if (const char* bytes = std::getenv("FRT_TRAIN_LM_ATTENTION_BYTES")) attention_bytes_ = std::atoll(bytes);
   if (const char* form = std::getenv("FRT_TRAIN_LM_DELTA_BACKWARD")) {
     if (std::string(form) != "plain" && std::string(form) != "columns") throw std::runtime_error("FRT_TRAIN_LM_DELTA_BACKWARD: plain or columns");
     plain_delta_ = std::string(form) == "plain";
@@ -856,10 +861,7 @@ void Update::mixer(int64_t layer) {
 // The gradients' bits depend on it (the keys' and values' adjoints are summed over the calls); a trajectory's rows
 // decide it.
 int64_t Update::attention_rows(int64_t rows, int64_t heads) const {
-  static const int64_t budget = [] {  // FRT_TRAIN_LM_ATTENTION_BYTES: another budget (tests)
-    const char* bytes = std::getenv("FRT_TRAIN_LM_ATTENTION_BYTES");
-    return bytes != nullptr ? std::atoll(bytes) : kAttentionBytes;
-  }();
+  const int64_t budget = attention_bytes_ > 0 ? attention_bytes_ : kAttentionBytes;  // FRT_TRAIN_LM_ATTENTION_BYTES (tests)
   int64_t q = chunk_;
   while (q / 2 >= 32 && q * heads * rows * 12 > budget) q /= 2;
   return q;
@@ -1137,11 +1139,7 @@ void Update::delta(int64_t layer) {
   // rows (the stacked projections, the convolution's output and the rule's), which the calls' backward would
   // otherwise compute again from the same state: the same bits
   const int64_t kept_bytes = region(rollout_.lead_part(), 3) * 2;
-  static const bool keep_allowed = [] {  // FRT_TRAIN_LM_DELTA_KEEP_ROWS=0: always computed again (the reference form)
-    const char* how = std::getenv("FRT_TRAIN_LM_DELTA_KEEP_ROWS");
-    return how == nullptr || std::string(how) != "0";
-  }();
-  const bool keep_rows = keep_allowed && kept_bytes <= kKeptRowsBytes;
+  const bool keep_rows = keep_rows_ && kept_bytes <= kKeptRowsBytes;  // FRT_TRAIN_LM_DELTA_KEEP_ROWS=0: computed again
   for (int64_t index = 0; index < chunks; ++index) {
     const int64_t first = index * chunk_, R = std::min(chunk_, T - first);
     for (auto& owned : rollout_.parts_) {
@@ -1198,6 +1196,8 @@ void Update::delta(int64_t layer) {
       // the rule back through the call's rows (FRT_TRAIN_LM_DELTA_BACKWARD=plain: the plain kernels, the reference)
       kernels::GatedDeltaBackward back;
       back.plain = plain_delta_;
+      back.history_every = history_every_;
+      back.ahead = rule_ahead_;
       if (back.plain) {
         float* history = floats(part, kernels::gated_delta_history_floats(R, VH));
         kernels::gated_delta_history_bf16(rows.mixed, a, b, pitch, rows.a_log, rows.dt_bias, initial, history, R, KH, VH);

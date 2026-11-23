@@ -695,6 +695,10 @@ struct GatedDeltaBackward {
   // [value_heads][rows][128][128]) and computes the history itself; d_v is not used and dv goes into d_mixed.
   bool plain = false;
   float* scratch = nullptr;
+  // the column form's variants (the same bits): the history keeps every history_every-th state (the rule carries
+  // the rest forward), or the rule reads each row's inputs a row ahead (ahead; it keeps every state)
+  int history_every = 1;
+  bool ahead = false;
 };
 int64_t gated_delta_backward_scratch_floats(int64_t rows, int64_t key_heads, int64_t value_heads);
 void gated_delta_backward_bf16(const GatedDeltaBackward& p);
