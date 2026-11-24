@@ -3,7 +3,7 @@ for a host's autograd to be read against. The tower's own backward is read again
 the adjoint the decoder hands it, on the real model and a recorded trajectory.
 
   lm_tower_check.py engine --model DIR --run RUN [--trajectory NAME] [--rows 4096] [--devices 0,1] [--layers N] [--stride K]
-                           [--decoder-grads 0,31,63] --out FILE
+                           [--decoder-grads 0,31,63] [--image-rows FILE] --out FILE
   lm_tower_check.py compare REFERENCE FILE [FILE ...]
 
 engine: the trajectory's first --rows rows (ended on a text token), the loss -(1/N) sum log p(token) over the N
@@ -14,10 +14,13 @@ shortest of the run's trajectories with two images or more in those rows. --laye
 only, then its final norm and head (a host given the same --layers computes the same model): where along the depth
 a distance grows. --stride K: the update's stride (the stream kept at every K-th layer, in host memory; less device
 memory, the same bits). --decoder-grads: the gradients of the listed decoder layers' parameters too, the shares'
-slices put together in the checkpoint's layout (decoder.layers.<i>.<parameter>, fp32).
+slices put together in the checkpoint's layout (decoder.layers.<i>.<parameter>, fp32). --image-rows FILE: the image
+rows the decoder takes from FILE's image_embeds (a host's tower) in place of the native tower's (the tower's backward
+is still the native one's).
 The file (safetensors): input_ids [n], position_ids [4, n] (text, t, h, w), image_rows, pixel_values [patches,
 inputs] fp32 (as the tower took them), image_grid_thw [images, 3], scoring (the rows whose next token was generated),
-targets [n], loss [1], log_probs [scoring], adjoint [n, hidden] fp32, grad.<tower parameter> fp32 in its shape.
+targets [n], loss [1], log_probs [scoring], adjoint [n, hidden] fp32, image_embeds [image rows, hidden] fp32 (the
+image rows as the decoder took them), grad.<tower parameter> fp32 in its shape.
 A host's file (tools/hosts/transformers/tower_grads_qwen3_5.py) has the same keys.
 
 compare: every file against the reference (a host's fp32 run): the loss, the scored log-probabilities, the adjoint
@@ -169,6 +172,21 @@ def engine(a):
     decoder = lm.Decoder(a.model, 1, (n + 16 + 255) // 256 * 256, a.profile, devices, layers=a.layers)
     tower = lm_vision.Tower(a.model, devices[0] if devices else 0)
     images = tower.encode(frames, decoder.embed_dtype, "bf16")
+
+    def as_f32(x):  # bf16 codes (a bf16 decoder's) or fp32 values
+        return (x.astype(np.uint32) << np.uint32(16)).view(np.float32) if x.dtype == np.uint16 else x.astype(np.float32)
+    native = np.concatenate([as_f32(im.embeds) for im in images])
+    if a.image_rows:  # another tower's image rows (a host's file's image_embeds) in place of the native tower's
+        from safetensors.numpy import load_file as load
+
+        given, at, placed = load(a.image_rows)["image_embeds"].astype(np.float32), 0, []
+        print(f"the image rows of {os.path.basename(a.image_rows)} against the native tower's: rel-L2 {_rel(given, native):.3e} "
+              f"(after rounding to the decoder's dtype {_rel(as_f32(lm_vision.bf16_codes(given)) if decoder.embed_dtype == np.uint16 else given, native):.3e})", flush=True)
+        for im in images:
+            part = given[at:at + im.embeds.shape[0]]
+            at += im.embeds.shape[0]
+            placed.append(lm_serve.Image(np.ascontiguousarray(lm_vision.bf16_codes(part).reshape(part.shape) if decoder.embed_dtype == np.uint16 else part), im.grid))
+        images = placed
     rows, _, count = lm_serve.prompt_rows(0, ids, 0, 0, image_token, decoder.hidden, lambda i: images[i])
     update = lm.Update(decoder, a.chunk, a.stride)
     targets = np.append(ids[1:], ids[-1])
@@ -193,7 +211,7 @@ def engine(a):
     out = {"input_ids": ids, "position_ids": np.concatenate([np.arange(n, dtype=np.int64)[None], rows.pos]), "image_rows": image_rows.astype(np.int64),
            "pixel_values": pixels.astype(np.float32), "image_grid_thw": grids, "scoring": scoring.astype(np.int64), "targets": targets,
            "loss": np.asarray([-float((w * lp[scoring].astype(np.float64)).sum())], dtype=np.float32), "log_probs": lp[scoring].astype(np.float32),
-           "adjoint": adjoint}
+           "adjoint": adjoint, "image_embeds": np.concatenate([as_f32(im.embeds) for im in images])}
     for name, shape in _visual_shapes(a.model).items():
         g = tower.vision.gradient(name)
         if g is not None:
@@ -238,6 +256,12 @@ def compare(a):
         for key in ("input_ids", "image_rows", "scoring", "targets"):
             if not np.array_equal(t[key], ref[key]):
                 sys.exit(f"{path}: {key} is not the reference's")
+        if not all(k in t for k in names):  # (a host given its image rows has no tower gradients)
+            print(f"{os.path.basename(path)}: loss {float(t['loss'][0]):+.6f} ({float(t['loss'][0]) - float(ref['loss'][0]):+.2e}); log-probabilities rel-L2 {_rel(t['log_probs'], ref['log_probs']):.3e}; "
+                  f"adjoint rel-L2: image rows {_rel(t['adjoint'][image_rows], ref['adjoint'][image_rows]):.3e} (cos {_cos(t['adjoint'][image_rows], ref['adjoint'][image_rows]):.6f}), "
+                  f"text rows {_rel(t['adjoint'][text], ref['adjoint'][text]):.3e} (cos {_cos(t['adjoint'][text], ref['adjoint'][text]):.6f}); no tower gradients")
+            _compare_decoder(a.files[0], path, ref, t, text)
+            continue
         all_ref = np.concatenate([ref[k].astype(np.float64).ravel() for k in names])
         all_got = np.concatenate([t[k].astype(np.float64).ravel() for k in names])
         print(f"{os.path.basename(path)}: loss {float(t['loss'][0]):+.6f} ({float(t['loss'][0]) - float(ref['loss'][0]):+.2e}); log-probabilities rel-L2 {_rel(t['log_probs'], ref['log_probs']):.3e}; "
@@ -316,6 +340,7 @@ def main():
     e.add_argument("--chunk", type=int, default=256)
     e.add_argument("--layers", type=int, default=0)
     e.add_argument("--stride", type=int, default=0)
+    e.add_argument("--image-rows", default="", help="a file whose image_embeds take the place of the native tower's image rows")
     e.add_argument("--decoder-grads", default="", help="decoder layers (comma separated) whose parameters' gradients the file has too")
     e.add_argument("--out", required=True)
     c = sub.add_parser("compare")

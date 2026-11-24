@@ -539,9 +539,29 @@ void Update::forward(const SessionRows& rows, const std::vector<int64_t>& target
       store(2 + 2 * std::stoll(name.substr(6)), data);
     }
   };
+  // FRT_TRAIN_LM_FORWARD_INJECT=<dir> (a diagnosis): the stream after layer l (boundary 2 l + 2) replaced on every
+  // share by <dir>/stream_<boundary>.f32's rows where there is one (a reference's forward, fp32 [rows, hidden])
+  if (const char* inject_dir = std::getenv("FRT_TRAIN_LM_FORWARD_INJECT"); inject_dir != nullptr) {
+    rollout_.stream_inject = [&, inject_dir](int64_t share, int64_t layer, float* stream, int64_t r) {
+      const std::string path = std::string(inject_dir) + "/stream_" + std::to_string(2 * layer + 2) + ".f32";
+      FILE* f = std::fopen(path.c_str(), "rb");
+      if (f == nullptr) return;
+      std::vector<float> host(static_cast<size_t>(r * H));
+      const bool read = std::fseek(f, static_cast<long>(first * H * 4), SEEK_SET) == 0 && std::fread(host.data(), 4, host.size(), f) == host.size();
+      std::fclose(f);
+      if (!read) throw std::runtime_error("update: " + path + " is not the trajectory's stream");
+      DeviceScope scope(rollout_.parts_[static_cast<size_t>(share)]->device);
+      cuda_synchronize();
+      copy_host_to_device(stream, host.data(), host.size() * 4);
+      cuda_synchronize();
+    };
+  }
   struct Untap {
     Rollout& r;
-    ~Untap() { r.tap = nullptr; }
+    ~Untap() {
+      r.tap = nullptr;
+      r.stream_inject = nullptr;
+    }
   } untap{rollout_};
 
   rollout_.reset(rows.session);
@@ -586,6 +606,19 @@ void Update::forward(const SessionRows& rows, const std::vector<int64_t>& target
   }
   DeviceScope scope(lead.device);
   cuda_synchronize();
+  // FRT_TRAIN_LM_DUMP_STREAM=<dir> (a diagnosis; stride 0): the forward's residual stream at every boundary (a layer's
+  // input, its middle; the final norm's input), fp32 [rows, hidden] in <dir>/stream_<boundary>.f32 (the adjoint
+  // dump's numbering)
+  if (const char* stream_dir = std::getenv("FRT_TRAIN_LM_DUMP_STREAM"); stream_dir != nullptr && stride_ == 0) {
+    std::vector<float> host(static_cast<size_t>(T * H));
+    for (int64_t b = 0; b <= 2 * L; ++b) {
+      copy_device_to_host(host.data(), tape(b), host.size() * 4);
+      const std::string path = std::string(stream_dir) + "/stream_" + std::to_string(b) + ".f32";
+      FILE* f = std::fopen(path.c_str(), "wb");
+      if (f == nullptr || std::fwrite(host.data(), 4, host.size(), f) != host.size()) throw std::runtime_error("update: writing " + path);
+      std::fclose(f);
+    }
+  }
   if (phases) {
     rollout_.time_phases = false;
     std::fprintf(stderr, "update forward: %lld rows, the rollout's phases:", static_cast<long long>(T));
@@ -2068,9 +2101,9 @@ void Update::backward(const std::vector<float>& dense, const std::vector<int32_t
     if (f == nullptr || std::fwrite(host.data(), 4, host.size(), f) != host.size()) throw std::runtime_error("update: writing " + path);
     std::fclose(f);
   };
-  // FRT_TRAIN_LM_INJECT_ADJOINT=<dir> (with the dump, a diagnosis): before each layer's backward, the stream's adjoint
-  // at its output replaced by <dir>/adjoint_<boundary>.f32 when there is one (a host's): each layer's dump is then its
-  // backward of that adjoint, its own error apart from the layers' above
+  // FRT_TRAIN_LM_INJECT_ADJOINT=<dir> (with the dump, a diagnosis): before each half's backward, the stream's adjoint
+  // at its output (the layer's output, the layer's middle) replaced by <dir>/adjoint_<boundary>.f32 when there is one
+  // (a host's): each dump is then that half's backward of that adjoint, its own error apart from the layers' above
   const char* inject_dir = std::getenv("FRT_TRAIN_LM_INJECT_ADJOINT");
   auto inject = [&](int64_t boundary) {
     if (inject_dir == nullptr) return;
@@ -2100,6 +2133,7 @@ void Update::backward(const std::vector<float>& dense, const std::vector<int32_t
       inject(2 * layer + 2);
       timed("mlp", [&] { mlp(layer); });
       dump(1 + 2 * layer);
+      inject(1 + 2 * layer);
       timed(c.full_attention[static_cast<size_t>(layer)] ? "attention" : "delta", [&] { mixer(layer); });
       dump(2 * layer);
       timed("settle", [&] { settle(layer_name(layer, "")); });

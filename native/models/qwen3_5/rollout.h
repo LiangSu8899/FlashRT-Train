@@ -201,6 +201,9 @@ class Rollout {
   // Called with every boundary of the forward ("embed", "mix_<i>", "layer_<i>", "final", "logits") when set; the
   // boundary is bf16 or fp32 as the profile holds it.
   std::function<void(const std::string& name, const void* data, DType dtype, int64_t rows, int64_t dim)> tap;
+  // A diagnosis (fp32_stream): called with every share's fp32 stream [rows, hidden] after each layer, on the share's
+  // device, when set; it may overwrite it (the stream an exact reference had there).
+  std::function<void(int64_t share, int64_t layer, float* stream, int64_t rows)> stream_inject;
 
   // A span of the forward, for an update that computes some layers of a trajectory again from the stream it kept
   // (fp32_stream only). With span_stream set, a call takes the stream before layer span_first as given (fp32 rows

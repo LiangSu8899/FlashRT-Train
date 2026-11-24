@@ -1471,6 +1471,7 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
     each([&](Part& part) {
       if (!mixer_only) {
         add(part, part.mix);
+        if (stream_inject && stream) stream_inject(part.index, i, part.xf, R);
         if (tap && part.index == 0) tap("layer_" + std::to_string(i), stream_ptr, stream_dtype, R, c.hidden);
       }
       part.arena->release(marks[static_cast<size_t>(part.index)]);  // the next layer's launches queue behind this layer's: no wait
