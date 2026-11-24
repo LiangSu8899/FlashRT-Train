@@ -15,7 +15,8 @@ sampler's own bits, so the score centering's residuals are zero and nothing is s
         [--lr 1e-6] [--state-dir DIR] [--check] [--save DIR]
 
 A step writes one line to <run>/train.jsonl (and prints it after STEP). The episodes of a step are the file's next
---groups, from the first, around.
+--groups, from the first, around. --update-from RUN makes the first step's batch the trajectories of an earlier run
+(saved with --save-frames) instead of new rollouts: that step's update again, on the same decoder and devices.
 """
 from __future__ import annotations
 
@@ -68,6 +69,30 @@ def sample_of(t: rollout.Trajectory, encode) -> update.Sample:
                          frames=[np.frombuffer(data, dtype=np.uint8).reshape(h, w, 3) for h, w, data in t.frames])
 
 
+def saved_samples(run: str, encode, tag) -> tuple[list[update.Sample], list[dict]]:
+    """A run's trajectories (saved with --save-frames) as a step's batch, in the order they ended (its episodes.jsonl,
+    the order the loop's batch has): what sample_of makes of them, the frames read from the files (the bits the
+    rollout gave the tower). The groups are the episodes (a step's episodes are distinct). Also the run's records."""
+    with open(os.path.join(run, "episodes.jsonl")) as f:
+        records = [json.loads(line) for line in f]
+    samples = []
+    for r in records:
+        if r["end_reason"] == "lost":
+            continue
+        path = os.path.join(run, "trajectories", f"{r['index']:05d}_{r['uid'][:8]}.npz")
+        t = np.load(path)
+        if "head_ids" not in t:
+            continue
+        if "frames" not in t:
+            raise SystemExit(f"{path}: no frames (the run's rollouts were not saved with --save-frames)")
+        frames = list(t["frames"])
+        raw = [(int(x.shape[0]), int(x.shape[1]), x.tobytes()) for x in frames]
+        samples.append(update.Sample(ids=t["ids"].astype(np.int64), prompt=int(t["prompt"]), mask=t["mask"].astype(bool), log_probs=t["log_probs"].astype(np.float32),
+                                     head_ids=t["head_ids"].astype(np.int64), head_log_probs=t["head_log_probs"].astype(np.float32), reward=float(t["success"]),
+                                     group=(tag, r["index"]), images=lambda f=raw: encode(f), name=f"{r['index']}/{r['uid'][:8]}", frames=frames))
+    return samples, records
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     rollout.add_arguments(p)
@@ -86,6 +111,8 @@ def main() -> None:
     p.add_argument("--longest-rows", type=int, default=100000, help="a trajectory of more rows takes --longest-stride")
     p.add_argument("--longest-stride", type=int, default=1)
     p.add_argument("--boundary-dir", default=None, help="a directory on a local disk for the kept boundaries of every trajectory with a stride")
+    p.add_argument("--update-from", default=None, help="a run of the loop's whose rollouts were saved with --save-frames: the first step's batch is its "
+                   "trajectories, in the order they ended, and the step makes no rollouts of its own (a step's update again, without its sampling)")
     p.add_argument("--grad-host-gb", default=None,
                    help="the accumulated gradients' budget of host memory (GB; with --state-dir), the others in the state files; 'auto': at every step's "
                         "update, the memory this process may still take less --grad-host-reserve-gb. Default: every gradient in host memory")
@@ -118,11 +145,22 @@ def main() -> None:
             at += a.groups
             t0 = time.time()
             collector.started = t0
-            trajectories = collector.collect(collector.trajectories(episodes, tag=step))
-            collected = time.time() - t0
-            samples = [sample_of(t, collector.encode) for t in trajectories if t.end_reason != "lost" and t.head_ids]
+            if step == 1 and a.update_from:
+                samples, records = saved_samples(a.update_from, collector.encode, tag=step)
+                trajectories = []
+                ended = {"trajectories": len(records), "success": sum(int(r["success"]) for r in records),
+                         "end_reasons": {k: sum(1 for r in records if r["end_reason"] == k) for k in ("env", "parse", "budget", "lost")},
+                         "collect_seconds": 0.0, "generated": int(sum(r["generated"] for r in records)), "update_from": a.update_from}
+                print(f"step {step}: {len(records)} trajectories of {a.update_from} (no rollouts), {ended['success']} succeeded; the update of {len(samples)}", flush=True)
+            else:
+                trajectories = collector.collect(collector.trajectories(episodes, tag=step))
+                collected = time.time() - t0
+                samples = [sample_of(t, collector.encode) for t in trajectories if t.end_reason != "lost" and t.head_ids]
+                ended = {"trajectories": len(trajectories), "success": sum(int(t.success) for t in trajectories),
+                         "end_reasons": {r: sum(1 for t in trajectories if t.end_reason == r) for r in ("env", "parse", "budget", "lost")},
+                         "collect_seconds": round(collected, 1), "generated": int(sum(sum(t.mask) for t in trajectories))}
+                print(f"step {step}: {len(trajectories)} trajectories in {collected:.0f} s, {ended['success']} succeeded; the update of {len(samples)}", flush=True)
             collector.server.forget()  # the update takes the sessions
-            print(f"step {step}: {len(trajectories)} trajectories in {collected:.0f} s, {sum(int(t.success) for t in trajectories)} succeeded; the update of {len(samples)}", flush=True)
             if a.grad_host_gb == "auto":
                 room = host_room()
                 budget = max(int(room - a.grad_host_reserve_gb * 1e9), 1)
@@ -137,9 +175,7 @@ def main() -> None:
             stats["grad_bytes"] = {"host": in_host, "file": in_file}
             for t in trajectories:
                 t.frames = []
-            record = {"step": step, "episodes": episodes, "trajectories": len(trajectories), "success": sum(int(t.success) for t in trajectories),
-                      "end_reasons": {r: sum(1 for t in trajectories if t.end_reason == r) for r in ("env", "parse", "budget", "lost")},
-                      "collect_seconds": round(collected, 1), "generated": int(sum(sum(t.mask) for t in trajectories)), **stats}
+            record = {"step": step, "episodes": episodes, **ended, **stats}
             log.write(json.dumps(record) + "\n")
             log.flush()
             print("STEP " + json.dumps(record), flush=True)
