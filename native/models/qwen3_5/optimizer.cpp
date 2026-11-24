@@ -439,6 +439,93 @@ void Optimizer::accumulate_host(int64_t share, const std::string& name, const fl
   s.has_grad = true;
 }
 
+void Optimizer::accumulate_rows(int64_t share, const std::string& name, const float* gradient, int64_t width, const std::vector<int64_t>& rows) {
+  flush();  // after what is on its way: the adder idle, its stages and the gradients' file this thread's
+  State& s = state(share, name);
+  if (width <= 0 || width > kStage || s.count % width != 0) throw std::runtime_error("optimizer: rows of " + s.name + " of a width that is not its");
+  const int64_t table = s.count / width;
+  for (size_t i = 0; i < rows.size(); ++i)
+    if (rows[i] < 0 || rows[i] >= table || (i > 0 && rows[i] <= rows[i - 1])) throw std::runtime_error("optimizer: the rows of " + s.name + " are not ascending rows of it");
+  if (!s.has_grad) {  // the other rows' zeros, as accumulate()'s first copy has them
+    place(s);
+    if (!s.spilled) {
+      float* g = s.grad.data();
+      parallel_slices(s.count, [&](int64_t a, int64_t b) { std::memset(g + a, 0, static_cast<size_t>(b - a) * 4); });
+    } else {
+      const int64_t length = aligned(s.count * 4);
+      if (::fallocate(files_[kGrad], FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, s.offset, length) != 0) {  // (a file system without holes: zeros written)
+        const int64_t piece = std::min<int64_t>(length, kStage * 4);
+        const Aligned zeros(piece);
+        std::memset(zeros.data, 0, static_cast<size_t>(piece));
+        for (int64_t at = 0; at < length; at += piece) transfer(true, files_[kGrad], zeros.data, std::min(piece, length - at), s.offset + at);
+      }
+    }
+  }
+  s.has_grad = true;
+  if (rows.empty()) return;
+  start_adder();  // (its stages)
+  DeviceScope scope(rollout_.parts_.at(static_cast<size_t>(share))->device);
+  float* stage = static_cast<float*>(stages_[0].buffer.data());
+  const int64_t per = kStage / width;  // rows a stage
+  for (size_t at = 0; at < rows.size(); at += static_cast<size_t>(per)) {
+    const int64_t n = std::min<int64_t>(per, static_cast<int64_t>(rows.size() - at));
+    const int64_t* r = rows.data() + at;
+    copy_device_to_host(stage, gradient + static_cast<int64_t>(at) * width, static_cast<size_t>(n * width) * 4);
+    if (!s.spilled) {
+      float* g = s.grad.data();
+      parallel_slices(
+          n,
+          [&](int64_t a, int64_t b) {
+            for (int64_t i = a; i < b; ++i) {
+              float* d = g + r[i] * width;
+              const float* x = stage + i * width;
+              for (int64_t j = 0; j < width; ++j) d[j] += x[j];
+            }
+          },
+          std::max<int64_t>(1, kGrain / width));
+      continue;
+    }
+    // in the file: the rows in runs of whole blocks (rows sharing a block in one run), a run read, added to, written back
+    struct Run {
+      int64_t lo, hi, first, last;  // the file's bytes [lo, hi), the rows [first, last) of this stage
+    };
+    std::vector<Run> runs;
+    for (int64_t i = 0; i < n; ++i) {
+      const int64_t start = s.offset + r[i] * width * 4, lo = start / kAlign * kAlign, hi = aligned(start + width * 4);
+      if (!runs.empty() && (lo < runs.back().hi || (lo == runs.back().hi && runs.back().hi - runs.back().lo < kStage))) {
+        runs.back().hi = std::max(runs.back().hi, hi);
+        runs.back().last = i + 1;
+      } else {
+        runs.push_back(Run{lo, hi, i, i + 1});
+      }
+    }
+    const int64_t threads = std::min<int64_t>(static_cast<int64_t>(runs.size()), 16);
+    std::vector<std::exception_ptr> failed(static_cast<size_t>(threads));
+    std::vector<std::thread> pool;
+    for (int64_t t = 0; t < threads; ++t)
+      pool.emplace_back([&, t] {
+        try {
+          for (size_t k = static_cast<size_t>(t); k < runs.size(); k += static_cast<size_t>(threads)) {
+            const Run& run = runs[k];
+            const Aligned buffer(run.hi - run.lo);
+            transfer(false, files_[kGrad], buffer.data, run.hi - run.lo, run.lo);
+            for (int64_t i = run.first; i < run.last; ++i) {
+              float* d = buffer.data + (s.offset + r[i] * width * 4 - run.lo) / 4;
+              const float* x = stage + i * width;
+              for (int64_t j = 0; j < width; ++j) d[j] += x[j];
+            }
+            transfer(true, files_[kGrad], buffer.data, run.hi - run.lo, run.lo);
+          }
+        } catch (...) {
+          failed[static_cast<size_t>(t)] = std::current_exception();
+        }
+      });
+    for (auto& th : pool) th.join();
+    for (const std::exception_ptr& e : failed)
+      if (e) std::rethrow_exception(e);
+  }
+}
+
 void Optimizer::set_grad_host_bytes(int64_t bytes) {
   flush();
   if (bytes > 0 && files_[0] < 0) throw std::runtime_error("optimizer: a budget of host memory for the gradients needs the state files (state_dir)");

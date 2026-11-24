@@ -1985,6 +1985,7 @@ void Update::embeddings() {
       offsets.push_back(static_cast<int64_t>(i));
     }
   }
+  embed_rows_ = unique;
   if (unique.empty()) return;
   offsets.push_back(static_cast<int64_t>(order.size()));
   const int64_t count = static_cast<int64_t>(unique.size());
@@ -2083,7 +2084,16 @@ void Update::settle(const std::string& prefix) {
     if (keep) continue;
     for (const std::string& name : names) {
       auto it = grads.find(name);
-      if (taken) taken(part.index, name, static_cast<const float*>(it->second.data()), static_cast<int64_t>(it->second.nbytes() / 4));
+      if (name == "embed_tokens.weight" && taken_rows && !embed_rows_.empty()) {  // its tokens' rows gathered: the others are zero
+        const int64_t width = rollout_.config().hidden, n = static_cast<int64_t>(embed_rows_.size());
+        DeviceBuffer ids(static_cast<size_t>(n) * 8), gathered(static_cast<size_t>(n * width) * 4);
+        copy_host_to_device(ids.data(), embed_rows_.data(), static_cast<size_t>(n) * 8);
+        kernels::embedding_gather_f32(static_cast<const float*>(it->second.data()), static_cast<const int64_t*>(ids.data()), static_cast<float*>(gathered.data()), n,
+                                      width);
+        taken_rows(part.index, name, static_cast<const float*>(gathered.data()), width, embed_rows_);
+      } else if (taken) {
+        taken(part.index, name, static_cast<const float*>(it->second.data()), static_cast<int64_t>(it->second.nbytes() / 4));
+      }
       // (the head's and the embeddings' are of sizes of their own, asked for once a trajectory: freed, not kept in
       // the pool, where they would hold the device's memory through the next trajectory's spans)
       if (name != "lm_head.weight" && name != "embed_tokens.weight") pool_[p].emplace(it->second.nbytes(), std::move(it->second));

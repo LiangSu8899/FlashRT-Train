@@ -18,6 +18,9 @@
 //              saved checkpoint the same bits as with the states in host memory
 //   budget     the same with the gradients' budget of host memory (Config::grad_host_bytes): every gradient in the
 //              file, and about half of them: the same bits again
+//   rows       the token embeddings' gradient of two trajectories a step, some rows each, given as its rows
+//              (accumulate_rows) against given whole: over two steps, in host memory, in the gradients' file and
+//              with the states in files, the accumulated gradient, the steps' results and every state the same bits
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -321,6 +324,66 @@ bool same_result(const qwen3_5::Optimizer::Result& a, const qwen3_5::Optimizer::
          std::memcmp(&a.predicted, &b.predicted, 8) == 0 && a.changed == b.changed;
 }
 
+// Two steps in which the token embeddings' gradient comes from two trajectories of some rows each (the others
+// zero, none -0, as the embeddings' backward leaves them), given whole (accumulate) or as its rows
+// (accumulate_rows); the other parameters' the same in both. What it leaves: the embeddings' accumulated gradient
+// before each step, every step's result and every state's arrays.
+struct RowsOutcome {
+  std::vector<float> grads, states;
+  std::vector<qwen3_5::Optimizer::Result> results;
+};
+
+RowsOutcome rows_run(const std::string& dir, const std::string& state_dir, int64_t grad_host_bytes, bool by_rows) {
+  qwen3_5::Rollout rollout(dir, 1, 512, 0, qwen3_5::Profile::fp32_stream, {});
+  qwen3_5::Optimizer::Config config;
+  config.state_dir = state_dir;
+  config.grad_host_bytes = grad_host_bytes;
+  qwen3_5::Optimizer opt(rollout, config);
+  const std::string embed = "embed_tokens.weight";
+  const int64_t width = rollout.config().hidden, count = static_cast<int64_t>(opt.view(0, embed).master.size()), table = count / width;
+  std::mt19937 rng(11);
+  std::normal_distribution<float> normal(0.0f, 1.0f);
+  RowsOutcome out;
+  for (int step = 1; step <= 2; ++step) {
+    for (const auto& [share, name] : opt.parameters()) {
+      if (name == embed) continue;
+      std::vector<float> g(opt.view(share, name).master.size());
+      for (auto& x : g) x = 0.02f * normal(rng);
+      opt.accumulate_host(share, name, g.data(), static_cast<int64_t>(g.size()));
+    }
+    for (int trajectory = 0; trajectory < 2; ++trajectory) {
+      std::vector<int64_t> rows;
+      for (int64_t r = 0; r < table; ++r)
+        if (rng() % 3 == 0 || (step == 2 && r == table - 1)) rows.push_back(r);
+      std::vector<float> dense(static_cast<size_t>(count), 0.0f), gathered;
+      for (const int64_t r : rows)
+        for (int64_t j = 0; j < width; ++j) {
+          float x = 0.02f * normal(rng);
+          if (x == 0.0f) x = 0.0f;  // (no -0)
+          dense[static_cast<size_t>(r * width + j)] = x;
+          gathered.push_back(x);
+        }
+      const std::vector<float>& given = by_rows ? gathered : dense;
+      DeviceBuffer d(given.size() * 4);
+      copy_host_to_device(d.data(), given.data(), given.size() * 4);
+      if (by_rows) {
+        opt.accumulate_rows(0, embed, static_cast<const float*>(d.data()), width, rows);
+      } else {
+        opt.accumulate(0, embed, static_cast<const float*>(d.data()), count);
+        opt.flush();
+      }
+    }
+    const auto v = opt.view(0, embed);
+    out.grads.insert(out.grads.end(), v.grad.begin(), v.grad.end());
+    out.results.push_back(opt.step(1e-3));
+  }
+  for (const auto& [share, name] : opt.parameters()) {
+    const auto v = opt.view(share, name);
+    for (const auto* a : {&v.master, &v.exp_avg, &v.exp_avg_sq}) out.states.insert(out.states.end(), a->begin(), a->end());
+  }
+  return out;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -358,6 +421,24 @@ int main(int argc, char** argv) {
         expect(placed && same && b_arrays && b_saved, text);
         std::filesystem::remove_all(states);
       }
+    }
+    // the embeddings' gradient as its rows: in host memory, in the file (every gradient there), the states in files
+    const std::string rows_states = std::string(argv[2]) + "/states_rows";
+    for (const auto& [where, budget] : std::vector<std::pair<std::string, int64_t>>{{"", 0}, {rows_states, 1}, {rows_states, 0}}) {
+      std::filesystem::remove_all(rows_states);
+      const RowsOutcome whole = rows_run(argv[1], where, budget, false);
+      std::filesystem::remove_all(rows_states);
+      const RowsOutcome rows = rows_run(argv[1], where, budget, true);
+      std::filesystem::remove_all(rows_states);
+      bool results = whole.results.size() == rows.results.size();
+      for (size_t i = 0; results && i < whole.results.size(); ++i) results = same_result(whole.results[i], rows.results[i]);
+      const bool grads = whole.grads.size() == rows.grads.size() && std::memcmp(whole.grads.data(), rows.grads.data(), whole.grads.size() * 4) == 0;
+      const bool arrays = whole.states.size() == rows.states.size() && std::memcmp(whole.states.data(), rows.states.data(), whole.states.size() * 4) == 0;
+      char text[400];
+      std::snprintf(text, sizeof text, "rows (%s): the embeddings' gradients of two steps (%zu values) %s, the steps' results %s, %zu state values %s",
+                    where.empty() ? "in host memory" : budget == 1 ? "in the file" : "states in files", whole.grads.size(), grads ? "the same bits" : "DIFFER",
+                    results ? "the same" : "DIFFER", whole.states.size(), arrays ? "the same bits" : "DIFFER");
+      expect(results && grads && arrays, text);
     }
   } catch (const std::exception& e) {
     std::fprintf(stderr, "error: %s\n", e.what());

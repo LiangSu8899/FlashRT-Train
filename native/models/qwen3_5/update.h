@@ -117,6 +117,9 @@ class Update {
   // so that a weight's gradient takes the sums of many rows at once (the token mixers' halves keep `chunk`).
   int64_t wide_chunk = 2048;
   std::function<void(int64_t share, const std::string& name, const float* gradient, int64_t count)> taken;
+  // When set, the token embeddings' gradient goes here instead: only the rows of the trajectory's tokens are not
+  // zero, those rows (ascending), `width` elements each, gathered one after the other at `gradient` (on the device).
+  std::function<void(int64_t share, const std::string& name, const float* gradient, int64_t width, const std::vector<int64_t>& rows)> taken_rows;
   // The sum over the shares of the squares of each share's settled gradients: the squared norm of a trajectory's
   // gradient, but for a whole parameter several shares give parts of (the head norms), whose parts' squares are
   // added rather than their sum's; the optimizer's norm is of the accumulated gradients.
@@ -230,6 +233,7 @@ class Update {
   std::map<std::string, double> report_parts_;  // seconds by part of the halves that time their parts
   // this backward's spans: their Gated DeltaNet layers, those taken, the least budget a span had and a layer's need
   int64_t take_wanted_ = 0, take_layers_ = 0, take_budget_ = -1, take_need_ = 0;
+  std::vector<int64_t> embed_rows_;  // the rows of the token embeddings' gradient this backward wrote (its tokens, ascending)
   int64_t rows_ = 0;
   int32_t session_ = 0;
   std::vector<int64_t> input_ids_, input_pos_;  // the trajectory's rows as given (pos [3][rows])

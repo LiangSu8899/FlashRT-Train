@@ -397,10 +397,14 @@ int frt_lm_update_set_optimizer(frt_lm_update* update, frt_lm_optimizer* optimiz
     need(update != nullptr, "frt_lm_update_set_optimizer: null update");
     if (optimizer == nullptr) {
       update->update->taken = nullptr;
+      update->update->taken_rows = nullptr;
       return;
     }
     qwen3_5::Optimizer* o = optimizer->optimizer.get();
     update->update->taken = [o](int64_t share, const std::string& name, const float* gradient, int64_t count) { o->accumulate(share, name, gradient, count); };
+    update->update->taken_rows = [o](int64_t share, const std::string& name, const float* gradient, int64_t width, const std::vector<int64_t>& rows) {
+      o->accumulate_rows(share, name, gradient, width, rows);
+    };
   });
 }
 

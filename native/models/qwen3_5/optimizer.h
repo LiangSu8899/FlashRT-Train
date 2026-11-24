@@ -72,6 +72,12 @@ class Optimizer {
   void flush();
   // The same from host memory.
   void accumulate_host(int64_t share, const std::string& name, const float* gradient, int64_t count);
+  // A gradient of which only some rows are not zero (the token embeddings'): `rows` (ascending) of `width` elements
+  // each, their values one after the other at `gradient` (on the share's device, written by work queued on its
+  // compute stream); the parameter's other rows have zeros. Only those rows are brought and added (in place in the
+  // gradients' file, a run of rows a read and a write). The same bits as accumulate() of the whole gradient: none
+  // of these gradients' elements is -0, so adding a zero leaves an element as it is. Returns once they are added.
+  void accumulate_rows(int64_t share, const std::string& name, const float* gradient, int64_t width, const std::vector<int64_t>& rows);
   // The image tower's parameters trained too (named model.visual.<name>, share -1 in view() and parameters()); the
   // tower must outlive the optimizer.
   void add_tower(Vision& tower);
