@@ -741,11 +741,15 @@ void Update::span(int64_t first, int64_t last) {
       for (const Lanes::Taken& t : l.spare) spare += static_cast<int64_t>(t.states.nbytes() + t.carried.nbytes() + t.rows.nbytes());
       budget = std::min(budget, static_cast<int64_t>(cuda_free_bytes()) + spare - kTakeMargin);
     }
+    for (int64_t i = first; i < last; ++i) take_wanted_ += c.full_attention[static_cast<size_t>(i)] ? 0 : 1;
+    if (take_budget_ < 0 || budget < take_budget_) take_budget_ = budget;
     for (int64_t i = last - 1; i >= first; --i) {
       if (c.full_attention[static_cast<size_t>(i)]) continue;
       int64_t need = 0;
       for (auto& owned : rollout_.parts_) need = std::max(need, bytes(*owned));
+      take_need_ = need;
       if (used + need > budget) break;
+      ++take_layers_;
       used += need;
       taking[static_cast<size_t>(i)] = 1;
       for (auto& owned : rollout_.parts_) {
@@ -2080,7 +2084,9 @@ void Update::settle(const std::string& prefix) {
     for (const std::string& name : names) {
       auto it = grads.find(name);
       if (taken) taken(part.index, name, static_cast<const float*>(it->second.data()), static_cast<int64_t>(it->second.nbytes() / 4));
-      pool_[p].emplace(it->second.nbytes(), std::move(it->second));
+      // (the head's and the embeddings' are of sizes of their own, asked for once a trajectory: freed, not kept in
+      // the pool, where they would hold the device's memory through the next trajectory's spans)
+      if (name != "lm_head.weight" && name != "embed_tokens.weight") pool_[p].emplace(it->second.nbytes(), std::move(it->second));
       grads.erase(it);
     }
   }
@@ -2141,6 +2147,14 @@ void Update::backward(const std::vector<float>& dense, const std::vector<int32_t
     cuda_synchronize();
     copy_host_to_device(adjoint_.data(), host.data(), adjoint_.nbytes());
   };
+  take_wanted_ = take_layers_ = take_need_ = 0;
+  take_budget_ = -1;
+  // the head's gradients made before the first span takes its layers' arrays (which leave the margin alone free);
+  // they are freed when settled (see settle)
+  for (auto& owned : rollout_.parts_) {
+    DeviceScope scope(owned->device);
+    grad_buffer(*owned, "lm_head.weight");
+  }
   for (int64_t s = spans - 1; s >= 0; --s) {
     const int64_t first = s * k, last = std::min(L, first + k);
     timed("span", [&] { span(first, last); });
@@ -2162,10 +2176,7 @@ void Update::backward(const std::vector<float>& dense, const std::vector<int32_t
       timed("settle", [&] { settle(layer_name(layer, "")); });
     }
   }
-  timed("embeddings", [&] {
-    embeddings();
-    settle("embed_tokens.weight");
-  });
+  // (before the embeddings' gradient is made: its memory)
   if (stride_ != 0) {  // the span's boundaries are of no more use
     DeviceScope scope(rollout_.lead_part().device);
     for (DeviceBuffer& b : tape_) b.reset();
@@ -2178,6 +2189,10 @@ void Update::backward(const std::vector<float>& dense, const std::vector<int32_t
     l.taken.clear();
     l.spare.clear();
   }
+  timed("embeddings", [&] {
+    embeddings();
+    settle("embed_tokens.weight");
+  });
   if (report) {
     double total = 0.0;
     for (const auto& [kind, sec] : seconds) total += sec;
@@ -2189,7 +2204,12 @@ void Update::backward(const std::vector<float>& dense, const std::vector<int32_t
     }
     std::fprintf(stderr, " | the least free memory a share's device:");
     for (const size_t bytes : least) std::fprintf(stderr, " %.2f", static_cast<double>(bytes) / (1 << 30));
-    std::fprintf(stderr, " GiB\n");
+    std::fprintf(stderr, " GiB");
+    if (take_wanted_ > 0)
+      std::fprintf(stderr, " | Gated DeltaNet layers taken from their spans: %lld of %lld (the least budget %.2f GiB, a layer %.2f GiB)",
+                   static_cast<long long>(take_layers_), static_cast<long long>(take_wanted_), static_cast<double>(take_budget_) / (1 << 30),
+                   static_cast<double>(take_need_) / (1 << 30));
+    std::fprintf(stderr, "\n");
   }
 }
 

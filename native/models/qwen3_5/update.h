@@ -228,6 +228,8 @@ class Update {
   int64_t attention_bytes_ = 0;  // the attention backward's budget for a call's probabilities (0: the default)
   bool report_ = false;                         // FRT_TRAIN_LM_UPDATE_REPORT for this backward
   std::map<std::string, double> report_parts_;  // seconds by part of the halves that time their parts
+  // this backward's spans: their Gated DeltaNet layers, those taken, the least budget a span had and a layer's need
+  int64_t take_wanted_ = 0, take_layers_ = 0, take_budget_ = -1, take_need_ = 0;
   int64_t rows_ = 0;
   int32_t session_ = 0;
   std::vector<int64_t> input_ids_, input_pos_;  // the trajectory's rows as given (pos [3][rows])
