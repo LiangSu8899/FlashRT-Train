@@ -211,7 +211,7 @@ class Update {
   bool prefetch_on_ = true;      // with the boundaries in a file: the next span's input read while a span is computed
   bool mixer_last_ = true;       // a span's last layer computed again through its mixer half only (its output is kept)
   bool delta_overlap_ = true;    // the Gated DeltaNet backward's history phase of a call beside the rule phase of the next
-  bool input_async_ = true;      // with the boundaries in a file: a span's input copied to the device beside its calls
+  bool input_async_ = false;     // with the boundaries in a file: a span's input copied to the device beside its calls (FRT_TRAIN_LM_SPAN_INPUT_ASYNC=1; by default at once, no slower on the target)
   bool wide_grads_ = true;       // the attention's and Gated DeltaNet halves' projections' gradients over groups of calls
                                  // (wide_chunk rows a product: a sum order of its own, as the MLP's and the head's)
   bool span_take_ = true;        // a span's Gated DeltaNet layers' states and rows taken for their backward (when they fit)
