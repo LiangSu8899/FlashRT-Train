@@ -2027,19 +2027,55 @@ void Update::backward(const std::vector<float>& dense, const std::vector<int32_t
   };
   const Config& c = rollout_.config();
   const int64_t L = c.layers, k = stride_ == 0 ? L : stride_, spans = (L + k - 1) / k;
+  // FRT_TRAIN_LM_DUMP_ADJOINT=<dir> (a diagnosis): the stream's adjoint at every boundary as the backward reaches it,
+  // fp32 [rows, hidden] in <dir>/adjoint_<boundary>.f32 (0: the embeddings' rows, 1 + 2 l: layer l's middle, 2 + 2 l:
+  // its output; 2 L the final norm's input)
+  const char* dump_dir = std::getenv("FRT_TRAIN_LM_DUMP_ADJOINT");
+  auto dump = [&](int64_t boundary) {
+    if (dump_dir == nullptr) return;
+    DeviceScope scope(rollout_.lead_part().device);
+    cuda_synchronize();
+    std::vector<float> host(adjoint_.nbytes() / 4);
+    copy_device_to_host(host.data(), adjoint_.data(), adjoint_.nbytes());
+    const std::string path = std::string(dump_dir) + "/adjoint_" + std::to_string(boundary) + ".f32";
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (f == nullptr || std::fwrite(host.data(), 4, host.size(), f) != host.size()) throw std::runtime_error("update: writing " + path);
+    std::fclose(f);
+  };
+  // FRT_TRAIN_LM_INJECT_ADJOINT=<dir> (with the dump, a diagnosis): before each layer's backward, the stream's adjoint
+  // at its output replaced by <dir>/adjoint_<boundary>.f32 when there is one (a host's): each layer's dump is then its
+  // backward of that adjoint, its own error apart from the layers' above
+  const char* inject_dir = std::getenv("FRT_TRAIN_LM_INJECT_ADJOINT");
+  auto inject = [&](int64_t boundary) {
+    if (inject_dir == nullptr) return;
+    const std::string path = std::string(inject_dir) + "/adjoint_" + std::to_string(boundary) + ".f32";
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) return;
+    std::vector<float> host(adjoint_.nbytes() / 4);
+    const size_t got = std::fread(host.data(), 4, host.size(), f);
+    std::fclose(f);
+    if (got != host.size()) throw std::runtime_error("update: " + path + " is not the trajectory's adjoint");
+    DeviceScope scope(rollout_.lead_part().device);
+    cuda_synchronize();
+    copy_host_to_device(adjoint_.data(), host.data(), adjoint_.nbytes());
+  };
   for (int64_t s = spans - 1; s >= 0; --s) {
     const int64_t first = s * k, last = std::min(L, first + k);
     timed("span", [&] { span(first, last); });
     if (last == L) {
       timed("head", [&] { head(dense, rows, tokens, values); });
+      dump(2 * L);
       timed("settle", [&] {
         settle("lm_head.weight");
         settle("norm.weight");
       });
     }
     for (int64_t layer = last - 1; layer >= first; --layer) {
+      inject(2 * layer + 2);
       timed("mlp", [&] { mlp(layer); });
+      dump(1 + 2 * layer);
       timed(c.full_attention[static_cast<size_t>(layer)] ? "attention" : "delta", [&] { mixer(layer); });
+      dump(2 * layer);
       timed("settle", [&] { settle(layer_name(layer, "")); });
     }
   }
