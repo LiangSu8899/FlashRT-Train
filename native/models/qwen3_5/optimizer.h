@@ -34,7 +34,10 @@
 // Where the states live. The gradients accumulate in host memory (fp32, one array a state). The masters and the two
 // moments are in host memory too, or, for a model whose states do not fit there (a 27B model's are 324 GB), in three
 // files of a directory on a local disk (Config::state_dir), every state at an offset of a multiple of 4 KiB, read
-// and written a slice at a time with direct I/O. The arithmetic is the same either way: the same bits.
+// and written a slice at a time with direct I/O. With the files, the gradients may have a budget of host memory
+// (Config::grad_host_bytes; a 27B model's are 108 GB): the states whose gradients come first in a step take it, the
+// others' accumulate in a fourth file (grad.f32, the same offsets), a stage read, added to and written back as it
+// arrives. The arithmetic is the same in every place: the same bits.
 //
 // The image tower (add_tower): its parameters are fp32 and computed with as they are, so each is its own master; a
 // step takes the tower's accumulated gradients (Vision::backward) with the decoder's into the global norm, and writes
@@ -47,6 +50,10 @@ class Optimizer {
     double beta1 = 0.9, beta2 = 0.999, eps = 1e-8, weight_decay = 0.01;
     double max_grad_norm = 1.0;  // <= 0: no clipping
     std::string state_dir;       // empty: the masters and moments in host memory; a directory: in files there
+    // the accumulated gradients' room in host memory, bytes: 0 no budget, every one there, its array kept from step
+    // to step; > 0 (with state_dir) a state's there while the step's so far fit, the others' in the state files'
+    // grad.f32, and the host arrays freed after every step (the rollout between two steps takes the memory)
+    int64_t grad_host_bytes = 0;
   };
   static constexpr int64_t kSlice = int64_t{1} << 25;  // elements of a parameter on the device at a time
 
@@ -86,6 +93,13 @@ class Optimizer {
   // cleared (torch: a parameter without a gradient is not stepped).
   Result step(double lr);
   int64_t steps() const { return steps_; }
+  // The gradients' budget of host memory from the next step's first gradient on (Config::grad_host_bytes).
+  void set_grad_host_bytes(int64_t bytes);
+  // Where the gradients of the step being accumulated (or of the last step, after it) are: bytes in host memory and
+  // in the file.
+  std::pair<int64_t, int64_t> grad_placement() const {
+    return grad_host_used_ + grad_file_used_ > 0 ? std::pair<int64_t, int64_t>{grad_host_used_, grad_file_used_} : last_placement_;
+  }
   bool direct_io() const { return direct_; }  // the state files are read and written with direct I/O
 
   // The masters as a checkpoint: every tensor of the rollout's checkpoint files (model*.safetensors) into one
@@ -116,6 +130,8 @@ class Optimizer {
     HostArray& operator=(const HostArray&) = delete;
     HostArray(HostArray&& other) noexcept : data_(std::exchange(other.data_, nullptr)), size_(std::exchange(other.size_, 0)) {}
     void allocate(size_t n);  // n floats (kept when it already holds n)
+    void release();
+    static size_t bytes_of(size_t n);  // what n floats take
     float* data() const { return data_; }
     size_t size() const { return size_; }
 
@@ -132,10 +148,11 @@ class Optimizer {
     std::vector<float> master, exp_avg, exp_avg_sq;  // in host memory (no state_dir)
     int64_t offset = 0;                              // in the files (state_dir): bytes
     HostArray grad;
+    bool spilled = false;  // the step's gradient is in the gradients' file (at offset), not in grad
     bool has_grad = false;
     int64_t step = 0;
   };
-  enum Kind { kMaster = 0, kExpAvg = 1, kExpAvgSq = 2 };
+  enum Kind { kMaster = 0, kExpAvg = 1, kExpAvgSq = 2, kGrad = 3 };  // kGrad: in the files only
   State& state(int64_t share, const std::string& name);
   // n elements of a state's array from element `first` into / out of `host` (a slice's buffer: page-locked, 4 KiB
   // aligned, room for kSlice elements, which the files' direct I/O may read or write a little past n into)
@@ -144,19 +161,25 @@ class Optimizer {
   std::vector<float> read_all(Kind kind, const State& s) const;
   // a piece of a gradient arriving: the first of the step's gradients of the state is copied, the others added
   void add(State& s, bool fresh, int64_t first, const float* host, int64_t n);
+  // the state's first gradient of the step: its place (host memory within the budget, or the file)
+  void place(State& s);
+  double squares_of(const State& s) const;  // its gradient's sum of squares in fp64 (sum_squares' bits)
   // The new values of the parameter's elements [first, first + n) in every share that holds it, from the masters
   // after the step (host): bf16 parameters the masters rounded; an fp32 one (A_log, dt_bias) the masters as the
   // profile keeps it (under fp32_stream rounded through bf16, as the rollout loads it); a norm's widened copy for the
   // fp32 stream with them. Adds to the result's predicted change and count of changed weights (from the masters
   // before the step and the gradient).
-  void write_back(State& s, const float* before, const float* after, int64_t first, int64_t n, Result& r);
+  void write_back(State& s, const float* before, const float* after, const float* grad, int64_t first, int64_t n, Result& r);
 
   Rollout& rollout_;
   Config config_;
   std::vector<State> states_;                                // by name, then share
   std::map<std::pair<std::string, int64_t>, size_t> index_;  // (name, any holder share) -> state
   int64_t steps_ = 0;
-  int files_[3] = {-1, -1, -1};  // master, exp_avg, exp_avg_sq (state_dir)
+  int files_[4] = {-1, -1, -1, -1};  // master, exp_avg, exp_avg_sq, grad (state_dir)
+  int64_t grad_host_used_ = 0, grad_file_used_ = 0;  // the step's gradients' bytes in host memory, in the file
+  std::pair<int64_t, int64_t> last_placement_{0, 0};  // the last step's
+  HostArray spill_;  // a stage of a gradient in the file, read and written back (kStage floats)
   bool direct_ = false;          // the files are opened for direct I/O
   // a slice's three arrays read (and written back) at once, a thread each: the disk takes more at once than one
   // stream of requests gives it (FRT_TRAIN_LM_OPTIMIZER_PARALLEL_IO=0: one after another)

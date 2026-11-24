@@ -163,6 +163,8 @@ typedef struct frt_lm_optimizer_config {
   double beta1, beta2, eps, weight_decay;
   double max_grad_norm;  /* <= 0: no clipping */
   const char* state_dir; /* null or empty: the masters and moments in host memory; a directory: in files there */
+  int64_t grad_host_bytes; /* 0: the accumulated gradients in host memory; > 0 (with state_dir): their budget there,
+                              the others in the state files (models/qwen3_5/optimizer.h) */
 } frt_lm_optimizer_config;
 
 typedef struct frt_lm_optimizer_result {
@@ -186,6 +188,10 @@ int frt_lm_optimizer_step(frt_lm_optimizer* optimizer, double lr, frt_lm_optimiz
 /* The masters as a checkpoint directory a decoder can be made from (model.safetensors and the checkpoint's other
  * files). */
 int frt_lm_optimizer_save(frt_lm_optimizer* optimizer, const char* dir);
+/* The gradients' budget of host memory (frt_lm_optimizer_config.grad_host_bytes) from the next step on; and where the
+ * step's gradients so far (or the last step's) are, bytes in host memory and in the file. */
+int frt_lm_optimizer_set_grad_host_bytes(frt_lm_optimizer* optimizer, int64_t bytes);
+int frt_lm_optimizer_grad_placement(frt_lm_optimizer* optimizer, int64_t* host_bytes, int64_t* file_bytes);
 
 /* The family's image tower (models/qwen3_5/vision.h): images to the rows a session is given in place of its image
  * tokens' embeddings (frt_lm_rows.embeds of an fp32 decoder; a bf16 decoder takes them rounded). It is its own

@@ -30,6 +30,35 @@ from flashrt_train import lm
 from flashrt_train.lm_rl import rollout, update
 
 
+def host_room() -> int:
+    """Bytes of memory this process may still take: the host's available memory, and under a memory cgroup (v2) its
+    limit less what it holds that the kernel cannot reclaim (the other processes of the container count)."""
+    room = None
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    room = int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    try:
+        with open("/sys/fs/cgroup/memory.max") as f:
+            limit = f.read().strip()
+        if limit != "max":
+            stat = {}
+            with open("/sys/fs/cgroup/memory.stat") as f:
+                for line in f:
+                    key, value = line.split()
+                    stat[key] = int(value)
+            held = sum(stat.get(k, 0) for k in ("anon", "shmem", "kernel_stack", "pagetables", "slab_unreclaimable", "sock", "percpu"))
+            room = int(limit) - held if room is None else min(room, int(limit) - held)
+    except (OSError, ValueError):
+        pass
+    if room is None:
+        raise RuntimeError("--grad-host-gb auto: no MemAvailable in /proc/meminfo")
+    return room
+
+
 def sample_of(t: rollout.Trajectory, encode) -> update.Sample:
     """The update's view of a trajectory; its image rows encoded again when the update reaches it (encode: the
     collector's, the rollout's tower and pixels: the same bits)."""
@@ -57,7 +86,14 @@ def main() -> None:
     p.add_argument("--longest-rows", type=int, default=100000, help="a trajectory of more rows takes --longest-stride")
     p.add_argument("--longest-stride", type=int, default=1)
     p.add_argument("--boundary-dir", default=None, help="a directory on a local disk for the kept boundaries of every trajectory with a stride")
+    p.add_argument("--grad-host-gb", default=None,
+                   help="the accumulated gradients' budget of host memory (GB; with --state-dir), the others in the state files; 'auto': at every step's "
+                        "update, the memory this process may still take less --grad-host-reserve-gb. Default: every gradient in host memory")
+    p.add_argument("--grad-host-reserve-gb", type=float, default=32.0, help="with --grad-host-gb auto: the memory left for the update's other arrays and the "
+                                                                              "machine's other processes")
     a = p.parse_args()
+    if a.grad_host_gb is not None and not a.state_dir:
+        p.error("--grad-host-gb needs --state-dir (the gradients past the budget go to the state files)")
     if a.heads <= 0:
         p.error("the update centers its scores over the sampler's head: --heads k")
     if a.n < 2:
@@ -65,7 +101,8 @@ def main() -> None:
     collector = rollout.Collector(a, keep_images=True)
     decoder = collector.decoder
     t0 = time.time()
-    optimizer = lm.Optimizer(decoder, state_dir=a.state_dir)
+    fixed = a.grad_host_gb is not None and a.grad_host_gb != "auto"
+    optimizer = lm.Optimizer(decoder, state_dir=a.state_dir, grad_host_bytes=int(float(a.grad_host_gb) * 1e9) if fixed else 0)
     tower = None if a.frozen_tower else collector.tower
     if tower is not None:
         optimizer.add_vision(tower.vision)
@@ -86,11 +123,18 @@ def main() -> None:
             samples = [sample_of(t, collector.encode) for t in trajectories if t.end_reason != "lost" and t.head_ids]
             collector.server.forget()  # the update takes the sessions
             print(f"step {step}: {len(trajectories)} trajectories in {collected:.0f} s, {sum(int(t.success) for t in trajectories)} succeeded; the update of {len(samples)}", flush=True)
+            if a.grad_host_gb == "auto":
+                room = host_room()
+                budget = max(int(room - a.grad_host_reserve_gb * 1e9), 1)
+                optimizer.set_grad_host_bytes(budget)
+                print(f"the gradients' budget of host memory {budget / 1e9:.1f} GB (room {room / 1e9:.1f} GB, reserve {a.grad_host_reserve_gb:.0f} GB)", flush=True)
             stats = update.update_step(decoder, optimizer, samples, a.lr, collector.chat.image_pad, a.chunk, a.stride, check=a.check,
                                        log=lambda text: print(text, flush=True), tower=tower, pixel_dtype=a.pixel_dtype, long_rows=a.long_rows,
                                        long_stride=a.long_stride, boundary_dir=a.boundary_dir, short_rows=a.short_rows, longest_rows=a.longest_rows,
                                        longest_stride=a.longest_stride)
             collector.server.forget()  # the weights changed
+            in_host, in_file = optimizer.grad_placement()
+            stats["grad_bytes"] = {"host": in_host, "file": in_file}
             for t in trajectories:
                 t.frames = []
             record = {"step": step, "episodes": episodes, "trajectories": len(trajectories), "success": sum(int(t.success) for t in trajectories),

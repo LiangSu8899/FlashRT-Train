@@ -51,16 +51,23 @@ void parallel_slices(int64_t n, F&& f, int64_t grain = kGrain) {
   for (auto& th : pool) th.join();
 }
 
-// The sum of squares of a host array in fp64: pieces of a fixed size summed in order, the pieces' sums in order
-// (the same bits whatever the threads).
-double sum_squares(const float* x, int64_t n) {
+// The sums of squares in fp64 of a host array's pieces of a fixed size (each summed in order), appended to `parts`.
+void square_parts(const float* x, int64_t n, std::vector<double>& parts) {
   const int64_t pieces = (n + kGrain - 1) / kGrain;
-  std::vector<double> part(static_cast<size_t>(std::max<int64_t>(pieces, 1)), 0.0);
+  const size_t at = parts.size();
+  parts.resize(at + static_cast<size_t>(std::max<int64_t>(pieces, 1)), 0.0);
   parallel_slices(n, [&](int64_t first, int64_t last) {
     double s = 0.0;
     for (int64_t i = first; i < last; ++i) s += static_cast<double>(x[i]) * x[i];
-    part[static_cast<size_t>(first / kGrain)] = s;
+    parts[at + static_cast<size_t>(first / kGrain)] = s;
   });
+}
+
+// The sum of squares of a host array in fp64: pieces of a fixed size summed in order, the pieces' sums in order
+// (the same bits whatever the threads, and whether the array is given at once or in runs of a multiple of kGrain).
+double sum_squares(const float* x, int64_t n) {
+  std::vector<double> part;
+  square_parts(x, n, part);
   double total = 0.0;
   for (const double p : part) total += p;
   return total;
@@ -166,6 +173,7 @@ void fill(const Sources& sources, const std::vector<Piece>& pieces, int64_t widt
 }  // namespace
 
 Optimizer::Optimizer(Rollout& rollout, const Config& config) : rollout_(rollout), config_(config) {
+  if (config_.grad_host_bytes > 0 && config_.state_dir.empty()) throw std::runtime_error("optimizer: a budget of host memory for the gradients needs the state files (state_dir)");
   if (const char* how = std::getenv("FRT_TRAIN_LM_OPTIMIZER_PARALLEL_IO")) parallel_io_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_OPTIMIZER_KEEP_BUFFERS")) keep_buffers_ = std::string(how) != "0";
   report_ = std::getenv("FRT_TRAIN_LM_UPDATE_REPORT") != nullptr;
@@ -207,10 +215,10 @@ Optimizer::Optimizer(Rollout& rollout, const Config& config) : rollout_(rollout)
       s.offset = bytes;
       bytes += aligned(s.count * 4);
     }
-    const char* names[3] = {"master.f32", "exp_avg.f32", "exp_avg_sq.f32"};
+    const char* names[4] = {"master.f32", "exp_avg.f32", "exp_avg_sq.f32", "grad.f32"};
     // direct I/O where the file system has it: a step reads and writes the states once, the page cache is no help
     auto open_all = [&](int flags) {
-      for (int k = 0; k < 3; ++k) {
+      for (int k = 0; k < 4; ++k) {
         const std::string path = config_.state_dir + "/" + names[k];
         files_[k] = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | flags, 0644);
         if (files_[k] < 0) {
@@ -224,7 +232,7 @@ Optimizer::Optimizer(Rollout& rollout, const Config& config) : rollout_(rollout)
     };
     direct_ = open_all(O_DIRECT);
     if (!direct_) open_all(0);
-    for (const int fd : files_)  // a file of holes: the moments start at zero
+    for (const int fd : files_)  // a file of holes: the moments start at zero (the gradients' file: the space, unused but past the budget)
       if (::ftruncate(fd, bytes) != 0) throw std::runtime_error(std::string("optimizer: cannot size the state files: ") + std::strerror(errno));
     file_bytes_ = bytes;
   }
@@ -323,12 +331,22 @@ void Optimizer::flush() {
 
 Optimizer::HostArray::~HostArray() { std::free(data_); }
 
+size_t Optimizer::HostArray::bytes_of(size_t n) {
+  constexpr size_t kPage = size_t{2} << 20;
+  return (std::max<size_t>(n, 1) * sizeof(float) + kPage - 1) / kPage * kPage;
+}
+
+void Optimizer::HostArray::release() {
+  std::free(std::exchange(data_, nullptr));
+  size_ = 0;
+}
+
 void Optimizer::HostArray::allocate(size_t n) {
   if (n == size_) return;
   std::free(std::exchange(data_, nullptr));
   size_ = 0;
   constexpr size_t kPage = size_t{2} << 20;
-  const size_t bytes = (std::max<size_t>(n, 1) * sizeof(float) + kPage - 1) / kPage * kPage;
+  const size_t bytes = bytes_of(n);
   data_ = static_cast<float*>(std::aligned_alloc(kPage, bytes));
   if (data_ == nullptr) throw std::runtime_error("optimizer: out of host memory for the gradients");
   ::madvise(data_, bytes, MADV_HUGEPAGE);  // a hint: without it (or without the kernel's support) small pages
@@ -336,6 +354,7 @@ void Optimizer::HostArray::allocate(size_t n) {
 }
 
 void Optimizer::read(Kind kind, const State& s, int64_t first, int64_t n, float* host) const {
+  if (kind == kGrad && files_[0] < 0) throw std::runtime_error("optimizer: the gradients' file without the state files");
   if (files_[0] < 0) {
     const std::vector<float>& v = kind == kMaster ? s.master : kind == kExpAvg ? s.exp_avg : s.exp_avg_sq;
     std::memcpy(host, v.data() + first, static_cast<size_t>(n) * 4);
@@ -345,6 +364,7 @@ void Optimizer::read(Kind kind, const State& s, int64_t first, int64_t n, float*
 }
 
 void Optimizer::write(Kind kind, State& s, int64_t first, int64_t n, const float* host) {
+  if (kind == kGrad && files_[0] < 0) throw std::runtime_error("optimizer: the gradients' file without the state files");
   if (files_[0] < 0) {
     std::vector<float>& v = kind == kMaster ? s.master : kind == kExpAvg ? s.exp_avg : s.exp_avg_sq;
     std::memcpy(v.data() + first, host, static_cast<size_t>(n) * 4);
@@ -360,6 +380,47 @@ Optimizer::State& Optimizer::state(int64_t share, const std::string& name) {
 }
 
 void Optimizer::add(State& s, bool fresh, int64_t first, const float* host, int64_t n) {
+  if (s.spilled) {  // through a stage's buffer: read (the first: not), added to, written back
+    spill_.allocate(static_cast<size_t>(kStage));
+    float* g = spill_.data();
+    for (int64_t done = 0; done < n; done += kStage) {
+      const int64_t m = std::min(kStage, n - done);
+      // the run's reads or writes in a few parts at once (the disk takes more at once than one request gives it);
+      // every part but the last a multiple of 4 KiB
+      auto io = [&](bool writing) {
+        constexpr int64_t kParts = 4;
+        const int64_t per = ((m + kParts - 1) / kParts + 1023) / 1024 * 1024;
+        std::exception_ptr failed[kParts];
+        std::vector<std::thread> pool;
+        for (int64_t k = 0; k < kParts && k * per < m; ++k)
+          pool.emplace_back([&, k] {
+            const int64_t a = k * per, c = std::min(per, m - a);
+            try {
+              if (writing) {
+                write(kGrad, s, first + done + a, c, g + a);
+              } else {
+                read(kGrad, s, first + done + a, c, g + a);
+              }
+            } catch (...) {
+              failed[k] = std::current_exception();
+            }
+          });
+        for (auto& t : pool) t.join();
+        for (const auto& e : failed)
+          if (e) std::rethrow_exception(e);
+      };
+      if (fresh) {
+        parallel_slices(m, [&](int64_t a, int64_t b) { std::memcpy(g + a, host + done + a, static_cast<size_t>(b - a) * 4); });
+      } else {
+        io(false);
+        parallel_slices(m, [&](int64_t a, int64_t b) {
+          for (int64_t i = a; i < b; ++i) g[i] += host[done + i];
+        });
+      }
+      io(true);
+    }
+    return;
+  }
   float* g = s.grad.data() + first;
   if (fresh) {
     parallel_slices(n, [&](int64_t a, int64_t b) { std::memcpy(g + a, host + a, static_cast<size_t>(b - a) * 4); });
@@ -374,7 +435,7 @@ void Optimizer::accumulate(int64_t share, const std::string& name, const float* 
   State& s = state(share, name);
   if (count != s.count) throw std::runtime_error("optimizer: a gradient of " + s.name + " of another size than the parameter");
   const bool fresh = !s.has_grad;
-  if (fresh) s.grad.allocate(static_cast<size_t>(count));  // here, before the adder writes it
+  if (fresh) place(s);  // here, before the adder writes it
   s.has_grad = true;
   DeviceScope scope(rollout_.parts_.at(static_cast<size_t>(share))->device);
   start_adder();
@@ -397,9 +458,41 @@ void Optimizer::accumulate_host(int64_t share, const std::string& name, const fl
   State& s = state(share, name);
   if (count != s.count) throw std::runtime_error("optimizer: a gradient of " + s.name + " of another size than the parameter");
   const bool fresh = !s.has_grad;
-  if (fresh) s.grad.allocate(static_cast<size_t>(count));
+  if (fresh) place(s);
   add(s, fresh, 0, gradient, count);
   s.has_grad = true;
+}
+
+void Optimizer::set_grad_host_bytes(int64_t bytes) {
+  flush();
+  if (bytes > 0 && files_[0] < 0) throw std::runtime_error("optimizer: a budget of host memory for the gradients needs the state files (state_dir)");
+  config_.grad_host_bytes = bytes;
+}
+
+void Optimizer::place(State& s) {
+  const size_t bytes = HostArray::bytes_of(static_cast<size_t>(s.count));
+  s.spilled = config_.grad_host_bytes > 0 && grad_host_used_ + static_cast<int64_t>(bytes) > config_.grad_host_bytes;
+  if (s.spilled) {
+    grad_file_used_ += s.count * 4;
+  } else {
+    s.grad.allocate(static_cast<size_t>(s.count));
+    grad_host_used_ += static_cast<int64_t>(bytes);
+  }
+}
+
+double Optimizer::squares_of(const State& s) const {
+  if (!s.spilled) return sum_squares(s.grad.data(), static_cast<int64_t>(s.grad.size()));
+  static_assert(kSlice % kGrain == 0, "a run of the file is whole pieces of the sum");
+  std::vector<double> part;
+  const Aligned buffer(std::min(kSlice, s.count) * 4);
+  for (int64_t first = 0; first < s.count; first += kSlice) {
+    const int64_t n = std::min(kSlice, s.count - first);
+    read(kGrad, s, first, n, buffer.data);
+    square_parts(buffer.data, n, part);
+  }
+  double total = 0.0;
+  for (const double p : part) total += p;
+  return total;
 }
 
 void Optimizer::add_tower(Vision& tower) {
@@ -455,18 +548,19 @@ void Optimizer::take_tower_gradients() {
     if (s.tower_name.empty()) continue;
     const float* g = tower_->grad(s.tower_name);
     if (g == nullptr) continue;
-    s.grad.allocate(static_cast<size_t>(s.count));
+    s.grad.allocate(static_cast<size_t>(s.count));  // (in host memory, whatever the budget: the tower's are small)
+    s.spilled = false;
     copy_device_to_host(s.grad.data(), g, static_cast<size_t>(s.count) * 4);
     s.has_grad = true;
   }
 }
 
-void Optimizer::write_back(State& s, const float* before, const float* after, int64_t first, int64_t n, Result& r) {
+void Optimizer::write_back(State& s, const float* before, const float* after, const float* grads, int64_t first, int64_t n, Result& r) {
   if (!s.tower_name.empty()) {  // fp32, computed with as it is: the master is the value
     const int64_t pieces = (n + kGrain - 1) / kGrain;
     std::vector<double> predicted(static_cast<size_t>(std::max<int64_t>(pieces, 1)), 0.0);
     std::vector<int64_t> changed(predicted.size(), 0);
-    const float* grad = s.grad.data() + first;
+    const float* grad = grads;
     parallel_slices(n, [&](int64_t a, int64_t b) {
       double sum = 0.0;
       int64_t count = 0;
@@ -514,7 +608,7 @@ void Optimizer::write_back(State& s, const float* before, const float* after, in
   const int64_t pieces = (n + kGrain - 1) / kGrain;
   std::vector<double> predicted(static_cast<size_t>(std::max<int64_t>(pieces, 1)), 0.0);
   std::vector<int64_t> changed(predicted.size(), 0);
-  const float* grad = s.grad.data() + first;
+  const float* grad = grads;
   parallel_slices(n, [&](int64_t a, int64_t b) {
     double sum = 0.0;
     int64_t count = 0;
@@ -561,7 +655,7 @@ Optimizer::Result Optimizer::step(double lr) {
   // the global norm: a parameter's sum of squares in fp64, the parameters' in their order
   double squares = 0.0;
   for (const State& s : states_)
-    if (s.has_grad) squares += sum_squares(s.grad.data(), static_cast<int64_t>(s.grad.size()));
+    if (s.has_grad) squares += squares_of(s);
   r.norm = std::sqrt(squares);
   const auto t_norm = Clock::now();
   double read_busy = 0.0, write_busy = 0.0, in_copies = 0.0, step_out = 0.0, back_busy = 0.0;  // (the report's)
@@ -593,9 +687,12 @@ Optimizer::Result Optimizer::step(double lr) {
     int64_t largest = 1;
     for (const Job& job : jobs) largest = std::max(largest, job.n);
     const size_t bytes_max = static_cast<size_t>(aligned(largest * 4));  // what a slice's direct read or write may take
-    std::array<std::array<PinnedBuffer, 4>, kSets> sets;
+    bool any_spilled = false;
+    for (const Job& job : jobs) any_spilled = any_spilled || job.s->spilled;
+    std::array<std::array<PinnedBuffer, 5>, kSets> sets;  // master before, after, the two moments, a gradient from the file
     for (auto& set : sets)
-      for (auto& b : set) b = PinnedBuffer(bytes_max);
+      for (size_t k = 0; k < set.size(); ++k)
+        if (k < 4 || any_spilled) set[k] = PinnedBuffer(bytes_max);
     auto host = [&](size_t j, int k) { return static_cast<float*>(sets[j % kSets][static_cast<size_t>(k)].data()); };
     std::mutex mu;
     std::condition_variable cv;
@@ -618,15 +715,16 @@ Optimizer::Result Optimizer::step(double lr) {
       }
       cv.notify_all();
     };
-    // a slice's three arrays: one after another, or (files and parallel_io_) at once, a thread each
-    auto three = [&](auto&& each) {
+    // a slice's three arrays (four: a gradient from the file): one after another, or (files and parallel_io_) at
+    // once, a thread each
+    auto three = [&](auto&& each, int arrays = 3) {
       if (!parallel_io_ || files_[0] < 0) {
-        for (int k = 0; k < 3; ++k) each(k);
+        for (int k = 0; k < arrays; ++k) each(k);
         return;
       }
-      std::exception_ptr failed[3];
-      std::thread others[2];
-      for (int k = 1; k < 3; ++k)
+      std::exception_ptr failed[4];
+      std::thread others[3];
+      for (int k = 1; k < arrays; ++k)
         others[k - 1] = std::thread([&, k] {
           try {
             each(k);
@@ -639,7 +737,8 @@ Optimizer::Result Optimizer::step(double lr) {
       } catch (...) {
         failed[0] = std::current_exception();
       }
-      for (auto& t : others) t.join();
+      for (auto& t : others)
+        if (t.joinable()) t.join();
       for (const auto& e : failed)
         if (e) std::rethrow_exception(e);
     };
@@ -649,7 +748,7 @@ Optimizer::Result Optimizer::step(double lr) {
           if (!wait_for([&] { return j < written + kSets; })) return;  // the set's last slice written back
           const Job& job = jobs[j];
           const auto t0 = Clock::now();
-          three([&](int k) { read(static_cast<Kind>(k), *job.s, job.first, job.n, host(j, k == 0 ? 0 : k + 1)); });
+          three([&](int k) { read(static_cast<Kind>(k), *job.s, job.first, job.n, host(j, k == 0 ? 0 : k == 3 ? 4 : k + 1)); }, job.s->spilled ? 4 : 3);
           read_busy += sec(t0, Clock::now());
           advance(read_count);
         }
@@ -685,7 +784,8 @@ Optimizer::Result Optimizer::step(double lr) {
         const size_t bytes = static_cast<size_t>(job.n) * 4;
         const auto t0 = Clock::now();
         copy_host_to_device(b[0].data(), host(j, 0), bytes);
-        copy_host_to_device(b[1].data(), s.grad.data() + job.first, bytes);
+        const float* grad = s.spilled ? host(j, 4) : s.grad.data() + job.first;
+        copy_host_to_device(b[1].data(), grad, bytes);
         copy_host_to_device(b[2].data(), host(j, 2), bytes);
         copy_host_to_device(b[3].data(), host(j, 3), bytes);
         const auto t1 = Clock::now();
@@ -695,7 +795,7 @@ Optimizer::Result Optimizer::step(double lr) {
         copy_device_to_host(host(j, 2), b[2].data(), bytes);
         copy_device_to_host(host(j, 3), b[3].data(), bytes);
         const auto t2 = Clock::now();
-        write_back(s, host(j, 0), host(j, 1), job.first, job.n, r);
+        write_back(s, host(j, 0), host(j, 1), grad, job.first, job.n, r);
         in_copies += sec(t0, t1);
         step_out += sec(t1, t2);
         back_busy += sec(t2, Clock::now());
@@ -713,10 +813,18 @@ Optimizer::Result Optimizer::step(double lr) {
   if (report_)
     std::fprintf(stderr,
                  "optimizer step: %.2f s: flush %.2f, norm %.2f, %zu slices %.2f (reads %.2f, writes %.2f, busy: in copies %.2f, step and out %.2f, "
-                 "write back %.2f)%s%s\n",
+                 "write back %.2f)%s%s; the gradients %.2f GB in host memory, %.2f GB in the file\n",
                  sec(t_start, Clock::now()), sec(t_start, t_flushed), sec(t_flushed, t_norm), slices, sec(t_norm, Clock::now()), read_busy, write_busy, in_copies,
-                 step_out, back_busy, parallel_io_ ? "" : " [one array at a time]", keep_buffers_ ? "" : " [buffers each slice]");
-  for (State& s : states_) s.has_grad = false;
+                 step_out, back_busy, parallel_io_ ? "" : " [one array at a time]", keep_buffers_ ? "" : " [buffers each slice]", grad_host_used_ / 1e9,
+                 grad_file_used_ / 1e9);
+  for (State& s : states_) {
+    s.has_grad = false;
+    s.spilled = false;
+    if (config_.grad_host_bytes > 0) s.grad.release();
+  }
+  if (config_.grad_host_bytes > 0) spill_.release();
+  last_placement_ = {grad_host_used_, grad_file_used_};
+  grad_host_used_ = grad_file_used_ = 0;
   if (tower_ != nullptr) tower_->zero_grads();
   return r;
 }
@@ -817,7 +925,11 @@ Optimizer::View Optimizer::view(int64_t share, const std::string& name) const {
   out.master = read_all(kMaster, s);
   out.exp_avg = read_all(kExpAvg, s);
   out.exp_avg_sq = read_all(kExpAvgSq, s);
-  out.grad.assign(s.grad.data(), s.grad.data() + s.grad.size());
+  if (s.spilled && s.has_grad) {
+    out.grad = read_all(kGrad, s);
+  } else {
+    out.grad.assign(s.grad.data(), s.grad.data() + s.grad.size());
+  }
   out.step = s.step;
   out.has_grad = s.has_grad;
   return out;

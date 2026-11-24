@@ -16,6 +16,8 @@
 //              the same bits
 //   files      the same run with the states in files (Config::state_dir): every step's result, every state and the
 //              saved checkpoint the same bits as with the states in host memory
+//   budget     the same with the gradients' budget of host memory (Config::grad_host_bytes): every gradient in the
+//              file, and about half of them: the same bits again
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -83,17 +85,21 @@ struct Outcome {
   std::vector<qwen3_5::Optimizer::Result> results;
   std::vector<float> states;
   std::vector<uint8_t> saved;
+  std::vector<std::pair<int64_t, int64_t>> placement;  // every step's gradients: bytes in host memory, in the file
+  size_t trained = 0;
 };
 
-Outcome run(const std::string& dir, const std::string& scratch, int shares, const std::string& state_dir) {
+Outcome run(const std::string& dir, const std::string& scratch, int shares, const std::string& state_dir, int64_t grad_host_bytes = 0) {
   const int device = current_device();
   const std::vector<int> devices = shares == 2 ? std::vector<int>{device, device} : std::vector<int>{};
   qwen3_5::Rollout rollout(dir, 1, 512, 0, qwen3_5::Profile::fp32_stream, devices);
   qwen3_5::Optimizer::Config config;
   config.state_dir = state_dir;
+  config.grad_host_bytes = grad_host_bytes;
   qwen3_5::Optimizer opt(rollout, config);
   const auto params = opt.parameters();
   Outcome outcome;
+  outcome.trained = params.size();
   char text[320];
   std::printf("-- shares %d, states %s: %zu trained states\n", shares, state_dir.empty() ? "in host memory" : (opt.direct_io() ? "in files (direct I/O)" : "in files"), params.size());
 
@@ -164,6 +170,7 @@ Outcome run(const std::string& dir, const std::string& scratch, int shares, cons
     for (const auto& [share, name] : params) before[std::to_string(share) + "/" + name] = weights_of(rollout, share, name);
     const qwen3_5::Optimizer::Result r = opt.step(lr);
     outcome.results.push_back(r);
+    outcome.placement.push_back(opt.grad_placement());
     {
       double predicted = 0.0;
       int64_t changed = 0;
@@ -262,7 +269,7 @@ Outcome run(const std::string& dir, const std::string& scratch, int shares, cons
   }
 
   // hand-over
-  const std::string out = scratch + "/saved_" + std::to_string(shares) + (state_dir.empty() ? "" : "_files");
+  const std::string out = scratch + "/saved_" + std::to_string(shares) + (state_dir.empty() ? "" : "_files") + (grad_host_bytes > 0 ? "_budget" : "");
   std::filesystem::remove_all(out);
   opt.save(out);
   qwen3_5::Rollout fresh(out, 1, 512, 0, qwen3_5::Profile::fp32_stream, devices);
@@ -331,11 +338,26 @@ int main(int argc, char** argv) {
       for (size_t i = 0; results && i < memory.results.size(); ++i) results = same_result(memory.results[i], files.results[i]);
       const bool arrays = memory.states.size() == files.states.size() && std::memcmp(memory.states.data(), files.states.data(), memory.states.size() * 4) == 0;
       const bool saved = !memory.saved.empty() && memory.saved == files.saved;
-      char text[256];
+      char text[400];
       std::snprintf(text, sizeof text, "files (shares %d): the steps' results %s, %zu state values %s, the saved checkpoint (%zu bytes) %s", shares, results ? "the same" : "DIFFER",
                     memory.states.size(), arrays ? "the same bits" : "DIFFER", memory.saved.size(), saved ? "the same bytes" : "DIFFERS");
       expect(results && arrays && saved, text);
       std::filesystem::remove_all(states);
+      // the gradients' budget: none fits (every one in the file), about half of the states' (2 MiB pages each)
+      for (const int64_t budget : {int64_t{1}, static_cast<int64_t>(memory.trained / 2) * (int64_t{2} << 20)}) {
+        const Outcome b = run(argv[1], argv[2], shares, states, budget);
+        bool same = memory.results.size() == b.results.size();
+        for (size_t i = 0; same && i < memory.results.size(); ++i) same = same_result(memory.results[i], b.results[i]);
+        const bool b_arrays = memory.states.size() == b.states.size() && std::memcmp(memory.states.data(), b.states.data(), memory.states.size() * 4) == 0;
+        const bool b_saved = !memory.saved.empty() && memory.saved == b.saved;
+        const auto [in_host, in_file] = b.placement.empty() ? std::pair<int64_t, int64_t>{0, 0} : b.placement.back();
+        const bool placed = budget == 1 ? in_host == 0 && in_file > 0 : in_host > 0 && in_host <= budget && in_file > 0;
+        std::snprintf(text, sizeof text, "budget %lld B (shares %d): gradients %lld B in host memory, %lld B in the file; the steps' results %s, %zu state values %s, the saved checkpoint %s",
+                      static_cast<long long>(budget), shares, static_cast<long long>(in_host), static_cast<long long>(in_file), same ? "the same" : "DIFFER", memory.states.size(),
+                      b_arrays ? "the same bits" : "DIFFER", b_saved ? "the same bytes" : "DIFFERS");
+        expect(placed && same && b_arrays && b_saved, text);
+        std::filesystem::remove_all(states);
+      }
     }
   } catch (const std::exception& e) {
     std::fprintf(stderr, "error: %s\n", e.what());

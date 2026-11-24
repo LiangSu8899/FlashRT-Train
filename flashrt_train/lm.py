@@ -403,7 +403,8 @@ class Update:
 
 
 class _OptimizerConfig(ctypes.Structure):
-    _fields_ = [(name, ctypes.c_double) for name in ("beta1", "beta2", "eps", "weight_decay", "max_grad_norm")] + [("state_dir", ctypes.c_char_p)]
+    _fields_ = [(name, ctypes.c_double) for name in ("beta1", "beta2", "eps", "weight_decay", "max_grad_norm")] + [("state_dir", ctypes.c_char_p),
+                                                                                                                 ("grad_host_bytes", ctypes.c_int64)]
 
 
 class _OptimizerResult(ctypes.Structure):
@@ -415,14 +416,15 @@ class Optimizer:
     """The update's optimizer (native/models/qwen3_5/optimizer.h): torch.optim.AdamW's foreach step on fp32 masters of
     the decoder's parameters after the global norm is clipped; a step rewrites the decoder's weights. Defaults: the
     recipe's (verl's actor optimizer as PEAR runs it). state_dir: the masters and the moments in files there (a local
-    disk) instead of host memory, for a model whose states do not fit it; the gradients accumulate in host memory."""
+    disk) instead of host memory, for a model whose states do not fit it; the gradients accumulate in host memory, or
+    with grad_host_bytes (and state_dir) within that budget there and the others in the state files."""
 
     def __init__(self, decoder: Decoder, beta1: float = 0.9, beta2: float = 0.999, eps: float = 1e-8, weight_decay: float = 0.01,
-                 max_grad_norm: float = 1.0, state_dir: Optional[str] = None) -> None:
+                 max_grad_norm: float = 1.0, state_dir: Optional[str] = None, grad_host_bytes: int = 0) -> None:
         lib = decoder._lib
         lib.frt_lm_optimizer_destroy.argtypes = [ctypes.c_void_p]
         lib.frt_lm_optimizer_destroy.restype = None
-        config = _OptimizerConfig(beta1, beta2, eps, weight_decay, max_grad_norm, state_dir.encode() if state_dir else None)
+        config = _OptimizerConfig(beta1, beta2, eps, weight_decay, max_grad_norm, state_dir.encode() if state_dir else None, int(grad_host_bytes))
         handle = ctypes.c_void_p()
         _check(lib.frt_lm_optimizer_create(decoder._handle, ctypes.byref(config), ctypes.byref(handle)))
         self._lib, self._handle, self._decoder = lib, handle, decoder
@@ -446,6 +448,16 @@ class Optimizer:
 
     def save(self, directory: str) -> None:
         _check(self._lib.frt_lm_optimizer_save(self._handle, directory.encode()))
+
+    def set_grad_host_bytes(self, n: int) -> None:
+        """The gradients' budget of host memory from the next step on (0: none, all of them there)."""
+        _check(self._lib.frt_lm_optimizer_set_grad_host_bytes(self._handle, ctypes.c_int64(int(n))))
+
+    def grad_placement(self) -> tuple:
+        """(bytes in host memory, bytes in the file) of the step's gradients so far, or of the last step's."""
+        host, file = ctypes.c_int64(), ctypes.c_int64()
+        _check(self._lib.frt_lm_optimizer_grad_placement(self._handle, ctypes.byref(host), ctypes.byref(file)))
+        return host.value, file.value
 
     def add_vision(self, vision: "Vision") -> None:
         """The image tower's parameters trained too: a step takes the gradients its backward accumulated."""

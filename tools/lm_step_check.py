@@ -1,7 +1,7 @@
 """An update step on a small model, end to end through the Python path, without simulators: the decoder samples its
 own trajectories, the update phase (flashrt_train.lm_rl.update) runs on them, and the step is read.
 
-  lm_step_check.py --model DIR [--shares 1|2] [--lr 1e-4] [--tower] [--long | --file] [--state-dir DIR]
+  lm_step_check.py --model DIR [--shares 1|2] [--lr 1e-4] [--tower] [--long | --file] [--state-dir DIR [--grad-host-bytes N]]
 
 The trajectories: three groups of four, each trajectory two turns (a prompt, an answer, an injected turn, an
 answer) with mixed rewards in every group, the sampler's top-8 heads kept; a fourth group of two with one reward
@@ -19,7 +19,8 @@ tools/dump_reference_lm_vision.py --make-tiny --out-hidden <the decoder's width>
 every turn shows an image and the tower is trained too. --long: every trajectory takes the long path (stride 1, the
 kept boundaries in a file, the caches made for the update). --file: every trajectory takes stride 2 with its kept
 boundaries in a file (the place of a trajectory with a stride when a boundary directory is given). --state-dir: the
-optimizer's states in files there.
+optimizer's states in files there; --grad-host-bytes: the gradients' budget of host memory, the others in the state
+files (the step's bits are printed: two runs that differ in the budget alone give the same).
 """
 import argparse
 import json
@@ -42,6 +43,7 @@ def main() -> int:
     ap.add_argument("--long", action="store_true")
     ap.add_argument("--file", action="store_true")
     ap.add_argument("--state-dir", default=None)
+    ap.add_argument("--grad-host-bytes", type=int, default=0, help="with --state-dir: the gradients' budget of host memory (the others in the state files)")
     ap.add_argument("--frozen-decoder", action="store_true", help="with --tower: the step moves the tower alone")
     a = ap.parse_args()
     failures = 0
@@ -130,7 +132,7 @@ def main() -> int:
         samples.append(update_mod.Sample(**{**s0.__dict__, "reward": 1.0, "group": "same", "name": f"same{j}"}))
     server.forget()
 
-    opt = lm.Optimizer(dec, state_dir=a.state_dir)
+    opt = lm.Optimizer(dec, state_dir=a.state_dir, grad_host_bytes=a.grad_host_bytes)
     if tower:
         opt.add_vision(tower.vision)
     extra = {}
@@ -146,6 +148,9 @@ def main() -> int:
     text = (f"step: {out['kept']} of {out['samples']} trajectories in {out['kept_groups']} of {out['groups']} groups; lr {a.lr:g}, norm {out['norm']:.4f}, "
             f"{out['parameters']} states, {out['changed']} weights changed; the loss {out['loss']:+.6e} -> {out['loss_after']:+.6e}: change {out['measured']:+.4e}, "
             f"predicted {out['predicted']:+.4e} (ratio {ratio:.3f}; the tower's part {out['predicted_tower']:+.4e}, {out['changed_tower']} weights)")
+    in_host, in_file = opt.grad_placement()
+    print(f"note  the step's bits: norm {out['norm']!r}, predicted {out['predicted']!r}, changed {out['changed']}, loss after {out['loss_after']!r}; "
+          f"the gradients {in_host} B in host memory, {in_file} B in the file")
     if a.frozen_decoder:
         print("note  " + text + " (the tower alone)")
     elif a.lr >= 1e-4:

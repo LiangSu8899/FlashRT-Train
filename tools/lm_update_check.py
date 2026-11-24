@@ -3,7 +3,7 @@ against what the rollout recorded, and how long each takes.
 
   lm_update_check.py --model DIR --run DIR [--devices 0,1] [--profile fp32_stream] [--chunk 256] [--stride 8]
                      [--limit 1] [--max-tokens 12000] [--min-tokens 0] [--vision native|host] [--pixel-dtype bf16] [--keep]
-                     [--twice] [--step [--lr 1e-6] [--state-dir DIR] [--group-by all|index] [--rewards 1,0,...]]
+                     [--twice] [--step [--lr 1e-6] [--state-dir DIR [--grad-host-gb G]] [--group-by all|index] [--rewards 1,0,...]]
                      [--long-rows 40000 --long-stride 2 --boundary-dir DIR] [--ab "VAR=a,VAR2=b;VAR=c" --rounds 2]
 
 A trajectory of the loop (flashrt_train.lm_rl.rollout --heads k --save-frames) is given to lm.Update's forward
@@ -23,7 +23,8 @@ same bits (the devices run the shares at once; a race between them shows here fi
 
 --step makes the chosen trajectories one batch of an update step instead (flashrt_train.lm_rl.update: advantages
 within groups of --group-by, every trajectory one group with all, the episode's with index; the optimizer's step,
-its states in --state-dir or host memory), scores the batch again after the step and prints the loss's change next
+its states in --state-dir or host memory; --grad-host-gb: the gradients' budget of host memory, the others in the
+state files), scores the batch again after the step and prints the loss's change next
 to the step's first-order prediction. --rewards gives the chosen trajectories (in their order, shortest first) other
 rewards than their success: a check of the step's arithmetic on trajectories whose groups would have no variance.
 With the native tower the step trains it too (its backward from the image rows' adjoint), unless --frozen-tower.
@@ -101,6 +102,7 @@ def main():
     ap.add_argument("--step", action="store_true")
     ap.add_argument("--lr", type=float, default=1e-6)
     ap.add_argument("--state-dir", default=None)
+    ap.add_argument("--grad-host-gb", type=float, default=0.0, help="with --state-dir: the gradients' budget of host memory (0: none, all of them there)")
     ap.add_argument("--group-by", default="all", choices=["all", "index"])
     ap.add_argument("--rewards", default=None)
     ap.add_argument("--frozen-tower", action="store_true")
@@ -148,7 +150,7 @@ def main():
 
     if a.step:
         t0 = time.time()
-        optimizer = lm.Optimizer(decoder, state_dir=a.state_dir)
+        optimizer = lm.Optimizer(decoder, state_dir=a.state_dir, grad_host_bytes=max(int(a.grad_host_gb * 1e9), 1) if a.grad_host_gb > 0 else 0)
         trained_tower = tower if a.vision == "native" and not a.frozen_tower else None
         if trained_tower is not None:
             optimizer.add_vision(trained_tower.vision)
@@ -170,6 +172,8 @@ def main():
         out = update_step.update_step(decoder, optimizer, samples, a.lr, image_token, a.chunk, a.stride, check=True, log=lambda text: print(text, flush=True),
                                       tower=trained_tower, pixel_dtype=a.pixel_dtype, long_rows=a.long_rows, long_stride=a.long_stride, boundary_dir=a.boundary_dir,
                                       short_rows=a.short_rows, longest_rows=a.longest_rows, longest_stride=a.longest_stride)
+        in_host, in_file = optimizer.grad_placement()
+        out["grad_bytes"] = {"host": in_host, "file": in_file}
         print("STEP " + json.dumps(out), flush=True)
         if "measured" in out:
             print(f"the batch's loss {out['loss']:+.6e} -> {out['loss_after']:+.6e}: change {out['measured']:+.4e}, the step's first-order prediction "

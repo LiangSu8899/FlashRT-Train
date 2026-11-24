@@ -381,6 +381,8 @@ int frt_lm_optimizer_create(frt_lm* lm, const frt_lm_optimizer_config* config, f
     qwen3_5::Optimizer::Config c;
     c.beta1 = config->beta1, c.beta2 = config->beta2, c.eps = config->eps, c.weight_decay = config->weight_decay, c.max_grad_norm = config->max_grad_norm;
     if (config->state_dir != nullptr) c.state_dir = config->state_dir;
+    need(config->grad_host_bytes >= 0, "frt_lm_optimizer_create: a negative budget for the gradients");
+    c.grad_host_bytes = config->grad_host_bytes;
     auto o = std::make_unique<frt_lm_optimizer>();
     o->rollout = lm->rollout;
     o->optimizer = std::make_unique<qwen3_5::Optimizer>(*lm->rollout, c);
@@ -407,6 +409,22 @@ int frt_lm_optimizer_step(frt_lm_optimizer* optimizer, double lr, frt_lm_optimiz
     need(optimizer != nullptr && result != nullptr, "frt_lm_optimizer_step: null argument");
     const qwen3_5::Optimizer::Result r = optimizer->optimizer->step(lr);
     *result = frt_lm_optimizer_result{r.norm, r.coefficient, r.skipped ? 1 : 0, r.parameters, r.predicted, r.changed, r.predicted_tower, r.changed_tower};
+  });
+}
+
+int frt_lm_optimizer_set_grad_host_bytes(frt_lm_optimizer* optimizer, int64_t bytes) {
+  return guarded([&] {
+    need(optimizer != nullptr && bytes >= 0, "frt_lm_optimizer_set_grad_host_bytes: null optimizer or a negative budget");
+    optimizer->optimizer->set_grad_host_bytes(bytes);
+  });
+}
+
+int frt_lm_optimizer_grad_placement(frt_lm_optimizer* optimizer, int64_t* host_bytes, int64_t* file_bytes) {
+  return guarded([&] {
+    need(optimizer != nullptr && host_bytes != nullptr && file_bytes != nullptr, "frt_lm_optimizer_grad_placement: null argument");
+    const auto [host, file] = optimizer->optimizer->grad_placement();
+    *host_bytes = host;
+    *file_bytes = file;
   });
 }
 
