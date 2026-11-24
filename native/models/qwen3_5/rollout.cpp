@@ -210,6 +210,13 @@ void Rollout::resize_pool(int64_t rows) {
     synchronize_device(part->device);
     for (auto& entry : step_graphs_) graph_destroy(entry.second.graph[part->index], entry.second.exec[part->index]);
     for (auto& entry : draft_graphs_) graph_destroy(entry.second.graph[part->index], entry.second.exec[part->index]);
+    // the calls' arenas and the attention's scratch as small as they began: grown for the widest call so far (a
+    // prefill's), they grow again to the next calls' (an update's chunks are narrower)
+    part->arena->release(0);
+    part->arena->resize(1 << 20);
+    part->draft_arena->release(0);
+    part->draft_arena->resize(1 << 20);
+    part->scratch.reset();
     for (int64_t i = 0; i < c.layers; ++i) {
       if (!c.full_attention[static_cast<size_t>(i)]) continue;
       part->keys[static_cast<size_t>(i)].reset();

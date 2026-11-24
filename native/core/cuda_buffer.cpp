@@ -221,7 +221,18 @@ bool enable_peer_access(int a, int b) {
 
 DeviceBuffer::DeviceBuffer(size_t nbytes) : nbytes_(nbytes) {
   if (nbytes_ > 0) {
-    check_cuda(cudaMalloc(&ptr_, nbytes_), "cudaMalloc");
+    const cudaError status = cudaMalloc(&ptr_, nbytes_);
+    if (status != cudaSuccess) {  // what was asked for, and what the device had
+      cudaGetLastError();
+      ptr_ = nullptr;
+      int device = -1;
+      size_t free_bytes = 0, total_bytes = 0;
+      cudaGetDevice(&device);
+      cudaMemGetInfo(&free_bytes, &total_bytes);
+      const char* name = cudaGetErrorName(status);
+      throw std::runtime_error(std::string("cudaMalloc failed: ") + (name ? name : "unknown cuda error") + " (" + std::to_string(nbytes_) + " bytes on device " +
+                               std::to_string(device) + "; " + std::to_string(free_bytes) + " of " + std::to_string(total_bytes) + " bytes free)");
+    }
     cudaGetDevice(&device_);
   }
 }

@@ -11,6 +11,7 @@
 #include <chrono>
 #include <numeric>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -455,6 +456,7 @@ void Update::forward(const SessionRows& rows, const std::vector<int64_t>& target
     if (rows.embed_at != nullptr && rows.embed_at[r] >= 0) ids_[static_cast<size_t>(r)] = -1;
   }
   const size_t boundary_bytes = static_cast<size_t>(T * H) * 4;
+  if (adjoint_.nbytes() != boundary_bytes) release_rows();
   {
     DeviceScope scope(lead.device);
     tape_.clear();
@@ -844,6 +846,20 @@ void Update::span(int64_t first, int64_t last) {
 
 void Update::zero_async(void* p, size_t nbytes) {
   if (nbytes) check_cuda(cudaMemsetAsync(p, 0, nbytes, static_cast<cudaStream_t>(compute_stream())), "cudaMemsetAsync");
+}
+
+void Update::release_rows() {
+  for (auto& owned : rollout_.parts_) {
+    if (static_cast<size_t>(owned->index) >= lanes_.size()) break;
+    DeviceScope scope(owned->device);
+    Lanes& l = lanes_[static_cast<size_t>(owned->index)];
+    for (DeviceBuffer* b : {&l.h, &l.gy, &l.dh, &l.peer, &l.keys, &l.values, &l.d_keys, &l.d_values, &l.states, &l.carried, &l.gdn_rows}) b->reset();
+    l.taken.clear();
+    l.spare.clear();
+  }
+  DeviceScope scope(rollout_.lead_part().device);
+  adjoint_.reset();
+  spare_.reset();
 }
 
 void Update::lanes(int64_t rows) {
@@ -2078,11 +2094,18 @@ void Update::backward(const std::vector<float>& dense, const std::vector<int32_t
   std::map<std::string, double> seconds;
   // (with the report on, every piece ends with the devices synchronized: a piece's time is its devices', at the
   // cost of the overlap of one piece's end with the next one's start)
+  // and each device's least free memory after a piece (what the pieces keep: the arrays they free are not seen)
+  std::vector<size_t> least(rollout_.parts_.size(), SIZE_MAX);
   auto timed = [&](const char* kind, const std::function<void()>& piece) {
     const auto t0 = std::chrono::steady_clock::now();
     piece();
     if (report) rollout_.sync();
     seconds[kind] += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (report)
+      for (auto& owned : rollout_.parts_) {
+        DeviceScope scope(owned->device);
+        least[static_cast<size_t>(owned->index)] = std::min(least[static_cast<size_t>(owned->index)], cuda_free_bytes());
+      }
   };
   const Config& c = rollout_.config();
   const int64_t L = c.layers, k = stride_ == 0 ? L : stride_, spans = (L + k - 1) / k;
@@ -2164,7 +2187,9 @@ void Update::backward(const std::vector<float>& dense, const std::vector<int32_t
       std::fprintf(stderr, " | the halves' parts on the first device:");
       for (const auto& [kind, sec] : report_parts_) std::fprintf(stderr, " %s %.2f", kind.c_str(), sec);
     }
-    std::fprintf(stderr, "\n");
+    std::fprintf(stderr, " | the least free memory a share's device:");
+    for (const size_t bytes : least) std::fprintf(stderr, " %.2f", static_cast<double>(bytes) / (1 << 30));
+    std::fprintf(stderr, " GiB\n");
   }
 }
 

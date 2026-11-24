@@ -115,7 +115,8 @@ class Rollout {
   int64_t pool_rows() const { return pool_blocks_ * block_size_; }
   // The attention caches made again for `rows` rows over all sessions (every session must be empty): an update that
   // takes one session for a long trajectory gives the rollout's caches back for the time it runs. The calls' graphs
-  // name the caches' memory: they are dropped and captured again as calls come.
+  // name the caches' memory: they are dropped and captured again as calls come. The calls' arenas and the attention's
+  // scratch are made small again too (the next calls grow them to their own sizes).
   void resize_pool(int64_t rows);
   ~Rollout();
   int64_t shares() const { return static_cast<int64_t>(parts_.size()); }

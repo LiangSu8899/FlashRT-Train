@@ -183,6 +183,11 @@ class Update {
     void* finished = nullptr;  // a share: its calls of the half are done (dh is complete)
   };
   void lanes(int64_t rows);  // for a trajectory of `rows` rows
+  // A trajectory of another length: the arrays sized by the last one's rows (the lanes', the kept and taken Gated
+  // DeltaNet rows, the stream's adjoints) freed before this one's are made. Made first, the two trajectories' arrays
+  // would be held at once, and the span's take, which sizes itself by the memory left, would leave less for the rest.
+  // Where the arrays lie changes, not what is computed in them.
+  void release_rows();
   void begin_half(const std::string& norm, const float* x, const float* g);
   // the shares' dh added on the first share, then the norm's backward over every row: g_x = g_through + the norm's
   // input adjoint
