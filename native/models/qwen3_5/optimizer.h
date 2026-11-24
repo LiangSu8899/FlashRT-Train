@@ -164,6 +164,9 @@ class Optimizer {
   // the state's first gradient of the step: its place (host memory within the budget, or the file)
   void place(State& s);
   double squares_of(const State& s) const;  // its gradient's sum of squares in fp64 (sum_squares' bits)
+  // n elements of a state's gradient in the file from element `first` (a multiple of 1024) into / out of g (4 KiB
+  // aligned, room for n rounded up to 1024), in a few parts at once: the disk takes more at once than one request
+  void grad_io(bool writing, const State& s, int64_t first, int64_t n, float* g) const;
   // The new values of the parameter's elements [first, first + n) in every share that holds it, from the masters
   // after the step (host): bf16 parameters the masters rounded; an fp32 one (A_log, dt_bias) the masters as the
   // profile keeps it (under fp32_stream rounded through bf16, as the rollout loads it); a norm's widened copy for the

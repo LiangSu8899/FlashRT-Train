@@ -385,39 +385,15 @@ void Optimizer::add(State& s, bool fresh, int64_t first, const float* host, int6
     float* g = spill_.data();
     for (int64_t done = 0; done < n; done += kStage) {
       const int64_t m = std::min(kStage, n - done);
-      // the run's reads or writes in a few parts at once (the disk takes more at once than one request gives it);
-      // every part but the last a multiple of 4 KiB
-      auto io = [&](bool writing) {
-        constexpr int64_t kParts = 4;
-        const int64_t per = ((m + kParts - 1) / kParts + 1023) / 1024 * 1024;
-        std::exception_ptr failed[kParts];
-        std::vector<std::thread> pool;
-        for (int64_t k = 0; k < kParts && k * per < m; ++k)
-          pool.emplace_back([&, k] {
-            const int64_t a = k * per, c = std::min(per, m - a);
-            try {
-              if (writing) {
-                write(kGrad, s, first + done + a, c, g + a);
-              } else {
-                read(kGrad, s, first + done + a, c, g + a);
-              }
-            } catch (...) {
-              failed[k] = std::current_exception();
-            }
-          });
-        for (auto& t : pool) t.join();
-        for (const auto& e : failed)
-          if (e) std::rethrow_exception(e);
-      };
       if (fresh) {
         parallel_slices(m, [&](int64_t a, int64_t b) { std::memcpy(g + a, host + done + a, static_cast<size_t>(b - a) * 4); });
       } else {
-        io(false);
+        grad_io(false, s, first + done, m, g);
         parallel_slices(m, [&](int64_t a, int64_t b) {
           for (int64_t i = a; i < b; ++i) g[i] += host[done + i];
         });
       }
-      io(true);
+      grad_io(true, s, first + done, m, g);
     }
     return;
   }
@@ -480,6 +456,26 @@ void Optimizer::place(State& s) {
   }
 }
 
+void Optimizer::grad_io(bool writing, const State& s, int64_t first, int64_t n, float* g) const {
+  if (files_[kGrad] < 0) throw std::runtime_error("optimizer: the gradients' file without the state files");
+  constexpr int64_t kParts = 4;
+  const int64_t per = ((n + kParts - 1) / kParts + 1023) / 1024 * 1024;  // elements: a multiple of 4 KiB
+  std::exception_ptr failed[kParts];
+  std::vector<std::thread> pool;
+  for (int64_t k = 0; k < kParts && k * per < n; ++k)
+    pool.emplace_back([&, k] {
+      const int64_t a = k * per, c = std::min(per, n - a);
+      try {
+        transfer(writing, files_[kGrad], g + a, aligned(c * 4), s.offset + (first + a) * 4);
+      } catch (...) {
+        failed[k] = std::current_exception();
+      }
+    });
+  for (auto& t : pool) t.join();
+  for (const auto& e : failed)
+    if (e) std::rethrow_exception(e);
+}
+
 double Optimizer::squares_of(const State& s) const {
   if (!s.spilled) return sum_squares(s.grad.data(), static_cast<int64_t>(s.grad.size()));
   static_assert(kSlice % kGrain == 0, "a run of the file is whole pieces of the sum");
@@ -487,7 +483,7 @@ double Optimizer::squares_of(const State& s) const {
   const Aligned buffer(std::min(kSlice, s.count) * 4);
   for (int64_t first = 0; first < s.count; first += kSlice) {
     const int64_t n = std::min(kSlice, s.count - first);
-    read(kGrad, s, first, n, buffer.data);
+    grad_io(false, s, first, n, buffer.data);
     square_parts(buffer.data, n, part);
   }
   double total = 0.0;
