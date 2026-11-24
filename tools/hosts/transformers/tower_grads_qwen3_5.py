@@ -2,7 +2,7 @@
 transformers, autograd from the log-probabilities back through the decoder and the image tower.
 
   tower_grads_qwen3_5.py <checkpoint dir> <the engine's file> <out file> [--form fp32|stream] [--max-memory 76GiB]
-                         [--one-card] [--layers N]
+                         [--one-card] [--layers N] [--decoder-grads 0,31,63]
 
 The rows, positions, pixel values and generated rows are the engine's file's; the image rows are this host's own
 tower's output from those pixel values. --form:
@@ -13,7 +13,8 @@ tower's output from those pixel values. --form:
 The layers are spread over the visible cards (accelerate's device map; --one-card: the whole model on the current
 card); every layer is recomputed in the backward (gradient checkpointing).
 --layers N: the decoder's first N layers only (as the engine's --layers). --dump-adjoints DIR: the stream's adjoint
-at every layer's input (grads_of's dump_dir).
+at every layer's input (grads_of's dump_dir). --decoder-grads: the listed decoder layers' parameters' gradients too
+(decoder.layers.<i>.<parameter>, fp32; a bf16 model's are bf16 values), each taken to host memory as it is whole.
 The out file has the engine file's keys (lm_tower_check.py compare reads them). grads_of() is the computation, for a
 script that loads the model otherwise (a trainer's own form).
 """
@@ -27,7 +28,7 @@ import torch
 from safetensors.torch import load_file, save_file
 
 
-def grads_of(model, rows, head_operands_bf16=False, autocast_dtype=None, image_rows_bf16=False, dump_dir=None, inject_dir=None):
+def grads_of(model, rows, head_operands_bf16=False, autocast_dtype=None, image_rows_bf16=False, dump_dir=None, inject_dir=None, decoder_layers=()):
     """The loss -(1/N) sum log p over the scored rows, its gradients: a dict in lm_tower_check.py's layout.
     image_rows_bf16: the tower's output rounded to bf16 before it joins the rows (a bf16 model's merge casts it to the
     embeddings' dtype; under the stream profile the lookup is widened to fp32, so the rounding is written out).
@@ -35,7 +36,7 @@ def grads_of(model, rows, head_operands_bf16=False, autocast_dtype=None, image_r
     dump_dir/adjoint_<boundary>.f32 (2 l: layer l's input, 2 L: the final norm's; the engine's
     FRT_TRAIN_LM_DUMP_ADJOINT numbering). inject_dir (with dump_dir): the gradient arriving at every layer's output
     replaced by inject_dir/adjoint_<boundary>.f32 (the engine's FRT_TRAIN_LM_INJECT_ADJOINT): each layer's dump is its
-    backward of that adjoint."""
+    backward of that adjoint. decoder_layers: those layers' parameters' gradients too, decoder.layers.<i>.<name>."""
     lm = model.model.language_model
     visual = model.model.visual
     for p in model.parameters():
@@ -48,7 +49,15 @@ def grads_of(model, rows, head_operands_bf16=False, autocast_dtype=None, image_r
     ids, pos = rows["input_ids"].to(dev), rows["position_ids"].to(dev)
     image_rows, scoring, targets = rows["image_rows"].to(dev), rows["scoring"], rows["targets"]
     ctx = torch.autocast("cuda", dtype=autocast_dtype) if autocast_dtype is not None else torch.autocast("cuda", enabled=False)
-    taken, arrived, handles = {}, {}, []
+    taken, arrived, handles, decoder = {}, {}, [], {}
+    for i in decoder_layers:  # each gradient to host memory once whole (a device holds one at a time)
+        for name, p in lm.layers[i].named_parameters():
+            p.requires_grad_(True)
+
+            def moved(param, name=f"layers.{i}.{name}"):
+                decoder[name] = param.grad.detach().float().cpu()
+                param.grad = None
+            handles.append(p.register_post_accumulate_grad_hook(moved))
     if dump_dir:  # each boundary's tensor of the first forward (checkpointing calls a layer again in the backward)
         def take(boundary):
             def hook(module, args, kwargs):
@@ -98,6 +107,8 @@ def grads_of(model, rows, head_operands_bf16=False, autocast_dtype=None, image_r
     for name, p in visual.named_parameters():
         if p.grad is not None:
             out["grad." + name] = p.grad.float().cpu()
+    for name, g in decoder.items():
+        out["decoder." + name] = g
     return out
 
 
@@ -128,6 +139,7 @@ def main():
     ap.add_argument("--dump-adjoints", default=None, help="a directory: the stream's adjoint at every layer's input")
     ap.add_argument("--tf32", action="store_true", help="TF32 on (a perturbation of the fp32 form: how much its result moves)")
     ap.add_argument("--inject-adjoints", default=None, help="a directory: every layer's output given its adjoint from there")
+    ap.add_argument("--decoder-grads", default="", help="decoder layers (comma separated) whose parameters' gradients the file has too")
     a = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = a.tf32
     torch.backends.cudnn.allow_tf32 = a.tf32
@@ -162,11 +174,11 @@ def main():
     model.train()  # (checkpointing is the training mode's; the model has no dropout)
     rows = load_file(a.engine)
     out = grads_of(model, rows, head_operands_bf16=a.form == "stream", image_rows_bf16=a.form == "stream", dump_dir=a.dump_adjoints,
-                   inject_dir=a.inject_adjoints)
+                   inject_dir=a.inject_adjoints, decoder_layers=[int(x) for x in a.decoder_grads.split(",")] if a.decoder_grads else ())
     save_file({k: v.contiguous() for k, v in out.items()}, a.out, metadata={"source": f"transformers {a.form}"})
     adj = out["adjoint"]
     print(f"{a.form}: loss {float(out['loss'][0]):+.6f}; adjoint rms: image rows {float(adj[rows['image_rows']].pow(2).mean().sqrt()):.3e}, all rows {float(adj.pow(2).mean().sqrt()):.3e}; "
-          f"{sum(1 for k in out if k.startswith('grad.'))} tower gradients -> {a.out}", flush=True)
+          f"{sum(1 for k in out if k.startswith('grad.'))} tower gradients, {sum(1 for k in out if k.startswith('decoder.'))} decoder ones -> {a.out}", flush=True)
 
 
 if __name__ == "__main__":

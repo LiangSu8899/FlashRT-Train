@@ -2001,6 +2001,32 @@ void Update::settle(const std::string& prefix) {
       for (int64_t t = first_task[g]; t < first_task[g + 1]; ++t) sum += host[static_cast<size_t>(t)];
       squares_ += sum;
     }
+    // FRT_TRAIN_LM_DUMP_GRADS=<dir> (a diagnosis): a layer's settled gradients, of the layers
+    // FRT_TRAIN_LM_DUMP_GRADS_LAYERS lists (comma separated; unset: every layer), the share's slices fp32 in
+    // <dir>/<share>.<name>.f32
+    if (const char* grads_dir = std::getenv("FRT_TRAIN_LM_DUMP_GRADS"); grads_dir != nullptr && prefix.rfind("layers.", 0) == 0) {
+      const char* listed = std::getenv("FRT_TRAIN_LM_DUMP_GRADS_LAYERS");
+      bool wanted = listed == nullptr;
+      for (const char* at = listed; at != nullptr && *at != '\0' && !wanted;) {
+        char* end = nullptr;
+        const long layer = std::strtol(at, &end, 10);
+        if (end == at) break;
+        wanted = prefix == layer_name(layer, "");
+        at = *end == ',' ? end + 1 : end;
+      }
+      if (wanted) {
+        cuda_synchronize();
+        for (const std::string& name : names) {
+          DeviceBuffer& buffer = grads.at(name);
+          std::vector<float> host(buffer.nbytes() / 4);
+          copy_device_to_host(host.data(), buffer.data(), buffer.nbytes());
+          const std::string path = std::string(grads_dir) + "/" + std::to_string(part.index) + "." + name + ".f32";
+          FILE* f = std::fopen(path.c_str(), "wb");
+          if (f == nullptr || std::fwrite(host.data(), 4, host.size(), f) != host.size()) throw std::runtime_error("update: writing " + path);
+          std::fclose(f);
+        }
+      }
+    }
     if (keep) continue;
     for (const std::string& name : names) {
       auto it = grads.find(name);
