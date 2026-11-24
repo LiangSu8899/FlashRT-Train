@@ -274,7 +274,11 @@ Optimizer::~Optimizer() {
 
 void Optimizer::start_adder() {
   if (adder_.joinable()) return;
-  stages_.resize(kStages);
+  // FRT_TRAIN_LM_STAGES: the ring's stages (the devices go on while the adder is at most so many behind; the adds'
+  // order is the arrivals' whatever the count)
+  size_t stages = kStages;
+  if (const char* e = std::getenv("FRT_TRAIN_LM_STAGES"); e != nullptr && std::atoi(e) > 0) stages = static_cast<size_t>(std::atoi(e));
+  stages_.resize(stages);
   for (Stage& stage : stages_) {
     stage.buffer = PinnedBuffer(static_cast<size_t>(kStage) * 4);
     for (auto& part : rollout_.parts_) {
