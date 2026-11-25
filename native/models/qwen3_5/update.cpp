@@ -83,6 +83,7 @@ Update::Update(Rollout& rollout, int64_t chunk, int64_t stride) : rollout_(rollo
   if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_EVERY")) history_every_ = std::max(1, std::atoi(how));
   if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_AHEAD")) rule_ahead_ = std::string(how) == "1";
   if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_STAGED")) delta_staged_ = std::string(how) != "0";
+  if (const char* how = std::getenv("FRT_TRAIN_LM_CONV_WINDOW")) conv_window_ = std::string(how) != "0";
   if (const char* bytes = std::getenv("FRT_TRAIN_LM_ATTENTION_BYTES")) attention_bytes_ = std::atoll(bytes);
   if (const char* form = std::getenv("FRT_TRAIN_LM_DELTA_BACKWARD")) {
     if (std::string(form) != "plain" && std::string(form) != "columns") throw std::runtime_error("FRT_TRAIN_LM_DELTA_BACKWARD: plain or columns");
@@ -1969,6 +1970,7 @@ void Update::delta(int64_t layer) {
       conv.rows = R;
       conv.channels = C;
       conv.width = W;
+      conv.window = conv_window_;
       kernels::causal_conv_silu_backward_bf16(conv);
       std::swap(l.tail, l.tail_next);
       // the stacked projections' adjoint [qkv | z | b | a], rounded to bf16 as their output is

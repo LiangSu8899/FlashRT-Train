@@ -129,6 +129,46 @@ __global__ void conv_backward_weight_kernel(const uint16_t* x, int64_t pitch, co
   d_w[i] += acc;
 }
 
+// conv_backward_weight_kernel for a width of kWidth: a thread a channel, its taps' sums together, the inputs a window
+// of the last kWidth rows (each read once; the convolution of a row from the window as conv_at sums it). Each tap's
+// sum takes the same terms in the same order: the same bits.
+template <int kWidth>
+__global__ void conv_backward_weight_window_kernel(const uint16_t* x, int64_t pitch, const uint16_t* weight, const uint16_t* before, const float* d_out, float* d_w,
+                                                   int rows, int channels) {
+  const int c = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (c >= channels) return;
+  float w[kWidth], window[kWidth], acc[kWidth];
+  bool have[kWidth];  // the window's input exists (a row of the call or a carried input; else the tap takes no term)
+#pragma unroll
+  for (int j = 0; j < kWidth; ++j) {
+    w[j] = load_bf16(weight[static_cast<int64_t>(c) * kWidth + j]);
+    acc[j] = 0.0f;
+  }
+#pragma unroll
+  for (int j = 0; j < kWidth - 1; ++j) {  // the inputs before row 0
+    have[j] = before != nullptr;
+    window[j] = before != nullptr ? load_bf16(before[static_cast<int64_t>(c) * (kWidth - 1) + j]) : 0.0f;
+  }
+  have[kWidth - 1] = true;
+  for (int t = 0; t < rows; ++t) {
+    window[kWidth - 1] = load_bf16(x[static_cast<int64_t>(t) * pitch + c]);
+    float conv = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kWidth; ++j) conv = __fmaf_rn(w[j], window[j], conv);
+    const float g = __fmul_rn(d_out[static_cast<int64_t>(t) * channels + c], silu_slope(round_bf16(conv)));
+#pragma unroll
+    for (int j = 0; j < kWidth; ++j)
+      if (have[j]) acc[j] = __fmaf_rn(g, window[j], acc[j]);  // (conv_backward_weight_kernel's sum, contracted as it is)
+#pragma unroll
+    for (int j = 0; j < kWidth - 1; ++j) {
+      window[j] = window[j + 1];
+      have[j] = have[j + 1];
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < kWidth; ++j) d_w[static_cast<int64_t>(c) * kWidth + j] += acc[j];
+}
+
 // One thread per (row, channel) of the first width - 1 rows from the call's first on: their pre-activation adjoints,
 // what the call before this one reads as its d_after.
 __global__ void conv_backward_head_kernel(const uint16_t* x, int64_t pitch, const uint16_t* weight, const uint16_t* before, const float* d_out, const float* d_after,
@@ -1299,8 +1339,14 @@ void causal_conv_silu_backward_bf16(const CausalConvBackward& p) {
   conv_backward_rows_kernel<<<grid_for(p.rows * p.channels), kThreads, 0, stream()>>>(p.x, pitch, p.weight, p.before, p.d_out, p.d_after, p.d_x, rows, channels, width,
                                                                                     p.rows * p.channels);
   check_launch("causal_conv_silu_backward_bf16 (rows)");
-  conv_backward_weight_kernel<<<grid_for(p.channels * p.width), kThreads, 0, stream()>>>(p.x, pitch, p.weight, p.before, p.d_out, p.d_weight, rows, channels, width,
-                                                                                        p.channels * p.width);
+  if (p.window && width == 4) {
+    constexpr int kWindowThreads = 64;  // (a share's 5120 channels over 80 blocks)
+    conv_backward_weight_window_kernel<4><<<static_cast<unsigned>((p.channels + kWindowThreads - 1) / kWindowThreads), kWindowThreads, 0, stream()>>>(
+        p.x, pitch, p.weight, p.before, p.d_out, p.d_weight, rows, channels);
+  } else {
+    conv_backward_weight_kernel<<<grid_for(p.channels * p.width), kThreads, 0, stream()>>>(p.x, pitch, p.weight, p.before, p.d_out, p.d_weight, rows, channels, width,
+                                                                                          p.channels * p.width);
+  }
   check_launch("causal_conv_silu_backward_bf16 (weight)");
   if (p.d_head != nullptr) {
     const int64_t count = (p.width - 1) * p.channels;

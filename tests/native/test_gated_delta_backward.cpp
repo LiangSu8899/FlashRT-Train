@@ -309,6 +309,57 @@ void staged_check(int rows, bool initial, bool adjoint, uint32_t seed) {
   }
 }
 
+// The causal convolution's backward: the weight's gradient over a window of inputs against a thread a (channel, tap),
+// every output as bits (a width of 4, with and without carried inputs and the adjoints of the rows after the call).
+void conv_check() {
+  std::mt19937 rng(7);
+  std::normal_distribution<float> normal(0.0f, 1.0f);
+  const int64_t channels = 640, width = 4, pitch = channels + 96;
+  for (const int64_t rows : {1, 2, 3, 5, 70, 256, 257})
+    for (const bool carried : {false, true}) {
+      std::vector<uint16_t> x(static_cast<size_t>(rows * pitch)), w(static_cast<size_t>(channels * width)), before(static_cast<size_t>(channels * (width - 1)));
+      for (auto& v : x) v = to_bf16(normal(rng));
+      for (auto& v : w) v = to_bf16(0.3f * normal(rng));
+      for (auto& v : before) v = to_bf16(normal(rng));
+      std::vector<float> d_out(static_cast<size_t>(rows * channels)), d_after(static_cast<size_t>((width - 1) * channels)), d_w0(static_cast<size_t>(channels * width));
+      for (auto& v : d_out) v = 0.01f * normal(rng);
+      for (auto& v : d_after) v = 0.01f * normal(rng);
+      for (auto& v : d_w0) v = 0.001f * normal(rng);
+      const DeviceBuffer xd = upload(x), wd = upload(w), bd = upload(before), od = upload(d_out), ad = upload(d_after);
+      std::vector<float> got[2][3];
+      for (const bool window : {false, true}) {
+        DeviceBuffer dx(static_cast<size_t>(rows * channels) * 4), dw = upload(d_w0), dh(static_cast<size_t>((width - 1) * channels) * 4);
+        kernels::CausalConvBackward c;
+        c.x = static_cast<const uint16_t*>(xd.data());
+        c.x_pitch = pitch;
+        c.weight = static_cast<const uint16_t*>(wd.data());
+        c.before = carried ? static_cast<const uint16_t*>(bd.data()) : nullptr;
+        c.d_out = static_cast<const float*>(od.data());
+        c.d_after = carried ? static_cast<const float*>(ad.data()) : nullptr;
+        c.d_x = static_cast<float*>(dx.data());
+        c.d_weight = static_cast<float*>(dw.data());
+        c.d_head = static_cast<float*>(dh.data());
+        c.rows = rows, c.channels = channels, c.width = width;
+        c.window = window;
+        kernels::causal_conv_silu_backward_bf16(c);
+        got[window][0] = download(dx, static_cast<size_t>(rows * channels));
+        got[window][1] = download(dw, d_w0.size());
+        got[window][2] = download(dh, static_cast<size_t>((width - 1) * channels));
+      }
+      size_t differ = 0, compared = 0;
+      for (int k = 0; k < 3; ++k) {
+        for (size_t i = 0; i < got[0][k].size(); ++i) differ += std::memcmp(&got[0][k][i], &got[1][k][i], 4) != 0;
+        compared += got[0][k].size();
+      }
+      size_t moved = 0;  // (the weight's gradient was added to)
+      for (size_t i = 0; i < d_w0.size(); ++i) moved += got[1][1][i] != d_w0[i];
+      char text[200];
+      std::snprintf(text, sizeof text, "conv: the weight's gradient over a window == a thread a tap, every output as bits (%zu of %zu differ, %zu of %zu weights moved) [%lld rows, %s carried]",
+                    differ, compared, moved, d_w0.size(), static_cast<long long>(rows), carried ? "inputs" : "nothing");
+      expect(differ == 0 && moved > 0, text);
+    }
+}
+
 // The RMS norm's backward with the caller's scratch against the library's (the same values, other sums' order).
 void norm_check() {
   std::mt19937 rng(5);
@@ -379,6 +430,7 @@ int main(int argc, char** argv) {
       for (const bool initial : {false, true}) staged_check(rows, initial, initial, seed++);
     staged_check(70, true, false, seed++);
     staged_check(70, false, true, seed++);
+    conv_check();
     norm_check();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "error: %s\n", e.what());

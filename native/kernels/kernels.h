@@ -757,6 +757,9 @@ struct CausalConvBackward {
   float* d_weight = nullptr;         // out [channels, width] (added to)
   float* d_head = nullptr;           // out or null [width - 1][channels]: those adjoints of the rows from the call's first on
   int64_t rows = 0, channels = 0, width = 0;
+  // the weight's gradient a thread a channel over a window of its inputs (a width of 4; the same bits), else a
+  // thread a (channel, tap)
+  bool window = true;
 };
 void causal_conv_silu_backward_bf16(const CausalConvBackward& p);
 

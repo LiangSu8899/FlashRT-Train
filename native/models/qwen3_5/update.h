@@ -265,6 +265,7 @@ class Update {
   int history_every_ = 1;        // the column form's history every so many rows
   bool rule_ahead_ = false;      // the column form's rule reading a row ahead
   bool delta_staged_ = false;    // the column form's staged history and rule (FRT_TRAIN_LM_DELTA_STAGED)
+  bool conv_window_ = true;      // the convolution's weight gradient over a window (FRT_TRAIN_LM_CONV_WINDOW=0: as before)
   int64_t attention_bytes_ = 0;  // the attention backward's budget for a call's probabilities (0: the default)
   bool report_ = false;                         // FRT_TRAIN_LM_UPDATE_REPORT for this backward
   std::map<std::string, double> report_parts_;  // seconds by part of the halves that time their parts
