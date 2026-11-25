@@ -372,8 +372,8 @@ constexpr size_t column_shared(int rows) {
   return (4 * rows * kDim + rows * 16 + rows * 4 + rows * 2 + (rows > kAhead ? rows * kDim : 0)) * sizeof(float);
 }
 constexpr int64_t kPartsRows = 16;        // rows a session from which a head's columns may go over several blocks
-constexpr int kPartsAhead = 16;           // and the rows prepared together then
-constexpr int kPartsColumn = 4;           // and a column's threads
+constexpr int kPartsAhead = 32;           // and the rows prepared together then (the A800's fastest, p290)
+constexpr int kPartsColumn = 8;           // and a column's threads
 
 __device__ __forceinline__ float combine_column(float low, float high, int lane0) {
   float p[8];
@@ -396,7 +396,7 @@ template <int kParts, int kRows, int kCol>
 __global__ void __launch_bounds__(kCol * kDim / kParts) scan_columns_kernel(
     const uint16_t* qkv, const uint16_t* a, const uint16_t* b, const uint16_t* z, const float* a_log, const float* dt_bias,
     const uint16_t* norm_weight, float* state, const int32_t* slot, const int32_t* row_begin, const int32_t* commit, uint16_t* out,
-    float* stage, const int32_t* apply, int stage_rows, int key_heads, int value_heads, float norm_eps, int z_pitch, int gate_pitch) {
+    float* stage, const int32_t* apply, int stage_rows, int key_heads, int value_heads, float norm_eps, int z_pitch, int gate_pitch, int only) {
   extern __shared__ float smem[];
   float* qs = smem;                       // [kRows][kDim]: a row's q, then q'
   float* ks = qs + kRows * kDim;         // [kRows][kDim]: a row's k, then k' (a staged row's k' while those are applied)
@@ -428,7 +428,9 @@ __global__ void __launch_bounds__(kCol * kDim / kParts) scan_columns_kernel(
   const float bias = dt_bias[h];
   const float scale = rsqrtf(static_cast<float>(kDim));
   // the staged rows kept since the last call: their updates of the state, as the rows made them
-  const int kept = apply != nullptr ? apply[s] : 0;
+  // (only: 0 the staged rows and the call's rows; 1 the staged rows alone, the state after them written; 2 the call's
+  // rows alone, the staged rows already applied)
+  const int kept = apply != nullptr && only != 2 ? apply[s] : 0;
   for (int u0 = 0; u0 < kept; u0 += kRows) {
     const int n = min(kRows, kept - u0);
     const float* st0 = stage + ((static_cast<int64_t>(slot[s]) * stage_rows + u0) * value_heads + h) * kStageWidth;
@@ -459,10 +461,11 @@ __global__ void __launch_bounds__(kCol * kDim / kParts) scan_columns_kernel(
     }
     __syncthreads();
   }
-  if (kept > 0 && keep == 0) {
+  if (kept > 0 && (keep == 0 || only == 1)) {
 #pragma unroll
     for (int i = 0; i < kOwnT; ++i) global[(kCol * i + j) * kDim + v] = e[i];
   }
+  if (only == 1) return;
 
   for (int t0 = 0; t0 < rows; t0 += kRows) {
     const int n = min(kRows, rows - t0);
@@ -756,15 +759,15 @@ void gated_delta_scan_bf16(const GatedDeltaScan& p) {
   }
   if (parts <= 0 || p.rows <= 0) parts = 1;
   if (parts != 1 && parts != 2 && parts != 4 && parts != 8) throw std::runtime_error("gated_delta_scan_bf16: the columns' blocks must be 1, 2, 4 or 8");
-  // over several blocks, the rows prepared together (FRT_TRAIN_LM_SCAN_AHEAD: 4, 16 or 32)
+  // over several blocks, the rows prepared together (FRT_TRAIN_LM_SCAN_AHEAD: 4, 16 or 32; default 32)
   int ahead = kAhead;
   if (parts > 1) {
     ahead = kPartsAhead;
     if (const char* fixed = std::getenv("FRT_TRAIN_LM_SCAN_AHEAD")) ahead = std::atoi(fixed);
     if (ahead != 4 && ahead != 16 && ahead != 32) throw std::runtime_error("gated_delta_scan_bf16: the rows prepared together must be 4, 16 or 32");
   }
-  // over several blocks, a column's threads (FRT_TRAIN_LM_SCAN_COLUMN: 4, or 8, thread j then holding the elements
-  // k = 8 i + j and the sum j alone; the same sums in the same order)
+  // over several blocks, a column's threads (FRT_TRAIN_LM_SCAN_COLUMN: 4, or 8, the default, thread j then holding the
+  // elements k = 8 i + j and the sum j alone; the same sums in the same order)
   int column = kSplit;
   if (parts > 1) {
     column = kPartsColumn;
@@ -784,9 +787,16 @@ void gated_delta_scan_bf16(const GatedDeltaScan& p) {
       }
       wide[device] = true;
     }
+    // over several blocks a head, the staged rows are applied by a launch of their own: a block of the call writes
+    // the staged rows after its committed ones into the places another block of the head would read them from
+    const bool apart = parts > 1 && p.apply != nullptr;
+    if (apart)
+      kernel<<<split, threads, bytes, stream>>>(p.qkv, p.a, p.b, p.z, p.a_log, p.dt_bias, p.norm_weight, p.state, p.slot, p.row_begin, p.commit, p.out,
+                                                 p.stage, p.apply, static_cast<int>(p.stage_rows), static_cast<int>(p.key_heads),
+                                                 static_cast<int>(p.value_heads), p.norm_eps, z_pitch, gate_pitch, 1);
     kernel<<<split, threads, bytes, stream>>>(p.qkv, p.a, p.b, p.z, p.a_log, p.dt_bias, p.norm_weight, p.state, p.slot, p.row_begin, p.commit, p.out,
                                                p.stage, p.apply, static_cast<int>(p.stage_rows), static_cast<int>(p.key_heads),
-                                               static_cast<int>(p.value_heads), p.norm_eps, z_pitch, gate_pitch);
+                                               static_cast<int>(p.value_heads), p.norm_eps, z_pitch, gate_pitch, apart ? 2 : 0);
   };
   if (parts == 1) launch(scan_columns_kernel<1, kAhead, kSplit>, kColumnThreads, kAhead);
 #define FRT_SCAN_SPLIT(P, A, C) \
