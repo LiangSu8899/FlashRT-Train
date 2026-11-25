@@ -179,6 +179,7 @@ Optimizer::Optimizer(Rollout& rollout, const Config& config) : rollout_(rollout)
   report_ = std::getenv("FRT_TRAIN_LM_UPDATE_REPORT") != nullptr;
   handover_times_ = std::getenv("FRT_TRAIN_LM_HANDOVER_TIMES") != nullptr;
   if (const char* how = std::getenv("FRT_TRAIN_LM_SPILL_SPREAD")) spill_spread_ = std::string(how) != "0";
+  if (const char* how = std::getenv("FRT_TRAIN_LM_FILE_THREAD")) file_thread_ = std::string(how) != "0";
   // the trained parameters, by name then share; a whole one once with every share that holds it
   std::map<std::string, std::vector<int64_t>> holders;
   for (auto& owned : rollout_.parts_)
@@ -263,6 +264,7 @@ Optimizer::~Optimizer() {
     }
     cv_.notify_all();
     adder_.join();
+    if (filer_.joinable()) filer_.join();
   }
   for (size_t k = 0; k < all_events_.size(); ++k) {
     DeviceScope scope(all_devices_[k]);
@@ -282,18 +284,20 @@ void Optimizer::start_adder() {
   ring_ = PinnedBuffer(static_cast<size_t>(ring_bytes_));
   ring_head_ = ring_used_ = 0;
   free_events_.assign(rollout_.parts_.size(), {});
-  adder_ = std::thread([this] { adder_loop(); });
+  adder_ = std::thread([this] { adder_loop(false); });
+  if (file_thread_) filer_ = std::thread([this] { adder_loop(true); });
 }
 
-void Optimizer::adder_loop() {
+void Optimizer::adder_loop(bool file) {
+  std::deque<Arrival>& queue = file ? file_arrivals_ : arrivals_;
   for (;;) {
     Arrival a{};
     {
       std::unique_lock<std::mutex> lock(mu_);
-      cv_.wait(lock, [&] { return stop_ || !arrivals_.empty(); });
-      if (arrivals_.empty()) return;
-      a = arrivals_.front();
-      arrivals_.pop_front();
+      cv_.wait(lock, [&] { return stop_ || !queue.empty(); });
+      if (queue.empty()) return;
+      a = queue.front();
+      queue.pop_front();
     }
     using Clock = std::chrono::steady_clock;
     const auto t0 = Clock::now();
@@ -312,7 +316,11 @@ void Optimizer::adder_loop() {
       adder_copies_ += std::chrono::duration<double>(t1 - t0).count();
       (a.s->spilled ? adder_file_ : adder_memory_) += std::chrono::duration<double>(t2 - t1).count();
       if (a.s->spilled) adder_file_bytes_ += a.n * 4;
-      ring_used_ -= a.room;  // (the oldest room held: the pieces are added in the order they took it)
+      a.held->done = true;  // its room, and every older one done, given back
+      while (!held_.empty() && held_.front().done) {
+        ring_used_ -= held_.front().room;
+        held_.pop_front();
+      }
       free_events_[static_cast<size_t>(a.share)].push_back(a.event);
       --pending_;
     }
@@ -320,13 +328,13 @@ void Optimizer::adder_loop() {
   }
 }
 
-float* Optimizer::take_room(int64_t share, int64_t bytes, int64_t& room, void*& event) {
+float* Optimizer::take_room(int64_t share, int64_t bytes, Held*& held, void*& event) {
   bytes = aligned(bytes);
   if (bytes > ring_bytes_) throw std::runtime_error("optimizer: a piece larger than the gradients' ring");
   std::unique_lock<std::mutex> lock(mu_);
   // the held room runs from (ring_head_ - ring_used_) around to ring_head_; a piece that does not fit before the
   // ring's end starts it again at 0 and holds the end it skips
-  int64_t at = 0;
+  int64_t at = 0, room = 0;
   const auto fits = [&] {
     if (adder_error_ != nullptr) return true;
     if (ring_used_ == 0) ring_head_ = 0;
@@ -345,6 +353,8 @@ float* Optimizer::take_room(int64_t share, int64_t bytes, int64_t& room, void*& 
   if (adder_error_) std::rethrow_exception(adder_error_);
   ring_head_ = at + bytes == ring_bytes_ ? 0 : at + bytes;
   ring_used_ += room;
+  held_.push_back(Held{room, false});
+  held = &held_.back();  // (a deque's elements stay where they are as others come and go at its ends)
   ++pending_;
   std::vector<void*>& events = free_events_[static_cast<size_t>(share)];
   if (events.empty()) {
@@ -454,14 +464,14 @@ void Optimizer::accumulate(int64_t share, const std::string& name, const float* 
   start_adder();
   for (int64_t first = 0; first < count; first += kStage) {
     const int64_t n = std::min(kStage, count - first);
-    int64_t room = 0;
+    Held* held = nullptr;
     void* event = nullptr;
-    float* data = take_room(share, n * 4, room, event);
+    float* data = take_room(share, n * 4, held, event);
     copy_device_to_host_async(data, gradient + first, static_cast<size_t>(n) * 4);  // behind the work that wrote it
     event_record(event);
     {
       std::lock_guard<std::mutex> lock(mu_);
-      arrivals_.push_back(Arrival{&s, fresh, first, n, data, room, event, share});
+      (file_thread_ && s.spilled ? file_arrivals_ : arrivals_).push_back(Arrival{&s, fresh, first, n, data, held, event, share});
     }
     cv_.notify_all();
   }
@@ -784,7 +794,7 @@ Optimizer::Result Optimizer::step(double lr) {
   flush();
   if (report_ || handover_times_)
     std::fprintf(stderr,
-                 "the gradients' handover since the last step: the ring's room waited for %.2f s (%lld times); the adder: the copies %.2f s, "
+                 "the gradients' handover since the last step: the ring's room waited for %.2f s (%lld times); the adders: the copies %.2f s, "
                  "adding in host memory %.2f s, through the file %.2f s (%.2f GB)\n",
                  room_waited_, static_cast<long long>(room_waits_), adder_copies_, adder_memory_, adder_file_, adder_file_bytes_ / 1e9);
   room_waited_ = adder_copies_ = adder_memory_ = adder_file_ = 0.0;

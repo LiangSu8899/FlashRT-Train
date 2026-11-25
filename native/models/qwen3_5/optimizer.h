@@ -209,7 +209,7 @@ class Optimizer {
   // FRT_TRAIN_LM_HANDOVER_TIMES): the thread that hands over waiting for the ring's room, the adder waiting for the
   // copies, adding in host memory, through the file (and the bytes)
   bool handover_times_ = false;
-  double room_waited_ = 0.0, adder_copies_ = 0.0, adder_memory_ = 0.0, adder_file_ = 0.0;
+  double room_waited_ = 0.0, adder_copies_ = 0.0, adder_memory_ = 0.0, adder_file_ = 0.0;  // (the threads' sums)
   int64_t room_waits_ = 0, adder_file_bytes_ = 0;
   int64_t file_bytes_ = 0;       // the files' size
   Vision* tower_ = nullptr;
@@ -217,34 +217,43 @@ class Optimizer {
 
   // the gradients on their way from the devices: a ring of page-locked memory the pieces take room of in turn (as
   // many bytes as they have, so that a layer's many small gradients and its large ones are on their way at once), each
-  // with an event of its share's device recorded after its copy; the pieces queued in order for the adder thread,
-  // which gives their room back in the same order
+  // with an event of its share's device recorded after its copy. The pieces of the states in host memory are queued
+  // in order for the adder thread, those of the states in the file for a thread of their own (the file's reads and
+  // writes do not hold up the adds in memory; FRT_TRAIN_LM_FILE_THREAD=0: the adder takes them all); a state's
+  // pieces are all in one queue, added in the order they came. The ring's rooms are given back in the order they
+  // were taken, the oldest as soon as it is done.
+  struct Held {
+    int64_t room;  // the ring's bytes (with the end of the ring a piece skipped)
+    bool done;
+  };
   struct Arrival {
     State* s;
     bool fresh;
     int64_t first, n;
-    float* data;    // in the ring
-    int64_t room;   // the ring's bytes it holds (with the end of the ring it skipped)
-    void* event;    // its share's
+    float* data;   // in the ring
+    Held* held;    // its room
+    void* event;   // its share's
     int64_t share;
   };
   PinnedBuffer ring_;
   int64_t ring_bytes_ = 0, ring_head_ = 0, ring_used_ = 0;  // the next piece's offset (or the start), the bytes held
+  std::deque<Held> held_;                                  // the rooms held, oldest first
   std::vector<std::vector<void*>> free_events_;            // by share
   std::vector<void*> all_events_;                          // with their devices (all_devices_), destroyed at the end
   std::vector<int> all_devices_;
-  std::deque<Arrival> arrivals_;
+  std::deque<Arrival> arrivals_, file_arrivals_;
+  bool file_thread_ = true;
   size_t pending_ = 0;  // pieces queued or being added
   bool stop_ = false;
   std::exception_ptr adder_error_;
   std::mutex mu_;
   std::condition_variable cv_;
-  std::thread adder_;
+  std::thread adder_, filer_;
   void start_adder();
-  void adder_loop();
+  void adder_loop(bool file);
   // room for `bytes` in the ring (waits for it) and an event of the share's device: where the piece goes, the room
   // it holds; the caller queues the piece with them
-  float* take_room(int64_t share, int64_t bytes, int64_t& room, void*& event);
+  float* take_room(int64_t share, int64_t bytes, Held*& held, void*& event);
 };
 
 }  // namespace flashrt_train::qwen3_5
