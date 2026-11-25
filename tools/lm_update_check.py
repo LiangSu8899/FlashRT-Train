@@ -31,7 +31,8 @@ With the native tower the step trains it too (its backward from the image rows' 
 
 --ab runs each chosen trajectory's forward and backward once per variant and round in this one process (the model
 and the images loaded once): a variant is a comma-separated list of environment settings, the variants separated
-by ';', set before an update is made (the update reads its switches then). The rounds alternate the variants.
+by ';', set before an update is made (the update reads its switches then). The rounds alternate the variants. A
+variant's FRT_TRAIN_LM_CHECK_STRIDE gives the trajectory its stride (the gradient does not depend on it).
 """
 import argparse
 import glob
@@ -53,7 +54,9 @@ def ab(a, decoder, first, rows, targets, at_ids, ids, prompt, mask, t, name):
     scoring = generated - 1
     def made():  # an update for the trajectory's length, its switches read now
         u = lm.Update(decoder, a.chunk, a.stride)
-        if ids.size > a.long_rows:
+        if os.environ.get("FRT_TRAIN_LM_CHECK_STRIDE"):
+            u.set_stride(int(os.environ["FRT_TRAIN_LM_CHECK_STRIDE"]))
+        elif ids.size > a.long_rows:
             u.set_stride(a.longest_stride if ids.size > a.longest_rows else a.long_stride)
         if a.boundary_dir and u.stride > 0:
             u.set_boundary_dir(a.boundary_dir)
