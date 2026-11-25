@@ -35,9 +35,12 @@
 // moments are in host memory too, or, for a model whose states do not fit there (a 27B model's are 324 GB), in three
 // files of a directory on a local disk (Config::state_dir), every state at an offset of a multiple of 4 KiB, read
 // and written a slice at a time with direct I/O. With the files, the gradients may have a budget of host memory
-// (Config::grad_host_bytes; a 27B model's are 108 GB): the states whose gradients come first in a step take it, the
-// others' accumulate in a fourth file (grad.f32, the same offsets), a stage read, added to and written back as it
-// arrives. The arithmetic is the same in every place: the same bits.
+// (Config::grad_host_bytes; a 27B model's are 108 GB): a state's gradient takes its room there or goes to a fourth
+// file (grad.f32, the same offsets), a stage read, added to and written back as it arrives, as the state's first
+// gradient of a step comes. The file's part is spread over the arrivals (a gradient goes there while the file's so far
+// stays within its share of the bytes placed), so that its reads and writes run beside the backward rather than all at
+// its end (FRT_TRAIN_LM_SPILL_SPREAD=0: the first to come take the host memory). The arithmetic is the same in every
+// place: the same bits.
 //
 // The image tower (add_tower): its parameters are fp32 and computed with as they are, so each is its own master; a
 // step takes the tower's accumulated gradients (Vision::backward) with the decoder's into the global norm, and writes
@@ -187,6 +190,9 @@ class Optimizer {
   int64_t steps_ = 0;
   int files_[4] = {-1, -1, -1, -1};  // master, exp_avg, exp_avg_sq, grad (state_dir)
   int64_t grad_host_used_ = 0, grad_file_used_ = 0;  // the step's gradients' bytes in host memory, in the file
+  // the spread of the file's part: the step's placed and spilled bytes (as host arrays: whole pages), all the states'
+  bool spill_spread_ = true;  // FRT_TRAIN_LM_SPILL_SPREAD
+  int64_t grad_placed_ = 0, grad_spilled_ = 0, grad_total_ = 0;
   std::pair<int64_t, int64_t> last_placement_{0, 0};  // the last step's
   HostArray spill_;  // a stage of a gradient in the file, read and written back (kStage floats)
   bool direct_ = false;          // the files are opened for direct I/O
@@ -199,6 +205,12 @@ class Optimizer {
   std::unique_ptr<uint16_t[]> back_halves_;
   std::unique_ptr<float[]> back_values_;
   bool report_ = false;  // FRT_TRAIN_LM_UPDATE_REPORT: the step's stages timed, printed at its end
+  // the handover's times since the last step (host clocks, no waits for the devices; printed with the report or
+  // FRT_TRAIN_LM_HANDOVER_TIMES): the thread that hands over waiting for the ring's room, the adder waiting for the
+  // copies, adding in host memory, through the file (and the bytes)
+  bool handover_times_ = false;
+  double room_waited_ = 0.0, adder_copies_ = 0.0, adder_memory_ = 0.0, adder_file_ = 0.0;
+  int64_t room_waits_ = 0, adder_file_bytes_ = 0;
   int64_t file_bytes_ = 0;       // the files' size
   Vision* tower_ = nullptr;
   void take_tower_gradients();

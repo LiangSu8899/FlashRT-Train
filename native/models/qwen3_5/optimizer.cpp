@@ -177,6 +177,8 @@ Optimizer::Optimizer(Rollout& rollout, const Config& config) : rollout_(rollout)
   if (const char* how = std::getenv("FRT_TRAIN_LM_OPTIMIZER_PARALLEL_IO")) parallel_io_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_OPTIMIZER_KEEP_BUFFERS")) keep_buffers_ = std::string(how) != "0";
   report_ = std::getenv("FRT_TRAIN_LM_UPDATE_REPORT") != nullptr;
+  handover_times_ = std::getenv("FRT_TRAIN_LM_HANDOVER_TIMES") != nullptr;
+  if (const char* how = std::getenv("FRT_TRAIN_LM_SPILL_SPREAD")) spill_spread_ = std::string(how) != "0";
   // the trained parameters, by name then share; a whole one once with every share that holds it
   std::map<std::string, std::vector<int64_t>> holders;
   for (auto& owned : rollout_.parts_)
@@ -293,15 +295,23 @@ void Optimizer::adder_loop() {
       a = arrivals_.front();
       arrivals_.pop_front();
     }
+    using Clock = std::chrono::steady_clock;
+    const auto t0 = Clock::now();
+    auto t1 = t0;
     try {
       event_synchronize(a.event);
+      t1 = Clock::now();
       add(*a.s, a.fresh, a.first, a.data, a.n);
     } catch (...) {
       std::lock_guard<std::mutex> lock(mu_);
       if (!adder_error_) adder_error_ = std::current_exception();
     }
+    const auto t2 = Clock::now();
     {
       std::lock_guard<std::mutex> lock(mu_);
+      adder_copies_ += std::chrono::duration<double>(t1 - t0).count();
+      (a.s->spilled ? adder_file_ : adder_memory_) += std::chrono::duration<double>(t2 - t1).count();
+      if (a.s->spilled) adder_file_bytes_ += a.n * 4;
       ring_used_ -= a.room;  // (the oldest room held: the pieces are added in the order they took it)
       free_events_[static_cast<size_t>(a.share)].push_back(a.event);
       --pending_;
@@ -317,7 +327,7 @@ float* Optimizer::take_room(int64_t share, int64_t bytes, int64_t& room, void*& 
   // the held room runs from (ring_head_ - ring_used_) around to ring_head_; a piece that does not fit before the
   // ring's end starts it again at 0 and holds the end it skips
   int64_t at = 0;
-  cv_.wait(lock, [&] {
+  const auto fits = [&] {
     if (adder_error_ != nullptr) return true;
     if (ring_used_ == 0) ring_head_ = 0;
     const int64_t skip = ring_head_ + bytes > ring_bytes_ ? ring_bytes_ - ring_head_ : 0;
@@ -325,7 +335,13 @@ float* Optimizer::take_room(int64_t share, int64_t bytes, int64_t& room, void*& 
     at = skip > 0 ? 0 : ring_head_;
     room = skip + bytes;
     return true;
-  });
+  };
+  if (!fits()) {
+    const auto t0 = std::chrono::steady_clock::now();
+    cv_.wait(lock, fits);
+    room_waited_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    ++room_waits_;
+  }
   if (adder_error_) std::rethrow_exception(adder_error_);
   ring_head_ = at + bytes == ring_bytes_ ? 0 : at + bytes;
   ring_used_ += room;
@@ -555,13 +571,24 @@ void Optimizer::set_grad_host_bytes(int64_t bytes) {
 }
 
 void Optimizer::place(State& s) {
-  const size_t bytes = HostArray::bytes_of(static_cast<size_t>(s.count));
-  s.spilled = config_.grad_host_bytes > 0 && grad_host_used_ + static_cast<int64_t>(bytes) > config_.grad_host_bytes;
+  const int64_t bytes = static_cast<int64_t>(HostArray::bytes_of(static_cast<size_t>(s.count))), budget = config_.grad_host_bytes;
+  s.spilled = budget > 0 && grad_host_used_ + bytes > budget;
+  if (!s.spilled && budget > 0 && spill_spread_) {
+    if (grad_total_ == 0)  // (the tower's not: take_tower_gradients keeps them in host memory outside the budget)
+      for (const State& t : states_)
+        if (t.tower_name.empty()) grad_total_ += static_cast<int64_t>(HostArray::bytes_of(static_cast<size_t>(t.count)));
+    // the file's part of the bytes placed so far kept within its part of all (what does not fit in the budget)
+    if (grad_total_ > budget)
+      s.spilled = static_cast<double>(grad_spilled_ + bytes) * static_cast<double>(grad_total_) <=
+                  static_cast<double>(grad_total_ - budget) * static_cast<double>(grad_placed_ + bytes);
+  }
+  grad_placed_ += bytes;
   if (s.spilled) {
+    grad_spilled_ += bytes;
     grad_file_used_ += s.count * 4;
   } else {
     s.grad.allocate(static_cast<size_t>(s.count));
-    grad_host_used_ += static_cast<int64_t>(bytes);
+    grad_host_used_ += bytes;
   }
 }
 
@@ -755,6 +782,13 @@ Optimizer::Result Optimizer::step(double lr) {
   auto sec = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); };
   const auto t_start = Clock::now();
   flush();
+  if (report_ || handover_times_)
+    std::fprintf(stderr,
+                 "the gradients' handover since the last step: the ring's room waited for %.2f s (%lld times); the adder: the copies %.2f s, "
+                 "adding in host memory %.2f s, through the file %.2f s (%.2f GB)\n",
+                 room_waited_, static_cast<long long>(room_waits_), adder_copies_, adder_memory_, adder_file_, adder_file_bytes_ / 1e9);
+  room_waited_ = adder_copies_ = adder_memory_ = adder_file_ = 0.0;
+  room_waits_ = adder_file_bytes_ = 0;
   take_tower_gradients();
   const auto t_flushed = Clock::now();
   // the global norm: a parameter's sum of squares in fp64, the parameters' in their order
@@ -928,8 +962,12 @@ Optimizer::Result Optimizer::step(double lr) {
     if (config_.grad_host_bytes > 0) s.grad.release();
   }
   if (config_.grad_host_bytes > 0) spill_.release();
+  if ((report_ || handover_times_) && config_.grad_host_bytes > 0)
+    std::fprintf(stderr, "the gradients' places: %.3f GB in host memory, %.3f GB in the file (as whole pages: %.3f of %.3f GB placed, %.3f spilled)\n",
+                 grad_host_used_ / 1e9, grad_file_used_ / 1e9, grad_placed_ / 1e9, grad_total_ / 1e9, grad_spilled_ / 1e9);
   last_placement_ = {grad_host_used_, grad_file_used_};
   grad_host_used_ = grad_file_used_ = 0;
+  grad_placed_ = grad_spilled_ = grad_total_ = 0;
   if (tower_ != nullptr) tower_->zero_grads();
   return r;
 }
