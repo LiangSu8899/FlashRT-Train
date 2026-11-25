@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -731,6 +732,257 @@ __global__ void __launch_bounds__(kBlockColumns * kSplit) rule_columns_backward_
   }
 }
 
+// ---- the staged forms of the history and the rule (GatedDeltaBackward::staged) -----------------------------------
+// The two kernels above are bound by the latency of a row's reads (its q', k', scalars and state come from global
+// memory after the row before is done, a warp a scheduler). Here a block reads a chunk of rows' inputs into shared
+// memory with cp.async while it computes the chunk before (k' and q' of the key head, beta and decay of the value
+// head, the block's columns' values; the rule also m, d and do), and the rule reads the state before a group of
+// history_every rows into shared memory while it computes the group before. Every operation and its order are the
+// kernels' above: the same bits.
+__device__ __forceinline__ uint32_t smem_u32(const void* p) { return static_cast<uint32_t>(__cvta_generic_to_shared(p)); }
+__device__ __forceinline__ void cp_async_16(void* s, const void* g) { asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_u32(s)), "l"(g)); }
+__device__ __forceinline__ void cp_async_4(void* s, const void* g) { asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(smem_u32(s)), "l"(g)); }
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+__device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
+
+constexpr int kStateStride = kBlockColumns + 8;  // a staged state's row [k][kStateStride]: a warp's reads in distinct banks
+
+// A chunk of rows in shared memory: k' and q' [rows][128], beta and decay [rows], and per row the block's columns'
+// values (bf16; the rule's form also m, d and do).
+template <int kRows, bool kRule>
+struct Chunk {
+  static constexpr int kK = 0, kQ = kRows * kDim, kBeta = 2 * kRows * kDim, kDecay = kBeta + kRows, kValues = kDecay + kRows;
+  static constexpr int kM = kValues + kRows * kBlockColumns / 2, kD = kM + kRows * kBlockColumns, kO = kD + kRows * kBlockColumns;
+  static constexpr int kFloats = kRule ? kO + kRows * kBlockColumns : kM;
+  // rows t0 .. t0 + n - 1 into s (cp.async; the caller commits)
+  __device__ __forceinline__ static void load(float* s, int t0, int n, const uint16_t* qkv, const float* qn, const float* kn, const float* beta, const float* decay,
+                                              const float* m_in, const float* d_in, const float* d_o, int h, int kh, int col0, int key_heads, int value_heads) {
+    const int tid = threadIdx.x, threads = kBlockColumns * kSplit;
+    const int key_dim = key_heads * kDim, channels = 2 * key_dim + value_heads * kDim;
+    for (int p = tid; p < n * (kDim / 4); p += threads) {
+      const int r = p / (kDim / 4), piece = p % (kDim / 4);
+      const int64_t at = (static_cast<int64_t>(t0 + r) * key_heads + kh) * kDim + piece * 4;
+      cp_async_16(s + kK + r * kDim + piece * 4, kn + at);
+      cp_async_16(s + kQ + r * kDim + piece * 4, qn + at);
+    }
+    for (int r = tid; r < n; r += threads) {
+      cp_async_4(s + kBeta + r, beta + static_cast<int64_t>(t0 + r) * value_heads + h);
+      cp_async_4(s + kDecay + r, decay + static_cast<int64_t>(t0 + r) * value_heads + h);
+    }
+    for (int p = tid; p < n * (kBlockColumns / 8); p += threads) {  // 8 values a piece
+      const int r = p / (kBlockColumns / 8), piece = p % (kBlockColumns / 8);
+      cp_async_16(s + kValues + r * (kBlockColumns / 2) + piece * 4, qkv + static_cast<int64_t>(t0 + r) * channels + 2 * key_dim + h * kDim + col0 + piece * 8);
+    }
+    if (kRule) {
+      for (int p = tid; p < n * (kBlockColumns / 4); p += threads) {
+        const int r = p / (kBlockColumns / 4), piece = p % (kBlockColumns / 4);
+        const int64_t at = (static_cast<int64_t>(t0 + r) * value_heads + h) * kDim + col0 + piece * 4;
+        cp_async_16(s + kM + r * kBlockColumns + piece * 4, m_in + at);
+        cp_async_16(s + kD + r * kBlockColumns + piece * 4, d_in + at);
+        cp_async_16(s + kO + r * kBlockColumns + piece * 4, d_o + at);
+      }
+    }
+  }
+  __device__ __forceinline__ static float value(const float* s, int r, int column) {
+    return load_bf16(reinterpret_cast<const uint16_t*>(s + kValues + r * (kBlockColumns / 2))[column]);
+  }
+};
+constexpr int kHistoryRows = 16;  // the history's chunk
+
+// history_columns_kernel with its rows' inputs staged (two chunks of kHistoryRows rows in static shared memory)
+__global__ void __launch_bounds__(kBlockColumns * kSplit) history_staged_kernel(const uint16_t* qkv, const float* qn, const float* kn, const float* beta,
+                                                                                  const float* decay, const float* initial, float* history, float* m_out,
+                                                                                  float* d_out, float* o_out, int rows, int key_heads, int value_heads, int every) {
+  using C = Chunk<kHistoryRows, false>;
+  __shared__ __align__(16) float staged[2 * C::kFloats];
+  const int h = blockIdx.x, tid = threadIdx.x;
+  const int column = tid / kSplit, col0 = blockIdx.y * kBlockColumns, v = col0 + column, j = tid % kSplit;
+  const int lane0 = (tid & 31) & ~(kSplit - 1);
+  const int kh = h / (value_heads / key_heads);
+  float e[kOwn];
+#pragma unroll
+  for (int i = 0; i < kOwn; ++i) e[i] = initial != nullptr ? initial[(static_cast<int64_t>(h) * kDim + kSplit * i + j) * kDim + v] : 0.0f;
+  const int chunks = (rows + kHistoryRows - 1) / kHistoryRows;
+  C::load(staged, 0, min(kHistoryRows, rows), qkv, qn, kn, beta, decay, nullptr, nullptr, nullptr, h, kh, col0, key_heads, value_heads);
+  cp_async_commit();
+  for (int c = 0; c < chunks; ++c) {
+    const float* s = staged + (c & 1) * C::kFloats;
+    cp_async_wait_all();
+    __syncthreads();  // chunk c in every thread's view; every thread done with chunk c - 1 (the other buffer)
+    const int t0 = c * kHistoryRows, n = min(kHistoryRows, rows - t0);
+    if (c + 1 < chunks)
+      C::load(staged + ((c + 1) & 1) * C::kFloats, t0 + kHistoryRows, min(kHistoryRows, rows - t0 - kHistoryRows), qkv, qn, kn, beta, decay, nullptr, nullptr, nullptr, h,
+              kh, col0, key_heads, value_heads);
+    cp_async_commit();
+    for (int r = 0; r < n; ++r) {
+      const int t = t0 + r;
+      const float* kr = s + C::kK + r * kDim;
+      const float* qr = s + C::kQ + r * kDim;
+      const int64_t hv = static_cast<int64_t>(t) * value_heads + h;
+      const float bt = s[C::kBeta + r], dc = s[C::kDecay + r];
+      const float value = C::value(s, r, column);
+      float low = 0.0f, high = 0.0f;
+#pragma unroll
+      for (int i = 0; i < kOwn; i += 2) {
+        e[i] = __fmul_rn(e[i], dc);
+        e[i + 1] = __fmul_rn(e[i + 1], dc);
+        low = __fmaf_rn(e[i], kr[kSplit * i + j], low);
+        high = __fmaf_rn(e[i + 1], kr[kSplit * (i + 1) + j], high);
+      }
+      const float memory = combine_column(low, high, lane0);
+      const float delta = (value - memory) * bt;
+      low = 0.0f;
+      high = 0.0f;
+#pragma unroll
+      for (int i = 0; i < kOwn; i += 2) {
+        e[i] = __fmaf_rn(kr[kSplit * i + j], delta, e[i]);
+        e[i + 1] = __fmaf_rn(kr[kSplit * (i + 1) + j], delta, e[i + 1]);
+        low = __fmaf_rn(e[i], qr[kSplit * i + j], low);
+        high = __fmaf_rn(e[i + 1], qr[kSplit * (i + 1) + j], high);
+      }
+      const float o = combine_column(low, high, lane0);
+      if ((t + 1) % every == 0) {
+        float* out = history + ((static_cast<int64_t>(h) * rows + (t + 1) / every - 1) * kDim) * kDim;
+#pragma unroll
+        for (int i = 0; i < kOwn; ++i) out[(kSplit * i + j) * kDim + v] = e[i];
+      }
+      if (j == 0) {
+        m_out[hv * kDim + v] = memory;
+        d_out[hv * kDim + v] = delta;
+        o_out[hv * kDim + v] = o;
+      }
+    }
+  }
+}
+
+template <int kRows>
+constexpr size_t rule_staged_bytes() {
+  return (2 * static_cast<size_t>(Chunk<kRows, true>::kFloats) + 2 * static_cast<size_t>(kDim) * kStateStride) * 4;
+}
+
+// rule_columns_backward_kernel with its rows' inputs staged (two chunks of kRows rows) and the state before each group
+// of kEvery rows (the history's slots; kRows a multiple of kEvery) read into shared memory a group ahead.
+template <int kRows, int kEvery>
+__global__ void __launch_bounds__(kBlockColumns * kSplit) rule_staged_kernel(
+    const uint16_t* qkv, const float* qn, const float* kn, const float* beta, const float* decay, const float* initial, const float* history, const float* m_in,
+    const float* d_in, const float* d_o, float* adjoint, float* d_mixed, float* dq_part, float* dk_part, float* dbeta_cols, float* de_cols, int rows, int key_heads,
+    int value_heads) {
+  static_assert(kRows % kEvery == 0, "a group within a chunk");
+  using C = Chunk<kRows, true>;
+  extern __shared__ __align__(16) float smem_f[];
+  float* chunk_at[2] = {smem_f, smem_f + C::kFloats};
+  float* state_at[2] = {smem_f + 2 * C::kFloats, smem_f + 2 * C::kFloats + kDim * kStateStride};
+  const int h = blockIdx.x, tid = threadIdx.x;
+  const int column = tid / kSplit, col0 = blockIdx.y * kBlockColumns, v = col0 + column, j = tid % kSplit;
+  const int lane0 = (tid & 31) & ~(kSplit - 1);
+  const int warp = blockIdx.y * (kBlockColumns / 8) + tid / 32;  // of the head's sixteen
+  const int in_warp = column % 8;
+  const int kh = h / (value_heads / key_heads);
+  const int key_dim = key_heads * kDim, channels = 2 * key_dim + value_heads * kDim;
+  float* carried = adjoint != nullptr ? adjoint + static_cast<int64_t>(h) * kDim * kDim : nullptr;
+  // the state before group g: the history's slot g - 1, the initial state for the first group (zeros if none)
+  auto load_state = [&](int g, float* s) {
+    const float* src = g > 0 ? history + (static_cast<int64_t>(h) * rows + g - 1) * kDim * kDim : (initial != nullptr ? initial + static_cast<int64_t>(h) * kDim * kDim : nullptr);
+    for (int p = tid; p < kDim * (kBlockColumns / 4); p += kBlockColumns * kSplit) {
+      const int k = p / (kBlockColumns / 4), piece = p % (kBlockColumns / 4);
+      if (src != nullptr) {
+        cp_async_16(s + k * kStateStride + piece * 4, src + k * kDim + col0 + piece * 4);
+      } else {
+        *reinterpret_cast<float4*>(s + k * kStateStride + piece * 4) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      }
+    }
+  };
+  float A[kOwn];
+#pragma unroll
+  for (int i = 0; i < kOwn; ++i) A[i] = carried != nullptr ? carried[(kSplit * i + j) * kDim + v] : 0.0f;
+  const int base = 16 * (in_warp & 1) + 8 * ((in_warp >> 1) & 1) + 4 * ((in_warp >> 2) & 1);
+  const int chunks = (rows + kRows - 1) / kRows, groups = (rows + kEvery - 1) / kEvery;
+  C::load(chunk_at[(chunks - 1) & 1], (chunks - 1) * kRows, rows - (chunks - 1) * kRows, qkv, qn, kn, beta, decay, m_in, d_in, d_o, h, kh, col0, key_heads, value_heads);
+  load_state(groups - 1, state_at[(groups - 1) & 1]);
+  cp_async_commit();
+  for (int g = groups - 1; g >= 0; --g) {
+    cp_async_wait_all();
+    __syncthreads();  // group g's state and chunk in every thread's view; every thread done with group g + 1's buffers
+    const int c = g * kEvery / kRows, t0 = c * kRows;
+    const bool chunk_begins = (g + 1) * kEvery >= rows || ((g + 1) * kEvery) % kRows == 0;  // the chunk's first group walked
+    if (g > 0) load_state(g - 1, state_at[(g - 1) & 1]);
+    if (chunk_begins && c > 0) C::load(chunk_at[(c - 1) & 1], t0 - kRows, kRows, qkv, qn, kn, beta, decay, m_in, d_in, d_o, h, kh, col0, key_heads, value_heads);
+    cp_async_commit();
+    const float* s = chunk_at[c & 1];
+    const float* before = state_at[g & 1];
+    float s0[kOwn];
+#pragma unroll
+    for (int i = 0; i < kOwn; ++i) s0[i] = before[(kSplit * i + j) * kStateStride + column];
+    for (int t = min(rows, (g + 1) * kEvery) - 1; t >= g * kEvery; --t) {
+      const int r = t - t0;
+      const float* kr = s + C::kK + r * kDim;
+      const float* qr = s + C::kQ + r * kDim;
+      const int64_t hv = static_cast<int64_t>(t) * value_heads + h;
+      const float bt = s[C::kBeta + r], dc = s[C::kDecay + r];
+      const float m = s[C::kM + r * kBlockColumns + column], d = s[C::kD + r * kBlockColumns + column], dout = s[C::kO + r * kBlockColumns + column];
+      const float value = C::value(s, r, column);
+      // the state before the row: the group's state carried over the group's rows before this one (as the rule above)
+      float sp[kOwn], x[kOwn];
+#pragma unroll
+      for (int i = 0; i < kOwn; ++i) sp[i] = s0[i];
+      for (int q = g * kEvery; q < t; ++q) {
+        const float* kq = s + C::kK + (q - t0) * kDim;
+        const float dr = s[C::kD + (q - t0) * kBlockColumns + column], er = s[C::kDecay + (q - t0)];
+#pragma unroll
+        for (int i = 0; i < kOwn; ++i) sp[i] = __fmaf_rn(kq[kSplit * i + j], dr, __fmul_rn(sp[i], er));
+      }
+      float dd_low = 0.0f, dd_high = 0.0f;
+#pragma unroll
+      for (int i = 0; i < kOwn; ++i) {
+        const float kk = kr[kSplit * i + j];
+        const float st = __fmaf_rn(kk, d, __fmul_rn(sp[i], dc));
+        A[i] = __fmaf_rn(qr[kSplit * i + j], dout, A[i]);
+        x[i] = st * dout;
+        if (i % 2 == 0) {
+          dd_low = __fmaf_rn(A[i], kk, dd_low);
+        } else {
+          dd_high = __fmaf_rn(A[i], kk, dd_high);
+        }
+      }
+      float part[4];
+      reduce_scatter8(x, part, in_warp);
+      float* dq_row = dq_part + (hv * kWarpsPerHead + warp) * kDim;
+#pragma unroll
+      for (int n = 0; n < 4; ++n) dq_row[kSplit * (base + n) + j] = part[n];
+      const float dd = combine_column(dd_low, dd_high, lane0);
+      const float dm = -dd * bt;
+      float de_low = 0.0f, de_high = 0.0f;
+#pragma unroll
+      for (int i = 0; i < kOwn; ++i) {
+        const float kk = kr[kSplit * i + j];
+        const float tilde = __fmul_rn(sp[i], dc);
+        x[i] = __fmaf_rn(tilde, dm, A[i] * d);
+        A[i] = __fmaf_rn(kk, dm, A[i]);
+        if (i % 2 == 0) {
+          de_low = __fmaf_rn(A[i], sp[i], de_low);
+        } else {
+          de_high = __fmaf_rn(A[i], sp[i], de_high);
+        }
+        A[i] = A[i] * dc;
+      }
+      reduce_scatter8(x, part, in_warp);
+      float* dk_row = dk_part + (hv * kWarpsPerHead + warp) * kDim;
+#pragma unroll
+      for (int n = 0; n < 4; ++n) dk_row[kSplit * (base + n) + j] = part[n];
+      const float de = combine_column(de_low, de_high, lane0);
+      if (j == 0) {
+        d_mixed[static_cast<int64_t>(t) * channels + 2 * key_dim + h * kDim + v] = dd * bt;
+        dbeta_cols[hv * kDim + v] = dd * (value - m);
+        de_cols[hv * kDim + v] = de;
+      }
+    }
+  }
+  if (carried != nullptr) {
+#pragma unroll
+    for (int i = 0; i < kOwn; ++i) carried[(kSplit * i + j) * kDim + v] = A[i];
+  }
+}
+
 // A block per (row, key head): the warps' sums of dq' and dk' added in order for each of the key head's value heads,
 // the norms' backward per value head, the value heads' adjoints of q and k added in order into d_mixed; and per
 // (row, value head) the adjoints of b and a, and the rows' parts of the gradients of A_log and dt_bias.
@@ -828,14 +1080,18 @@ void gated_delta_history_bf16(const uint16_t* qkv, const uint16_t* a, const uint
   check_launch("gated_delta_history_bf16");
 }
 
+namespace {
+int64_t aligned(int64_t floats) { return (floats + 3) / 4 * 4; }  // every array of the scratch at 16 bytes (the staged forms' cp.async)
+}  // namespace
+
 int64_t gated_delta_backward_scratch_floats(int64_t rows, int64_t key_heads, int64_t value_heads) {
-  const int64_t per_head = rows * value_heads * kDim;
-  return value_heads * rows * kDim * kDim                    // the history
-         + 2 * rows * key_heads * kDim + 2 * rows * key_heads  // q', k', their norms' scales
-         + 2 * rows * value_heads                              // beta, decay
-         + 6 * per_head                                        // m, d, o, do, the columns' dbeta and de
-         + 2 * per_head * kWarpsPerHead                        // the warps' dq', dk'
-         + per_head + 2 * rows * value_heads;                  // the rows' parts of the norm weight's, A_log's, dt_bias's gradients
+  const int64_t per_head = aligned(rows * value_heads * kDim);
+  return aligned(value_heads * rows * kDim * kDim)                                 // the history
+         + 2 * aligned(rows * key_heads * kDim) + 2 * aligned(rows * key_heads)    // q', k', their norms' scales
+         + 2 * aligned(rows * value_heads)                                         // beta, decay
+         + 6 * per_head                                                            // m, d, o, do, the columns' dbeta and de
+         + 2 * aligned(rows * value_heads * kDim * kWarpsPerHead)                  // the warps' dq', dk'
+         + per_head + 2 * aligned(rows * value_heads);                             // the rows' parts of the norm weight's, A_log's, dt_bias's gradients
 }
 
 namespace {
@@ -897,48 +1153,81 @@ ColumnTimes& column_times() {
   return t;
 }
 
+// The staged rule's launch: chunks of FRT_TRAIN_LM_DELTA_STAGED_ROWS rows (8, the default, or 16), groups of
+// `every` rows (1, 2 or 4).
+template <int kRows, int kEvery>
+void rule_staged_with(const GatedDeltaBackward& p, dim3 columns, const float* qn, const float* kn, const float* beta, const float* decay, const float* history,
+                      const float* m, const float* d, const float* d_o, float* dq_part, float* dk_part, float* dbeta_cols, float* de_cols) {
+  constexpr size_t bytes = rule_staged_bytes<kRows>();
+  static unsigned devices = 0;  // (the attribute is a device's: set once on each)
+  int device = 0;
+  cudaGetDevice(&device);
+  if (device >= 32 || !(devices >> device & 1u)) {
+    allow_shared(rule_staged_kernel<kRows, kEvery>, bytes, "gated_delta_backward_bf16 (the staged rule)");
+    if (device < 32) devices |= 1u << device;
+  }
+  rule_staged_kernel<kRows, kEvery><<<columns, kBlockColumns * kSplit, bytes, stream()>>>(p.qkv, qn, kn, beta, decay, p.initial, history, m, d, d_o, p.adjoint, p.d_mixed,
+                                                                                       dq_part, dk_part, dbeta_cols, de_cols, static_cast<int>(p.rows),
+                                                                                       static_cast<int>(p.key_heads), static_cast<int>(p.value_heads));
+}
+int staged_rows() {
+  static const int rows = [] {
+    const char* how = std::getenv("FRT_TRAIN_LM_DELTA_STAGED_ROWS");
+    const int r = how != nullptr ? std::atoi(how) : 8;
+    if (r != 8 && r != 16) throw std::runtime_error("FRT_TRAIN_LM_DELTA_STAGED_ROWS: 8 or 16");
+    return r;
+  }();
+  return rows;
+}
+void rule_staged(const GatedDeltaBackward& p, dim3 columns, int every, const float* qn, const float* kn, const float* beta, const float* decay, const float* history,
+                 const float* m, const float* d, const float* d_o, float* dq_part, float* dk_part, float* dbeta_cols, float* de_cols) {
+  auto aligned16 = [](const void* at) { return reinterpret_cast<uintptr_t>(at) % 16 == 0; };
+  if (!aligned16(p.qkv) || !aligned16(p.scratch) || (p.initial != nullptr && !aligned16(p.initial)))
+    throw std::runtime_error("gated_delta_backward_bf16: the staged form takes qkv, the scratch and the initial state at 16 bytes");
+  const bool wide = staged_rows() == 16;
+#define FRT_RULE_STAGED(R, E) rule_staged_with<R, E>(p, columns, qn, kn, beta, decay, history, m, d, d_o, dq_part, dk_part, dbeta_cols, de_cols)
+  if (every == 1) {
+    wide ? FRT_RULE_STAGED(16, 1) : FRT_RULE_STAGED(8, 1);
+  } else if (every == 2) {
+    wide ? FRT_RULE_STAGED(16, 2) : FRT_RULE_STAGED(8, 2);
+  } else if (every == 4) {
+    wide ? FRT_RULE_STAGED(16, 4) : FRT_RULE_STAGED(8, 4);
+  } else {
+    throw std::runtime_error("gated_delta_backward_bf16: the staged form keeps every 1, 2 or 4 rows' state");
+  }
+#undef FRT_RULE_STAGED
+}
+
 void backward_columns(const GatedDeltaBackward& p) {
   const int rows = static_cast<int>(p.rows), KH = static_cast<int>(p.key_heads), VH = static_cast<int>(p.value_heads);
   const int key_dim = KH * kDim, value_dim = VH * kDim, channels = 2 * key_dim + value_dim;
   const int z_pitch = static_cast<int>(p.z_pitch == 0 ? value_dim : p.z_pitch), gate_pitch = static_cast<int>(p.gate_pitch == 0 ? VH : p.gate_pitch);
   if (VH % KH != 0) throw std::runtime_error("gated_delta_backward_bf16: value heads that are not a multiple of the key heads");
   float* f = p.scratch;
+  auto take = [&f](int64_t floats) {  // (the layout gated_delta_backward_scratch_floats counts)
+    float* at = f;
+    f += aligned(floats);
+    return at;
+  };
   const int64_t per_head = p.rows * VH * kDim;
-  float* history = f;
-  f += static_cast<int64_t>(VH) * rows * kDim * kDim;
-  float* qn = f;
-  f += p.rows * KH * kDim;
-  float* kn = f;
-  f += p.rows * KH * kDim;
-  float* rq = f;
-  f += p.rows * KH;
-  float* rk = f;
-  f += p.rows * KH;
-  float* beta = f;
-  f += p.rows * VH;
-  float* decay = f;
-  f += p.rows * VH;
-  float* m = f;
-  f += per_head;
-  float* d = f;
-  f += per_head;
-  float* o = f;
-  f += per_head;
-  float* d_o = f;
-  f += per_head;
-  float* dbeta_cols = f;
-  f += per_head;
-  float* de_cols = f;
-  f += per_head;
-  float* dq_part = f;
-  f += per_head * kWarpsPerHead;
-  float* dk_part = f;
-  f += per_head * kWarpsPerHead;
-  float* dw_rows = f;
-  f += per_head;
-  float* rate_rows = f;
-  f += p.rows * VH;
-  float* bias_rows = f;
+  float* history = take(static_cast<int64_t>(VH) * rows * kDim * kDim);
+  float* qn = take(p.rows * KH * kDim);
+  float* kn = take(p.rows * KH * kDim);
+  float* rq = take(p.rows * KH);
+  float* rk = take(p.rows * KH);
+  float* beta = take(p.rows * VH);
+  float* decay = take(p.rows * VH);
+  float* m = take(per_head);
+  float* d = take(per_head);
+  float* o = take(per_head);
+  float* d_o = take(per_head);
+  float* dbeta_cols = take(per_head);
+  float* de_cols = take(per_head);
+  float* dq_part = take(per_head * kWarpsPerHead);
+  float* dk_part = take(per_head * kWarpsPerHead);
+  float* dw_rows = take(per_head);
+  float* rate_rows = take(p.rows * VH);
+  float* bias_rows = take(p.rows * VH);
   ColumnTimes& timing = column_times();  // (a call of both phases only)
   const bool timed = p.phase == 0;
   const dim3 columns(static_cast<unsigned>(VH), static_cast<unsigned>(kGroups));
@@ -951,7 +1240,11 @@ void backward_columns(const GatedDeltaBackward& p) {
     gates_rows_kernel<<<grid_for(p.rows * VH), kThreads, 0, stream()>>>(p.a, p.b, gate_pitch, p.a_log, p.dt_bias, beta, decay, VH, p.rows * VH);
     check_launch("gated_delta_backward_bf16 (gates)");
     if (timed) timing.mark(2);
-    history_columns_kernel<<<columns, kBlockColumns * kSplit, 0, stream()>>>(p.qkv, qn, kn, beta, decay, p.initial, history, m, d, o, rows, KH, VH, kept_every);
+    if (p.staged) {
+      history_staged_kernel<<<columns, kBlockColumns * kSplit, 0, stream()>>>(p.qkv, qn, kn, beta, decay, p.initial, history, m, d, o, rows, KH, VH, kept_every);
+    } else {
+      history_columns_kernel<<<columns, kBlockColumns * kSplit, 0, stream()>>>(p.qkv, qn, kn, beta, decay, p.initial, history, m, d, o, rows, KH, VH, kept_every);
+    }
     check_launch("gated_delta_backward_bf16 (history)");
   }
   if (p.phase == 1) return;
@@ -960,7 +1253,9 @@ void backward_columns(const GatedDeltaBackward& p) {
                                                                                                                 dw_rows, VH, p.norm_eps);
   check_launch("gated_delta_backward_bf16 (gated norm)");
   if (timed) timing.mark(4);
-  if (p.ahead) {
+  if (p.staged) {
+    rule_staged(p, columns, kept_every, qn, kn, beta, decay, history, m, d, d_o, dq_part, dk_part, dbeta_cols, de_cols);
+  } else if (p.ahead) {
     rule_columns_backward_ahead_kernel<<<columns, kBlockColumns * kSplit, 0, stream()>>>(p.qkv, qn, kn, beta, decay, p.initial, history, m, d, d_o, p.adjoint,
                                                                                        p.d_mixed, dq_part, dk_part, dbeta_cols, de_cols, rows, KH, VH);
   } else {

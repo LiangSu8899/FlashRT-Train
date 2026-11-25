@@ -729,6 +729,10 @@ struct GatedDeltaBackward {
   // the rest forward), or the rule reads each row's inputs a row ahead (ahead; it keeps every state)
   int history_every = 1;
   bool ahead = false;
+  // staged: the history's and the rule's kernels with a chunk of rows' inputs in shared memory, the rule's state
+  // before each group of history_every rows (1, 2 or 4) read a group ahead (the same bits; qkv, the scratch and the
+  // initial state at 16 bytes)
+  bool staged = false;
   // The column form in two calls (the same launches, the same bits): phase 1 the launches that read only the
   // forward's inputs and `initial` (the rows' norms and gates, the history; into `scratch`), phase 2 the rest on the
   // scratch a phase 1 of the same arguments filled (the gated norm, the rule, the rows' sums). A call's phase 1 does

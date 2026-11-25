@@ -2,6 +2,7 @@
 // form, its reference.
 //   test_gated_delta_backward            the checks
 //   test_gated_delta_backward bench      ms of a call of 256 rows of a share's shape (8 key heads, 24 value heads)
+//   test_gated_delta_backward one S E    the same for one form (S 1: staged; E: the history's interval)
 // Checks, for calls of 1, 5, 70 and 257 rows, from an empty state and from a given one, with and without an adjoint
 // of the state after the call:
 //   history   the column form's state after every row == the plain form's history, as bits; and the state after the
@@ -110,7 +111,8 @@ struct Outputs {
 };
 
 // One backward of a form. plain: the history from gated_delta_history_bf16, the plain kernels; else the column form.
-Outputs run(const Inputs& in, bool plain, double* ms = nullptr, int reps = 0) {
+// staged: the column form's staged kernels; every > 0: the history every so many rows (0: FRT_TRAIN_LM_DELTA_EVERY)
+Outputs run(const Inputs& in, bool plain, double* ms = nullptr, int reps = 0, bool staged = false, int every = 0) {
   const int64_t R = in.rows, KH = in.key_heads, VH = in.value_heads;
   const size_t state = static_cast<size_t>(VH) * kD * kD;
   const uint16_t* z = static_cast<const uint16_t*>(in.gates.data());
@@ -154,6 +156,8 @@ Outputs run(const Inputs& in, bool plain, double* ms = nullptr, int reps = 0) {
   p.plain = plain;
   if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_EVERY")) p.history_every = std::max(1, std::atoi(how));
   if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_AHEAD")) p.ahead = std::string(how) == "1";
+  if (every > 0) p.history_every = every;
+  p.staged = staged;
   p.scratch = static_cast<float*>(scratch.data());
   auto once = [&] {
     if (in.has_adjoint) copy_device_to_device(adjoint.data(), in.adjoint_in.data(), state * 4);
@@ -272,6 +276,39 @@ void check(int rows, bool initial, bool adjoint, uint32_t seed) {
   expect(ok, line + tag);
 }
 
+// The staged form against the column form of the same history interval: every output and the kept states, as bits.
+void staged_check(int rows, bool initial, bool adjoint, uint32_t seed) {
+  const int KH = 2, VH = 6;
+  const Inputs in = make(rows, KH, VH, initial, adjoint, seed);
+  for (const int every : {1, 2, 4}) {
+    const Outputs want = run(in, false, nullptr, 0, false, every), got = run(in, false, nullptr, 0, true, every);
+    size_t differ = 0, compared = 0;
+    auto cmp = [&](const std::vector<float>& a, const std::vector<float>& b, size_t n) {
+      for (size_t i = 0; i < n; ++i) differ += std::memcmp(&a[i], &b[i], 4) != 0;
+      compared += n;
+    };
+    cmp(got.d_mixed, want.d_mixed, want.d_mixed.size());
+    cmp(got.d_z, want.d_z, want.d_z.size());
+    cmp(got.d_b, want.d_b, want.d_b.size());
+    cmp(got.d_a, want.d_a, want.d_a.size());
+    cmp(got.d_norm, want.d_norm, want.d_norm.size());
+    cmp(got.d_a_log, want.d_a_log, want.d_a_log.size());
+    cmp(got.d_dt_bias, want.d_dt_bias, want.d_dt_bias.size());
+    cmp(got.adjoint, want.adjoint, want.adjoint.size());
+    const size_t square = static_cast<size_t>(kD) * kD;
+    for (int h = 0; h < VH; ++h)
+      for (int slot = 0; (slot + 1) * every <= rows; ++slot) {
+        const size_t at = (static_cast<size_t>(h) * rows + slot) * square;
+        for (size_t e = 0; e < square; ++e) differ += std::memcmp(&got.history[at + e], &want.history[at + e], 4) != 0;
+        compared += square;
+      }
+    char text[200];
+    std::snprintf(text, sizeof text, "staged: the staged form == the column form, every output and kept state as bits (%zu of %zu differ) [%d rows, every %d, %s state, %s adjoint after]",
+                  differ, compared, rows, every, initial ? "a given" : "an empty", adjoint ? "an" : "no");
+    expect(differ == 0 && compared > 0, text);
+  }
+}
+
 // The RMS norm's backward with the caller's scratch against the library's (the same values, other sums' order).
 void norm_check() {
   std::mt19937 rng(5);
@@ -308,6 +345,14 @@ void bench() {
   run(in, false, &columns_ms, 9);
   std::printf("a call of %d rows, %d key heads, %d value heads (the history included): plain %.3f ms, columns %.3f ms (%.1fx)\n", R, KH, VH, plain_ms, columns_ms,
               plain_ms / columns_ms);
+  for (const int every : {1, 2, 4}) {
+    double unstaged_ms = 0.0, staged_ms = 0.0;
+    for (int round = 0; round < 2; ++round) {
+      run(in, false, &unstaged_ms, 9, false, every);
+      run(in, false, &staged_ms, 9, true, every);
+      std::printf("  history every %d, round %d: columns %.3f ms, staged %.3f ms\n", every, round + 1, unstaged_ms, staged_ms);
+    }
+  }
 }
 
 }  // namespace
@@ -318,11 +363,22 @@ int main(int argc, char** argv) {
       bench();
       return 0;
     }
+    if (argc > 3 && std::string(argv[1]) == "one") {  // one <staged 0|1> <every>: one form timed (with FRT_TRAIN_LM_DELTA_TIMING=1, its kernels)
+      const Inputs in = make(256, 8, 24, true, true, 11);
+      double ms = 0.0;
+      run(in, false, &ms, 21, std::atoi(argv[2]) != 0, std::atoi(argv[3]));
+      std::printf("a call of 256 rows, staged %s, history every %s: %.3f ms\n", argv[2], argv[3], ms);
+      return 0;
+    }
     uint32_t seed = 1;
     for (const int rows : {1, 5, 70, 257})
       for (const bool initial : {false, true}) check(rows, initial, initial, seed++);
     check(70, true, false, seed++);
     check(70, false, true, seed++);
+    for (const int rows : {1, 5, 8, 17, 70, 256, 257})
+      for (const bool initial : {false, true}) staged_check(rows, initial, initial, seed++);
+    staged_check(70, true, false, seed++);
+    staged_check(70, false, true, seed++);
     norm_check();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "error: %s\n", e.what());

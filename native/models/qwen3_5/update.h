@@ -264,6 +264,7 @@ class Update {
   bool fused_attention_ = true;  // the attention half's attention in the fused kernels (causal_attention.cu); 0: products and softmaxes
   int history_every_ = 1;        // the column form's history every so many rows
   bool rule_ahead_ = false;      // the column form's rule reading a row ahead
+  bool delta_staged_ = false;    // the column form's staged history and rule (FRT_TRAIN_LM_DELTA_STAGED)
   int64_t attention_bytes_ = 0;  // the attention backward's budget for a call's probabilities (0: the default)
   bool report_ = false;                         // FRT_TRAIN_LM_UPDATE_REPORT for this backward
   std::map<std::string, double> report_parts_;  // seconds by part of the halves that time their parts

@@ -82,6 +82,7 @@ Update::Update(Rollout& rollout, int64_t chunk, int64_t stride) : rollout_(rollo
   if (const char* how = std::getenv("FRT_TRAIN_LM_SPAN_ATTENTION_MIX")) keep_mix_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_EVERY")) history_every_ = std::max(1, std::atoi(how));
   if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_AHEAD")) rule_ahead_ = std::string(how) == "1";
+  if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_STAGED")) delta_staged_ = std::string(how) != "0";
   if (const char* bytes = std::getenv("FRT_TRAIN_LM_ATTENTION_BYTES")) attention_bytes_ = std::atoll(bytes);
   if (const char* form = std::getenv("FRT_TRAIN_LM_DELTA_BACKWARD")) {
     if (std::string(form) != "plain" && std::string(form) != "columns") throw std::runtime_error("FRT_TRAIN_LM_DELTA_BACKWARD: plain or columns");
@@ -1810,6 +1811,7 @@ void Update::delta(int64_t layer) {
     back.plain = plain_delta_;
     back.history_every = history_every_;
     back.ahead = rule_ahead_;
+    back.staged = delta_staged_;
     back.qkv = rows.mixed;
     back.z = rows.stacked + C;
     back.b = back.z + vd;
