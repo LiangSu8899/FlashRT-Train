@@ -741,8 +741,10 @@ void Update::span(int64_t first, int64_t last) {
       for (const Lanes::Taken& t : l.spare) spare += static_cast<int64_t>(t.states.nbytes() + t.carried.nbytes() + t.rows.nbytes());
       budget = std::min(budget, static_cast<int64_t>(cuda_free_bytes()) + spare - kTakeMargin);
     }
-    for (int64_t i = first; i < last; ++i) take_wanted_ += c.full_attention[static_cast<size_t>(i)] ? 0 : 1;
-    if (take_budget_ < 0 || budget < take_budget_) take_budget_ = budget;
+    int64_t wanted = 0;
+    for (int64_t i = first; i < last; ++i) wanted += c.full_attention[static_cast<size_t>(i)] ? 0 : 1;
+    take_wanted_ += wanted;
+    if (wanted > 0 && (take_budget_ < 0 || budget < take_budget_)) take_budget_ = budget;  // (of the spans with any to take)
     for (int64_t i = last - 1; i >= first; --i) {
       if (c.full_attention[static_cast<size_t>(i)]) continue;
       int64_t need = 0;
