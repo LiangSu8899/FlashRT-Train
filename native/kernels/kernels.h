@@ -287,6 +287,10 @@ struct GatedDeltaScan {
   float* stage = nullptr;          // staged rows (CausalConv): null: nothing staged, nothing applied
   const int32_t* apply = nullptr;  // [sessions]; null: none
   int64_t stage_rows = 0;
+  // the launch's rows (row_begin[sessions], row_begin[0] = 0): known, a head's columns may go over several blocks
+  // (column_parts of them: 1, 2, 4 or 8; 0: as many as fill the device, for sessions of 16 rows or more), the same codes
+  int64_t rows = 0;
+  int column_parts = 0;
 };
 void gated_delta_scan_bf16(const GatedDeltaScan& p);
 // ---- decoder rows (decoder_rows.cu) ----------------------------------------------------------------------------

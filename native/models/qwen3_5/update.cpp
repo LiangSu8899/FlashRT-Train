@@ -1731,6 +1731,7 @@ void Update::delta(int64_t layer) {
     scan.key_heads = KH;
     scan.value_heads = VH;
     scan.norm_eps = c.norm_eps;
+    scan.rows = R;
     kernels::gated_delta_scan_bf16(scan);
     return out;
   };

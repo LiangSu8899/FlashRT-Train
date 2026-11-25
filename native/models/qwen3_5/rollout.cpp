@@ -1169,6 +1169,7 @@ void Rollout::delta_layer(Part& part, int64_t layer) {
   g.stage = static_cast<float*>(part.rule_stage[static_cast<size_t>(layer)].data());
   g.apply = apply;
   g.stage_rows = kStageRows;
+  g.rows = R;
   kernels::gated_delta_scan_bf16(g);
   if (delta_tap_) {
     DeltaTap t;

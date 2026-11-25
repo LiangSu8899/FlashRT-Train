@@ -136,6 +136,8 @@ Packed pack(const std::vector<Rows>& sessions) {
 // With `stacked` set the kernels get their inputs the way the model hands them: x | z | b | a side by side in one array,
 // each read by its row pitch.
 bool stacked = false;
+int column_parts = 0;               // the rule kernel's blocks a head (0: its own choice)
+int value_heads = 0, key_heads = 0;  // other heads than the model's for a launch (the timing of a share's)
 std::vector<uint16_t> side_by_side(const Packed& p) {
   const size_t wide = static_cast<size_t>(kChannels) + kValueDim + 2 * kValueHeads, rows = static_cast<size_t>(p.rows);
   std::vector<uint16_t> all(rows * wide);
@@ -204,6 +206,12 @@ std::vector<std::vector<uint16_t>> run_scan(const Params& pm, const std::vector<
   g.state = st.p; g.slot = slot.p; g.row_begin = row_begin.p; g.commit = commit.p; g.out = out.p;
   g.sessions = static_cast<int64_t>(sessions.size()); g.key_heads = kKeyHeads; g.value_heads = kValueHeads; g.norm_eps = kEps;
   g.plain = plain;
+  g.rows = p.rows;
+  g.column_parts = column_parts;
+  if (value_heads > 0) {  // (the rows' own arrays are wider than such a launch reads)
+    g.value_heads = value_heads;
+    g.key_heads = key_heads;
+  }
   Device<uint16_t> wide(stacked ? side_by_side(p) : std::vector<uint16_t>(1, 0));
   if (stacked) {  // qkv is the convolution's output, an array of its own; z, b and a are columns of the wide one
     g.z = wide.p + kChannels; g.b = wide.p + kChannels + kValueDim; g.a = wide.p + kChannels + kValueDim + kValueHeads;
@@ -497,7 +505,9 @@ int main() {
     report(d == 0, "conv kept: staged rows applied == the rows given again (" + std::to_string(d) + " codes differ)");
     // the rule, the kernel and the plain one
     size_t e = 0;
-    for (bool plain : {false, true}) {
+    for (int variant = 0; variant < 5; ++variant) {  // the kernel by its own choice, the plain one, the kernel's columns over 2, 4, 8 blocks
+      const bool plain = variant == 1;
+      column_parts = variant >= 2 ? 1 << (variant - 1) : 0;
       std::vector<float> direct = fresh_state(true), state = direct, stage(static_cast<size_t>(flashrt_train::kernels::gated_delta_stage_floats(kSlots, kStageRows, kValueHeads)), NAN);
       const auto want = run_scan(pm, {slice(r, 0, 12, 12)}, direct, plain);
       const auto first = run_scan(pm, {slice(r, 0, 5, 1)}, state, plain, nullptr, &stage, 0);
@@ -521,7 +531,9 @@ int main() {
       e += differing(many[0], std::vector<uint16_t>(want[0].begin() + 6 * kValueDim, want[0].begin() + 12 * kValueDim));
       e += differing(slot_of(state3, r.slot), slot_of(direct, r.slot));
     }
-    report(e == 0, "rule kept: staged rows applied == the rows given again, the kernel and the plain one (" + std::to_string(e) + " codes or state words differ)");
+    column_parts = 0;
+    report(e == 0, "rule kept: staged rows applied == the rows given again, the kernel (its columns over 1, 2, 4, 8 blocks) and the plain one (" +
+                       std::to_string(e) + " codes or state words differ)");
   }
 
   // ---- the rule ----
@@ -596,6 +608,24 @@ int main() {
     const auto fast_verify = run_scan(pm, {slice(r, 0, 5, 1)}, f1), plain_verify = run_scan(pm, {slice(r, 0, 5, 1)}, p1, true);
     pd += differing(fast_verify[0], plain_verify[0]) + differing(f1, p1);
     report(pd == 0, "rule kernel == the rule one element at a time (" + std::to_string(pd) + " codes or state words differ)");
+    {  // a head's columns over 1, 2, 4 and 8 blocks: the batch, a session alone, a verify step and the rows given again
+      size_t cd = 0;
+      for (int parts : {1, 2, 4, 8}) {
+        column_parts = parts;
+        std::vector<float> again = before;
+        const auto got_parts = run_scan(pm, batch, again);
+        cd += differing(again, plain_state);
+        for (size_t i = 0; i < batch.size(); ++i) cd += differing(got_parts[i], plain[i]);
+        std::vector<float> alone = before, alone_plain = before;
+        cd += differing(run_scan(pm, {batch[3]}, alone)[0], run_scan(pm, {batch[3]}, alone_plain, true)[0]) + differing(alone, alone_plain);
+        std::vector<float> f2 = before;
+        const auto verify_parts = run_scan(pm, {slice(r, 0, 5, 1)}, f2);
+        cd += differing(verify_parts[0], plain_verify[0]) + differing(f2, p1);
+      }
+      column_parts = 0;
+      report(cd == 0, "rule kernel, a head's columns over 1, 2, 4 and 8 blocks == the rule one element at a time (" + std::to_string(cd) +
+                          " codes or state words differ)");
+    }
     {  // z, b and a as columns of a wider array, the kernel and the plain one
       size_t sd = 0;
       stacked = true;
@@ -653,6 +683,29 @@ int main() {
       }
     }
     std::printf("\n");
+    // a session of many rows (a prefill, an update's call): the columns over 1, 2, 4, 8 blocks, the model's heads and a
+    // share's of two (microseconds, median of 31)
+    {
+      std::mt19937 long_rng(5);
+      const Rows longest = random_rows(0, 1024, long_rng);
+      for (int share : {1, 2}) {
+        value_heads = kValueHeads / share;
+        key_heads = kKeyHeads / share;
+        for (int rows : {256, 1024}) {
+          std::printf("rule launch, one session of %d rows, %d value heads, microseconds by the blocks a head:", rows, value_heads);
+          for (int parts : {1, 2, 4, 8}) {
+            column_parts = parts;
+            std::vector<float> ts = fresh_state(true);
+            float ms = 0.0f;
+            run_scan(pm, {slice(longest, 0, rows, rows)}, ts, false, &ms);
+            std::printf("  %d: %.1f", parts, 1e3f * ms);
+          }
+          std::printf("\n");
+        }
+      }
+      value_heads = key_heads = 0;
+      column_parts = 0;
+    }
   }
 
   std::printf(failures ? "%d FAILED\n" : "all ok\n", failures);
