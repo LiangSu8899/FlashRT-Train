@@ -69,6 +69,7 @@ Update::Update(Rollout& rollout, int64_t chunk, int64_t stride) : rollout_(rollo
   if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_OVERLAP")) delta_overlap_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_SPAN_INPUT_ASYNC")) input_async_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_SPAN_TAKE")) span_take_ = std::string(how) != "0";
+  if (const char* how = std::getenv("FRT_TRAIN_LM_HANDOVER_SIDE")) handover_side_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_WIDE_GRADS")) wide_grads_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_WIDE_PIECES")) rollout_.wide_pieces = std::string(how) != "0";  // (the rollout's, from here on)
   if (const char* rows = std::getenv("FRT_TRAIN_LM_WIDE_CHUNK")) wide_chunk = std::max<int64_t>(chunk_, std::atoll(rows));  // (the MLP's and the head's rows a call, the wide gradients' groups)
@@ -82,9 +83,17 @@ Update::Update(Rollout& rollout, int64_t chunk, int64_t stride) : rollout_(rollo
     if (std::string(form) != "plain" && std::string(form) != "columns") throw std::runtime_error("FRT_TRAIN_LM_DELTA_BACKWARD: plain or columns");
     plain_delta_ = std::string(form) == "plain";
   }
-  grads_.resize(rollout_.parts_.size());
-  pool_.resize(rollout_.parts_.size());
-  sums_.resize(rollout_.parts_.size());
+  const size_t shares = rollout_.parts_.size();
+  grads_.resize(shares);
+  pool_.resize(shares);
+  later_.resize(shares);
+  copied_events_.resize(shares);
+  handover_streams_.assign(shares, nullptr);
+  handover_ready_.assign(shares, nullptr);
+  sum_slots_.resize(shares);
+  sum_ranges_.resize(shares);
+  sums_.resize(shares);
+  sum_tasks_.assign(shares, 0);
   for (auto& owned : rollout_.parts_) {
     DeviceScope scope(owned->device);
     arenas_.push_back(std::make_unique<Arena>(size_t{64} << 20));
@@ -274,9 +283,20 @@ Update::~Update() {
       stream_destroy(l.side);
       l = Lanes{};
     }
-    grads_[static_cast<size_t>(owned->index)].clear();
-    pool_[static_cast<size_t>(owned->index)].clear();
-    sums_[static_cast<size_t>(owned->index)].reset();
+    const size_t p = static_cast<size_t>(owned->index);
+    if (handover_streams_[p] != nullptr) synchronize_device(owned->device);  // the copies on their way
+    for (auto& [bytes, pooled] : pool_[p])
+      if (pooled.copied != nullptr) event_destroy(pooled.copied);
+    for (Pooled& pooled : later_[p])
+      if (pooled.copied != nullptr) event_destroy(pooled.copied);
+    for (void* e : copied_events_[p]) event_destroy(e);
+    if (handover_ready_[p] != nullptr) event_destroy(handover_ready_[p]);
+    stream_destroy(handover_streams_[p]);
+    grads_[p].clear();
+    pool_[p].clear();
+    later_[p].clear();
+    sums_[p].reset();
+    sum_ranges_[p].reset();
     arenas_[static_cast<size_t>(owned->index)].reset();
     blas_[static_cast<size_t>(owned->index)].reset();
   }
@@ -302,9 +322,14 @@ float* Update::grad_buffer(Part& part, const std::string& name) {
 DeviceBuffer Update::take_buffer(Part& part, size_t nbytes) {
   auto& pool = pool_[static_cast<size_t>(part.index)];
   DeviceBuffer b;
-  const auto found = pool.find(nbytes);
-  if (found != pool.end()) {
-    b = std::move(found->second);
+  const auto found = pool.lower_bound(nbytes);  // (of the size, the one settled first)
+  if (found != pool.end() && found->first == nbytes) {
+    b = std::move(found->second.buffer);
+    if (void* copied = found->second.copied) {  // its handover's copies are queued before what writes it now
+      if (report_ && cudaEventQuery(static_cast<cudaEvent_t>(copied)) == cudaErrorNotReady) ++handover_waits_;
+      stream_wait_event(copied);
+      copied_events_[static_cast<size_t>(part.index)].push_back(copied);
+    }
     pool.erase(found);
   } else {
     b = DeviceBuffer(nbytes);
@@ -2010,67 +2035,71 @@ void Update::embeddings() {
   arena(lead).release(mark);
 }
 
-// The gradients whose names start with `prefix`: their squares counted, and without keep handed over and their
-// memory put back in the pool. A gradient's sum of squares is the sum of its slices' (2^20 elements, one block a
-// slice, each in fp64), added on the host in order; the gradients' in their names' order: the same bits whatever
-// the launch's shape.
-void Update::settle(const std::string& prefix) {
+// The gradients `wanted` takes: their squares counted, and without keep handed over and their memory put back in
+// the pool. A gradient's sum of squares is the sum of its slices' (2^20 elements, one block a slice, each in fp64),
+// added on the host in order; the gradients' of a group by share then name (fold_squares, at the end of the
+// backward: no wait for the device here): the same bits whatever the launch's shape and the settles a group took.
+// With the handover on a stream of its own the copies wait there for the compute stream's work so far, and the
+// buffers' next users on the compute stream for the copies (take_buffer).
+void Update::settle(const std::function<bool(const std::string&)>& wanted, int64_t group) {
   constexpr int64_t kSlice = int64_t{1} << 20;
+  release_later();
   for (auto& owned : rollout_.parts_) {
     Part& part = *owned;
     const size_t p = static_cast<size_t>(part.index);
     auto& grads = grads_[p];
     std::vector<std::string> names;
     for (const auto& [name, buffer] : grads)
-      if (name.rfind(prefix, 0) == 0) names.push_back(name);
+      if (wanted(name)) names.push_back(name);
     if (names.empty()) continue;
     std::sort(names.begin(), names.end());
     DeviceScope scope(part.device);
-    std::vector<int64_t> first_task(names.size() + 1, 0), ranges;
-    for (size_t g = 0; g < names.size(); ++g) {
-      const int64_t n = static_cast<int64_t>(grads.at(names[g]).nbytes() / 4);
-      for (int64_t at = 0; at < n; at += kSlice) {
-        ranges.push_back(at);
-        ranges.push_back(std::min(n, at + kSlice));
+    auto& slots = sum_slots_[p];
+    if (slots.empty()) {  // every parameter's tasks, once (by name: the same places whatever the order of the settles)
+      std::vector<std::string> all;
+      for (const auto& [name, param] : part.params) all.push_back(name);
+      std::sort(all.begin(), all.end());
+      std::vector<int64_t> begin, end;
+      for (const std::string& name : all) {
+        const int64_t n = numel(part.params.at(name).shape);
+        SumSlot& slot = slots[name];
+        slot.first = static_cast<int64_t>(begin.size());
+        for (int64_t at = 0; at < n; at += kSlice) {
+          begin.push_back(at);
+          end.push_back(std::min(n, at + kSlice));
+        }
+        slot.count = static_cast<int64_t>(begin.size()) - slot.first;
       }
-      first_task[g + 1] = static_cast<int64_t>(ranges.size() / 2);
+      const int64_t tasks = static_cast<int64_t>(begin.size());
+      begin.insert(begin.end(), end.begin(), end.end());
+      sum_ranges_[p] = DeviceBuffer(static_cast<size_t>(std::max<int64_t>(tasks, 1)) * 16);
+      copy_host_to_device(sum_ranges_[p].data(), begin.data(), begin.size() * 8);
+      sums_[p] = DeviceBuffer(static_cast<size_t>(std::max<int64_t>(tasks, 1)) * 8);
+      sum_tasks_[p] = tasks;
     }
-    const size_t tasks = ranges.size() / 2;
-    if (sums_[p].nbytes() < tasks * 8) sums_[p] = DeviceBuffer(std::max<size_t>(tasks, 1024) * 8);
+    const int64_t* begin_d = static_cast<const int64_t*>(sum_ranges_[p].data());
+    const int64_t* end_d = begin_d + sum_tasks_[p];
     double* sums = static_cast<double*>(sums_[p].data());
-    const size_t mark = arena(part).mark();
-    std::vector<int64_t> begin(tasks), end(tasks);
-    for (size_t t = 0; t < tasks; ++t) begin[t] = ranges[2 * t], end[t] = ranges[2 * t + 1];
-    int64_t* begin_d = static_cast<int64_t*>(arena(part).alloc(tasks * 8));
-    int64_t* end_d = static_cast<int64_t*>(arena(part).alloc(tasks * 8));
-    copy_host_to_device(begin_d, begin.data(), tasks * 8);
-    copy_host_to_device(end_d, end.data(), tasks * 8);
-    for (size_t g = 0; g < names.size(); ++g) {
-      const int64_t t0 = first_task[g], count = first_task[g + 1] - t0;
-      kernels::range_sum_squares_f32(static_cast<const float*>(grads.at(names[g]).data()), begin_d + t0, end_d + t0, sums + t0, count);
-    }
-    std::vector<double> host(tasks);
-    copy_device_to_host(host.data(), sums, tasks * 8);  // waits for the sums
-    arena(part).release(mark);
-    for (size_t g = 0; g < names.size(); ++g) {
-      double sum = 0.0;
-      for (int64_t t = first_task[g]; t < first_task[g + 1]; ++t) sum += host[static_cast<size_t>(t)];
-      squares_ += sum;
+    for (const std::string& name : names) {
+      const SumSlot& slot = slots.at(name);
+      if (static_cast<int64_t>(grads.at(name).nbytes() / 4) != numel(part.params.at(name).shape)) throw std::runtime_error("update: a gradient of another size than " + name);
+      kernels::range_sum_squares_f32(static_cast<const float*>(grads.at(name).data()), begin_d + slot.first, end_d + slot.first, sums + slot.first, slot.count);
+      settled_.push_back(Settled{group, part.index, name});
     }
     // FRT_TRAIN_LM_DUMP_GRADS=<dir> (a diagnosis): a layer's settled gradients, of the layers
     // FRT_TRAIN_LM_DUMP_GRADS_LAYERS lists (comma separated; unset: every layer), the share's slices fp32 in
     // <dir>/<share>.<name>.f32
-    if (const char* grads_dir = std::getenv("FRT_TRAIN_LM_DUMP_GRADS"); grads_dir != nullptr && prefix.rfind("layers.", 0) == 0) {
+    if (const char* grads_dir = std::getenv("FRT_TRAIN_LM_DUMP_GRADS"); grads_dir != nullptr && group >= 0) {
       const char* listed = std::getenv("FRT_TRAIN_LM_DUMP_GRADS_LAYERS");
-      bool wanted = listed == nullptr;
-      for (const char* at = listed; at != nullptr && *at != '\0' && !wanted;) {
+      bool dumped = listed == nullptr;
+      for (const char* at = listed; at != nullptr && *at != '\0' && !dumped;) {
         char* end = nullptr;
         const long layer = std::strtol(at, &end, 10);
         if (end == at) break;
-        wanted = prefix == layer_name(layer, "");
+        dumped = group == layer;
         at = *end == ',' ? end + 1 : end;
       }
-      if (wanted) {
+      if (dumped) {
         cuda_synchronize();
         for (const std::string& name : names) {
           DeviceBuffer& buffer = grads.at(name);
@@ -2084,24 +2113,99 @@ void Update::settle(const std::string& prefix) {
       }
     }
     if (keep) continue;
+    const bool side = handover_side_ && taken != nullptr;
+    if (side) {  // the copies on the share's stream for them, behind what the compute stream has queued so far
+      if (handover_streams_[p] == nullptr) {
+        handover_streams_[p] = stream_create_nonblocking();
+        handover_ready_[p] = event_create();
+      }
+      event_record(handover_ready_[p]);
+    }
     for (const std::string& name : names) {
       auto it = grads.find(name);
+      void* copied = nullptr;
       if (name == "embed_tokens.weight" && taken_rows && !embed_rows_.empty()) {  // its tokens' rows gathered: the others are zero
         const int64_t width = rollout_.config().hidden, n = static_cast<int64_t>(embed_rows_.size());
         DeviceBuffer ids(static_cast<size_t>(n) * 8), gathered(static_cast<size_t>(n * width) * 4);
         copy_host_to_device(ids.data(), embed_rows_.data(), static_cast<size_t>(n) * 8);
         kernels::embedding_gather_f32(static_cast<const float*>(it->second.data()), static_cast<const int64_t*>(ids.data()), static_cast<float*>(gathered.data()), n,
                                       width);
-        taken_rows(part.index, name, static_cast<const float*>(gathered.data()), width, embed_rows_);
+        taken_rows(part.index, name, static_cast<const float*>(gathered.data()), width, embed_rows_);  // (complete on return)
+      } else if (side) {
+        void* const compute = compute_stream();
+        set_compute_stream(handover_streams_[p]);
+        try {
+          stream_wait_event(handover_ready_[p]);
+          taken(part.index, name, static_cast<const float*>(it->second.data()), static_cast<int64_t>(it->second.nbytes() / 4));
+          auto& events = copied_events_[p];
+          if (events.empty()) {
+            copied = event_create();
+          } else {
+            copied = events.back();
+            events.pop_back();
+          }
+          event_record(copied);
+        } catch (...) {
+          set_compute_stream(compute);
+          throw;
+        }
+        set_compute_stream(compute);
       } else if (taken) {
         taken(part.index, name, static_cast<const float*>(it->second.data()), static_cast<int64_t>(it->second.nbytes() / 4));
       }
       // (the head's and the embeddings' are of sizes of their own, asked for once a trajectory: freed, not kept in
-      // the pool, where they would hold the device's memory through the next trajectory's spans)
-      if (name != "lm_head.weight" && name != "embed_tokens.weight") pool_[p].emplace(it->second.nbytes(), std::move(it->second));
+      // the pool, where they would hold the device's memory through the next trajectory's spans; with their copies
+      // on their way, at the next settle)
+      Pooled pooled{std::move(it->second), copied};
       grads.erase(it);
+      if (name != "lm_head.weight" && name != "embed_tokens.weight") {
+        pool_[p].emplace(pooled.buffer.nbytes(), std::move(pooled));
+      } else if (copied != nullptr) {
+        later_[p].push_back(std::move(pooled));
+      }
     }
   }
+}
+
+void Update::release_later() {
+  for (auto& owned : rollout_.parts_) {
+    const size_t p = static_cast<size_t>(owned->index);
+    if (later_[p].empty()) continue;
+    DeviceScope scope(owned->device);
+    for (Pooled& pooled : later_[p]) {
+      event_synchronize(pooled.copied);
+      copied_events_[p].push_back(pooled.copied);
+      pooled.buffer.reset();
+    }
+    later_[p].clear();
+  }
+}
+
+void Update::fold_squares() {
+  std::vector<std::vector<double>> host(rollout_.parts_.size());
+  for (auto& owned : rollout_.parts_) {
+    const size_t p = static_cast<size_t>(owned->index);
+    if (sum_tasks_[p] == 0) continue;
+    DeviceScope scope(owned->device);
+    host[p].resize(static_cast<size_t>(sum_tasks_[p]));
+    copy_device_to_host(host[p].data(), sums_[p].data(), host[p].size() * 8);  // waits for the sums
+  }
+  // a group's (consecutive) by share then name, as one settle of the whole group adds them
+  for (size_t at = 0; at < settled_.size();) {
+    size_t end = at + 1;
+    while (end < settled_.size() && settled_[end].group == settled_[at].group) ++end;
+    std::stable_sort(settled_.begin() + static_cast<std::ptrdiff_t>(at), settled_.begin() + static_cast<std::ptrdiff_t>(end),
+                     [](const Settled& x, const Settled& y) { return x.share != y.share ? x.share < y.share : x.name < y.name; });
+    for (size_t k = at; k < end; ++k) {
+      const Settled& r = settled_[k];
+      const SumSlot& slot = sum_slots_[static_cast<size_t>(r.share)].at(r.name);
+      double sum = 0.0;
+      for (int64_t t = slot.first; t < slot.first + slot.count; ++t) sum += host[static_cast<size_t>(r.share)][static_cast<size_t>(t)];
+      squares_ += sum;
+    }
+    at = end;
+  }
+  settled_.clear();
 }
 
 void Update::backward(const std::vector<float>& dense, const std::vector<int32_t>& rows, const std::vector<int64_t>& tokens, const std::vector<float>& values) {
@@ -2161,6 +2265,11 @@ void Update::backward(const std::vector<float>& dense, const std::vector<int32_t
   };
   take_wanted_ = take_layers_ = take_need_ = 0;
   take_budget_ = -1;
+  settled_.clear();
+  handover_waits_ = 0;
+  // the settles' groups (a layer's: its index) and whether a layer's MLP half is settled on its own
+  constexpr int64_t kGroupHead = -1, kGroupNorm = -2, kGroupEmbeddings = -3;
+  const bool split = handover_side_ && !keep && taken != nullptr;
   // the head's gradients made before the first span takes its layers' arrays (which leave the margin alone free);
   // they are freed when settled (see settle)
   for (auto& owned : rollout_.parts_) {
@@ -2174,18 +2283,22 @@ void Update::backward(const std::vector<float>& dense, const std::vector<int32_t
       timed("head", [&] { head(dense, rows, tokens, values); });
       dump(2 * L);
       timed("settle", [&] {
-        settle("lm_head.weight");
-        settle("norm.weight");
+        settle("lm_head.weight", kGroupHead);
+        settle("norm.weight", kGroupNorm);
       });
     }
     for (int64_t layer = last - 1; layer >= first; --layer) {
       inject(2 * layer + 2);
       timed("mlp", [&] { mlp(layer); });
+      const std::string mlp_part = layer_name(layer, "mlp."), mlp_norm = layer_name(layer, "post_attention_layernorm.weight");
+      auto in_mlp = [&](const std::string& name) { return name.rfind(mlp_part, 0) == 0 || name == mlp_norm; };
+      if (split) timed("settle", [&] { settle(in_mlp, layer); });  // (its copies beside the mixer's work)
       dump(1 + 2 * layer);
       inject(1 + 2 * layer);
       timed(c.full_attention[static_cast<size_t>(layer)] ? "attention" : "delta", [&] { mixer(layer); });
       dump(2 * layer);
-      timed("settle", [&] { settle(layer_name(layer, "")); });
+      const std::string prefix = layer_name(layer, "");
+      timed("settle", [&] { settle([&](const std::string& name) { return name.rfind(prefix, 0) == 0 && !(split && in_mlp(name)); }, layer); });
     }
   }
   // (before the embeddings' gradient is made: its memory)
@@ -2203,8 +2316,10 @@ void Update::backward(const std::vector<float>& dense, const std::vector<int32_t
   }
   timed("embeddings", [&] {
     embeddings();
-    settle("embed_tokens.weight");
+    settle("embed_tokens.weight", kGroupEmbeddings);
   });
+  release_later();
+  fold_squares();
   if (report) {
     double total = 0.0;
     for (const auto& [kind, sec] : seconds) total += sec;
@@ -2217,6 +2332,8 @@ void Update::backward(const std::vector<float>& dense, const std::vector<int32_t
     std::fprintf(stderr, " | the least free memory a share's device:");
     for (const size_t bytes : least) std::fprintf(stderr, " %.2f", static_cast<double>(bytes) / (1 << 30));
     std::fprintf(stderr, " GiB");
+    if (handover_side_ && taken != nullptr && !keep)
+      std::fprintf(stderr, " | buffers taken again before their handover's copies were over: %lld", static_cast<long long>(handover_waits_));
     if (take_wanted_ > 0)
       std::fprintf(stderr, " | Gated DeltaNet layers taken from their spans: %lld of %lld (the least budget %.2f GiB, a layer %.2f GiB)",
                    static_cast<long long>(take_layers_), static_cast<long long>(take_wanted_), static_cast<double>(take_budget_) / (1 << 30),

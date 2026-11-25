@@ -394,6 +394,67 @@ int main(int argc, char** argv) {
           }
           std::snprintf(text, sizeof text, "settled and pooled: the squares %.9g, twice %.9g and %.9g, == with the gradients kept", kept_squares, again[0], again[1]);
           expect(std::memcmp(&again[0], &kept_squares, 8) == 0 && std::memcmp(&again[1], &kept_squares, 8) == 0, text);
+          // handed over as settled (taken: copies queued on the stream it is called on, into page-locked memory taken
+          // beforehand, the backward going on meanwhile), two trajectories one after the other (the second's buffers
+          // and the later layers' of each from the pool, their copies perhaps still on their way): what arrives == the
+          // gradients kept, bit for bit, and the squares too
+          {
+            struct Handed {
+              int64_t share;
+              std::string name;
+              float* host;
+              int64_t count;
+              void* event;
+            };
+            PinnedBuffer room(size_t{1} << 30), slow_room(size_t{128} << 20);
+            DeviceBuffer slow(size_t{128} << 20);
+            zero_device(slow.data(), slow.nbytes());
+            void* const slow_host = slow_room.data();
+            int64_t used = 0;
+            std::vector<Handed> handed[2];
+            double handed_squares[2];
+            for (int pass = 0; pass < 2; ++pass) {
+              update->taken = [&, pass](int64_t share, const std::string& name, const float* gradient, int64_t count) {
+                if ((used + count) * 4 > static_cast<int64_t>(room.nbytes())) throw std::runtime_error("test: the handed gradients' room is full");
+                float* host = static_cast<float*>(room.data()) + used;
+                used += (count + 255) / 256 * 256;
+                // (a large copy queued first: the stream some milliseconds behind the work beside it, which takes the
+                // buffer again from the pool after it has queued no more than a call or two)
+                copy_device_to_host_async(slow_host, slow.data(), slow.nbytes());
+                copy_device_to_host_async(host, gradient, static_cast<size_t>(count) * 4);
+                void* event = event_create();
+                event_record(event);
+                handed[pass].push_back(Handed{share, name, host, count, event});
+              };
+              update->clear_squares();
+              std::vector<float> lp2, lph2;
+              update->forward(trajectory, targets, &lp2, &head_ids, k, &lph2);
+              update->backward(dense, rows, tokens, values);
+              handed_squares[pass] = update->squares();
+            }
+            update->taken = nullptr;
+            update->keep = true;  // the same trajectory kept, to compare with
+            update->clear_squares();
+            std::vector<float> lp2, lph2;
+            update->forward(trajectory, targets, &lp2, &head_ids, k, &lph2);
+            update->backward(dense, rows, tokens, values);
+            for (int pass = 0; pass < 2; ++pass) {
+              size_t differ = 0, compared = 0;
+              for (const Handed& h : handed[pass]) {
+                event_synchronize(h.event);
+                event_destroy(h.event);
+                const std::vector<float> kept = update->grad_host(h.share, h.name);
+                if (static_cast<int64_t>(kept.size()) != h.count) throw std::runtime_error("test: a handed gradient of another size than the kept " + h.name);
+                for (int64_t j = 0; j < h.count; ++j) differ += std::memcmp(&h.host[j], &kept[static_cast<size_t>(j)], 4) != 0;
+                compared += static_cast<size_t>(h.count);
+              }
+              std::snprintf(text, sizeof text, "handed over (trajectory %d): %zu gradients, %zu of %zu values differ from the kept; the squares %.9g == %.9g", pass + 1,
+                            handed[pass].size(), differ, compared, handed_squares[pass], kept_squares);
+              expect(!handed[pass].empty() && differ == 0 && std::memcmp(&handed_squares[pass], &kept_squares, 8) == 0, text);
+            }
+            update->zero();
+            update->keep = false;
+          }
         }
       } else if (first_run) {
         whole_trajectory = std::move(all);

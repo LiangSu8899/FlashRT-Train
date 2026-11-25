@@ -202,15 +202,50 @@ class Update {
   void attention(int64_t layer);
   int64_t attention_rows(int64_t rows, int64_t heads) const;
   void delta(int64_t layer);
-  void settle(const std::string& prefix);
+  // A group of gradients whole (those of the shares whose names `wanted` takes): their sums of squares queued on the
+  // device (added to squares() at the end of the backward, in the order of the groups and in a group by share then
+  // name, whatever the calls a group was settled in), and unless keep is set handed over and freed. `group`: the
+  // group the gradients belong to (a layer settled in two calls: its MLP half's after the MLP, the rest after the
+  // mixer)
+  void settle(const std::function<bool(const std::string&)>& wanted, int64_t group);
+  void settle(const std::string& prefix, int64_t group) {
+    settle([&](const std::string& name) { return name.rfind(prefix, 0) == 0; }, group);
+  }
+  void fold_squares();  // the backward's queued sums of squares added to squares() (waits for them)
+  void release_later();  // the handed over buffers not kept for reuse freed (their copies waited for)
 
   Rollout& rollout_;
   int64_t chunk_;
   std::vector<std::unique_ptr<Arena>> arenas_;
   std::vector<std::unique_ptr<Blas>> blas_;
   std::vector<std::unordered_map<std::string, DeviceBuffer>> grads_;
-  std::vector<std::multimap<size_t, DeviceBuffer>> pool_;  // per share: settled buffers, by size
-  std::vector<DeviceBuffer> sums_;                          // per share: a group's sums of squares (fp64), one a gradient
+  // a settled buffer: with the handover's copies on a stream of their own, an event after them (the next user of the
+  // buffer waits for it on the compute stream)
+  struct Pooled {
+    DeviceBuffer buffer;
+    void* copied = nullptr;
+  };
+  std::vector<std::multimap<size_t, Pooled>> pool_;  // per share: settled buffers, by size (of a size: the oldest first)
+  std::vector<std::vector<Pooled>> later_;           // per share: settled buffers not kept, freed at the next settle
+  std::vector<std::vector<void*>> copied_events_;    // per share: events for reuse
+  // FRT_TRAIN_LM_HANDOVER_SIDE (with keep off and taken): the gradients' copies to the host on a stream of their own
+  // beside the compute stream, a layer's MLP half's settled after the MLP (the copies beside the mixer)
+  bool handover_side_ = true;
+  std::vector<void*> handover_streams_, handover_ready_;  // per share
+  int64_t handover_waits_ = 0;  // (with the report: this backward's buffers taken from the pool before their copies were over)
+  // the sums of squares: every parameter of a share has its tasks (slices of kSlice elements) at a place of its own
+  // in the share's device arrays (ranges: begin [tasks] then end [tasks]; sums [tasks] fp64), made at the first settle
+  struct SumSlot {
+    int64_t first = 0, count = 0;
+  };
+  std::vector<std::unordered_map<std::string, SumSlot>> sum_slots_;  // per share
+  std::vector<DeviceBuffer> sum_ranges_, sums_;                       // per share
+  std::vector<int64_t> sum_tasks_;                                    // per share
+  struct Settled {
+    int64_t group, share;
+    std::string name;
+  };
+  std::vector<Settled> settled_;  // this backward's, in the order settled
   // the trajectory
   int64_t stride_;
   bool plain_delta_ = false;  // the Gated DeltaNet's backward in the plain form (the reference)
