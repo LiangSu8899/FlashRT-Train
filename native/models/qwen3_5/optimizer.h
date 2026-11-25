@@ -203,24 +203,26 @@ class Optimizer {
   Vision* tower_ = nullptr;
   void take_tower_gradients();
 
-  // the gradients on their way from the devices: a ring of stages, each with an event per share recorded after its
-  // copy; the pieces queued in order for the adder thread
-  struct Stage {
-    PinnedBuffer buffer;
-    std::vector<void*> events;  // by share
-    bool busy = false;
-  };
+  // the gradients on their way from the devices: a ring of page-locked memory the pieces take room of in turn (as
+  // many bytes as they have, so that a layer's many small gradients and its large ones are on their way at once), each
+  // with an event of its share's device recorded after its copy; the pieces queued in order for the adder thread,
+  // which gives their room back in the same order
   struct Arrival {
     State* s;
     bool fresh;
     int64_t first, n;
-    size_t stage;
+    float* data;    // in the ring
+    int64_t room;   // the ring's bytes it holds (with the end of the ring it skipped)
+    void* event;    // its share's
     int64_t share;
   };
-  std::vector<Stage> stages_;
-  size_t next_stage_ = 0;
+  PinnedBuffer ring_;
+  int64_t ring_bytes_ = 0, ring_head_ = 0, ring_used_ = 0;  // the next piece's offset (or the start), the bytes held
+  std::vector<std::vector<void*>> free_events_;            // by share
+  std::vector<void*> all_events_;                          // with their devices (all_devices_), destroyed at the end
+  std::vector<int> all_devices_;
   std::deque<Arrival> arrivals_;
-  size_t pending_ = 0;  // stages queued or being added
+  size_t pending_ = 0;  // pieces queued or being added
   bool stop_ = false;
   std::exception_ptr adder_error_;
   std::mutex mu_;
@@ -228,7 +230,9 @@ class Optimizer {
   std::thread adder_;
   void start_adder();
   void adder_loop();
-  size_t take_stage();  // a free stage, marked busy (waits for one)
+  // room for `bytes` in the ring (waits for it) and an event of the share's device: where the piece goes, the room
+  // it holds; the caller queues the piece with them
+  float* take_room(int64_t share, int64_t bytes, int64_t& room, void*& event);
 };
 
 }  // namespace flashrt_train::qwen3_5

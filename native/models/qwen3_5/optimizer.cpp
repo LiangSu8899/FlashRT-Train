@@ -29,7 +29,7 @@ namespace {
 constexpr int64_t kGrain = int64_t{1} << 22;  // elements of a host thread's piece of work
 constexpr int64_t kAlign = 4096;              // the files' offsets and the sizes of their reads and writes
 constexpr int64_t kStage = int64_t{1} << 26;  // elements of a gradient brought from a device at a time
-constexpr size_t kStages = 4;                 // the stages of the ring
+constexpr int64_t kRingBytes = int64_t{2} << 30;  // the ring the gradients come through (FRT_TRAIN_LM_RING_MB)
 
 int64_t aligned(int64_t bytes) { return (bytes + kAlign - 1) / kAlign * kAlign; }
 
@@ -262,11 +262,9 @@ Optimizer::~Optimizer() {
     cv_.notify_all();
     adder_.join();
   }
-  for (Stage& stage : stages_) {
-    for (size_t share = 0; share < stage.events.size(); ++share) {
-      DeviceScope scope(rollout_.parts_[share]->device);
-      event_destroy(stage.events[share]);
-    }
+  for (size_t k = 0; k < all_events_.size(); ++k) {
+    DeviceScope scope(all_devices_[k]);
+    event_destroy(all_events_[k]);
   }
   for (const int fd : files_)
     if (fd >= 0) ::close(fd);
@@ -274,18 +272,14 @@ Optimizer::~Optimizer() {
 
 void Optimizer::start_adder() {
   if (adder_.joinable()) return;
-  // FRT_TRAIN_LM_STAGES: the ring's stages (the devices go on while the adder is at most so many behind; the adds'
-  // order is the arrivals' whatever the count)
-  size_t stages = kStages;
-  if (const char* e = std::getenv("FRT_TRAIN_LM_STAGES"); e != nullptr && std::atoi(e) > 0) stages = static_cast<size_t>(std::atoi(e));
-  stages_.resize(stages);
-  for (Stage& stage : stages_) {
-    stage.buffer = PinnedBuffer(static_cast<size_t>(kStage) * 4);
-    for (auto& part : rollout_.parts_) {
-      DeviceScope scope(part->device);
-      stage.events.push_back(event_create());
-    }
-  }
+  // FRT_TRAIN_LM_RING_MB: the ring's size (the devices go on while the adder is at most so much behind; the adds'
+  // order is the arrivals' whatever the size; at least a piece's kStage floats)
+  ring_bytes_ = kRingBytes;
+  if (const char* e = std::getenv("FRT_TRAIN_LM_RING_MB"); e != nullptr && std::atoll(e) > 0) ring_bytes_ = std::atoll(e) << 20;
+  ring_bytes_ = std::max(aligned(ring_bytes_), kStage * 4);
+  ring_ = PinnedBuffer(static_cast<size_t>(ring_bytes_));
+  ring_head_ = ring_used_ = 0;
+  free_events_.assign(rollout_.parts_.size(), {});
   adder_ = std::thread([this] { adder_loop(); });
 }
 
@@ -300,31 +294,54 @@ void Optimizer::adder_loop() {
       arrivals_.pop_front();
     }
     try {
-      Stage& stage = stages_[a.stage];
-      event_synchronize(stage.events[static_cast<size_t>(a.share)]);
-      add(*a.s, a.fresh, a.first, static_cast<const float*>(stage.buffer.data()), a.n);
+      event_synchronize(a.event);
+      add(*a.s, a.fresh, a.first, a.data, a.n);
     } catch (...) {
       std::lock_guard<std::mutex> lock(mu_);
       if (!adder_error_) adder_error_ = std::current_exception();
     }
     {
       std::lock_guard<std::mutex> lock(mu_);
-      stages_[a.stage].busy = false;
+      ring_used_ -= a.room;  // (the oldest room held: the pieces are added in the order they took it)
+      free_events_[static_cast<size_t>(a.share)].push_back(a.event);
       --pending_;
     }
     cv_.notify_all();
   }
 }
 
-size_t Optimizer::take_stage() {
+float* Optimizer::take_room(int64_t share, int64_t bytes, int64_t& room, void*& event) {
+  bytes = aligned(bytes);
+  if (bytes > ring_bytes_) throw std::runtime_error("optimizer: a piece larger than the gradients' ring");
   std::unique_lock<std::mutex> lock(mu_);
-  cv_.wait(lock, [&] { return adder_error_ != nullptr || !stages_[next_stage_].busy; });
+  // the held room runs from (ring_head_ - ring_used_) around to ring_head_; a piece that does not fit before the
+  // ring's end starts it again at 0 and holds the end it skips
+  int64_t at = 0;
+  cv_.wait(lock, [&] {
+    if (adder_error_ != nullptr) return true;
+    if (ring_used_ == 0) ring_head_ = 0;
+    const int64_t skip = ring_head_ + bytes > ring_bytes_ ? ring_bytes_ - ring_head_ : 0;
+    if (ring_used_ + skip + bytes > ring_bytes_) return false;
+    at = skip > 0 ? 0 : ring_head_;
+    room = skip + bytes;
+    return true;
+  });
   if (adder_error_) std::rethrow_exception(adder_error_);
-  const size_t k = next_stage_;
-  next_stage_ = (next_stage_ + 1) % stages_.size();
-  stages_[k].busy = true;
+  ring_head_ = at + bytes == ring_bytes_ ? 0 : at + bytes;
+  ring_used_ += room;
   ++pending_;
-  return k;
+  std::vector<void*>& events = free_events_[static_cast<size_t>(share)];
+  if (events.empty()) {
+    lock.unlock();
+    event = event_create();  // (the current device: the share's)
+    lock.lock();
+    all_events_.push_back(event);
+    all_devices_.push_back(current_device());
+  } else {
+    event = events.back();
+    events.pop_back();
+  }
+  return reinterpret_cast<float*>(static_cast<char*>(ring_.data()) + at);
 }
 
 void Optimizer::flush() {
@@ -421,13 +438,14 @@ void Optimizer::accumulate(int64_t share, const std::string& name, const float* 
   start_adder();
   for (int64_t first = 0; first < count; first += kStage) {
     const int64_t n = std::min(kStage, count - first);
-    const size_t k = take_stage();
-    Stage& stage = stages_[k];
-    copy_device_to_host_async(stage.buffer.data(), gradient + first, static_cast<size_t>(n) * 4);  // behind the work that wrote it
-    event_record(stage.events[static_cast<size_t>(share)]);
+    int64_t room = 0;
+    void* event = nullptr;
+    float* data = take_room(share, n * 4, room, event);
+    copy_device_to_host_async(data, gradient + first, static_cast<size_t>(n) * 4);  // behind the work that wrote it
+    event_record(event);
     {
       std::lock_guard<std::mutex> lock(mu_);
-      arrivals_.push_back(Arrival{&s, fresh, first, n, k, share});
+      arrivals_.push_back(Arrival{&s, fresh, first, n, data, room, event, share});
     }
     cv_.notify_all();
   }
@@ -467,9 +485,9 @@ void Optimizer::accumulate_rows(int64_t share, const std::string& name, const fl
   }
   s.has_grad = true;
   if (rows.empty()) return;
-  start_adder();  // (its stages)
+  start_adder();  // (its ring: idle after the flush)
   DeviceScope scope(rollout_.parts_.at(static_cast<size_t>(share))->device);
-  float* stage = static_cast<float*>(stages_[0].buffer.data());
+  float* stage = static_cast<float*>(ring_.data());
   const int64_t per = kStage / width;  // rows a stage
   for (size_t at = 0; at < rows.size(); at += static_cast<size_t>(per)) {
     const int64_t n = std::min<int64_t>(per, static_cast<int64_t>(rows.size() - at));
