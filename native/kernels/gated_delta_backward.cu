@@ -870,8 +870,9 @@ __global__ void __launch_bounds__(kBlockColumns * kSplit) rule_staged_kernel(
   static_assert(kRows % kEvery == 0, "a group within a chunk");
   using C = Chunk<kRows, true>;
   extern __shared__ __align__(16) float smem_f[];
-  float* chunk_at[2] = {smem_f, smem_f + C::kFloats};
-  float* state_at[2] = {smem_f + 2 * C::kFloats, smem_f + 2 * C::kFloats + kDim * kStateStride};
+  // the buffers by parity (arithmetic, not an array of pointers: an array indexed at run time lives on the stack)
+  auto chunk_at = [&](int x) { return smem_f + (x & 1) * C::kFloats; };
+  auto state_at = [&](int x) { return smem_f + 2 * C::kFloats + (x & 1) * kDim * kStateStride; };
   const int h = blockIdx.x, tid = threadIdx.x;
   const int column = tid / kSplit, col0 = blockIdx.y * kBlockColumns, v = col0 + column, j = tid % kSplit;
   const int lane0 = (tid & 31) & ~(kSplit - 1);
@@ -897,19 +898,19 @@ __global__ void __launch_bounds__(kBlockColumns * kSplit) rule_staged_kernel(
   for (int i = 0; i < kOwn; ++i) A[i] = carried != nullptr ? carried[(kSplit * i + j) * kDim + v] : 0.0f;
   const int base = 16 * (in_warp & 1) + 8 * ((in_warp >> 1) & 1) + 4 * ((in_warp >> 2) & 1);
   const int chunks = (rows + kRows - 1) / kRows, groups = (rows + kEvery - 1) / kEvery;
-  C::load(chunk_at[(chunks - 1) & 1], (chunks - 1) * kRows, rows - (chunks - 1) * kRows, qkv, qn, kn, beta, decay, m_in, d_in, d_o, h, kh, col0, key_heads, value_heads);
-  load_state(groups - 1, state_at[(groups - 1) & 1]);
+  C::load(chunk_at(chunks - 1), (chunks - 1) * kRows, rows - (chunks - 1) * kRows, qkv, qn, kn, beta, decay, m_in, d_in, d_o, h, kh, col0, key_heads, value_heads);
+  load_state(groups - 1, state_at(groups - 1));
   cp_async_commit();
   for (int g = groups - 1; g >= 0; --g) {
     cp_async_wait_all();
     __syncthreads();  // group g's state and chunk in every thread's view; every thread done with group g + 1's buffers
     const int c = g * kEvery / kRows, t0 = c * kRows;
     const bool chunk_begins = (g + 1) * kEvery >= rows || ((g + 1) * kEvery) % kRows == 0;  // the chunk's first group walked
-    if (g > 0) load_state(g - 1, state_at[(g - 1) & 1]);
-    if (chunk_begins && c > 0) C::load(chunk_at[(c - 1) & 1], t0 - kRows, kRows, qkv, qn, kn, beta, decay, m_in, d_in, d_o, h, kh, col0, key_heads, value_heads);
+    if (g > 0) load_state(g - 1, state_at(g - 1));
+    if (chunk_begins && c > 0) C::load(chunk_at(c - 1), t0 - kRows, kRows, qkv, qn, kn, beta, decay, m_in, d_in, d_o, h, kh, col0, key_heads, value_heads);
     cp_async_commit();
-    const float* s = chunk_at[c & 1];
-    const float* before = state_at[g & 1];
+    const float* s = chunk_at(c);
+    const float* before = state_at(g);
     float s0[kOwn];
 #pragma unroll
     for (int i = 0; i < kOwn; ++i) s0[i] = before[(kSplit * i + j) * kStateStride + column];
