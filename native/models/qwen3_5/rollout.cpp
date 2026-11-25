@@ -1287,7 +1287,11 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
     row_begin_host_.push_back(static_cast<int32_t>(rows_));
   }
   const int64_t R = rows_;
-  if (stream) {
+  // the rotary tables are the attention's alone: a span of Gated DeltaNet layers takes none
+  bool attends = !spanned;
+  for (int64_t i = layer_first; i < layer_last && !attends; ++i) attends = c.full_attention[static_cast<size_t>(i)];
+  if (!attends) {
+  } else if (stream) {
     rotary_tables(row_pos_host_, nullptr, nullptr, &cos_wide, &sin_wide);
   } else {
     rotary_tables(row_pos_host_, &cos_host, &sin_host, nullptr, nullptr);
@@ -1307,9 +1311,12 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
     return static_cast<size_t>(R) * static_cast<size_t>((cut ? 16 : 8) * c.hidden + 12 * widest + 2 * part.vocab + 8) * 2 + (1u << 20);
   };
   if (async) {
+    span_prep_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - queue_start).count();
+    const auto wait_start = std::chrono::steady_clock::now();
     each([&](Part& part) {
       if (part.span_inputs_done[span_parity_] != nullptr) event_synchronize(part.span_inputs_done[span_parity_]);
     });
+    span_wait_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - wait_start).count();
     bool grow = false;  // memory the queued calls may still use is replaced with the devices synchronized
     each([&](Part& part) {
       grow = grow || part.arena->capacity() < call_bytes(part) || (cut && part.exchange[0].nbytes() < static_cast<size_t>(R * c.hidden) * 4);

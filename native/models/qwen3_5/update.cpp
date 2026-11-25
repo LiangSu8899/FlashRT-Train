@@ -840,6 +840,7 @@ void Update::span(int64_t first, int64_t last) {
   if (computed > first) rollout_.reset(session_);
   if (report_) cuda_synchronize();
   const auto t_input = Clock::now();
+  const double prep_before = rollout_.span_prep_seconds, wait_before = rollout_.span_wait_seconds;
   if (by_calls) {  // every call's rows queued on the copy stream, an event after each (complete at the span's end: it synchronizes the device)
     const int64_t calls = (T + chunk_ - 1) / chunk_;
     if (input_stream_ == nullptr) input_stream_ = stream_create_nonblocking();
@@ -873,6 +874,8 @@ void Update::span(int64_t first, int64_t last) {
     report_parts_["span_input_wait"] += sec(t_held, t_read);
     report_parts_[kind + "_queue"] += sec(t_input, t_queued);
     report_parts_[kind + "_calls"] += sec(t_input, Clock::now());
+    report_parts_[kind + "_prep"] += rollout_.span_prep_seconds - prep_before;
+    report_parts_[kind + "_wait"] += rollout_.span_wait_seconds - wait_before;
   }
   span_first_ = first;
   span_last_ = last;

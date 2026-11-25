@@ -225,6 +225,9 @@ class Rollout {
   // the span's calls synchronizes the devices and then calls span_done() (it checks the shares' waits).
   bool span_async = true;
   void span_done();
+  // asynchronous span calls: the host's time on a call's arrays before its uploads, and waiting for a set of them
+  // to be free (cumulative, seconds; a span bound by its devices waits, one bound by the host does not)
+  double span_prep_seconds = 0.0, span_wait_seconds = 0.0;
   // Over a long context a call's pieces take 128 rows of the attention block (half the cache reads; a row's bits do
   // not depend on its piece). false: 64 rows everywhere.
   bool wide_pieces = true;
