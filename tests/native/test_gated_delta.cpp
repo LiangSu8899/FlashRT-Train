@@ -508,6 +508,8 @@ int main() {
     for (int variant = 0; variant < 5; ++variant) {  // the kernel by its own choice, the plain one, the kernel's columns over 2, 4, 8 blocks
       const bool plain = variant == 1;
       column_parts = variant >= 2 ? 1 << (variant - 1) : 0;
+      setenv("FRT_TRAIN_LM_SCAN_AHEAD", variant == 2 ? "32" : variant == 3 ? "16" : "4", 1);
+      setenv("FRT_TRAIN_LM_SCAN_COLUMN", variant == 2 ? "4" : "8", 1);
       std::vector<float> direct = fresh_state(true), state = direct, stage(static_cast<size_t>(flashrt_train::kernels::gated_delta_stage_floats(kSlots, kStageRows, kValueHeads)), NAN);
       const auto want = run_scan(pm, {slice(r, 0, 12, 12)}, direct, plain);
       const auto first = run_scan(pm, {slice(r, 0, 5, 1)}, state, plain, nullptr, &stage, 0);
@@ -532,6 +534,8 @@ int main() {
       e += differing(slot_of(state3, r.slot), slot_of(direct, r.slot));
     }
     column_parts = 0;
+    unsetenv("FRT_TRAIN_LM_SCAN_AHEAD");
+    unsetenv("FRT_TRAIN_LM_SCAN_COLUMN");
     report(e == 0, "rule kept: staged rows applied == the rows given again, the kernel (its columns over 1, 2, 4, 8 blocks) and the plain one (" +
                        std::to_string(e) + " codes or state words differ)");
   }
@@ -608,10 +612,14 @@ int main() {
     const auto fast_verify = run_scan(pm, {slice(r, 0, 5, 1)}, f1), plain_verify = run_scan(pm, {slice(r, 0, 5, 1)}, p1, true);
     pd += differing(fast_verify[0], plain_verify[0]) + differing(f1, p1);
     report(pd == 0, "rule kernel == the rule one element at a time (" + std::to_string(pd) + " codes or state words differ)");
-    {  // a head's columns over 1, 2, 4 and 8 blocks: the batch, a session alone, a verify step and the rows given again
+    {  // a head's columns over 1, 2, 4 and 8 blocks (over several, the rows prepared 4, 16 or 32 at a time): the batch,
+       // a session alone, a verify step
       size_t cd = 0;
-      for (int parts : {1, 2, 4, 8}) {
+      for (int variant = 0; variant < 19; ++variant) {  // one block, then 2, 4, 8 x 4, 16, 32 rows x 4, 8 threads a column
+        const int w = (variant - 1) % 9, parts = variant == 0 ? 1 : 1 << (w / 3 + 1), ahead = variant == 0 ? 4 : w % 3 == 0 ? 4 : w % 3 == 1 ? 16 : 32;
         column_parts = parts;
+        setenv("FRT_TRAIN_LM_SCAN_AHEAD", std::to_string(ahead).c_str(), 1);
+        setenv("FRT_TRAIN_LM_SCAN_COLUMN", variant >= 10 ? "8" : "4", 1);
         std::vector<float> again = before;
         const auto got_parts = run_scan(pm, batch, again);
         cd += differing(again, plain_state);
@@ -623,8 +631,10 @@ int main() {
         cd += differing(verify_parts[0], plain_verify[0]) + differing(f2, p1);
       }
       column_parts = 0;
-      report(cd == 0, "rule kernel, a head's columns over 1, 2, 4 and 8 blocks == the rule one element at a time (" + std::to_string(cd) +
-                          " codes or state words differ)");
+      unsetenv("FRT_TRAIN_LM_SCAN_AHEAD");
+      unsetenv("FRT_TRAIN_LM_SCAN_COLUMN");
+      report(cd == 0, "rule kernel, a head's columns over 1, 2, 4 and 8 blocks, rows prepared 4, 16, 32 at a time, 4 or 8 threads a column == the rule one element at a time (" +
+                          std::to_string(cd) + " codes or state words differ)");
     }
     {  // z, b and a as columns of a wider array, the kernel and the plain one
       size_t sd = 0;
@@ -692,14 +702,24 @@ int main() {
         value_heads = kValueHeads / share;
         key_heads = kKeyHeads / share;
         for (int rows : {256, 1024}) {
-          std::printf("rule launch, one session of %d rows, %d value heads, microseconds by the blocks a head:", rows, value_heads);
-          for (int parts : {1, 2, 4, 8}) {
-            column_parts = parts;
-            std::vector<float> ts = fresh_state(true);
-            float ms = 0.0f;
-            run_scan(pm, {slice(longest, 0, rows, rows)}, ts, false, &ms);
-            std::printf("  %d: %.1f", parts, 1e3f * ms);
+          std::printf("rule launch, one session of %d rows, %d value heads, microseconds by the blocks a head x the rows prepared together x a column's threads:", rows,
+                      value_heads);
+          for (const char* column : {"4", "8"}) {
+            for (int parts : {1, 2, 4, 8}) {
+              for (const char* ahead : {"4", "16", "32"}) {
+                if (parts == 1 && (ahead[0] != '4' || column[0] != '4')) continue;
+                column_parts = parts;
+                setenv("FRT_TRAIN_LM_SCAN_AHEAD", ahead, 1);
+                setenv("FRT_TRAIN_LM_SCAN_COLUMN", column, 1);
+                std::vector<float> ts = fresh_state(true);
+                float ms = 0.0f;
+                run_scan(pm, {slice(longest, 0, rows, rows)}, ts, false, &ms);
+                std::printf("  %dx%sx%s: %.1f", parts, ahead, column, 1e3f * ms);
+              }
+            }
           }
+          unsetenv("FRT_TRAIN_LM_SCAN_AHEAD");
+          unsetenv("FRT_TRAIN_LM_SCAN_COLUMN");
           std::printf("\n");
         }
       }

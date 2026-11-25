@@ -359,14 +359,21 @@ __global__ void scan_plain_kernel(const uint16_t* qkv, const uint16_t* a, const 
 // head's columns may also go over kParts blocks, kDim / kParts columns each: every block prepares the rows' q', k',
 // beta and decay itself (the same operations), takes its columns through the rows and writes their outputs c, and
 // scan_gate_kernel makes the head's norm and the gate after. A session of many rows alone on a large device keeps
-// one block per head on few of its multiprocessors; over several blocks its columns run side by side.
+// one block per head on few of its multiprocessors; over several blocks its columns run side by side. Over several
+// blocks the rows are also prepared kRows at a time (each row's operations its own: what changes is how many rows
+// share the barriers and the loads' wait), their values then in shared memory.
 constexpr int kSplit = 4;                 // threads of a column
 constexpr int kOwn = kDim / kSplit;       // state values of a thread
 constexpr int kColumnRun = 8;             // values whose operands are read together
-constexpr int kAhead = 4;                 // rows prepared together: kAhead * kDim threads, one per (row, element)
+constexpr int kAhead = 4;                 // rows prepared together with one block a head: kAhead * kDim threads, one per (row, element)
 constexpr int kColumnThreads = kSplit * kDim;
-constexpr size_t kColumnShared = (4 * kAhead * kDim + kAhead * 16 + kAhead * 4 + kAhead * 2) * sizeof(float);
+// the shared memory of kRows rows prepared together (and, beyond kAhead of them, the rows' values there too)
+constexpr size_t column_shared(int rows) {
+  return (4 * rows * kDim + rows * 16 + rows * 4 + rows * 2 + (rows > kAhead ? rows * kDim : 0)) * sizeof(float);
+}
 constexpr int64_t kPartsRows = 16;        // rows a session from which a head's columns may go over several blocks
+constexpr int kPartsAhead = 16;           // and the rows prepared together then
+constexpr int kPartsColumn = 4;           // and a column's threads
 
 __device__ __forceinline__ float combine_column(float low, float high, int lane0) {
   float p[8];
@@ -378,27 +385,35 @@ __device__ __forceinline__ float combine_column(float low, float high, int lane0
   return combine8(p);
 }
 
-template <int kParts>
-__global__ void __launch_bounds__(kColumnThreads / kParts) scan_columns_kernel(
+__device__ __forceinline__ float combine_column8(float sum, int lane0) {
+  float p[8];
+#pragma unroll
+  for (int m = 0; m < 8; ++m) p[m] = __shfl_sync(0xffffffffu, sum, lane0 + m);
+  return combine8(p);
+}
+
+template <int kParts, int kRows, int kCol>
+__global__ void __launch_bounds__(kCol * kDim / kParts) scan_columns_kernel(
     const uint16_t* qkv, const uint16_t* a, const uint16_t* b, const uint16_t* z, const float* a_log, const float* dt_bias,
     const uint16_t* norm_weight, float* state, const int32_t* slot, const int32_t* row_begin, const int32_t* commit, uint16_t* out,
     float* stage, const int32_t* apply, int stage_rows, int key_heads, int value_heads, float norm_eps, int z_pitch, int gate_pitch) {
   extern __shared__ float smem[];
-  float* qs = smem;                       // [kAhead][kDim]: a row's q, then q'
-  float* ks = qs + kAhead * kDim;         // [kAhead][kDim]: a row's k, then k' (a staged row's k' while those are applied)
-  float* sq = ks + kAhead * kDim;         // [kAhead][kDim]: the rounded squares of q, then the row's outputs for the norm
-  float* sk = sq + kAhead * kDim;         // [kAhead][kDim]: the rounded squares of k
-  float* lanes = sk + kAhead * kDim;      // [kAhead][2][8]: the eight partial sums of each
-  float* scalars = lanes + kAhead * 16;   // [kAhead][4]: 1/|q| * scale, 1/|k|, rsqrt(mean c^2 + eps)
-  float* gates = scalars + kAhead * 4;    // [kAhead][2]: beta, decay
+  float* qs = smem;                       // [kRows][kDim]: a row's q, then q'
+  float* ks = qs + kRows * kDim;         // [kRows][kDim]: a row's k, then k' (a staged row's k' while those are applied)
+  float* sq = ks + kRows * kDim;         // [kRows][kDim]: the rounded squares of q, then the row's outputs for the norm
+  float* sk = sq + kRows * kDim;         // [kRows][kDim]: the rounded squares of k
+  float* lanes = sk + kRows * kDim;      // [kRows][2][8]: the eight partial sums of each
+  float* scalars = lanes + kRows * 16;   // [kRows][4]: 1/|q| * scale, 1/|k|, rsqrt(mean c^2 + eps)
+  float* gates = scalars + kRows * 4;    // [kRows][2]: beta, decay
+  float* vs = gates + kRows * 2;          // [kRows][kDim]: the rows' values (beyond kAhead rows)
 
-  constexpr int kThreads = kColumnThreads / kParts;
+  constexpr int kThreads = kCol * kDim / kParts, kOwnT = kDim / kCol;
   const int h = blockIdx.x;
   const int s = blockIdx.y;
   const int tid = threadIdx.x;
-  const int v = blockIdx.z * (kDim / kParts) + tid / kSplit, j = tid % kSplit;  // in a column's pass: the column, the thread's place in it
+  const int v = blockIdx.z * (kDim / kParts) + tid / kCol, j = tid % kCol;  // in a column's pass: the column, the thread's place in it
   const bool lead = j == 0;                      // the column's thread for what a column does once
-  const int lane0 = (tid & 31) & ~(kSplit - 1);
+  const int lane0 = (tid & 31) & ~(kCol - 1);
   const int kh = h / (value_heads / key_heads);
   const int first = row_begin[s], rows = row_begin[s + 1] - first, keep = commit[s];
   if (rows <= 0) return;
@@ -406,35 +421,35 @@ __global__ void __launch_bounds__(kColumnThreads / kParts) scan_columns_kernel(
   const int channels = 2 * key_dim + value_dim;
   float* global = state + ((static_cast<int64_t>(slot[s]) * value_heads + h) * kDim) * kDim;
 
-  float e[kOwn];
+  float e[kOwnT];
 #pragma unroll
-  for (int i = 0; i < kOwn; ++i) e[i] = global[(kSplit * i + j) * kDim + v];
+  for (int i = 0; i < kOwnT; ++i) e[i] = global[(kCol * i + j) * kDim + v];
   const float neg_rate = -expf(a_log[h]);
   const float bias = dt_bias[h];
   const float scale = rsqrtf(static_cast<float>(kDim));
   // the staged rows kept since the last call: their updates of the state, as the rows made them
   const int kept = apply != nullptr ? apply[s] : 0;
-  for (int u0 = 0; u0 < kept; u0 += kAhead) {
-    const int n = min(kAhead, kept - u0);
+  for (int u0 = 0; u0 < kept; u0 += kRows) {
+    const int n = min(kRows, kept - u0);
     const float* st0 = stage + ((static_cast<int64_t>(slot[s]) * stage_rows + u0) * value_heads + h) * kStageWidth;
     const int64_t pitch = static_cast<int64_t>(value_heads) * kStageWidth;  // from a staged row of the head to the next
-    for (int at = tid; at < kAhead * kDim; at += kThreads) {  // (row of the group, element)
+    for (int at = tid; at < kRows * kDim; at += kThreads) {  // (row of the group, element)
       const int pr = at / kDim, pv = at % kDim;
       if (pr < n) ks[pr * kDim + pv] = st0[pr * pitch + pv];
     }
-    float delta[kAhead], decay[kAhead];
+    float delta[kRows], decay[kRows];
 #pragma unroll
-    for (int u = 0; u < kAhead; ++u) {
+    for (int u = 0; u < kRows; ++u) {
       delta[u] = u < n ? st0[u * pitch + kDim + v] : 0.0f;
       decay[u] = u < n ? st0[u * pitch + 2 * kDim] : 0.0f;
     }
     __syncthreads();
     for (int u = 0; u < n; ++u) {
 #pragma unroll
-      for (int i0 = 0; i0 < kOwn; i0 += kColumnRun) {
+      for (int i0 = 0; i0 < kOwnT; i0 += kColumnRun) {
         float kk[kColumnRun];
 #pragma unroll
-        for (int i = 0; i < kColumnRun; ++i) kk[i] = ks[u * kDim + kSplit * (i0 + i) + j];
+        for (int i = 0; i < kColumnRun; ++i) kk[i] = ks[u * kDim + kCol * (i0 + i) + j];
 #pragma unroll
         for (int i = 0; i < kColumnRun; ++i) {
           e[i0 + i] = __fmul_rn(e[i0 + i], decay[u]);
@@ -446,13 +461,13 @@ __global__ void __launch_bounds__(kColumnThreads / kParts) scan_columns_kernel(
   }
   if (kept > 0 && keep == 0) {
 #pragma unroll
-    for (int i = 0; i < kOwn; ++i) global[(kSplit * i + j) * kDim + v] = e[i];
+    for (int i = 0; i < kOwnT; ++i) global[(kCol * i + j) * kDim + v] = e[i];
   }
 
-  for (int t0 = 0; t0 < rows; t0 += kAhead) {
-    const int n = min(kAhead, rows - t0);
+  for (int t0 = 0; t0 < rows; t0 += kRows) {
+    const int n = min(kRows, rows - t0);
     // ---- the group's rows, each by its own threads: q and k, their squares, the row's beta and decay
-    for (int at = tid; at < kAhead * kDim; at += kThreads) {
+    for (int at = tid; at < kRows * kDim; at += kThreads) {
       const int pr = at / kDim, pv = at % kDim;
       if (pr < n) {
         const int64_t row = first + t0 + pr;
@@ -462,6 +477,7 @@ __global__ void __launch_bounds__(kColumnThreads / kParts) scan_columns_kernel(
         ks[pr * kDim + pv] = k_in;
         sq[pr * kDim + pv] = load_bf16(store_bf16(q_in * q_in));
         sk[pr * kDim + pv] = load_bf16(store_bf16(k_in * k_in));
+        if (kRows > kAhead) vs[pr * kDim + pv] = load_bf16(x[2 * key_dim + h * kDim + pv]);
       }
     }
     if (tid < n) {
@@ -470,14 +486,16 @@ __global__ void __launch_bounds__(kColumnThreads / kParts) scan_columns_kernel(
       gates[tid * 2] = load_bf16(store_bf16(1.0f / (1.0f + expf(-load_bf16(b[row * gate_pitch + h])))));
       gates[tid * 2 + 1] = expf(neg_rate * (pre > kSoftplusThreshold ? pre : log1pf(expf(pre))));
     }
-    float value[kAhead];
+    float value[kRows > kAhead ? 1 : kRows];
+    if (kRows <= kAhead) {
 #pragma unroll
-    for (int r = 0; r < kAhead; ++r)
-      value[r] = r < n ? load_bf16(qkv[(first + t0 + r) * static_cast<int64_t>(channels) + 2 * key_dim + h * kDim + v]) : 0.0f;
+      for (int r = 0; r < kRows; ++r)
+        value[r] = r < n ? load_bf16(qkv[(first + t0 + r) * static_cast<int64_t>(channels) + 2 * key_dim + h * kDim + v]) : 0.0f;
+    }
     __syncthreads();
     // the two norms: eight threads a partial sum each (element k in sum k mod 8, ascending), one thread the pairs
-    if (tid < 8 * n) {
-      const int r = tid / 8, m = tid % 8;
+    for (int at = tid; at < 8 * n; at += kThreads) {
+      const int r = at / 8, m = at % 8;
       float q2[kDim / 8], k2[kDim / 8];
 #pragma unroll
       for (int i = 0; i < kDim / 8; ++i) {
@@ -500,7 +518,7 @@ __global__ void __launch_bounds__(kColumnThreads / kParts) scan_columns_kernel(
       scalars[tid * 4 + 1] = load_bf16(store_bf16(rsqrtf(load_bf16(store_bf16(load_bf16(store_bf16(nk)) + kL2Eps)))));
     }
     __syncthreads();
-    for (int at = tid; at < kAhead * kDim; at += kThreads) {
+    for (int at = tid; at < kRows * kDim; at += kThreads) {
       const int pr = at / kDim, pv = at % kDim;
       if (pr < n) {
         const float qv = load_bf16(store_bf16(qs[pr * kDim + pv] * scalars[pr * 4])) * scale;
@@ -519,20 +537,25 @@ __global__ void __launch_bounds__(kColumnThreads / kParts) scan_columns_kernel(
       const float* qr = qs + r * kDim;
       float low = 0.0f, high = 0.0f;
 #pragma unroll
-      for (int i0 = 0; i0 < kOwn; i0 += kColumnRun) {
+      for (int i0 = 0; i0 < kOwnT; i0 += kColumnRun) {
         float kk[kColumnRun];
 #pragma unroll
-        for (int i = 0; i < kColumnRun; ++i) kk[i] = kr[kSplit * (i0 + i) + j];
+        for (int i = 0; i < kColumnRun; ++i) kk[i] = kr[kCol * (i0 + i) + j];
 #pragma unroll
         for (int i = 0; i < kColumnRun; i += 2) {
           e[i0 + i] = __fmul_rn(e[i0 + i], decay);
           e[i0 + i + 1] = __fmul_rn(e[i0 + i + 1], decay);
-          low = __fmaf_rn(e[i0 + i], kk[i], low);
-          high = __fmaf_rn(e[i0 + i + 1], kk[i + 1], high);
+          if (kCol == kSplit) {  // element 4 i + j: the thread's sums j and j + 4 in turn
+            low = __fmaf_rn(e[i0 + i], kk[i], low);
+            high = __fmaf_rn(e[i0 + i + 1], kk[i + 1], high);
+          } else {  // element 8 i + j: the thread's sum j
+            low = __fmaf_rn(e[i0 + i], kk[i], low);
+            low = __fmaf_rn(e[i0 + i + 1], kk[i + 1], low);
+          }
         }
       }
-      const float memory = combine_column(low, high, lane0);
-      const float delta = (value[r] - memory) * beta;
+      const float memory = kCol == kSplit ? combine_column(low, high, lane0) : combine_column8(low, lane0);
+      const float delta = ((kRows > kAhead ? vs[r * kDim + v] : value[r]) - memory) * beta;
       if (lead && stage != nullptr && t >= keep && t - keep < stage_rows) {  // a row after the committed ones: its update, for a later call to apply
         float* st = stage + ((static_cast<int64_t>(slot[s]) * stage_rows + (t - keep)) * value_heads + h) * kStageWidth;
         st[v] = kr[v];
@@ -542,22 +565,27 @@ __global__ void __launch_bounds__(kColumnThreads / kParts) scan_columns_kernel(
       low = 0.0f;
       high = 0.0f;
 #pragma unroll
-      for (int i0 = 0; i0 < kOwn; i0 += kColumnRun) {
+      for (int i0 = 0; i0 < kOwnT; i0 += kColumnRun) {
         float kk[kColumnRun], qq[kColumnRun];
 #pragma unroll
         for (int i = 0; i < kColumnRun; ++i) {
-          kk[i] = kr[kSplit * (i0 + i) + j];
-          qq[i] = qr[kSplit * (i0 + i) + j];
+          kk[i] = kr[kCol * (i0 + i) + j];
+          qq[i] = qr[kCol * (i0 + i) + j];
         }
 #pragma unroll
         for (int i = 0; i < kColumnRun; i += 2) {
           e[i0 + i] = __fmaf_rn(kk[i], delta, e[i0 + i]);
           e[i0 + i + 1] = __fmaf_rn(kk[i + 1], delta, e[i0 + i + 1]);
-          low = __fmaf_rn(e[i0 + i], qq[i], low);
-          high = __fmaf_rn(e[i0 + i + 1], qq[i + 1], high);
+          if (kCol == kSplit) {
+            low = __fmaf_rn(e[i0 + i], qq[i], low);
+            high = __fmaf_rn(e[i0 + i + 1], qq[i + 1], high);
+          } else {
+            low = __fmaf_rn(e[i0 + i], qq[i], low);
+            low = __fmaf_rn(e[i0 + i + 1], qq[i + 1], low);
+          }
         }
       }
-      const float o = combine_column(low, high, lane0);
+      const float o = kCol == kSplit ? combine_column(low, high, lane0) : combine_column8(low, lane0);
       if (kParts == 1) {
         if (lead) sq[r * kDim + v] = load_bf16(store_bf16(o));  // the squares of q are done with: the row's outputs
       } else if (lead) {
@@ -565,7 +593,7 @@ __global__ void __launch_bounds__(kColumnThreads / kParts) scan_columns_kernel(
       }
       if (t + 1 == keep) {
 #pragma unroll
-        for (int i = 0; i < kOwn; ++i) global[(kSplit * i + j) * kDim + v] = e[i];
+        for (int i = 0; i < kOwnT; ++i) global[(kCol * i + j) * kDim + v] = e[i];
       }
     }
     __syncthreads();
@@ -585,7 +613,7 @@ __global__ void __launch_bounds__(kColumnThreads / kParts) scan_columns_kernel(
     __syncthreads();
     if (tid < n) scalars[tid * 4 + 2] = rsqrtf(combine8(lanes + tid * 16) / static_cast<float>(kDim) + norm_eps);
     __syncthreads();
-    for (int at = tid; at < kAhead * kDim; at += kThreads) {
+    for (int at = tid; at < kRows * kDim; at += kThreads) {
       const int pr = at / kDim, pv = at % kDim;
       if (pr < n) {
         const int64_t row = first + t0 + pr;
@@ -728,17 +756,46 @@ void gated_delta_scan_bf16(const GatedDeltaScan& p) {
   }
   if (parts <= 0 || p.rows <= 0) parts = 1;
   if (parts != 1 && parts != 2 && parts != 4 && parts != 8) throw std::runtime_error("gated_delta_scan_bf16: the columns' blocks must be 1, 2, 4 or 8");
+  // over several blocks, the rows prepared together (FRT_TRAIN_LM_SCAN_AHEAD: 4, 16 or 32)
+  int ahead = kAhead;
+  if (parts > 1) {
+    ahead = kPartsAhead;
+    if (const char* fixed = std::getenv("FRT_TRAIN_LM_SCAN_AHEAD")) ahead = std::atoi(fixed);
+    if (ahead != 4 && ahead != 16 && ahead != 32) throw std::runtime_error("gated_delta_scan_bf16: the rows prepared together must be 4, 16 or 32");
+  }
+  // over several blocks, a column's threads (FRT_TRAIN_LM_SCAN_COLUMN: 4, or 8, thread j then holding the elements
+  // k = 8 i + j and the sum j alone; the same sums in the same order)
+  int column = kSplit;
+  if (parts > 1) {
+    column = kPartsColumn;
+    if (const char* fixed = std::getenv("FRT_TRAIN_LM_SCAN_COLUMN")) column = std::atoi(fixed);
+    if (column != 4 && column != 8) throw std::runtime_error("gated_delta_scan_bf16: a column's threads must be 4 or 8");
+  }
   const auto stream = static_cast<cudaStream_t>(compute_stream());
   const dim3 split(grid.x, grid.y, static_cast<unsigned>(parts));
-  auto launch = [&](auto kernel, int threads) {
-    kernel<<<split, threads, kColumnShared, stream>>>(p.qkv, p.a, p.b, p.z, p.a_log, p.dt_bias, p.norm_weight, p.state, p.slot, p.row_begin, p.commit, p.out,
-                                                       p.stage, p.apply, static_cast<int>(p.stage_rows), static_cast<int>(p.key_heads),
-                                                       static_cast<int>(p.value_heads), p.norm_eps, z_pitch, gate_pitch);
+  static bool wide[64] = {};  // (the shared memory beyond 48 KiB, once per device)
+  auto launch = [&](auto kernel, int threads, int rows) {
+    const size_t bytes = column_shared(rows);
+    if (bytes > 48 * 1024 && device >= 0 && device < 64 && !wide[device]) {
+      for (auto k : {scan_columns_kernel<2, 32, kSplit>, scan_columns_kernel<4, 32, kSplit>, scan_columns_kernel<8, 32, kSplit>, scan_columns_kernel<2, 32, 8>,
+                     scan_columns_kernel<4, 32, 8>, scan_columns_kernel<8, 32, 8>}) {
+        const cudaError err = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(column_shared(32)));
+        if (err != cudaSuccess) throw std::runtime_error(std::string("gated_delta_scan_bf16: shared memory: ") + cudaGetErrorName(err));
+      }
+      wide[device] = true;
+    }
+    kernel<<<split, threads, bytes, stream>>>(p.qkv, p.a, p.b, p.z, p.a_log, p.dt_bias, p.norm_weight, p.state, p.slot, p.row_begin, p.commit, p.out,
+                                               p.stage, p.apply, static_cast<int>(p.stage_rows), static_cast<int>(p.key_heads),
+                                               static_cast<int>(p.value_heads), p.norm_eps, z_pitch, gate_pitch);
   };
-  if (parts == 1) launch(scan_columns_kernel<1>, kColumnThreads);
-  if (parts == 2) launch(scan_columns_kernel<2>, kColumnThreads / 2);
-  if (parts == 4) launch(scan_columns_kernel<4>, kColumnThreads / 4);
-  if (parts == 8) launch(scan_columns_kernel<8>, kColumnThreads / 8);
+  if (parts == 1) launch(scan_columns_kernel<1, kAhead, kSplit>, kColumnThreads, kAhead);
+#define FRT_SCAN_SPLIT(P, A, C) \
+  if (parts == P && ahead == A && column == C) launch(scan_columns_kernel<P, A, C>, C * kDim / P, A);
+  FRT_SCAN_SPLIT(2, 4, 4) FRT_SCAN_SPLIT(2, 16, 4) FRT_SCAN_SPLIT(2, 32, 4) FRT_SCAN_SPLIT(4, 4, 4) FRT_SCAN_SPLIT(4, 16, 4) FRT_SCAN_SPLIT(4, 32, 4)
+  FRT_SCAN_SPLIT(8, 4, 4) FRT_SCAN_SPLIT(8, 16, 4) FRT_SCAN_SPLIT(8, 32, 4)
+  FRT_SCAN_SPLIT(2, 4, 8) FRT_SCAN_SPLIT(2, 16, 8) FRT_SCAN_SPLIT(2, 32, 8) FRT_SCAN_SPLIT(4, 4, 8) FRT_SCAN_SPLIT(4, 16, 8) FRT_SCAN_SPLIT(4, 32, 8)
+  FRT_SCAN_SPLIT(8, 4, 8) FRT_SCAN_SPLIT(8, 16, 8) FRT_SCAN_SPLIT(8, 32, 8)
+#undef FRT_SCAN_SPLIT
   check_launch("gated_delta_scan_bf16");
   if (parts > 1) {
     scan_gate_kernel<<<static_cast<unsigned>(p.rows * p.value_heads), kDim, 0, stream>>>(p.z, p.norm_weight, p.out, static_cast<int>(p.value_heads), p.norm_eps,
