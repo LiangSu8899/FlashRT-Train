@@ -1852,13 +1852,18 @@ void Update::delta(int64_t layer) {
   }
   // with wide gradients the projections' gradients take a group of calls at a time (their sums over more rows a
   // product: the fp32 gradient read and written once a group, not once a call): the output projection's when the
-  // group's first call (its last rows) begins, from the kept rows; the input projection's when its last call is done
+  // group's first call (its last rows) begins, from the kept rows, or, when the rows are computed again, when its
+  // last call is done, from the rule's outputs of its calls gathered (the same product: the same bits whether the
+  // layer was taken from its span or not, which hangs on the device's free memory); the input projection's when its
+  // last call is done
   const int64_t group_calls = wide_grads_ ? std::max<int64_t>(1, wide_chunk / chunk_) : 1;
   for (auto& owned : rollout_.parts_) {
     Lanes& l = lanes_[static_cast<size_t>(owned->index)];
-    const size_t need = static_cast<size_t>(group_calls * chunk_ * (owned->conv_channels() + owned->value_dim() + 2 * owned->value_heads)) * 2;
+    const size_t need = static_cast<size_t>(group_calls * chunk_ * (owned->conv_channels() + owned->value_dim() + 2 * owned->value_heads)) * 2,
+                 core = static_cast<size_t>(group_calls * chunk_ * owned->value_dim()) * 2;
     DeviceScope scope(owned->device);
     if (group_calls > 1 && l.wide_stacked.nbytes() < need) l.wide_stacked = DeviceBuffer(need);
+    if (group_calls > 1 && !keep_rows && l.wide_core.nbytes() < core) l.wide_core = DeviceBuffer(core);
   }
   for (int64_t index = chunks - 1; index >= 0; --index) {
     const int64_t first = index * chunk_, R = std::min(chunk_, T - first);
@@ -1892,6 +1897,11 @@ void Update::delta(int64_t layer) {
           const Rows at = placed(part, static_cast<uint16_t*>(l.gdn_rows.data()), rows_, g0);
           weight_grad(blas, static_cast<const uint16_t*>(l.gy.data()) + g0 * H, H, at.core, vd, g_end - g0, grad_buffer(part, layer_name(layer, "linear_attn.out_proj.weight")));
         }
+      } else if (group_calls > 1) {  // the call's rows of the rule's output, before the adjoint overwrites them below
+        uint16_t* core = static_cast<uint16_t*>(l.wide_core.data());
+        copy_device_to_device(core + (first - g0) * vd, rows.core, static_cast<size_t>(R * vd) * 2);
+        if (group_ends)
+          weight_grad(blas, static_cast<const uint16_t*>(l.gy.data()) + g0 * H, H, core, vd, g_end - g0, grad_buffer(part, layer_name(layer, "linear_attn.out_proj.weight")));
       } else {
         weight_grad(blas, gy, H, rows.core, vd, R, grad_buffer(part, layer_name(layer, "linear_attn.out_proj.weight")));
       }

@@ -15,7 +15,9 @@
 // chunking against those of the whole trajectory a chunk (the same sums cut elsewhere). Last, the stream kept every
 // k layers (k = 1, 2, 3, all of them) and each span's boundaries computed again: the chain's gradients and the
 // embeddings' adjoint are the same bits as with every boundary kept; and the Gated DeltaNet backward's two phases on
-// one stream (FRT_TRAIN_LM_DELTA_OVERLAP=0, with every boundary kept and at a stride) against the default (on two).
+// one stream (FRT_TRAIN_LM_DELTA_OVERLAP=0, with every boundary kept and at a stride) against the default (on two);
+// and the Gated DeltaNet layers neither taken from their spans nor their rows kept (FRT_TRAIN_LM_SPAN_TAKE=0,
+// FRT_TRAIN_LM_DELTA_KEEP_ROWS=0: a long trajectory's on a device short of memory) against the default.
 // The numbers are rel-L2 distances. The scale they are read on is the distance of the host's own stream-profile
 // gradients from its fp32 ones, which the dump prints (and the third argument reads next to this backward's). The
 // bound (0.05) catches a wrong formula, which gives a distance near 1.
@@ -130,6 +132,7 @@ int main(int argc, char** argv) {
       int64_t chunk, stride;
       bool file = false;  // the kept boundaries in a file (the stride set after the update is made)
       bool one_stream = false;  // the Gated DeltaNet backward's phases on one stream
+      bool again = false;  // the Gated DeltaNet layers' rows computed again (not taken from their spans, not kept)
     };
     std::vector<Run> runs = {{n, 0}, {32, 0}, {40, 0}};
     for (const int64_t stride : {int64_t{1}, int64_t{2}, int64_t{3}, L}) runs.push_back({32, stride});
@@ -137,17 +140,27 @@ int main(int argc, char** argv) {
     runs.push_back({32, 3, true});
     runs.push_back({32, 0, false, true});
     runs.push_back({32, 3, false, true});
+    runs.push_back({32, 0, false, false, true});
+    runs.push_back({32, 1, false, false, true});
     const std::string boundary_dir = (std::filesystem::temp_directory_path() / ("frt_update_boundaries_" + std::to_string(shares))).string();
     Named chain32;  // the chain's gradients and the embeddings' adjoint with chunks of 32 rows and every boundary kept
     std::vector<float> embed32;
     for (const Run& run : runs) {
       const int64_t chunk = run.chunk, stride = run.stride;
       const bool first_run = chunk == n && stride == 0;
-      std::printf("-- chunks of %lld rows, stride %lld%s%s\n", static_cast<long long>(chunk), static_cast<long long>(stride), run.file ? ", the kept boundaries in a file" : "",
-                  run.one_stream ? ", the Gated DeltaNet backward on one stream" : "");
+      std::printf("-- chunks of %lld rows, stride %lld%s%s%s\n", static_cast<long long>(chunk), static_cast<long long>(stride), run.file ? ", the kept boundaries in a file" : "",
+                  run.one_stream ? ", the Gated DeltaNet backward on one stream" : "", run.again ? ", the Gated DeltaNet rows computed again" : "");
       if (run.one_stream) setenv("FRT_TRAIN_LM_DELTA_OVERLAP", "0", 1);  // read when the update is made
+      if (run.again) {
+        setenv("FRT_TRAIN_LM_SPAN_TAKE", "0", 1);
+        setenv("FRT_TRAIN_LM_DELTA_KEEP_ROWS", "0", 1);
+      }
       auto update = std::make_unique<qwen3_5::Update>(rollout, chunk, run.file ? 0 : stride);
       if (run.one_stream) unsetenv("FRT_TRAIN_LM_DELTA_OVERLAP");
+      if (run.again) {
+        unsetenv("FRT_TRAIN_LM_SPAN_TAKE");
+        unsetenv("FRT_TRAIN_LM_DELTA_KEEP_ROWS");
+      }
       if (run.file) {
         update->set_boundary_dir(boundary_dir);
         update->set_stride(stride);
@@ -364,7 +377,7 @@ int main(int argc, char** argv) {
       std::snprintf(text, sizeof text, "chain: the embeddings' adjoint rel-L2 %.2e; the %zu gradients together %.2e, the farthest %.2e (%s)", embed, all.size(),
                     std::sqrt(num / den), worst, worst_name.c_str());
       expect(embed < bound && std::sqrt(num / den) < bound && worst < 2 * bound, text);
-      if (stride != 0 || run.one_stream) {  // the stream kept every `stride` layers and the spans computed again: the same bits
+      if (stride != 0 || run.one_stream || run.again) {  // the stream kept every `stride` layers and the spans computed again: the same bits
         size_t differ = 0, compared = 0;
         for (size_t g = 0; g < all.size(); ++g) {
           for (size_t j = 0; j < all[g].second.size(); ++j) differ += std::memcmp(&all[g].second[j], &chain32[g].second[j], 4) != 0;
@@ -373,9 +386,9 @@ int main(int argc, char** argv) {
         const std::vector<float> adjoint = update->adjoint();
         size_t adjoint_differ = 0;
         for (size_t j = 0; j < adjoint.size(); ++j) adjoint_differ += std::memcmp(&adjoint[j], &embed32[j], 4) != 0;
-        std::snprintf(text, sizeof text, "stride %lld%s%s: the chain's gradients == with every boundary kept (%zu of %zu differ), the embeddings' adjoint (%zu of %zu differ)",
-                      static_cast<long long>(stride), run.file ? " (boundaries in a file)" : "", run.one_stream ? " (one stream)" : "", differ, compared, adjoint_differ,
-                      adjoint.size());
+        std::snprintf(text, sizeof text, "stride %lld%s%s%s: the chain's gradients == with every boundary kept (%zu of %zu differ), the embeddings' adjoint (%zu of %zu differ)",
+                      static_cast<long long>(stride), run.file ? " (boundaries in a file)" : "", run.one_stream ? " (one stream)" : "", run.again ? " (rows again)" : "", differ,
+                      compared, adjoint_differ, adjoint.size());
         expect(differ == 0 && adjoint_differ == 0, text);
         if (run.file) {
           update.reset();

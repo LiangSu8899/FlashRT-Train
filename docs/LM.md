@@ -91,7 +91,10 @@ weight, a trajectory at a time.
   without the [heads, rows, keys] arrays, every sum in a fixed order. The
   projections' weight gradients take a group of calls a product (the MLP's and
   the head's calls are that wide; the attention's and the Gated DeltaNet's
-  adjoints of a group are gathered first). The shares run at once and meet once per half layer
+  adjoints of a group are gathered first, and so are a Gated DeltaNet layer's
+  rows when they are computed again rather than handed over by its span: which
+  of the two a layer takes hangs on the device's free memory, its gradients do
+  not). The shares run at once and meet once per half layer
   through events. A layer's gradients, once whole, are summed for the global
   norm and handed to the optimizer, and their memory reused.
 - **The tower.** The image rows' adjoint goes back through the tower

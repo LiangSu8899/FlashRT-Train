@@ -174,6 +174,7 @@ class Update {
     DeviceBuffer delta_scratch[2], delta_rows[2];
     DeviceBuffer wide_stacked;  // with wide gradients: the stacked projections' adjoint of a group of calls
     DeviceBuffer wide_gated;    // and the attention's gated output (the output projection's input) of a group
+    DeviceBuffer wide_core;     // and a Gated DeltaNet half's output of the rule of a group, when its rows are computed again
     // a Gated DeltaNet layer's states and carried inputs before every call and its rows, taken from the span that
     // computed the layer again (by layer, until the layer's backward reads them)
     struct Taken {
