@@ -44,6 +44,7 @@ def main() -> int:
     ap.add_argument("--file", action="store_true")
     ap.add_argument("--state-dir", default=None)
     ap.add_argument("--grad-host-bytes", type=int, default=0, help="with --state-dir: the gradients' budget of host memory (the others in the state files)")
+    ap.add_argument("--grad-device-bytes", default="", help="a share's device memory for the gradients of the parameters it alone holds (bytes a share, comma-separated)")
     ap.add_argument("--frozen-decoder", action="store_true", help="with --tower: the step moves the tower alone")
     a = ap.parse_args()
     failures = 0
@@ -133,6 +134,8 @@ def main() -> int:
     server.forget()
 
     opt = lm.Optimizer(dec, state_dir=a.state_dir, grad_host_bytes=a.grad_host_bytes)
+    for share, n in enumerate(int(x) for x in a.grad_device_bytes.split(",") if x):
+        opt.set_grad_device_bytes(share, n)
     if tower:
         opt.add_vision(tower.vision)
     extra = {}
@@ -150,7 +153,7 @@ def main() -> int:
             f"predicted {out['predicted']:+.4e} (ratio {ratio:.3f}; the tower's part {out['predicted_tower']:+.4e}, {out['changed_tower']} weights)")
     in_host, in_file = opt.grad_placement()
     print(f"note  the step's bits: norm {out['norm']!r}, predicted {out['predicted']!r}, changed {out['changed']}, loss after {out['loss_after']!r}; "
-          f"the gradients {in_host} B in host memory, {in_file} B in the file")
+          f"the gradients {in_host} B in host memory, {in_file} B in the file" + (f", {opt.grad_device_used()} B in device memory" if a.grad_device_bytes else ""))
     if a.frozen_decoder:
         print("note  " + text + " (the tower alone)")
     elif a.lr >= 1e-4:

@@ -104,6 +104,13 @@ class Optimizer {
   int64_t steps() const { return steps_; }
   // The gradients' budget of host memory from the next step's first gradient on (Config::grad_host_bytes).
   void set_grad_host_bytes(int64_t bytes);
+  // A share's device memory for the gradients from the next step's first gradient on (0, the default: none): a state
+  // the share alone holds (a cut parameter's share) may accumulate there, within the budget, as its first gradient of
+  // the step comes (before host memory and the file): copied, then added on the device behind the work that wrote
+  // each gradient (an fp32 add, as in host memory: the same bits). The step reads them back for the norm and the
+  // update, and frees them.
+  void set_grad_device_bytes(int64_t share, int64_t bytes);
+  int64_t grad_device_used() const;  // the step's gradients' bytes in device memory (all shares; after it, the last step's)
   // Where the gradients of the step being accumulated (or of the last step, after it) are: bytes in host memory and
   // in the file.
   std::pair<int64_t, int64_t> grad_placement() const {
@@ -158,6 +165,7 @@ class Optimizer {
     int64_t offset = 0;                              // in the files (state_dir): bytes
     HostArray grad;
     bool spilled = false;  // the step's gradient is in the gradients' file (at offset), not in grad
+    DeviceBuffer on_device;  // or in its holder's device memory (set_grad_device_bytes)
     bool has_grad = false;
     int64_t step = 0;
   };
@@ -170,8 +178,9 @@ class Optimizer {
   std::vector<float> read_all(Kind kind, const State& s) const;
   // a piece of a gradient arriving: the first of the step's gradients of the state is copied, the others added
   void add(State& s, bool fresh, int64_t first, const float* host, int64_t n);
-  // the state's first gradient of the step: its place (host memory within the budget, or the file)
-  void place(State& s);
+  // the state's first gradient of the step: its place (from accumulate() by `share`: its device within the share's
+  // budget; host memory within the budget, or the file)
+  void place(State& s, int64_t share = -1);
   double squares_of(const State& s) const;  // its gradient's sum of squares in fp64 (sum_squares' bits)
   // n elements of a state's gradient in the file from element `first` (a multiple of 1024) into / out of g (4 KiB
   // aligned, room for n rounded up to 1024), in a few parts at once: the disk takes more at once than one request
@@ -190,6 +199,8 @@ class Optimizer {
   int64_t steps_ = 0;
   int files_[4] = {-1, -1, -1, -1};  // master, exp_avg, exp_avg_sq, grad (state_dir)
   int64_t grad_host_used_ = 0, grad_file_used_ = 0;  // the step's gradients' bytes in host memory, in the file
+  std::vector<int64_t> grad_device_bytes_, grad_device_used_;  // by share: the budget of device memory, the step's bytes there
+  int64_t last_device_used_ = 0;                                 // the last step's
   // the spread of the file's part: the step's placed and spilled bytes (as host arrays: whole pages), all the states'
   bool spill_spread_ = true;  // FRT_TRAIN_LM_SPILL_SPREAD
   int64_t grad_placed_ = 0, grad_spilled_ = 0, grad_total_ = 0;

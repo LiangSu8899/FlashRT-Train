@@ -4,7 +4,7 @@
 // Checks:
 //   masters    the masters are the checkpoint's values: every bf16 parameter's master == its device values widened;
 //              an fp32 one (A_log, dt_bias) == the checkpoint's fp32 values
-//   steps      two steps of synthetic gradients (a whole parameter's from every share that holds it): the masters
+//   steps      two steps of synthetic gradients (two a step from every share that holds the parameter): the masters
 //              against torch's AdamW written out on the host in fp64 (the foreach kernel rounds every operation to
 //              fp32: within 2 ulp of the master), the moments likewise (relative 1e-6), the clip coefficient; the
 //              step's predicted change (the gradients times the change of the weights on the device) and its count
@@ -18,6 +18,8 @@
 //              saved checkpoint the same bits as with the states in host memory
 //   budget     the same with the gradients' budget of host memory (Config::grad_host_bytes): every gradient in the
 //              file, and about half of them: the same bits again
+//   device     the gradients given from device memory, the last share's device holding some of them
+//              (set_grad_device_bytes), the states in host memory and in files: the same bits again
 //   rows       the token embeddings' gradient of two trajectories a step, some rows each, given as its rows
 //              (accumulate_rows) against given whole: over two steps, in host memory, in the gradients' file and
 //              with the states in files, the accumulated gradient, the steps' results and every state the same bits
@@ -89,10 +91,13 @@ struct Outcome {
   std::vector<float> states;
   std::vector<uint8_t> saved;
   std::vector<std::pair<int64_t, int64_t>> placement;  // every step's gradients: bytes in host memory, in the file
+  std::vector<int64_t> on_device;                       // and in device memory
   size_t trained = 0;
 };
 
-Outcome run(const std::string& dir, const std::string& scratch, int shares, const std::string& state_dir, int64_t grad_host_bytes = 0) {
+// grad_device > 0: the gradients given from device memory (accumulate), the last share with that budget of its
+// device memory for them (set_grad_device_bytes)
+Outcome run(const std::string& dir, const std::string& scratch, int shares, const std::string& state_dir, int64_t grad_host_bytes = 0, int64_t grad_device = 0) {
   const int device = current_device();
   const std::vector<int> devices = shares == 2 ? std::vector<int>{device, device} : std::vector<int>{};
   qwen3_5::Rollout rollout(dir, 1, 512, 0, qwen3_5::Profile::fp32_stream, devices);
@@ -100,6 +105,7 @@ Outcome run(const std::string& dir, const std::string& scratch, int shares, cons
   config.state_dir = state_dir;
   config.grad_host_bytes = grad_host_bytes;
   qwen3_5::Optimizer opt(rollout, config);
+  if (grad_device > 0) opt.set_grad_device_bytes(shares - 1, grad_device);
   const auto params = opt.parameters();
   Outcome outcome;
   outcome.trained = params.size();
@@ -146,6 +152,7 @@ Outcome run(const std::string& dir, const std::string& scratch, int shares, cons
     ref_v[key].assign(v.master.size(), 0.0);
   }
   for (int step = 1; step <= 2; ++step) {
+    std::vector<DeviceBuffer> given;                   // (the device gradients kept until the step)
     std::map<std::string, std::vector<float>> total;  // the gradient each state gets, as the optimizer adds them (fp32)
     for (const auto& [share, name] : params) {
       const std::string key = std::to_string(share) + "/" + name;
@@ -155,16 +162,23 @@ Outcome run(const std::string& dir, const std::string& scratch, int shares, cons
       for (int64_t s = 0; s < shares; ++s)
         if (const auto w = opt.view(s, name); w.found && w.state == opt.view(share, name).state) holders.push_back(s);
       std::vector<float>& sum = total[key];
-      for (const int64_t s : holders) {
+      for (const int64_t s : holders)
+        for (int trajectory = 0; trajectory < 2; ++trajectory) {  // (two a share: the first copied, the second added)
         std::vector<float> g(n);
         for (auto& x : g) x = 0.02f * normal(rng);
-        opt.accumulate_host(s, name, g.data(), static_cast<int64_t>(n));
+        if (grad_device > 0) {
+          given.emplace_back(n * 4);
+          copy_host_to_device(given.back().data(), g.data(), n * 4);
+          opt.accumulate(s, name, static_cast<const float*>(given.back().data()), static_cast<int64_t>(n));
+        } else {
+          opt.accumulate_host(s, name, g.data(), static_cast<int64_t>(n));
+        }
         if (sum.empty()) {
           sum = g;
         } else {
           for (size_t i = 0; i < n; ++i) sum[i] += g[i];
         }
-      }
+        }
     }
     double squares = 0.0;
     for (const auto& [key, g] : total)
@@ -174,6 +188,7 @@ Outcome run(const std::string& dir, const std::string& scratch, int shares, cons
     const qwen3_5::Optimizer::Result r = opt.step(lr);
     outcome.results.push_back(r);
     outcome.placement.push_back(opt.grad_placement());
+    outcome.on_device.push_back(opt.grad_device_used());
     {
       double predicted = 0.0;
       int64_t changed = 0;
@@ -419,6 +434,25 @@ int main(int argc, char** argv) {
                       static_cast<long long>(budget), shares, static_cast<long long>(in_host), static_cast<long long>(in_file), same ? "the same" : "DIFFER", memory.states.size(),
                       b_arrays ? "the same bits" : "DIFFER", b_saved ? "the same bytes" : "DIFFERS");
         expect(placed && same && b_arrays && b_saved, text);
+        std::filesystem::remove_all(states);
+      }
+      // the last share's device memory for about a third of the states' bytes: with the states in host memory, and in
+      // files with every other gradient in the file
+      for (const bool in_files : {false, true}) {
+        const int64_t device_budget = static_cast<int64_t>(memory.trained / 3) * (int64_t{1} << 20);
+        const Outcome d = run(argv[1], argv[2], shares, in_files ? states : "", in_files ? 1 : 0, device_budget);
+        bool same = memory.results.size() == d.results.size();
+        for (size_t i = 0; same && i < memory.results.size(); ++i) same = same_result(memory.results[i], d.results[i]);
+        const bool d_arrays = memory.states.size() == d.states.size() && std::memcmp(memory.states.data(), d.states.data(), memory.states.size() * 4) == 0;
+        const bool d_saved = !memory.saved.empty() && memory.saved == d.saved;
+        const int64_t used = d.on_device.empty() ? 0 : d.on_device.back();
+        const auto [in_host, in_file] = d.placement.empty() ? std::pair<int64_t, int64_t>{0, 0} : d.placement.back();
+        const bool placed = used > 0 && used <= device_budget && (in_files ? in_host == 0 && in_file > 0 : in_host > 0);
+        std::snprintf(text, sizeof text, "device (shares %d, %s): gradients %lld B in device memory (budget %lld), %lld B in host memory, %lld B in the file; the steps' results %s, %zu state values %s, the saved checkpoint %s",
+                      shares, in_files ? "states in files" : "states in host memory", static_cast<long long>(used), static_cast<long long>(device_budget),
+                      static_cast<long long>(in_host), static_cast<long long>(in_file), same ? "the same" : "DIFFER", memory.states.size(), d_arrays ? "the same bits" : "DIFFER",
+                      d_saved ? "the same bytes" : "DIFFERS");
+        expect(placed && same && d_arrays && d_saved, text);
         std::filesystem::remove_all(states);
       }
     }

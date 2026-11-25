@@ -423,6 +423,20 @@ int frt_lm_optimizer_set_grad_host_bytes(frt_lm_optimizer* optimizer, int64_t by
   });
 }
 
+int frt_lm_optimizer_set_grad_device_bytes(frt_lm_optimizer* optimizer, int64_t share, int64_t bytes) {
+  return guarded([&] {
+    need(optimizer != nullptr && bytes >= 0, "frt_lm_optimizer_set_grad_device_bytes: null optimizer or a negative budget");
+    optimizer->optimizer->set_grad_device_bytes(share, bytes);
+  });
+}
+
+int frt_lm_optimizer_grad_device_used(frt_lm_optimizer* optimizer, int64_t* bytes) {
+  return guarded([&] {
+    need(optimizer != nullptr && bytes != nullptr, "frt_lm_optimizer_grad_device_used: null argument");
+    *bytes = optimizer->optimizer->grad_device_used();
+  });
+}
+
 int frt_lm_optimizer_grad_placement(frt_lm_optimizer* optimizer, int64_t* host_bytes, int64_t* file_bytes) {
   return guarded([&] {
     need(optimizer != nullptr && host_bytes != nullptr && file_bytes != nullptr, "frt_lm_optimizer_grad_placement: null argument");

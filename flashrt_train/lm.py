@@ -453,6 +453,17 @@ class Optimizer:
         """The gradients' budget of host memory from the next step on (0: none, all of them there)."""
         _check(self._lib.frt_lm_optimizer_set_grad_host_bytes(self._handle, ctypes.c_int64(int(n))))
 
+    def set_grad_device_bytes(self, share: int, n: int) -> None:
+        """A share's device memory for the gradients from the next step on (0: none): a parameter the share alone holds
+        may accumulate there (the same bits; read back by the step)."""
+        _check(self._lib.frt_lm_optimizer_set_grad_device_bytes(self._handle, ctypes.c_int64(int(share)), ctypes.c_int64(int(n))))
+
+    def grad_device_used(self) -> int:
+        """Bytes of the step's gradients (or of the last step's) in device memory, all shares."""
+        n = ctypes.c_int64()
+        _check(self._lib.frt_lm_optimizer_grad_device_used(self._handle, ctypes.byref(n)))
+        return n.value
+
     def grad_placement(self) -> tuple:
         """(bytes in host memory, bytes in the file) of the step's gradients so far, or of the last step's."""
         host, file = ctypes.c_int64(), ctypes.c_int64()

@@ -180,6 +180,8 @@ Optimizer::Optimizer(Rollout& rollout, const Config& config) : rollout_(rollout)
   handover_times_ = std::getenv("FRT_TRAIN_LM_HANDOVER_TIMES") != nullptr;
   if (const char* how = std::getenv("FRT_TRAIN_LM_SPILL_SPREAD")) spill_spread_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_FILE_THREAD")) file_thread_ = std::string(how) != "0";
+  grad_device_bytes_.assign(rollout_.parts_.size(), 0);
+  grad_device_used_.assign(rollout_.parts_.size(), 0);
   // the trained parameters, by name then share; a whole one once with every share that holds it
   std::map<std::string, std::vector<int64_t>> holders;
   for (auto& owned : rollout_.parts_)
@@ -458,9 +460,18 @@ void Optimizer::accumulate(int64_t share, const std::string& name, const float* 
   State& s = state(share, name);
   if (count != s.count) throw std::runtime_error("optimizer: a gradient of " + s.name + " of another size than the parameter");
   const bool fresh = !s.has_grad;
-  if (fresh) place(s);  // here, before the adder writes it
+  if (fresh) place(s, share);  // here, before the adder writes it
   s.has_grad = true;
   DeviceScope scope(rollout_.parts_.at(static_cast<size_t>(share))->device);
+  if (s.on_device.data() != nullptr) {  // on the share's device, behind the work that wrote the gradient
+    float* g = static_cast<float*>(s.on_device.data());
+    if (fresh) {
+      copy_device_to_device(g, gradient, static_cast<size_t>(count) * 4);
+    } else {
+      kernels::add_f32(g, gradient, g, count);  // (host memory's g[i] += x[i])
+    }
+    return;
+  }
   start_adder();
   for (int64_t first = 0; first < count; first += kStage) {
     const int64_t n = std::min(kStage, count - first);
@@ -580,9 +591,38 @@ void Optimizer::set_grad_host_bytes(int64_t bytes) {
   config_.grad_host_bytes = bytes;
 }
 
-void Optimizer::place(State& s) {
-  const int64_t bytes = static_cast<int64_t>(HostArray::bytes_of(static_cast<size_t>(s.count))), budget = config_.grad_host_bytes;
+void Optimizer::set_grad_device_bytes(int64_t share, int64_t bytes) {
+  flush();
+  if (share < 0 || share >= static_cast<int64_t>(grad_device_bytes_.size()) || bytes < 0) throw std::runtime_error("optimizer: a device budget of no share or a negative one");
+  for (const State& s : states_)
+    if (s.has_grad) throw std::runtime_error("optimizer: a device budget set while a step's gradients accumulate");
+  grad_device_bytes_[static_cast<size_t>(share)] = bytes;
+}
+
+int64_t Optimizer::grad_device_used() const {
+  int64_t total = 0;
+  for (const int64_t b : grad_device_used_) total += b;
+  return total > 0 ? total : last_device_used_;
+}
+
+void Optimizer::place(State& s, int64_t share) {
+  const int64_t bytes = static_cast<int64_t>(HostArray::bytes_of(static_cast<size_t>(s.count)));
+  // a device's: a state its share alone holds, within the share's budget
+  if (share >= 0 && s.tower_name.empty() && s.holders.size() == 1 && s.holders[0] == share) {
+    const size_t k = static_cast<size_t>(share);
+    const int64_t room = aligned(s.count * 4);
+    if (grad_device_bytes_[k] > 0 && grad_device_used_[k] + room <= grad_device_bytes_[k]) {
+      DeviceScope scope(rollout_.parts_[k]->device);
+      s.on_device = DeviceBuffer(static_cast<size_t>(room));
+      grad_device_used_[k] += room;
+      grad_placed_ += bytes;
+      return;
+    }
+  }
+  int64_t budget = config_.grad_host_bytes;
   s.spilled = budget > 0 && grad_host_used_ + bytes > budget;
+  if (budget > 0)
+    for (const int64_t b : grad_device_bytes_) budget += b;  // (the file's part below: of what neither memory takes)
   if (!s.spilled && budget > 0 && spill_spread_) {
     if (grad_total_ == 0)  // (the tower's not: take_tower_gradients keeps them in host memory outside the budget)
       for (const State& t : states_)
@@ -623,6 +663,20 @@ void Optimizer::grad_io(bool writing, const State& s, int64_t first, int64_t n, 
 }
 
 double Optimizer::squares_of(const State& s) const {
+  if (s.on_device.data() != nullptr) {  // read back a slice at a time: the same pieces of the sum as in host memory
+    static_assert(kSlice % kGrain == 0, "a slice is whole pieces of the sum");
+    std::vector<double> part;
+    const Aligned buffer(std::min(kSlice, s.count) * 4);
+    DeviceScope scope(rollout_.parts_[static_cast<size_t>(s.holders[0])]->device);
+    for (int64_t first = 0; first < s.count; first += kSlice) {
+      const int64_t n = std::min(kSlice, s.count - first);
+      copy_device_to_host(buffer.data, static_cast<const float*>(s.on_device.data()) + first, static_cast<size_t>(n) * 4);
+      square_parts(buffer.data, n, part);
+    }
+    double total = 0.0;
+    for (const double p : part) total += p;
+    return total;
+  }
   if (!s.spilled) return sum_squares(s.grad.data(), static_cast<int64_t>(s.grad.size()));
   static_assert(kSlice % kGrain == 0, "a run of the file is whole pieces of the sum");
   std::vector<double> part;
@@ -836,8 +890,8 @@ Optimizer::Result Optimizer::step(double lr) {
     int64_t largest = 1;
     for (const Job& job : jobs) largest = std::max(largest, job.n);
     const size_t bytes_max = static_cast<size_t>(aligned(largest * 4));  // what a slice's direct read or write may take
-    bool any_spilled = false;
-    for (const Job& job : jobs) any_spilled = any_spilled || job.s->spilled;
+    bool any_spilled = false;  // (or on a device: a slice's gradient read back into the fifth array)
+    for (const Job& job : jobs) any_spilled = any_spilled || job.s->spilled || job.s->on_device.data() != nullptr;
     std::array<std::array<PinnedBuffer, 5>, kSets> sets;  // master before, after, the two moments, a gradient from the file
     for (auto& set : sets)
       for (size_t k = 0; k < set.size(); ++k)
@@ -933,7 +987,8 @@ Optimizer::Result Optimizer::step(double lr) {
         const size_t bytes = static_cast<size_t>(job.n) * 4;
         const auto t0 = Clock::now();
         copy_host_to_device(b[0].data(), host(j, 0), bytes);
-        const float* grad = s.spilled ? host(j, 4) : s.grad.data() + job.first;
+        if (s.on_device.data() != nullptr) copy_device_to_host(host(j, 4), static_cast<const float*>(s.on_device.data()) + job.first, bytes);  // (write_back reads it too)
+        const float* grad = s.spilled || s.on_device.data() != nullptr ? host(j, 4) : s.grad.data() + job.first;
         copy_host_to_device(b[1].data(), grad, bytes);
         copy_host_to_device(b[2].data(), host(j, 2), bytes);
         copy_host_to_device(b[3].data(), host(j, 3), bytes);
@@ -970,13 +1025,19 @@ Optimizer::Result Optimizer::step(double lr) {
     s.has_grad = false;
     s.spilled = false;
     if (config_.grad_host_bytes > 0) s.grad.release();
+    if (s.on_device.data() != nullptr) {
+      DeviceScope scope(rollout_.parts_[static_cast<size_t>(s.holders[0])]->device);
+      s.on_device = DeviceBuffer();
+    }
   }
   if (config_.grad_host_bytes > 0) spill_.release();
   if ((report_ || handover_times_) && config_.grad_host_bytes > 0)
-    std::fprintf(stderr, "the gradients' places: %.3f GB in host memory, %.3f GB in the file (as whole pages: %.3f of %.3f GB placed, %.3f spilled)\n",
-                 grad_host_used_ / 1e9, grad_file_used_ / 1e9, grad_placed_ / 1e9, grad_total_ / 1e9, grad_spilled_ / 1e9);
+    std::fprintf(stderr, "the gradients' places: %.3f GB in host memory, %.3f GB in the file, %.3f GB in device memory (as whole pages: %.3f of %.3f GB placed, %.3f spilled)\n",
+                 grad_host_used_ / 1e9, grad_file_used_ / 1e9, grad_device_used() / 1e9, grad_placed_ / 1e9, grad_total_ / 1e9, grad_spilled_ / 1e9);
   last_placement_ = {grad_host_used_, grad_file_used_};
+  last_device_used_ = grad_device_used();
   grad_host_used_ = grad_file_used_ = 0;
+  for (int64_t& b : grad_device_used_) b = 0;
   grad_placed_ = grad_spilled_ = grad_total_ = 0;
   if (tower_ != nullptr) tower_->zero_grads();
   return r;
@@ -1078,7 +1139,11 @@ Optimizer::View Optimizer::view(int64_t share, const std::string& name) const {
   out.master = read_all(kMaster, s);
   out.exp_avg = read_all(kExpAvg, s);
   out.exp_avg_sq = read_all(kExpAvgSq, s);
-  if (s.spilled && s.has_grad) {
+  if (s.on_device.data() != nullptr) {
+    out.grad.resize(static_cast<size_t>(s.count));
+    DeviceScope scope(rollout_.parts_[static_cast<size_t>(s.holders[0])]->device);
+    copy_device_to_host(out.grad.data(), s.on_device.data(), static_cast<size_t>(s.count) * 4);
+  } else if (s.spilled && s.has_grad) {
     out.grad = read_all(kGrad, s);
   } else {
     out.grad.assign(s.grad.data(), s.grad.data() + s.grad.size());

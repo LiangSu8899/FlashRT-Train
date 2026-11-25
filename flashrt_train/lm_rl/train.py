@@ -116,6 +116,7 @@ def main() -> None:
     p.add_argument("--grad-host-gb", default=None,
                    help="the accumulated gradients' budget of host memory (GB; with --state-dir), the others in the state files; 'auto': at every step's "
                         "update, the memory this process may still take less --grad-host-reserve-gb. Default: every gradient in host memory")
+    p.add_argument("--grad-device-gb", default="", help="a share's device memory for the gradients of the parameters it alone holds (GB a share, comma-separated, e.g. 0,16; the same bits); default none")
     p.add_argument("--grad-host-reserve-gb", type=float, default=32.0, help="with --grad-host-gb auto: the memory left for the update's other arrays and the "
                                                                               "machine's other processes")
     a = p.parse_args()
@@ -130,6 +131,8 @@ def main() -> None:
     t0 = time.time()
     fixed = a.grad_host_gb is not None and a.grad_host_gb != "auto"
     optimizer = lm.Optimizer(decoder, state_dir=a.state_dir, grad_host_bytes=int(float(a.grad_host_gb) * 1e9) if fixed else 0)
+    for share, gb in enumerate(float(x) for x in a.grad_device_gb.split(",") if x):
+        optimizer.set_grad_device_bytes(share, int(gb * 1e9))
     tower = None if a.frozen_tower else collector.tower
     if tower is not None:
         optimizer.add_vision(tower.vision)
@@ -172,7 +175,7 @@ def main() -> None:
                                        longest_stride=a.longest_stride)
             collector.server.forget()  # the weights changed
             in_host, in_file = optimizer.grad_placement()
-            stats["grad_bytes"] = {"host": in_host, "file": in_file}
+            stats["grad_bytes"] = {"host": in_host, "file": in_file, **({"device": optimizer.grad_device_used()} if a.grad_device_gb else {})}
             for t in trajectories:
                 t.frames = []
             record = {"step": step, "episodes": episodes, **ended, **stats}

@@ -117,7 +117,10 @@ parameters are fp32 and are their own masters.
 Where the states live: the gradients accumulate in host memory (a host thread
 adds them as their copies arrive from the devices); the masters and the two
 moments in host memory or in files on a local disk, read and written a slice at
-a time with direct I/O while the devices compute the slices. A step reports its
+a time with direct I/O while the devices compute the slices. With a budget of a
+share's device memory (`--grad-device-gb`) the parameters that share alone holds
+may accumulate there instead, added on the device as their gradients are made
+(the same adds, fewer bytes through the file); the step reads them back. A step reports its
 first-order change of the loss (the gradients times the change of the weights
 the rollout computes with), which a check reads against the batch scored again.
 

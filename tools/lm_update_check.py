@@ -106,6 +106,7 @@ def main():
     ap.add_argument("--lr", type=float, default=1e-6)
     ap.add_argument("--state-dir", default=None)
     ap.add_argument("--grad-host-gb", type=float, default=0.0, help="with --state-dir: the gradients' budget of host memory (0: none, all of them there)")
+    ap.add_argument("--grad-device-gb", default="", help="a share's device memory for the gradients of the parameters it alone holds (GB a share, comma-separated, e.g. 0,16; the same bits); default none")
     ap.add_argument("--group-by", default="all", choices=["all", "index"])
     ap.add_argument("--rewards", default=None)
     ap.add_argument("--frozen-tower", action="store_true")
@@ -154,6 +155,8 @@ def main():
     if a.step:
         t0 = time.time()
         optimizer = lm.Optimizer(decoder, state_dir=a.state_dir, grad_host_bytes=max(int(a.grad_host_gb * 1e9), 1) if a.grad_host_gb > 0 else 0)
+        for share, gb in enumerate(float(x) for x in a.grad_device_gb.split(",") if x):
+            optimizer.set_grad_device_bytes(share, int(gb * 1e9))
         trained_tower = tower if a.vision == "native" and not a.frozen_tower else None
         if trained_tower is not None:
             optimizer.add_vision(trained_tower.vision)
@@ -176,7 +179,7 @@ def main():
                                       tower=trained_tower, pixel_dtype=a.pixel_dtype, long_rows=a.long_rows, long_stride=a.long_stride, boundary_dir=a.boundary_dir,
                                       short_rows=a.short_rows, longest_rows=a.longest_rows, longest_stride=a.longest_stride)
         in_host, in_file = optimizer.grad_placement()
-        out["grad_bytes"] = {"host": in_host, "file": in_file}
+        out["grad_bytes"] = {"host": in_host, "file": in_file, **({"device": optimizer.grad_device_used()} if a.grad_device_gb else {})}
         print("STEP " + json.dumps(out), flush=True)
         if "measured" in out:
             print(f"the batch's loss {out['loss']:+.6e} -> {out['loss_after']:+.6e}: change {out['measured']:+.4e}, the step's first-order prediction "

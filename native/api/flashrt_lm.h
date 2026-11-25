@@ -192,6 +192,10 @@ int frt_lm_optimizer_save(frt_lm_optimizer* optimizer, const char* dir);
  * step's gradients so far (or the last step's) are, bytes in host memory and in the file. */
 int frt_lm_optimizer_set_grad_host_bytes(frt_lm_optimizer* optimizer, int64_t bytes);
 int frt_lm_optimizer_grad_placement(frt_lm_optimizer* optimizer, int64_t* host_bytes, int64_t* file_bytes);
+/* A share's device memory for the gradients from the next step on (0: none; Optimizer::set_grad_device_bytes), and
+ * the bytes the step's (or the last step's) gradients take there, all shares. */
+int frt_lm_optimizer_set_grad_device_bytes(frt_lm_optimizer* optimizer, int64_t share, int64_t bytes);
+int frt_lm_optimizer_grad_device_used(frt_lm_optimizer* optimizer, int64_t* bytes);
 
 /* The family's image tower (models/qwen3_5/vision.h): images to the rows a session is given in place of its image
  * tokens' embeddings (frt_lm_rows.embeds of an fp32 decoder; a bf16 decoder takes them rounded). It is its own
