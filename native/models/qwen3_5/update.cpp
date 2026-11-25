@@ -69,6 +69,10 @@ Update::Update(Rollout& rollout, int64_t chunk, int64_t stride) : rollout_(rollo
   if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_OVERLAP")) delta_overlap_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_SPAN_INPUT_ASYNC")) input_async_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_SPAN_TAKE")) span_take_ = std::string(how) != "0";
+  {  // (the rollout's, set by every update made: an A/B's arms each set it)
+    const char* how = std::getenv("FRT_TRAIN_LM_SPAN_ASYNC");
+    rollout_.span_async = how == nullptr || std::string(how) != "0";
+  }
   if (const char* how = std::getenv("FRT_TRAIN_LM_HANDOVER_SIDE")) handover_side_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_WIDE_GRADS")) wide_grads_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_WIDE_PIECES")) rollout_.wide_pieces = std::string(how) != "0";  // (the rollout's, from here on)
@@ -859,6 +863,7 @@ void Update::span(int64_t first, int64_t last) {
   }
   if (mixed) mix_add(last - 1, layer_input(last - 1), tape(1 + 2 * (last - 1)));
   const auto t_queued = Clock::now();
+  rollout_.span_done();  // (the calls queued without waits: every device synchronized, the shares' waits checked)
   cuda_synchronize();
   if (report_) {  // the span's input (read, copied), its calls' host queueing and their whole time, by the last layer's kind
     auto sec = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); };

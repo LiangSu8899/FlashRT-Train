@@ -218,6 +218,13 @@ class Rollout {
   const float* span_stream = nullptr;
   int64_t span_first = 0, span_last = 0;
   bool span_mixer_last = false;
+  // A span's calls without the host waiting for the devices (two devices with peer access, or one): a call's small
+  // arrays go up through one of two sets of buffers in turn (a set is taken again once the call before last that
+  // used it is over), the shares' partial results alternate between two buffers of their own across the calls, and
+  // the calls queue one behind the other. The same launches with the same arguments: the same bits. Whoever queued
+  // the span's calls synchronizes the devices and then calls span_done() (it checks the shares' waits).
+  bool span_async = true;
+  void span_done();
   // Over a long context a call's pieces take 128 rows of the attention block (half the cache reads; a row's bits do
   // not depend on its piece). false: 64 rows everywhere.
   bool wide_pieces = true;
@@ -263,6 +270,9 @@ class Rollout {
     DeviceBuffer scratch;
     // the call in progress: its small arrays (pieces of `inputs`, void at the next call)
     CallBuffers inputs;
+    CallBuffers span_inputs[2];         // a span's calls, in turn (span_async), each with the event behind its last call
+    void* span_inputs_done[2] = {nullptr, nullptr};
+    DeviceBuffer exchange[2];           // a span's calls: own and spare, across the calls
     CallBuffers draft_inputs;  // the small arrays of the draft head's drafts: their places depend on the queries alone
     Placed apply;  // per session, how many staged rows precede its rows
     Placed slot, row_session, row_begin, commit, block_table, cache_at, q_begin, seq_len, cos, sin;
@@ -477,6 +487,8 @@ class Rollout {
   // the call in progress
   void need_logits() const;  // the last call computed its logits (it was not a span)
   bool spanned_ = false;     // the last call was a span
+  int span_parity_ = 0;      // the set of span_inputs the next asynchronous span call takes
+  int exchange_own_ = 0;     // the exchange buffer that is own at the next asynchronous span call
   int64_t rows_ = 0, sessions_ = 0, pieces_ = 0, piece_tokens_ = 0, total_keys_ = 0;
   int64_t piece_tokens_max_ = 1;  // the most tokens of a piece of this call: the attention's block holds no more rows than that needs
   std::vector<int32_t> row_begin_host_, slot_host_;

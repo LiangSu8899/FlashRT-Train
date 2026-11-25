@@ -190,6 +190,8 @@ Rollout::~Rollout() {
     if (step_stream_[part->index] != nullptr) cudaStreamDestroy(static_cast<cudaStream_t>(step_stream_[part->index]));
     event_destroy(part->done);
     event_destroy(part->copied);
+    for (void* e : part->span_inputs_done)
+      if (e != nullptr) event_destroy(e);
     part->blas.reset();
     try {
       set_device(now);
@@ -847,6 +849,11 @@ void Rollout::rebase() {
   }
 }
 
+void Rollout::span_done() {
+  sync();
+  check_marks();
+}
+
 void Rollout::check_marks() {
   if (!direct_) return;
   for (auto& part : parts_) {
@@ -1292,9 +1299,33 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
       work(*owned);
     }
   };
-  sync();  // whatever the last call's pieces were still queued for
+  // whatever the last call's pieces were still queued for; an asynchronous span call (span_async): the call before
+  // last, which used the set of small arrays this one takes
+  const bool async = spanned && span_async && !time_phases && (!cut || direct_ || parts_[0]->device == parts_[1]->device);
+  auto call_bytes = [&](const Part& part) {  // activations of the call: a bump arena sized for it
+    const int64_t widest = std::max({c.hidden, part.intermediate, part.conv_channels(), part.heads * c.head_dim, part.vocab});
+    return static_cast<size_t>(R) * static_cast<size_t>((cut ? 16 : 8) * c.hidden + 12 * widest + 2 * part.vocab + 8) * 2 + (1u << 20);
+  };
+  if (async) {
+    each([&](Part& part) {
+      if (part.span_inputs_done[span_parity_] != nullptr) event_synchronize(part.span_inputs_done[span_parity_]);
+    });
+    bool grow = false;  // memory the queued calls may still use is replaced with the devices synchronized
+    each([&](Part& part) {
+      grow = grow || part.arena->capacity() < call_bytes(part) || (cut && part.exchange[0].nbytes() < static_cast<size_t>(R * c.hidden) * 4);
+    });
+    if (grow) {
+      sync();
+      each([&](Part& part) {
+        if (cut && part.exchange[0].nbytes() < static_cast<size_t>(R * c.hidden) * 4)
+          for (DeviceBuffer& b : part.exchange) b = DeviceBuffer(static_cast<size_t>(R * c.hidden) * 4);
+      });
+    }
+  } else {
+    sync();
+  }
   each([&](Part& part) {
-    CallBuffers& in = part.inputs;
+    CallBuffers& in = async ? part.span_inputs[span_parity_] : part.inputs;
     in.reset();
     part.slot.ptr = in.put(slot_host_);
     part.row_session.ptr = in.put(row_session);
@@ -1307,16 +1338,15 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
     part.cache_at.ptr = in.put(cache_at);
     part.cos.ptr = stream ? in.put(cos_wide) : in.put(cos_host);
     part.sin.ptr = stream ? in.put(sin_wide) : in.put(sin_host);
-    // activations of the call: a bump arena sized for it (a layer's buffers are released when the layer is done)
-    const int64_t widest = std::max({c.hidden, part.intermediate, part.conv_channels(), part.heads * c.head_dim, part.vocab});
-    const size_t need = static_cast<size_t>(R) * static_cast<size_t>((cut ? 16 : 8) * c.hidden + 12 * widest + 2 * part.vocab + 8) * 2 + (1u << 20);
+    // (a layer's buffers are released when the layer is done)
+    const size_t need = call_bytes(part);
     part.arena->release(0);
     if (part.arena->capacity() < need) part.arena->resize(need);
   });
   Part& lead = lead_part();
   {
     DeviceScope scope(lead.device);
-    ids_.ptr = lead.inputs.put(ids);
+    ids_.ptr = (async ? lead.span_inputs[span_parity_] : lead.inputs).put(ids);
   }
   lap("call: host arrays and uploads");
 
@@ -1406,8 +1436,13 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
   each([&](Part& part) {
     part.h = part.alloc(R, c.hidden);
     part.mix = part.alloc(R, c.hidden);
-    part.own = cut ? part.alloc_f32(R, c.hidden) : nullptr;
-    part.peer = cut ? part.alloc_f32(R, c.hidden) : nullptr;  // direct exchange: the second of the alternating buffers
+    if (async && cut) {  // the alternating buffers go on from the last call's: the peer may still read the last one
+      part.own = static_cast<float*>(part.exchange[exchange_own_].data());
+      part.peer = static_cast<float*>(part.exchange[1 - exchange_own_].data());
+    } else {
+      part.own = cut ? part.alloc_f32(R, c.hidden) : nullptr;
+      part.peer = cut ? part.alloc_f32(R, c.hidden) : nullptr;  // direct exchange: the second of the alternating buffers
+    }
     part.spare = part.peer;
   });
   lap("call: embedding");
@@ -1540,8 +1575,17 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
       last_pos_[static_cast<size_t>(rows[s].session)] = row_pos_host_[static_cast<size_t>(last)];
     }
   }
-  sync();
-  check_marks();
+  if (async) {  // the call queued: the next takes the other set of small arrays, and own where this one left it
+    if (cut) exchange_own_ = lead.own == lead.exchange[0].data() ? 0 : 1;
+    each([&](Part& part) {
+      if (part.span_inputs_done[span_parity_] == nullptr) part.span_inputs_done[span_parity_] = event_create();
+      event_record(part.span_inputs_done[span_parity_]);
+    });
+    span_parity_ ^= 1;
+  } else {
+    sync();
+    check_marks();
+  }
   lap("call: the draft head's keys and values of the committed rows");
   for (LastCall& call : last_call_) call = LastCall{};
   for (size_t s = 0; s < rows.size(); ++s) {
