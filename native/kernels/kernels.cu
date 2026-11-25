@@ -278,6 +278,13 @@ __global__ void k_add_f32(const float* a, const float* b, float* out, int64_t n)
   const int64_t i = FRT_INDEX();
   if (i < n) out[i] = a[i] + b[i];
 }
+__global__ void k_add_rows_f32(float* dst, const float* rows, int64_t count, int64_t width) {
+  const int64_t i = FRT_INDEX();
+  if (i >= width) return;
+  float sum = dst[i];
+  for (int64_t r = 0; r < count; ++r) sum = sum + rows[r * width + i];
+  dst[i] = sum;
+}
 __global__ void k_add_f32_bf16(const float* a, const uint16_t* b, float* out, int64_t n) {
   const int64_t i = FRT_INDEX();
   if (i < n) out[i] = a[i] + bf16_load(b[i]);
@@ -2591,6 +2598,7 @@ void add_bf16_rows(const uint16_t* a, const uint16_t* b, uint16_t* out, int64_t 
   FRT_LAUNCH(k_add_bf16_rows, rows * width, a, b, out, width, a_stride, b_stride, out_stride);
 }
 void add_f32(const float* a, const float* b, float* out, int64_t n) { FRT_LAUNCH(k_add_f32, n, a, b, out); }
+void add_rows_f32(float* dst, const float* rows, int64_t count, int64_t width) { FRT_LAUNCH(k_add_rows_f32, width, dst, rows, count); }
 void add_bf16_into_f32(const uint16_t* src, float* dst, int64_t n, bool accumulate) { FRT_LAUNCH(k_add_bf16_into_f32, n, src, dst, accumulate); }
 void scale_f32(const float* in, float* out, float scale, int64_t n) { FRT_LAUNCH(k_scale_f32, n, in, out, scale); }
 void add_scaled_f32_into_bf16(const float* src, float scale, uint16_t* dst, int64_t n) { FRT_LAUNCH(k_add_scaled_f32_into_bf16, n, src, scale, dst); }

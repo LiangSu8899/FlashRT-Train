@@ -49,6 +49,8 @@ void add_broadcast_rows_f32(const float* x, const float* table, float* out, int6
 // linears read bf16 casts of them and write bf16, norms read fp32 and hand the next linear bf16) ----
 void add_broadcast_rows_bf16_f32(const uint16_t* x, const float* table, float* out, int64_t rows, int64_t row_len, int64_t dim);
 void add_f32(const float* a, const float* b, float* out, int64_t n);          // out may alias a or b
+// dst[i] += rows[0][i], then rows[1][i], ... (the adds of `count` add_f32 calls in order, one launch)
+void add_rows_f32(float* dst, const float* rows, int64_t count, int64_t width);
 // rows x width bf16 slices with their own row strides (elements); out may alias a or b
 void add_bf16_rows(const uint16_t* a, const uint16_t* b, uint16_t* out, int64_t rows, int64_t width, int64_t a_stride, int64_t b_stride,
                    int64_t out_stride);

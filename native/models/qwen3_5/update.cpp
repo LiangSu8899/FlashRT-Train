@@ -1947,7 +1947,7 @@ void Update::delta(int64_t layer) {
       back.d_dt_bias = floats(part, VH);
       kernels::gated_delta_backward_bf16(back);
       float* g_norm = grad_buffer(part, layer_name(layer, "linear_attn.norm.weight"));
-      for (int64_t i = 0; i < VH; ++i) kernels::add_f32(g_norm, back.d_norm + i * 128, g_norm, 128);
+      kernels::add_rows_f32(g_norm, back.d_norm, VH, 128);  // the heads' parts in order
       float* g_a_log = grad_buffer(part, layer_name(layer, "linear_attn.A_log"));
       float* g_dt_bias = grad_buffer(part, layer_name(layer, "linear_attn.dt_bias"));
       kernels::add_f32(g_a_log, back.d_a_log, g_a_log, VH);
