@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <string>
 #include <tuple>
 #include <utility>
 
@@ -63,6 +64,10 @@ class Blas {
                          float beta = 0.0f);
 
   size_t cached_plans() const { return plans_.size(); }
+  // The pinned algorithms (set_invariant), a line each: the operator (kind, operands' shapes in cuBLAS's column-major
+  // terms, a linear's unit) and its algorithm's configuration (cuBLASLt's id, tile, stages, split-K, reduction scheme,
+  // swizzle, custom option, inner shape, cluster). For probes and logs.
+  std::string describe_references() const;
 
   // Use the rank-th heuristic algorithm (0 = best) for subsequent calls. Different algorithms compute the same product
   // with a different fp32 accumulation order; tests use this to measure that source of rounding noise.
