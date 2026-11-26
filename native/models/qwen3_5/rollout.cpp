@@ -623,6 +623,13 @@ int64_t Rollout::stream_segments(int64_t in, int64_t out) {
   return segments;
 }
 
+size_t Rollout::call_bytes(const Part& part, int64_t rows) const {
+  const Config& c = config_;
+  const bool cut = shares() > 1;
+  const int64_t widest = std::max({c.hidden, part.intermediate, part.conv_channels(), part.heads * c.head_dim, part.vocab});
+  return static_cast<size_t>(rows) * static_cast<size_t>((cut ? 16 : 8) * c.hidden + 12 * widest + 2 * part.vocab + 8) * 2 + (1u << 20);
+}
+
 void Rollout::product(Part& part, const uint16_t* x, const void* w, void* y, int64_t rows, int64_t in, int64_t out, bool f32_out) {
   const int64_t segments = stream_segments(in, out);
   if ((stream_linear_ || (stream_sums_ && f32_out)) && kernels::stream_linear_fits(in, out, segments)) {
@@ -1306,10 +1313,7 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
   // whatever the last call's pieces were still queued for; an asynchronous span call (span_async): the call before
   // last, which used the set of small arrays this one takes
   const bool async = spanned && span_async && !time_phases && (!cut || direct_ || parts_[0]->device == parts_[1]->device);
-  auto call_bytes = [&](const Part& part) {  // activations of the call: a bump arena sized for it
-    const int64_t widest = std::max({c.hidden, part.intermediate, part.conv_channels(), part.heads * c.head_dim, part.vocab});
-    return static_cast<size_t>(R) * static_cast<size_t>((cut ? 16 : 8) * c.hidden + 12 * widest + 2 * part.vocab + 8) * 2 + (1u << 20);
-  };
+  auto call_bytes = [&](const Part& part) { return this->call_bytes(part, R); };  // activations of the call: a bump arena sized for it
   if (async) {
     span_prep_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - queue_start).count();
     const auto wait_start = std::chrono::steady_clock::now();

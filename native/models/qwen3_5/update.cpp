@@ -608,8 +608,16 @@ void Update::forward(const SessionRows& rows, const std::vector<int64_t>& target
   const size_t given_bytes = static_cast<size_t>(H) * 4;
   // the forward's calls: a row's bits do not depend on its call's rows (the scores against the rollout's records, the
   // gradients against the chunk's calls: the same bits), larger calls take more device memory (the head's rows): 1024
-  // rows when the kept boundaries are not in a file (FRT_TRAIN_LM_FORWARD_ROWS: so many; 0: the chunk)
-  const int64_t call_rows = forward_rows_ > 0 ? forward_rows_ : forward_rows_ == 0 || boundary_fd_ >= 0 ? chunk_ : std::max<int64_t>(chunk_, 1024);
+  // rows, but with the kept boundaries in a file (a long trajectory's) only where every share's device has room for
+  // their arena and kForwardRoom more, else the chunk (FRT_TRAIN_LM_FORWARD_ROWS: so many; 0: the chunk)
+  int64_t call_rows = forward_rows_ > 0 ? forward_rows_ : forward_rows_ == 0 ? chunk_ : std::max<int64_t>(chunk_, 1024);
+  if (forward_rows_ < 0 && boundary_fd_ >= 0 && call_rows > chunk_)
+    for (auto& part : rollout_.parts_) {
+      DeviceScope scope(part->device);
+      const size_t need = rollout_.call_bytes(*part, call_rows), have = part->arena->capacity();
+      if (cuda_free_bytes() < (need > have ? need - have : 0) + kForwardRoom) call_rows = chunk_;
+    }
+  forward_call_rows_ = call_rows;
   for (first = 0; first < T; first += call_rows) {
     count = std::min(call_rows, T - first);
     std::vector<int64_t> pos(static_cast<size_t>(3 * count));
@@ -636,6 +644,14 @@ void Update::forward(const SessionRows& rows, const std::vector<int64_t>& target
       const std::vector<float> lp = rollout_.log_probs_at(std::vector<int64_t>(at_ids->begin() + first * per_row, at_ids->begin() + (first + count) * per_row), per_row);
       std::copy(lp.begin(), lp.end(), at_log_probs->begin() + first * per_row);
     }
+  }
+  // the calls' arenas as small as they began: grown for the forward's calls, they grow again to the span's (a
+  // chunk's), so the forward's larger calls leave the backward the device memory they took
+  for (auto& part : rollout_.parts_) {
+    DeviceScope scope(part->device);
+    cuda_synchronize();
+    part->arena->release(0);
+    part->arena->resize(1 << 20);
   }
   DeviceScope scope(lead.device);
   cuda_synchronize();
@@ -2352,6 +2368,7 @@ void Update::backward(const std::vector<float>& dense, const std::vector<int32_t
       std::fprintf(stderr, " | the halves' parts on the first device:");
       for (const auto& [kind, sec] : report_parts_) std::fprintf(stderr, " %s %.2f", kind.c_str(), sec);
     }
+    std::fprintf(stderr, " | the forward's calls of %lld rows", static_cast<long long>(forward_call_rows_));
     std::fprintf(stderr, " | the least free memory a share's device:");
     for (const size_t bytes : least) std::fprintf(stderr, " %.2f", static_cast<double>(bytes) / (1 << 30));
     std::fprintf(stderr, " GiB");

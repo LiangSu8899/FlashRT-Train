@@ -259,7 +259,9 @@ class Update {
   bool wide_grads_ = true;       // the attention's and Gated DeltaNet halves' projections' gradients over groups of calls
                                  // (wide_chunk rows a product: a sum order of its own, as the MLP's and the head's)
   bool span_take_ = true;        // a span's Gated DeltaNet layers' states and rows taken for their backward (when they fit)
-  int64_t forward_rows_ = -1;     // the forward's rows a call (-1: 1024 with the boundaries in memory, else the chunk; 0: the chunk)
+  int64_t forward_rows_ = -1;     // the forward's rows a call (-1: 1024, or the chunk with the boundaries in a file and no room; 0: the chunk)
+  int64_t forward_call_rows_ = 0;  // the last forward's
+  static constexpr size_t kForwardRoom = size_t(4) << 30;  // free device memory the forward's larger calls leave
   bool keep_mix_ = true;         // the spans' last attention layers' mixer outputs kept by the forward
   bool fused_attention_ = true;  // the attention half's attention in the fused kernels (causal_attention.cu); 0: products and softmaxes
   int history_every_ = 0;        // the column form's history every so many rows (0: the form's, 4 staged, else 1)

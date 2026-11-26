@@ -336,6 +336,8 @@ class Rollout {
   void draft_product(Part& part, const uint16_t* x, const void* w, void* y, int64_t rows, int64_t in, int64_t out, bool f32_out);
   // The cut of a product's `in` whose sums the streaming linear adds in order: from the shape alone.
   static int64_t stream_segments(int64_t in, int64_t out);
+  // the activations of a call of `rows` rows: the bump arena a share's call takes
+  size_t call_bytes(const Part& part, int64_t rows) const;
   // The sublayer's output in part.mix: the layer's own bf16 product (one share), or the shares' partial results in
   // part.own, exchanged and summed by join().
   void attention_layer(Part& part, int64_t layer);
