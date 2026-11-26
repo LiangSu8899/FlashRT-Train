@@ -263,6 +263,7 @@ class Rollout {
     int64_t value_dim() const { return value_heads * 128; }
     std::unique_ptr<Blas> blas;
     std::unique_ptr<Arena> arena;
+    size_t row_bytes = 0;  // when set (an update's forward, from a call it measured): a call's arena so many bytes a row
     std::unordered_map<std::string, Param> params;
     // per layer: keys and values [max_sessions * max_len, kv_heads, head_dim] bf16 (full attention), or the carried
     // convolution inputs [max_sessions, channels, width - 1] bf16 and the state [max_sessions, value_heads, 128, 128]
@@ -336,7 +337,8 @@ class Rollout {
   void draft_product(Part& part, const uint16_t* x, const void* w, void* y, int64_t rows, int64_t in, int64_t out, bool f32_out);
   // The cut of a product's `in` whose sums the streaming linear adds in order: from the shape alone.
   static int64_t stream_segments(int64_t in, int64_t out);
-  // the activations of a call of `rows` rows: the bump arena a share's call takes
+  // the activations of a call of `rows` rows: the bump arena a share's call takes (a bound from the widest arrays,
+  // or part.row_bytes a row where it is set)
   size_t call_bytes(const Part& part, int64_t rows) const;
   // The sublayer's output in part.mix: the layer's own bf16 product (one share), or the shares' partial results in
   // part.own, exchanged and summed by join().

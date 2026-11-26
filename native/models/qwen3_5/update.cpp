@@ -79,6 +79,7 @@ Update::Update(Rollout& rollout, int64_t chunk, int64_t stride) : rollout_(rollo
   if (const char* rows = std::getenv("FRT_TRAIN_LM_WIDE_CHUNK")) wide_chunk = std::max<int64_t>(chunk_, std::atoll(rows));  // (the MLP's and the head's rows a call, the wide gradients' groups)
   if (const char* how = std::getenv("FRT_TRAIN_LM_ATTENTION_FUSED")) fused_attention_ = std::string(how) != "0";
   if (const char* rows = std::getenv("FRT_TRAIN_LM_FORWARD_ROWS")) forward_rows_ = std::max<int64_t>(-1, std::atoll(rows));  // -1: by where the boundaries go
+  if (const char* how = std::getenv("FRT_TRAIN_LM_FORWARD_MEASURE")) forward_measure_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_SPAN_ATTENTION_MIX")) keep_mix_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_EVERY")) history_every_ = std::max(1, std::atoi(how));
   if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_AHEAD")) rule_ahead_ = std::string(how) == "1";
@@ -609,16 +610,42 @@ void Update::forward(const SessionRows& rows, const std::vector<int64_t>& target
   // the forward's calls: a row's bits do not depend on its call's rows (the scores against the rollout's records, the
   // gradients against the chunk's calls: the same bits), larger calls take more device memory (the head's rows): 1024
   // rows, but with the kept boundaries in a file (a long trajectory's) only where every share's device has room for
-  // their arena and kForwardRoom more, else the chunk (FRT_TRAIN_LM_FORWARD_ROWS: so many; 0: the chunk)
-  int64_t call_rows = forward_rows_ > 0 ? forward_rows_ : forward_rows_ == 0 ? chunk_ : std::max<int64_t>(chunk_, 1024);
-  if (forward_rows_ < 0 && boundary_fd_ >= 0 && call_rows > chunk_)
+  // their arena and kForwardRoom more, else the chunk (FRT_TRAIN_LM_FORWARD_ROWS: so many; 0: the chunk). The arena
+  // there: the first call a chunk, its arena's high-water mark a row and an eighth more for the calls after it (every
+  // array of a call is the call's rows wide, the draft head's in an arena of its own; the bound call_bytes takes from
+  // the widest arrays is the vocabulary's twelve times over)
+  const int64_t wide_rows = forward_rows_ > 0 ? forward_rows_ : forward_rows_ == 0 ? chunk_ : std::max<int64_t>(chunk_, 1024);
+  auto room_for = [&](int64_t r) {
     for (auto& part : rollout_.parts_) {
       DeviceScope scope(part->device);
-      const size_t need = rollout_.call_bytes(*part, call_rows), have = part->arena->capacity();
-      if (cuda_free_bytes() < (need > have ? need - have : 0) + kForwardRoom) call_rows = chunk_;
+      const size_t need = rollout_.call_bytes(*part, r), have = part->arena->capacity();
+      if (cuda_free_bytes() < (need > have ? need - have : 0) + kForwardRoom) return false;
     }
+    return true;
+  };
+  const bool by_room = forward_rows_ < 0 && boundary_fd_ >= 0 && wide_rows > chunk_;
+  const bool measure = by_room && forward_measure_ && T > chunk_;
+  struct Unmeasure {
+    Rollout& r;
+    ~Unmeasure() {
+      for (auto& part : r.parts_) part->row_bytes = 0;
+    }
+  } unmeasure{rollout_};
+  int64_t call_rows = wide_rows;
+  if (measure) {
+    call_rows = chunk_;
+    for (auto& part : rollout_.parts_) {  // (nothing queued: the calls before were synchronized)
+      DeviceScope scope(part->device);
+      cuda_synchronize();
+      part->arena->release(0);
+      part->arena->reset_peak();
+    }
+  } else if (by_room && !room_for(wide_rows)) {
+    call_rows = chunk_;
+  }
   forward_call_rows_ = call_rows;
-  for (first = 0; first < T; first += call_rows) {
+  forward_row_bytes_ = 0;
+  for (first = 0; first < T; first += count) {
     count = std::min(call_rows, T - first);
     std::vector<int64_t> pos(static_cast<size_t>(3 * count));
     for (int axis = 0; axis < 3; ++axis) std::copy_n(rows.pos + axis * T + first, count, pos.begin() + axis * count);
@@ -643,6 +670,15 @@ void Update::forward(const SessionRows& rows, const std::vector<int64_t>& target
     if (at_ids != nullptr && at_log_probs != nullptr) {
       const std::vector<float> lp = rollout_.log_probs_at(std::vector<int64_t>(at_ids->begin() + first * per_row, at_ids->begin() + (first + count) * per_row), per_row);
       std::copy(lp.begin(), lp.end(), at_log_probs->begin() + first * per_row);
+    }
+    if (measure && first == 0) {
+      for (auto& part : rollout_.parts_) {
+        const size_t peak = part->arena->peak();
+        part->row_bytes = (peak + peak / 8) / static_cast<size_t>(count) + 1;
+      }
+      forward_row_bytes_ = rollout_.parts_[0]->row_bytes;
+      if (room_for(wide_rows)) call_rows = wide_rows;
+      forward_call_rows_ = call_rows;
     }
   }
   // the calls' arenas as small as they began: grown for the forward's calls, they grow again to the span's (a
@@ -2369,6 +2405,7 @@ void Update::backward(const std::vector<float>& dense, const std::vector<int32_t
       for (const auto& [kind, sec] : report_parts_) std::fprintf(stderr, " %s %.2f", kind.c_str(), sec);
     }
     std::fprintf(stderr, " | the forward's calls of %lld rows", static_cast<long long>(forward_call_rows_));
+    if (forward_row_bytes_ > 0) std::fprintf(stderr, " (an arena of %.3f MB a row, measured)", static_cast<double>(forward_row_bytes_) / 1e6);
     std::fprintf(stderr, " | the least free memory a share's device:");
     for (const size_t bytes : least) std::fprintf(stderr, " %.2f", static_cast<double>(bytes) / (1 << 30));
     std::fprintf(stderr, " GiB");

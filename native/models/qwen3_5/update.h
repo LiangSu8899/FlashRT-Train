@@ -261,6 +261,8 @@ class Update {
   bool span_take_ = true;        // a span's Gated DeltaNet layers' states and rows taken for their backward (when they fit)
   int64_t forward_rows_ = -1;     // the forward's rows a call (-1: 1024, or the chunk with the boundaries in a file and no room; 0: the chunk)
   int64_t forward_call_rows_ = 0;  // the last forward's
+  bool forward_measure_ = true;   // with the boundaries in a file: the larger calls' arenas by the first call's (FRT_TRAIN_LM_FORWARD_MEASURE=0: by the bound)
+  size_t forward_row_bytes_ = 0;  // the last forward's, a row of the first share's (0: by the bound)
   static constexpr size_t kForwardRoom = size_t(4) << 30;  // free device memory the forward's larger calls leave
   bool keep_mix_ = true;         // the spans' last attention layers' mixer outputs kept by the forward
   bool fused_attention_ = true;  // the attention half's attention in the fused kernels (causal_attention.cu); 0: products and softmaxes

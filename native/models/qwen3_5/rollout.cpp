@@ -625,6 +625,7 @@ int64_t Rollout::stream_segments(int64_t in, int64_t out) {
 
 size_t Rollout::call_bytes(const Part& part, int64_t rows) const {
   const Config& c = config_;
+  if (part.row_bytes > 0) return static_cast<size_t>(rows) * part.row_bytes + (1u << 20);
   const bool cut = shares() > 1;
   const int64_t widest = std::max({c.hidden, part.intermediate, part.conv_channels(), part.heads * c.head_dim, part.vocab});
   return static_cast<size_t>(rows) * static_cast<size_t>((cut ? 16 : 8) * c.hidden + 12 * widest + 2 * part.vocab + 8) * 2 + (1u << 20);
