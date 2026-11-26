@@ -192,6 +192,10 @@ struct PagedAttention {
   // the rows of a block (16, 24, 32 or 64, at least max_q * q_heads / kv_heads), the K / V tiles it holds (1 or 2)
   // and the warps a group of 16 rows is on (1; 2 for up to 32 rows, the only way a block has 24).
   int32_t block_rows = 0, buffers = 0, group_warps = 0;
+  // The order the blocks take the batch's chunks, not part of the arithmetic either: 1, a sequence's chunks one after
+  // another; 2, a chunk of every sequence one after another (the pieces of one long sequence over its cache: the
+  // blocks running at once read the same keys). 0: 1.
+  int32_t chunk_order = 0;
 };
 int64_t paged_attention_scratch_bytes(int64_t sequences, int64_t kv_heads, int64_t group, int64_t max_q, int64_t max_total_keys, int64_t chunk);
 void paged_attention_bf16(const PagedAttention& p);

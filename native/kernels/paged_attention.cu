@@ -52,6 +52,10 @@
 // numbered in sequence order by a small kernel first (from the lengths, on the device), so the grid depends only on
 // the bounds the caller passes (a captured graph can replay it with other lengths); blocks past the batch's last
 // chunk return after one load.
+// The blocks take the chunks in sequence order or (chunk_order 2) a chunk of every sequence after another: the pieces
+// of one long sequence over its cache, the blocks a device runs at once reading the same keys. A chunk's partial
+// result keeps its place in sequence order, so the order is not part of the arithmetic. (On an A800 the update's
+// forward takes the same time either way: the kernel there is not bound by where its keys come from.)
 #include "kernels/kernels.h"
 
 #include <cuda_bf16.h>
@@ -86,6 +90,7 @@ struct Args {
   const int32_t* seq_len;
   const int32_t* seq_first;  // null: every sequence from its first key
   int32_t* first_chunk;  // [sequences + 1]: a sequence's first chunk among the batch's; null: every block counts them itself
+  int32_t* order;        // null: block x takes the batch's chunk x; else [chunks of the batch]: block x takes chunk order[x]
   const uint16_t* gate;  // null, or [query tokens, gate_pitch]: out = bf16(out sigmoid(gate)), the merge's last step
   int64_t gate_pitch;
   float* part_o;   // [chunk of the batch, kv head, row, 256]
@@ -205,13 +210,35 @@ __device__ __forceinline__ void qk_tile(float (&s)[kNTiles][4], const uint16_t* 
   }
 }
 
-// first_chunk[i] = the chunks of the sequences before i (a sequence without query tokens has none).
+// first_chunk[i] = the chunks of the sequences before i (a sequence without query tokens has none). With an order, the
+// batch's chunks a chunk of every sequence after another: chunk k of sequence j (its k-th, the window's skipped ones
+// not counted) after the first k of every sequence and chunk k of the sequences before j.
 __global__ void k_paged_attention_plan(const Args a) {
   for (int i = threadIdx.x; i <= a.sequences; i += blockDim.x) {
     int first = 0;
     for (int j = 0; j < i; ++j) first += a.q_begin[j + 1] > a.q_begin[j] ? chunks_below(a, j, a.seq_len[j]) : 0;
     a.first_chunk[i] = first;
   }
+  if (a.order == nullptr) return;
+  __syncthreads();
+  const int works = a.first_chunk[a.sequences];
+  for (int w = threadIdx.x; w < works; w += blockDim.x) {
+    int seq = 0, before = 0;
+    chunk_sequence(a, w, seq, before);
+    const int k = w - before;
+    int at = 0;
+    for (int j = 0; j < a.sequences; ++j) at += min(a.first_chunk[j + 1] - a.first_chunk[j], j < seq ? k + 1 : k);
+    a.order[at] = w;
+  }
+}
+
+// The batch's chunk block x of a launch takes (false: none, past the batch's last).
+__device__ __forceinline__ bool block_work(const Args& a, int& work) {
+  work = blockIdx.x;
+  if (a.order == nullptr) return true;
+  if (work >= a.first_chunk[a.sequences]) return false;
+  work = a.order[work];
+  return true;
 }
 
 template <int kRows, int kBuffers>
@@ -232,9 +259,9 @@ __global__ void __launch_bounds__((Shape<kRows, kBuffers>::kThreads), 1) k_paged
   uint16_t* v_tiles = k_tiles + kBuffers * kTileElems;
 
   // the block's chunk among the batch's: the last sequence that starts at or before it
-  const int head = blockIdx.y, work = blockIdx.x;
-  int seq = 0, before = 0;
-  if (!chunk_sequence(a, work, seq, before)) return;
+  const int head = blockIdx.y;
+  int work = 0, seq = 0, before = 0;
+  if (!block_work(a, work) || !chunk_sequence(a, work, seq, before)) return;
   const int chunk_index = work - before + skipped_chunks(a, seq);
   const int q0 = a.q_begin[seq], n_q = a.q_begin[seq + 1] - q0;
   const int len = a.seq_len[seq];
@@ -396,7 +423,7 @@ __global__ void __launch_bounds__((Shape<kRows, kBuffers>::kThreads), 1) k_paged
   }
 
   // the chunk's partial result of the block's rows
-  const int64_t row0 = (static_cast<int64_t>(blockIdx.x) * a.kv_heads + head) * a.max_rows;
+  const int64_t row0 = (static_cast<int64_t>(work) * a.kv_heads + head) * a.max_rows;
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
     const int r = h == 0 ? r_lo : r_hi;
@@ -434,9 +461,9 @@ __global__ void __launch_bounds__((PairShape<kRows, kBuffers>::kThreads), 1) k_p
   uint16_t* v_tiles = k_tiles + kBuffers * kTileElems;
   Exchange* exchange = reinterpret_cast<Exchange*>(v_tiles + kBuffers * kTileElems);
 
-  const int head = blockIdx.y, work = blockIdx.x;
-  int seq = 0, before = 0;
-  if (!chunk_sequence(a, work, seq, before)) return;
+  const int head = blockIdx.y;
+  int work = 0, seq = 0, before = 0;
+  if (!block_work(a, work) || !chunk_sequence(a, work, seq, before)) return;
   const int chunk_index = work - before + skipped_chunks(a, seq);
   const int q0 = a.q_begin[seq], n_q = a.q_begin[seq + 1] - q0;
   const int len = a.seq_len[seq];
@@ -646,7 +673,7 @@ __global__ void __launch_bounds__((PairShape<kRows, kBuffers>::kThreads), 1) k_p
     }
   }
 
-  const int64_t row0 = (static_cast<int64_t>(blockIdx.x) * a.kv_heads + head) * a.max_rows;
+  const int64_t row0 = (static_cast<int64_t>(work) * a.kv_heads + head) * a.max_rows;
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
     const int r = h == 0 ? r_lo : r_hi;
@@ -792,12 +819,13 @@ int64_t work_bound(int64_t sequences, int64_t max_total_keys, int64_t chunk) { r
 int64_t partial_rows(int64_t sequences, int64_t kv_heads, int64_t group, int64_t max_q, int64_t max_total_keys, int64_t chunk) {
   return work_bound(sequences, max_total_keys, chunk) * kv_heads * (max_q * group);
 }
-int64_t plan_bytes(int64_t sequences) { return ((sequences + 1) * static_cast<int64_t>(sizeof(int32_t)) + 63) / 64 * 64; }
+// the plan's arrays: first_chunk [sequences + 1], then the order [a bound of the batch's chunks]
+int64_t plan_bytes(int64_t sequences, int64_t works) { return ((sequences + 1 + works) * static_cast<int64_t>(sizeof(int32_t)) + 63) / 64 * 64; }
 
 }  // namespace
 
 int64_t paged_attention_scratch_bytes(int64_t sequences, int64_t kv_heads, int64_t group, int64_t max_q, int64_t max_total_keys, int64_t chunk) {
-  return plan_bytes(sequences) +
+  return plan_bytes(sequences, work_bound(sequences, max_total_keys, chunk)) +
          partial_rows(sequences, kv_heads, group, max_q, max_total_keys, chunk) * (kHeadDim + 2) * static_cast<int64_t>(sizeof(float));
 }
 
@@ -827,11 +855,11 @@ void paged_attention_bf16(const PagedAttention& p) {
   a.q_begin = p.q_begin;
   a.seq_len = p.seq_len;
   a.seq_first = p.seq_first;
-  // up to 32 sequences every block counts the chunks before its own; more, a small kernel numbers them first
-  a.first_chunk = p.sequences > 32 ? static_cast<int32_t*>(p.scratch) : nullptr;
+  a.first_chunk = nullptr;  // (the plan's, below)
+  a.order = nullptr;
   a.gate = p.gate;
   a.gate_pitch = p.gate_pitch > 0 ? p.gate_pitch : p.q_heads * p.head_dim;
-  a.part_o = reinterpret_cast<float*>(static_cast<char*>(p.scratch) + plan_bytes(p.sequences));
+  a.part_o = reinterpret_cast<float*>(static_cast<char*>(p.scratch) + plan_bytes(p.sequences, work_bound(p.sequences, p.max_total_keys, p.chunk)));
   a.part_ml = a.part_o + partial_rows(p.sequences, p.kv_heads, group, p.max_q, p.max_total_keys, p.chunk) * kHeadDim;
   a.block_stride = p.block_stride;
   a.head_stride = p.head_stride;
@@ -849,7 +877,18 @@ void paged_attention_bf16(const PagedAttention& p) {
   a.max_rows = static_cast<int32_t>(max_rows);
   a.scale2 = p.scale * kLog2e;
   const cudaStream_t stream = static_cast<cudaStream_t>(p.stream);
-  if (a.first_chunk != nullptr) k_paged_attention_plan<<<1, 256, 0, stream>>>(a);
+  // The order the blocks take the chunks: the caller's, FRT_PAGED_ORDER (experiments), or sequence order. Up to 32
+  // sequences in sequence order every block counts the chunks before its own; more, or in chunk order, a small kernel
+  // numbers them first.
+  const char* const env_order = std::getenv("FRT_PAGED_ORDER");  // read at every launch: an A/B in one process switches it
+  const int64_t forced_order = p.chunk_order ? p.chunk_order : env_order ? std::atoll(env_order) : 0;
+  const auto plan = [&]() {
+    const bool by_chunk = forced_order == 2;
+    int32_t* const arrays = static_cast<int32_t*>(p.scratch);
+    a.first_chunk = p.sequences > 32 || by_chunk ? arrays : nullptr;
+    a.order = by_chunk ? arrays + p.sequences + 1 : nullptr;
+    if (a.first_chunk != nullptr) k_paged_attention_plan<<<1, 256, 0, stream>>>(a);
+  };
   // The block's shape: the caller's (tests), FRT_PAGED_ROWS / FRT_PAGED_BUFFERS / FRT_PAGED_PAIR (experiments), or picked.
   static const int64_t env_rows = std::getenv("FRT_PAGED_ROWS") ? std::atoll(std::getenv("FRT_PAGED_ROWS")) : 0;
   static const int64_t env_buffers = std::getenv("FRT_PAGED_BUFFERS") ? std::atoll(std::getenv("FRT_PAGED_BUFFERS")) : 0;
@@ -878,6 +917,7 @@ void paged_attention_bf16(const PagedAttention& p) {
     }
     if (forced_buffers == 1 || forced_buffers == 2) buffers = forced_buffers;
     if ((forced_rows == 16 || forced_rows == 24 || forced_rows == 32) && forced_rows >= max_rows) shape = forced_rows;
+    plan();
     if (shape == 16) {
       buffers == 1 ? launch_pair<16, 1>(a, stream) : launch_pair<16, 2>(a, stream);
     } else if (shape == 24) {
@@ -898,6 +938,7 @@ void paged_attention_bf16(const PagedAttention& p) {
     if ((forced_rows == 16 || forced_rows == 32 || forced_rows == 64 || forced_rows == 128) && forced_rows >= max_rows) shape = forced_rows;
     // the 128-row block's two tiles where a block may take their shared memory (the 64-row block's rule otherwise)
     if (shape == 128 && forced_buffers != 1 && forced_buffers != 2) buffers = blocks_at_once(Shape<128, 2>::kSmemBytes) > 0 && max_smem_per_block() >= Shape<128, 2>::kSmemBytes ? 2 : 1;
+    plan();
     if (shape == 16) {
       buffers == 1 ? launch<16, 1>(a, stream) : launch<16, 2>(a, stream);
     } else if (shape == 32) {

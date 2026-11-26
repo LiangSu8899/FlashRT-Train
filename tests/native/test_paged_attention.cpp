@@ -2,6 +2,7 @@
 // the bit-level properties the kernel claims, and timing.
 //   test_paged_attention                                         the checks
 //   test_paged_attention bench <sequences> <len> <query tokens> [chunk=1024] [reps=20] [kv_heads=2] [group=6] [bound of total keys]
+//                              [shared=0]   (1: the sequences are consecutive pieces of one sequence of len keys, over one cache)
 // Bit-level checks (outputs compared as bf16 codes):
 //   batch      a sequence alone == the sequence inside a batch of others (any block shape the batch selects);
 //   verify     query token i of n in one call == the token alone, with the sequence cut after it (a decode step), for
@@ -9,6 +10,7 @@
 //   blocks     the same logical cache on other physical blocks == itself;
 //   window     a sequence seen from key f on (seq_first, a multiple of the chunk; the keys below f are NaN) == the
 //              sequence without its first f keys, alone and in a batch with sequences seen whole;
+//   order      the chunks taken a chunk of every sequence after another == in sequence order, for every block shape;
 //   unused cache slots hold NaN: a read past a sequence's keys shows up in every check.
 // The chunk size is part of the arithmetic: two chunk sizes differ by accumulation-order noise (reported, not gated).
 #include <algorithm>
@@ -133,6 +135,7 @@ struct Run {
   int64_t max_total_keys = 0;
   int block_rows = 0, buffers = 0;  // 0: the launch's pick
   int group_warps = 0;
+  int chunk_order = 0;
   const std::vector<uint16_t>* gate = nullptr;  // [query tokens of the batch, q_heads, 256]: applied by the launch
 };
 
@@ -208,6 +211,7 @@ std::vector<uint16_t> run(const Geometry& g, const std::vector<const Seq*>& batc
   p.block_rows = r.block_rows;
   p.buffers = r.buffers;
   p.group_warps = r.group_warps;
+  p.chunk_order = r.chunk_order;
   Device<uint16_t> d_gate(r.gate != nullptr ? *r.gate : std::vector<uint16_t>(8));
   if (r.gate != nullptr) p.gate = d_gate.p;
   flashrt_train::kernels::paged_attention_bf16(p);
@@ -444,6 +448,61 @@ void checks() {
                                                               std::to_string(tiles) + ")" + tag);
       }
 
+      {  // the order the blocks take the chunks: the pieces of one long sequence (as a call cuts them), the batch of 6,
+         // 42 sequences (the plan's numbering), sequences seen from a chunk on, batches of at most 12 and 30 rows (the
+         // two-warp block; 40 sequences of the first); the launch's shape and every forced one
+        const Seq longs = random_seq(g, 3 * chunk + 700, 63, rng);
+        std::vector<Seq> cut;
+        for (int a = 0; a < 63; a += 21) cut.push_back(part_of(g, longs, a, a + 21));
+        std::vector<const Seq*> pieces, many;
+        for (const Seq& piece : cut) pieces.push_back(&piece);
+        for (int rep = 0; rep < 7; ++rep)
+          for (const Seq& one : seqs) many.push_back(&one);
+        std::vector<Seq> seen = seqs;
+        const size_t key = static_cast<size_t>(g.kv_heads) * kD;
+        for (int i : {0, 5}) {
+          seen[i].first = chunk;
+          std::fill(seen[i].k.begin(), seen[i].k.begin() + chunk * key, 0x7fc0);
+          std::fill(seen[i].v.begin(), seen[i].v.begin() + chunk * key, 0x7fc0);
+        }
+        std::vector<const Seq*> windowed;
+        for (const Seq& one : seen) windowed.push_back(&one);
+        std::vector<const Seq*> small = {&seqs[0], &seqs[1], &seqs[2], &seqs[3]};
+        std::vector<const Seq*> smaller;
+        for (int rep = 0; rep < 20; ++rep) smaller.push_back(&seqs[1]), smaller.push_back(&seqs[2]);
+        int smem = 0;
+        cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0);
+        size_t differ = 0;
+        int launches = 0;
+        for (const std::vector<const Seq*>* b : {&pieces, &batch, &many, &windowed, &small, &smaller}) {
+          int most = 0;
+          for (const Seq* one : *b) most = std::max(most, one->n_q * g.group);
+          Run in_sequence = r;
+          in_sequence.chunk_order = 1;
+          const std::vector<uint16_t> want = run(g, *b, in_sequence, scale);
+          for (const int rows : {0, 16, 24, 32, 64, 128}) {
+            if (rows != 0 && rows < most) continue;
+            for (const int buffers : {1, 2}) {
+              for (const int group_warps : {1, 2}) {
+                if ((rows == 24 && group_warps == 1) || (rows > 32 && group_warps == 2) || (rows == 0 && (buffers != 1 || group_warps != 1))) continue;
+                if (rows == 128 && buffers == 2 && smem < 135168) continue;
+                for (const int order : {0, 2}) {  // (0: the launch's, sequence order)
+                  Run shaped = r;
+                  shaped.block_rows = rows;
+                  shaped.buffers = rows ? buffers : 0;
+                  shaped.group_warps = rows ? group_warps : 0;
+                  shaped.chunk_order = order;
+                  differ += differing(run(g, *b, shaped, scale).data(), want.data(), want.size());
+                  ++launches;
+                }
+              }
+            }
+          }
+        }
+        expect(differ == 0, "order: a chunk of every sequence after another == sequence order, " + std::to_string(launches) + " launches (" + std::to_string(differ) +
+                                " codes differ)" + tag);
+      }
+
       if (chunk == 1024) {
         Run half = r;
         half.chunk = 512;
@@ -455,11 +514,11 @@ void checks() {
   }
 }
 
-void bench(int sequences, int len, int n_q, int chunk, int reps, int kv_heads, int group, int64_t bound) {
+void bench(int sequences, int len, int n_q, int chunk, int reps, int kv_heads, int group, int64_t bound, bool shared) {
   Geometry g;
   g.kv_heads = kv_heads;
   g.group = group;
-  const int blocks_per = (len + g.block_size - 1) / g.block_size, physical = blocks_per * sequences;
+  const int blocks_per = (len + g.block_size - 1) / g.block_size, physical = blocks_per * (shared ? 1 : sequences);
   const int64_t slot_stride = 2 * kD, head_stride = static_cast<int64_t>(g.block_size) * slot_stride, block_stride = g.kv_heads * head_stride;
   // one random block, copied to every physical block (timing only)
   std::mt19937 rng(5);
@@ -475,6 +534,16 @@ void bench(int sequences, int len, int n_q, int chunk, int reps, int kv_heads, i
   std::shuffle(order.begin(), order.end(), rng);
   std::vector<int32_t> table(order.begin(), order.end()), q_begin(sequences + 1), seq_len(sequences, len);
   for (int i = 0; i <= sequences; ++i) q_begin[i] = i * n_q;
+  if (shared) {  // piece i of the sequence: its query tokens the keys up to its last one's, every piece's table the sequence's
+    std::vector<int32_t> one = table;
+    table.clear();
+    for (int i = 0; i < sequences; ++i) {
+      table.insert(table.end(), one.begin(), one.end());
+      seq_len[i] = len - (sequences - 1 - i) * n_q;
+    }
+  }
+  int64_t keys = 0;
+  for (const int32_t n : seq_len) keys += n;
   std::vector<uint16_t> q(static_cast<size_t>(sequences) * n_q * g.q_heads() * kD);
   for (auto& x : q) x = to_bf16(normal(rng));
   Device<uint16_t> d_q(q), d_out(q.size());
@@ -497,7 +566,7 @@ void bench(int sequences, int len, int n_q, int chunk, int reps, int kv_heads, i
   p.kv_heads = g.kv_heads;
   p.head_dim = kD;
   p.max_q = n_q;
-  p.max_total_keys = bound ? bound : static_cast<int64_t>(sequences) * len;
+  p.max_total_keys = bound ? bound : keys;
   p.chunk = chunk;
   p.scale = 1.0f / 16.0f;
   p.scratch_bytes = flashrt_train::kernels::paged_attention_scratch_bytes(sequences, g.kv_heads, g.group, n_q, p.max_total_keys, chunk);
@@ -514,10 +583,13 @@ void bench(int sequences, int len, int n_q, int chunk, int reps, int kv_heads, i
   }
   std::sort(ms.begin(), ms.end());
   const double median = ms[ms.size() / 2];
-  const double kv_gb = static_cast<double>(sequences) * len * g.kv_heads * slot_stride * 2 / 1e9;
-  std::printf("{\"sequences\": %d, \"len\": %d, \"query_tokens\": %d, \"rows\": %d, \"chunk\": %d, \"kv_gb\": %.3f, \"ms_median\": %.3f, \"ms_min\": %.3f, "
-              "\"ms_max\": %.3f, \"kv_gb_per_s\": %.0f, \"bound_keys\": %lld, \"scratch_mb\": %.1f}\n",
-              sequences, len, n_q, n_q * g.group, chunk, kv_gb, median, ms.front(), ms.back(), kv_gb / (median * 1e-3),
+  // the keys and values the sequences see (each piece's own, a shared cache counted once a piece), and the products'
+  // operations: 4 * head_dim a (row, key) pair
+  const double kv_gb = static_cast<double>(keys) * g.kv_heads * slot_stride * 2 / 1e9;
+  const double tflops = static_cast<double>(keys) * g.kv_heads * n_q * g.group * 4.0 * kD / (median * 1e-3) / 1e12;
+  std::printf("{\"sequences\": %d, \"len\": %d, \"query_tokens\": %d, \"rows\": %d, \"chunk\": %d, \"shared\": %d, \"kv_gb\": %.3f, \"ms_median\": %.3f, "
+              "\"ms_min\": %.3f, \"ms_max\": %.3f, \"kv_gb_per_s\": %.0f, \"tflops\": %.1f, \"bound_keys\": %lld, \"scratch_mb\": %.1f}\n",
+              sequences, len, n_q, n_q * g.group, chunk, shared ? 1 : 0, kv_gb, median, ms.front(), ms.back(), kv_gb / (median * 1e-3), tflops,
               static_cast<long long>(p.max_total_keys), p.scratch_bytes / 1e6);
 }
 
@@ -526,7 +598,7 @@ void bench(int sequences, int len, int n_q, int chunk, int reps, int kv_heads, i
 int main(int argc, char** argv) {
   if (argc >= 5 && std::string(argv[1]) == "bench") {
     bench(std::atoi(argv[2]), std::atoi(argv[3]), std::atoi(argv[4]), argc > 5 ? std::atoi(argv[5]) : 1024, argc > 6 ? std::atoi(argv[6]) : 20,
-          argc > 7 ? std::atoi(argv[7]) : 2, argc > 8 ? std::atoi(argv[8]) : 6, argc > 9 ? std::atoll(argv[9]) : 0);
+          argc > 7 ? std::atoi(argv[7]) : 2, argc > 8 ? std::atoi(argv[8]) : 6, argc > 9 ? std::atoll(argv[9]) : 0, argc > 10 && std::atoi(argv[10]) != 0);
     return 0;
   }
   checks();
