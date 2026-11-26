@@ -781,14 +781,17 @@ void Update::span(int64_t first, int64_t last) {
   } else {
     copy_host_to_device(tape(in), host_tape_[static_cast<size_t>(in)].get(), static_cast<size_t>(T * H) * 4);
   }
+  const auto t_next = Clock::now();
   // the input read ahead goes to the device beside the calls when there are calls (each waits for its own rows: they
   // read nothing else of it), else at once
   const bool by_calls = held != nullptr && input_async_ && computed > first;
   if (held != nullptr && !by_calls) copy_host_to_device(tape(in), held, static_cast<size_t>(T * H) * 4);
+  const auto t_copied = Clock::now();
   for (int64_t i = first; i < last; ++i) {
     hold(1 + 2 * i);
     if (i + 1 < last || last == L) hold(2 + 2 * i);  // the next layer's input in the span, or the model's output
   }
+  const auto t_holds = Clock::now();
   tape_spare_.clear();  // what this span does not hold is not kept for later (the last span holds one more)
   int64_t row = 0, count = 0;  // the chunk the tap is called for
   rollout_.tap = [&](const std::string& name, const void* data, DType dtype, int64_t tap_rows, int64_t dim) {
@@ -892,6 +895,7 @@ void Update::span(int64_t first, int64_t last) {
   rollout_.span_last = computed;
   rollout_.span_mixer_last = !mixed && mixer_last_ && last < L;  // the last layer's output is the next span's kept input
   if (computed > first) rollout_.reset(session_);
+  const auto t_taken = Clock::now();
   if (report_) cuda_synchronize();
   const auto t_input = Clock::now();
   const double prep_before = rollout_.span_prep_seconds, wait_before = rollout_.span_wait_seconds;
@@ -926,6 +930,14 @@ void Update::span(int64_t first, int64_t last) {
     report_parts_["span_input"] += sec(t_start, t_input);
     report_parts_["span_input_hold"] += sec(t_start, t_held);
     report_parts_["span_input_wait"] += sec(t_held, t_read);
+    // its parts: the next span's read started (its page-locked memory, the file's writes flushed first), the input
+    // to the device (from memory without a file: in the part before), the boundaries' device memory, the layers
+    // taken from the span and the session reset, the device's work queued before
+    report_parts_["span_input_next"] += sec(t_read, t_next);
+    report_parts_["span_input_copy"] += sec(t_next, t_copied);
+    report_parts_["span_input_holds"] += sec(t_copied, t_holds);
+    report_parts_["span_input_take"] += sec(t_holds, t_taken);
+    report_parts_["span_input_sync"] += sec(t_taken, t_input);
     report_parts_[kind + "_queue"] += sec(t_input, t_queued);
     report_parts_[kind + "_calls"] += sec(t_input, Clock::now());
     report_parts_[kind + "_prep"] += rollout_.span_prep_seconds - prep_before;
