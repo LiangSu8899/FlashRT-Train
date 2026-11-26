@@ -262,9 +262,9 @@ class Update {
   int64_t forward_rows_ = -1;     // the forward's rows a call (-1: 1024 with the boundaries in memory, else the chunk; 0: the chunk)
   bool keep_mix_ = true;         // the spans' last attention layers' mixer outputs kept by the forward
   bool fused_attention_ = true;  // the attention half's attention in the fused kernels (causal_attention.cu); 0: products and softmaxes
-  int history_every_ = 1;        // the column form's history every so many rows
+  int history_every_ = 0;        // the column form's history every so many rows (0: the form's, 4 staged, else 1)
   bool rule_ahead_ = false;      // the column form's rule reading a row ahead
-  bool delta_staged_ = false;    // the column form's staged history and rule (FRT_TRAIN_LM_DELTA_STAGED)
+  bool delta_staged_ = true;     // the column form's staged history and rule (FRT_TRAIN_LM_DELTA_STAGED=0: the kernels before)
   bool conv_window_ = true;      // the convolution's weight gradient over a window (FRT_TRAIN_LM_CONV_WINDOW=0: as before)
   int64_t attention_bytes_ = 0;  // the attention backward's budget for a call's probabilities (0: the default)
   bool report_ = false;                         // FRT_TRAIN_LM_UPDATE_REPORT for this backward

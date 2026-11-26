@@ -1810,7 +1810,7 @@ void Update::delta(int64_t layer) {
     const int64_t KH = part.key_heads, VH = part.value_heads, vd = part.value_dim(), C = part.conv_channels(), pitch = C + vd + 2 * VH;
     kernels::GatedDeltaBackward back;
     back.plain = plain_delta_;
-    back.history_every = history_every_;
+    back.history_every = history_every_ > 0 ? history_every_ : delta_staged_ ? 4 : 1;
     back.ahead = rule_ahead_;
     back.staged = delta_staged_;
     back.qkv = rows.mixed;
