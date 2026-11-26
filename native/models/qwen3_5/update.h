@@ -293,7 +293,8 @@ class Update {
   std::vector<int64_t> boundary_at_;  // [2 layers + 1]: -1 for a boundary not kept
   PinnedBuffer boundary_stage_;       // the reads'
   // the forward's writes: a chunk's rows copied to a stage of a ring on the compute stream (an event after the copy),
-  // written to the file by a thread in the order queued while the forward goes on; flushed before the file is read
+  // written to the file by threads (FRT_TRAIN_LM_WRITERS, 1 by default) in the order queued while the forward goes on;
+  // flushed before the file is read. With the report on, the forward's waits for a stage, the writers' time and bytes.
   struct WriteStage {
     PinnedBuffer buffer;
     void* event = nullptr;
@@ -310,7 +311,9 @@ class Update {
   std::exception_ptr writer_error_;
   std::mutex write_mu_;
   std::condition_variable write_cv_;
-  std::thread writer_;
+  std::vector<std::thread> writers_;
+  double write_waited_ = 0.0, write_busy_ = 0.0;  // (under write_mu_)
+  int64_t written_bytes_ = 0;
   // the backward's reads: the next span's input read by a thread into a page-locked buffer while a span is computed
   PinnedBuffer prefetch_buffer_;
   int64_t prefetched_ = -1;  // the boundary the buffer holds (or is being read into)

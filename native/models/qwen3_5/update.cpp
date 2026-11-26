@@ -189,31 +189,37 @@ void Update::file_write(int64_t offset, int64_t first_row, const void* device, i
       st.buffer = PinnedBuffer(static_cast<size_t>(kWriteStage + kAlign));
       st.event = event_create();  // on the lead device, the one the forward's boundaries are on
     }
-    writer_ = std::thread([this] {
-      for (;;) {
-        Write w{};
-        {
-          std::unique_lock<std::mutex> lock(write_mu_);
-          write_cv_.wait(lock, [&] { return writer_stop_ || !writes_.empty(); });
-          if (writes_.empty()) return;
-          w = writes_.front();
-          writes_.pop_front();
+    const char* how = std::getenv("FRT_TRAIN_LM_WRITERS");
+    const int count = how != nullptr ? std::max(1, std::min(static_cast<int>(kWriteStages), std::atoi(how))) : 1;
+    for (int i = 0; i < count; ++i)
+      writers_.emplace_back([this] {
+        for (;;) {
+          Write w{};
+          {
+            std::unique_lock<std::mutex> lock(write_mu_);
+            write_cv_.wait(lock, [&] { return writer_stop_ || !writes_.empty(); });
+            if (writes_.empty()) return;
+            w = writes_.front();
+            writes_.pop_front();
+          }
+          const auto t0 = std::chrono::steady_clock::now();
+          try {
+            event_synchronize(write_stages_[w.stage].event);
+            transfer(true, boundary_fd_, write_stages_[w.stage].buffer.data(), aligned(w.bytes), w.offset);
+          } catch (...) {
+            std::lock_guard<std::mutex> lock(write_mu_);
+            if (!writer_error_) writer_error_ = std::current_exception();
+          }
+          {
+            std::lock_guard<std::mutex> lock(write_mu_);
+            write_stages_[w.stage].busy = false;
+            --writes_pending_;
+            write_busy_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            written_bytes_ += w.bytes;
+          }
+          write_cv_.notify_all();
         }
-        try {
-          event_synchronize(write_stages_[w.stage].event);
-          transfer(true, boundary_fd_, write_stages_[w.stage].buffer.data(), aligned(w.bytes), w.offset);
-        } catch (...) {
-          std::lock_guard<std::mutex> lock(write_mu_);
-          if (!writer_error_) writer_error_ = std::current_exception();
-        }
-        {
-          std::lock_guard<std::mutex> lock(write_mu_);
-          write_stages_[w.stage].busy = false;
-          --writes_pending_;
-        }
-        write_cv_.notify_all();
-      }
-    });
+      });
   }
   const char* src = static_cast<const char*>(device);
   for (int64_t done = 0; done < rows;) {
@@ -221,7 +227,11 @@ void Update::file_write(int64_t offset, int64_t first_row, const void* device, i
     size_t k;
     {
       std::unique_lock<std::mutex> lock(write_mu_);
-      write_cv_.wait(lock, [&] { return writer_error_ != nullptr || !write_stages_[next_write_].busy; });
+      if (write_stages_[next_write_].busy) {
+        const auto t0 = std::chrono::steady_clock::now();
+        write_cv_.wait(lock, [&] { return writer_error_ != nullptr || !write_stages_[next_write_].busy; });
+        write_waited_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      }
       if (writer_error_) std::rethrow_exception(writer_error_);
       k = next_write_;
       next_write_ = (next_write_ + 1) % write_stages_.size();
@@ -258,13 +268,13 @@ void Update::boundary_read(int64_t boundary, void* device) {
 
 Update::~Update() {
   if (prefetch_.joinable()) prefetch_.join();
-  if (writer_.joinable()) {
+  if (!writers_.empty()) {
     {
       std::lock_guard<std::mutex> lock(write_mu_);
       writer_stop_ = true;
     }
     write_cv_.notify_all();
-    writer_.join();
+    for (std::thread& w : writers_) w.join();
   }
   {
     DeviceScope scope(rollout_.lead_part().device);
@@ -478,6 +488,15 @@ void Update::hold(int64_t boundary) {
 void Update::forward(const SessionRows& rows, const std::vector<int64_t>& targets, std::vector<float>* log_probs, const std::vector<int64_t>* at_ids,
                      int64_t per_row, std::vector<float>* at_log_probs) {
   const Config& c = rollout_.config();
+  const auto forward_began = std::chrono::steady_clock::now();
+  double waited_before = 0.0, busy_before = 0.0;
+  int64_t written_before = 0;
+  {
+    std::lock_guard<std::mutex> lock(write_mu_);
+    waited_before = write_waited_;
+    busy_before = write_busy_;
+    written_before = written_bytes_;
+  }
   const int64_t T = rows.count, H = c.hidden, L = c.layers;
   if (T <= 0 || static_cast<int64_t>(targets.size()) != T) throw std::runtime_error("update: one target per row of the trajectory");
   if (at_ids != nullptr && (per_row <= 0 || static_cast<int64_t>(at_ids->size()) != T * per_row)) throw std::runtime_error("update: per_row tokens for every row");
@@ -696,6 +715,13 @@ void Update::forward(const SessionRows& rows, const std::vector<int64_t>& target
   }
   DeviceScope scope(lead.device);
   cuda_synchronize();
+  if (std::getenv("FRT_TRAIN_LM_UPDATE_REPORT") != nullptr && boundary_fd_ >= 0 && stride_ != 0) {  // its writes to the file so far
+    std::lock_guard<std::mutex> lock(write_mu_);
+    std::fprintf(stderr, "update forward: %lld rows, %.2f s; the kept rows to the file: %.1f GB written by %zu writers busy %.2f s, at most %.1f GB still queued; the forward waited %.2f s for a stage\n",
+                 static_cast<long long>(T), std::chrono::duration<double>(std::chrono::steady_clock::now() - forward_began).count(),
+                 static_cast<double>(written_bytes_ - written_before) / 1e9, writers_.size(), write_busy_ - busy_before,
+                 static_cast<double>(writes_pending_) * static_cast<double>(kWriteStage) / 1e9, write_waited_ - waited_before);
+  }
   // FRT_TRAIN_LM_DUMP_STREAM=<dir> (a diagnosis; stride 0): the forward's residual stream at every boundary (a layer's
   // input, its middle; the final norm's input), fp32 [rows, hidden] in <dir>/stream_<boundary>.f32 (the adjoint
   // dump's numbering)
