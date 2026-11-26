@@ -1,13 +1,18 @@
-// Whether the language model's pinned products give the same bits under the algorithms of other reference row counts.
+// Whether the language model's pinned products give the same bits under other algorithms, and what those cost.
 // The rollout pins every forward product to the algorithm cuBLASLt ranks first at 64 rows (Rollout::kReferenceRows,
 // batch Blas::kReferenceBatch for the fp32-output ones); the update computes the same products a call of 256 to a few
 // thousand rows at a time, where that algorithm is slow (bench_lm_reference). A row's bits depend on the algorithm's
 // order of summing along the inner dimension (split-K and its reduction, the inner shape), not on the tile of output
-// rows and columns a block computes. So another reference's algorithm may give the same bits: this probe says which.
-// For one share of the 27B model by default, each product pinned at 64 rows (the reference) and at 128 ... 2048:
-// every algorithm's configuration, then for calls of 1, 8, 64, 256, 1024 and 2048 rows of the same inputs whether
-// its outputs are the same bits as the reference's ("=", else the share of elements that differ; "-": it does not run
-// that call, or the reference does not), and its ms a call at 1024 rows (weights in rotation).
+// rows and columns a block computes. So another algorithm may give the same bits: this probe says which. For one share
+// of the 27B model by default, each product:
+//   references   pinned at 64 rows (the reference) and at 128 .. 2048: each algorithm's configuration, whether its
+//                outputs for calls of 1, 8, 64, 256, 1024 and 2048 rows of the same inputs are the reference's bits
+//                ("=", else the share of elements that differ; "-": it does not run that call, or the reference
+//                does not), its ms a call at 1024 rows
+//   candidates   for calls of 256, 1024 and 2048 rows, cuBLASLt's 16 first-ranked algorithms for that call (unpinned,
+//                as an engine would pick among them): each one's configuration, whether its outputs are the
+//                reference's bits, and its ms against the reference's at that row count
+// Weights in rotation over copies that do not fit the cache.
 // Usage: probe_lm_reference_bits [hidden=5120 intermediate=17408 heads=24 kv_heads=4 key_heads=16 value_heads=48 vocab=248320]
 #include <algorithm>
 #include <cstdio>
@@ -15,6 +20,7 @@
 #include <cstring>
 #include <exception>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -47,6 +53,12 @@ struct Shape {
   bool f32_out;  // an output projection or the head of a model in two shares: the fp32 sums kept
 };
 
+std::string strip(std::string s) {  // a one-line description: the algorithm's part of it
+  if (!s.empty() && s.back() == '\n') s.pop_back();
+  const size_t colon = s.rfind("): ");
+  return colon == std::string::npos ? s : s.substr(colon + 3);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -66,6 +78,8 @@ int main(int argc, char** argv) {
   };
   const std::vector<int64_t> counts = {1, 8, 64, 256, 1024, 2048};
   const std::vector<int64_t> references = {64, 128, 256, 512, 1024, 2048};  // the first is the reference
+  const std::vector<int64_t> candidate_counts = {256, 1024, 2048};
+  const int ranks = 16;
   const int64_t most = counts.back(), timed = 1024;
   int64_t widest = 0;
   for (const Shape& s : shapes) widest = std::max({widest, s.in, s.out});
@@ -82,74 +96,88 @@ int main(int argc, char** argv) {
     std::vector<DeviceBuffer> w;
     for (int c = 0; c < copies; ++c) w.push_back(random_bf16(static_cast<size_t>(s.in) * s.out, 0.02f, 10 + c));
     std::printf("\n== %s %lld:%lld%s\n", s.name.c_str(), static_cast<long long>(s.in), static_cast<long long>(s.out), s.f32_out ? " (fp32 out)" : "");
-    std::vector<std::vector<uint8_t>> reference(counts.size());  // the reference's outputs, by row count (empty: it does not run it)
-    for (size_t ri = 0; ri < references.size(); ++ri) {
-      Blas blas;
-      blas.set_invariant(true, references[ri], Blas::kReferenceBatch);
-      blas.set_reference_width(0);
-      int turn = 0;
-      auto call = [&](int64_t n, const void* wt) {
-        if (s.f32_out) {
-          blas.matmul(DType::BF16, DType::F32, false, x.data(), n, s.in, s.in, n * s.in, true, wt, s.out, s.in, s.in, s.out * s.in, y.data(), s.out, n * s.out, 1);
-        } else {
-          blas.linear_bf16(x.data(), wt, nullptr, y.data(), n, s.in, s.out);
-        }
-      };
-      std::string verdicts;
-      for (size_t ci = 0; ci < counts.size(); ++ci) {
-        const int64_t n = counts[ci];
-        std::vector<uint8_t> got;
-        try {
-          call(n, w[0].data());
-          cuda_synchronize();
-          got.resize(static_cast<size_t>(n * s.out) * elem);
-          copy_device_to_host(got.data(), y.data(), got.size());
-        } catch (const std::exception&) {
-          cuda_synchronize();
-          got.clear();
-        }
-        if (ri == 0) {
-          reference[ci] = got;
-          verdicts += " " + std::to_string(n) + (got.empty() ? ":-" : ":ref");
-          continue;
-        }
-        if (got.empty() || reference[ci].empty()) {
-          verdicts += " " + std::to_string(n) + ":-";
-          continue;
-        }
-        size_t differ = 0;
-        for (size_t e = 0; e < got.size(); e += elem) differ += std::memcmp(&got[e], &reference[ci][e], elem) != 0;
-        char v[48];
-        if (differ == 0) {
-          std::snprintf(v, sizeof(v), " %lld:=", static_cast<long long>(n));
-        } else {
-          std::snprintf(v, sizeof(v), " %lld:%.4f", static_cast<long long>(n), static_cast<double>(differ) / static_cast<double>(got.size() / elem));
-        }
-        verdicts += v;
+    int turn = 0;
+    auto call = [&](Blas& blas, int64_t n, const void* wt) {
+      if (s.f32_out) {
+        blas.matmul(DType::BF16, DType::F32, false, x.data(), n, s.in, s.in, n * s.in, true, wt, s.out, s.in, s.in, s.out * s.in, y.data(), s.out, n * s.out, 1);
+      } else {
+        blas.linear_bf16(x.data(), wt, nullptr, y.data(), n, s.in, s.out);
       }
-      double ms = -1.0;
+    };
+    auto outputs = [&](Blas& blas, int64_t n) {  // the call's outputs on the first weights (empty: the algorithm does not run it)
+      std::vector<uint8_t> got;
       try {
-        for (int i = 0; i < copies; ++i) call(timed, w[static_cast<size_t>(turn++ % copies)].data());
+        call(blas, n, w[0].data());
+        cuda_synchronize();
+        got.resize(static_cast<size_t>(n * s.out) * elem);
+        copy_device_to_host(got.data(), y.data(), got.size());
+      } catch (const std::exception&) {
+        cuda_synchronize();
+        got.clear();
+      }
+      return got;
+    };
+    auto time_at = [&](Blas& blas, int64_t n) {  // ms a call, the median of 5 rounds of 4 (negative: it does not run)
+      try {
+        for (int i = 0; i < copies; ++i) call(blas, n, w[static_cast<size_t>(turn++ % copies)].data());
         cuda_synchronize();
         std::vector<double> runs;
         for (int r = 0; r < 5; ++r) {
           event_record(e0);
-          for (int i = 0; i < 4; ++i) call(timed, w[static_cast<size_t>(turn++ % copies)].data());
+          for (int i = 0; i < 4; ++i) call(blas, n, w[static_cast<size_t>(turn++ % copies)].data());
           event_record(e1);
           event_synchronize(e1);
           runs.push_back(event_elapsed_ms(e0, e1) / 4);
         }
         std::sort(runs.begin(), runs.end());
-        ms = runs[runs.size() / 2];
+        return runs[runs.size() / 2];
       } catch (const std::exception&) {
         cuda_synchronize();
+        return -1.0;
       }
-      std::string algo = blas.describe_references();
-      if (!algo.empty() && algo.back() == '\n') algo.pop_back();
-      const size_t colon = algo.find(": ");
-      std::printf("pinned at %4lld: %s\n  rows%s; %s ms at %lld rows\n", static_cast<long long>(references[ri]),
-                  colon == std::string::npos ? algo.c_str() : algo.c_str() + colon + 2, verdicts.c_str(), ms < 0 ? "-" : std::to_string(ms).substr(0, 6).c_str(),
-                  static_cast<long long>(timed));
+    };
+    auto verdict = [&](const std::vector<uint8_t>& got, const std::vector<uint8_t>& ref) {
+      if (got.empty() || ref.empty()) return std::string("-");
+      size_t differ = 0;
+      for (size_t e = 0; e < got.size(); e += elem) differ += std::memcmp(&got[e], &ref[e], elem) != 0;
+      if (differ == 0) return std::string("=");
+      char v[24];
+      std::snprintf(v, sizeof(v), "%.4f", static_cast<double>(differ) / static_cast<double>(got.size() / elem));
+      return std::string(v);
+    };
+    std::vector<std::vector<uint8_t>> reference(counts.size());  // the reference's outputs, by row count
+    std::vector<double> reference_ms(candidate_counts.size(), -1.0);
+    for (size_t ri = 0; ri < references.size(); ++ri) {
+      Blas blas;
+      blas.set_invariant(true, references[ri], Blas::kReferenceBatch);
+      blas.set_reference_width(0);
+      std::string verdicts;
+      for (size_t ci = 0; ci < counts.size(); ++ci) {
+        std::vector<uint8_t> got = outputs(blas, counts[ci]);
+        if (ri == 0) reference[ci] = got;
+        verdicts += " " + std::to_string(counts[ci]) + ":" + (ri == 0 ? (got.empty() ? std::string("-") : std::string("ref")) : verdict(got, reference[ci]));
+      }
+      const double ms = time_at(blas, timed);
+      if (ri == 0)
+        for (size_t k = 0; k < candidate_counts.size(); ++k) reference_ms[k] = time_at(blas, candidate_counts[k]);
+      std::printf("pinned at %4lld: %s\n  rows%s; %s ms at %lld rows\n", static_cast<long long>(references[ri]), strip(blas.describe_references()).c_str(),
+                  verdicts.c_str(), ms < 0 ? "-" : std::to_string(ms).substr(0, 6).c_str(), static_cast<long long>(timed));
+    }
+    for (size_t k = 0; k < candidate_counts.size(); ++k) {
+      const int64_t n = candidate_counts[k];
+      const size_t ci = static_cast<size_t>(std::find(counts.begin(), counts.end(), n) - counts.begin());
+      std::printf("candidates for calls of %lld rows (the reference %s ms):\n", static_cast<long long>(n),
+                  reference_ms[k] < 0 ? "-" : std::to_string(reference_ms[k]).substr(0, 6).c_str());
+      std::set<std::string> seen;
+      for (int rank = 0; rank < ranks; ++rank) {
+        Blas blas;
+        blas.set_algo_rank(rank);
+        std::vector<uint8_t> got = outputs(blas, n);
+        const std::string algo = strip(blas.describe_plans());
+        if (got.empty() || !seen.insert(algo).second) continue;  // (fewer ranked than asked: the last one again)
+        const double ms = time_at(blas, n);
+        std::printf("  rank %2d: %s; bits %s; %s ms\n", rank, algo.c_str(), verdict(got, reference[ci]).c_str(), ms < 0 ? "-" : std::to_string(ms).substr(0, 6).c_str());
+      }
     }
   }
   event_destroy(e0);

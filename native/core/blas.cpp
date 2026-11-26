@@ -113,30 +113,59 @@ Blas::~Blas() {
   if (handle_) cublasLtDestroy(handle_);
 }
 
+namespace {
+
+// An algorithm's configuration: cuBLASLt's id, tile, stages, split-K, reduction scheme, swizzle, custom option, inner
+// shape and cluster (each attribute read at the size cuBLASLt reports for it)
+std::string describe_algo(const cublasLtMatmulAlgo_t& algo) {
+  auto attribute = [&](cublasLtMatmulAlgoConfigAttributes_t which) -> long long {
+    size_t size = 0;
+    cublasLtMatmulAlgoConfigGetAttribute(&algo, which, nullptr, 0, &size);
+    uint64_t value = 0;
+    if (size == 0 || size > sizeof(value) || cublasLtMatmulAlgoConfigGetAttribute(&algo, which, &value, size, &size) != CUBLAS_STATUS_SUCCESS) return -1;
+    return size == 2 ? static_cast<int16_t>(value) : size == 4 ? static_cast<int32_t>(value) : static_cast<long long>(value);
+  };
+  char line[160];
+  std::snprintf(line, sizeof(line), "id %lld tile %lld stages %lld split-k %lld reduction %lld swizzle %lld custom %lld inner %lld cluster %lld",
+                attribute(CUBLASLT_ALGO_CONFIG_ID), attribute(CUBLASLT_ALGO_CONFIG_TILE_ID), attribute(CUBLASLT_ALGO_CONFIG_STAGES_ID),
+                attribute(CUBLASLT_ALGO_CONFIG_SPLITK_NUM), attribute(CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME), attribute(CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING),
+                attribute(CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION), attribute(CUBLASLT_ALGO_CONFIG_INNER_SHAPE_ID), attribute(CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID));
+  return line;
+}
+
+}  // namespace
+
 std::string Blas::describe_references() const {
   std::string text;
   for (const auto& [key, family] : families_) {
     const auto [kind, dtype_code, transpose_first, transpose_second, first_rows, first_cols, second_rows, unit, out_rows, unused_cols, unused_batch,
                 has_bias, first_ld, second_ld, out_ld, unused_a, unused_b, unused_c] = key;
     (void)unused_cols, (void)unused_batch, (void)unused_a, (void)unused_b, (void)unused_c, (void)first_ld, (void)second_ld, (void)out_ld;
-    // each attribute's own size (cuBLASLt reports it), read into a zeroed word
-    auto attribute = [&](cublasLtMatmulAlgoConfigAttributes_t which) -> long long {
-      size_t size = 0;
-      cublasLtMatmulAlgoConfigGetAttribute(&family->algo, which, nullptr, 0, &size);
-      uint64_t value = 0;
-      if (size == 0 || size > sizeof(value) || cublasLtMatmulAlgoConfigGetAttribute(&family->algo, which, &value, size, &size) != CUBLAS_STATUS_SUCCESS) return -1;
-      return size == 2 ? static_cast<int16_t>(value) : size == 4 ? static_cast<int32_t>(value) : static_cast<long long>(value);
-    };
-    char line[256];
-    std::snprintf(line, sizeof(line), "%s %s%s %c%c %lldx%lld * %lld (out %lld%s%s): id %lld tile %lld stages %lld split-k %lld reduction %lld swizzle %lld custom %lld inner %lld cluster %lld\n",
+    char line[160];
+    std::snprintf(line, sizeof(line), "%s %s%s %c%c %lldx%lld * %lld (out %lld%s%s): ",
                   kind == kLinear ? "linear" : kind == kProduct ? "product" : kind == kLinearInputGrad ? "input-grad" : "packed",
                   (dtype_code & kDTypeMask) == static_cast<int>(DType::BF16) ? "bf16" : "f32", (dtype_code & kOutF32Flag) ? "->f32" : "",
                   transpose_first ? 'T' : 'N', transpose_second ? 'T' : 'N', static_cast<long long>(first_rows), static_cast<long long>(first_cols),
                   static_cast<long long>(second_rows), static_cast<long long>(out_rows), unit > 0 ? (", unit " + std::to_string(unit)).c_str() : "",
-                  has_bias ? ", bias" : "", attribute(CUBLASLT_ALGO_CONFIG_ID), attribute(CUBLASLT_ALGO_CONFIG_TILE_ID), attribute(CUBLASLT_ALGO_CONFIG_STAGES_ID),
-                  attribute(CUBLASLT_ALGO_CONFIG_SPLITK_NUM), attribute(CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME), attribute(CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING),
-                  attribute(CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION), attribute(CUBLASLT_ALGO_CONFIG_INNER_SHAPE_ID), attribute(CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID));
-    text += line;
+                  has_bias ? ", bias" : "");
+    text += line + describe_algo(family->algo) + "\n";
+  }
+  return text;
+}
+
+std::string Blas::describe_plans() const {
+  std::string text;
+  for (const auto& [signature, plan] : plans_) {
+    const auto& [key, unit] = signature;
+    const int kind = std::get<0>(key), dtype_code = std::get<1>(key);
+    char line[160];
+    std::snprintf(line, sizeof(line), "%s %s%s %c%c %lldx%lld * %lldx%lld (out %lldx%lld, batch %lld%s): ",
+                  kind == kLinear ? "linear" : kind == kProduct ? "product" : kind == kLinearInputGrad ? "input-grad" : "packed",
+                  (dtype_code & kDTypeMask) == static_cast<int>(DType::BF16) ? "bf16" : "f32", (dtype_code & kOutF32Flag) ? "->f32" : "",
+                  std::get<2>(key) ? 'T' : 'N', std::get<3>(key) ? 'T' : 'N', static_cast<long long>(std::get<4>(key)), static_cast<long long>(std::get<5>(key)),
+                  static_cast<long long>(std::get<6>(key)), static_cast<long long>(std::get<7>(key)), static_cast<long long>(std::get<8>(key)),
+                  static_cast<long long>(std::get<9>(key)), static_cast<long long>(std::get<10>(key)), unit > 0 ? (", unit " + std::to_string(unit)).c_str() : "");
+    text += line + describe_algo(plan->algo) + "\n";
   }
   return text;
 }

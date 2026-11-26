@@ -68,6 +68,8 @@ class Blas {
   // terms, a linear's unit) and its algorithm's configuration (cuBLASLt's id, tile, stages, split-K, reduction scheme,
   // swizzle, custom option, inner shape, cluster). For probes and logs.
   std::string describe_references() const;
+  // The cached plans the same way: each call signature's label and the algorithm it runs.
+  std::string describe_plans() const;
 
   // Use the rank-th heuristic algorithm (0 = best) for subsequent calls. Different algorithms compute the same product
   // with a different fp32 accumulation order; tests use this to measure that source of rounding noise.
