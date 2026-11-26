@@ -30,6 +30,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
 
@@ -101,7 +102,8 @@ struct Fwd {
   static constexpr size_t kSmem = (static_cast<size_t>(kRows) * kStride + 4 * static_cast<size_t>(kTile)) * 2;  // Q, K and V twice
 };
 
-template <int kWarps, int kKeys>
+// kUnroll: S's loop over the head dimension unrolled by so many (the same bits whatever it is)
+template <int kWarps, int kKeys, int kUnroll>
 __global__ void __launch_bounds__(kWarps * 32, 1) causal_forward_kernel(const CausalAttention a) {
   using F = Fwd<kWarps, kKeys>;
   extern __shared__ __align__(128) uint8_t smem[];
@@ -148,7 +150,7 @@ __global__ void __launch_bounds__(kWarps * 32, 1) causal_forward_kernel(const Ca
     for (int n = 0; n < F::kN; ++n)
 #pragma unroll
       for (int i = 0; i < 4; ++i) s[n][i] = 0.0f;
-#pragma unroll 4
+#pragma unroll(kUnroll)
     for (int kk = 0; kk < kD / 16; ++kk) {
       uint32_t af[4];
       ldsm_x4(af, a_at(qs, kStride, warp * 16, kk * 16, lane));
@@ -378,6 +380,179 @@ __global__ void __launch_bounds__(kWarps * 32, 1) causal_backward_kv_kernel(cons
     }
 }
 
+// The key / value backward with the next query block's loads ahead (the same shared memory; every product's
+// operands and order as causal_backward_kv_kernel's, so the same bits): a block's S^T = K Q^T first, then (its dO
+// there) dP^T = V dO^T, P^T and dS^T to shared memory, dK += dS^T Q; the next block's Q (and its lse and delta) are
+// loaded while dV += P^T dO runs, and its dO while the next block's S^T runs. A step is a (head of the group, query
+// block) in causal_backward_kv_kernel's order. kUnroll: S^T's and dP^T's loops over the head dimension unrolled by
+// so many (the loads of that many slices issued before their products).
+template <int kKeys, int kQs, int kWarps, int kUnroll>
+__global__ void __launch_bounds__(kWarps * 32, 1) causal_backward_kv_ahead_kernel(const CausalAttention a) {
+  using S = Kv<kKeys, kQs, kWarps>;
+  static_assert(kQs <= S::kThreads, "a thread a query's lse and delta");
+  extern __shared__ __align__(128) uint8_t smem[];
+  uint16_t* ks = reinterpret_cast<uint16_t*>(smem);
+  uint16_t* vs = ks + kKeys * kStride;
+  uint16_t* qs = vs + kKeys * kStride;
+  uint16_t* dos = qs + kQs * kStride;
+  uint16_t* pt = dos + kQs * kStride;       // P^T [kKeys][kPStride]
+  uint16_t* dst = pt + kKeys * S::kPStride;  // dS^T
+  float* lse_s = reinterpret_cast<float*>(dst + kKeys * S::kPStride);
+  float* delta_s = lse_s + kQs;
+  const int64_t T = a.rows;
+  const int group = static_cast<int>(a.q_heads / a.kv_heads), kh = static_cast<int>(blockIdx.x);
+  const int64_t k0 = static_cast<int64_t>(blockIdx.y) * kKeys;
+  const int warp = static_cast<int>(threadIdx.x >> 5), lane = static_cast<int>(threadIdx.x & 31), g = lane >> 2, t = lane & 3;
+  const int wm = warp % S::kWM, wn = warp / S::kWM, am = warp % S::kAM, an = warp / S::kAM;
+  const int64_t q_blocks = (T + kQs - 1) / kQs, qb0 = k0 / kQs, per_head = q_blocks - qb0, steps = group * per_head;
+  const int me = static_cast<int>(threadIdx.x);
+  auto head_of = [&](int64_t s) { return static_cast<int64_t>(kh) * group + s / per_head; };
+  auto first_of = [&](int64_t s) { return (qb0 + s % per_head) * kQs; };
+  load_tile<kKeys, S::kThreads>(ks, a.k + static_cast<int64_t>(kh) * T * kD, k0, T);
+  load_tile<kKeys, S::kThreads>(vs, a.v + static_cast<int64_t>(kh) * T * kD, k0, T);
+  load_tile<kQs, S::kThreads>(qs, a.q + head_of(0) * T * kD, first_of(0), T);
+  cp_async_commit();  // K, V and the first block's Q
+  load_tile<kQs, S::kThreads>(dos, a.d_o + head_of(0) * T * kD, first_of(0), T);
+  cp_async_commit();  // its dO
+  if (me < kQs) {
+    const int64_t h = head_of(0), row = first_of(0) + me;
+    lse_s[me] = row < T ? a.lse[h * T + row] : INFINITY;  // a row past the trajectory: p = 0
+    delta_s[me] = row < T ? a.delta[h * T + row] : 0.0f;
+  }
+  float dv[2][S::kAD][4], dk[2][S::kAD][4];
+#pragma unroll
+  for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+    for (int n = 0; n < S::kAD; ++n)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) dv[mt][n][i] = dk[mt][n][i] = 0.0f;
+  const float c = a.scale * kLog2e;
+  const int qn0 = wn * (kQs / S::kWN);
+  for (int64_t s = 0; s < steps; ++s) {
+    const int64_t q0 = first_of(s);
+    cp_async_wait_group<1>();  // K, V and this block's Q (its dO may still be on its way)
+    __syncthreads();           // and its lse and delta
+    float st[S::kSN][4], dpt[S::kSN][4];
+#pragma unroll
+    for (int n = 0; n < S::kSN; ++n)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) st[n][i] = dpt[n][i] = 0.0f;
+#pragma unroll(kUnroll)
+    for (int kk = 0; kk < kD / 16; ++kk) {
+      uint32_t ka[4];
+      ldsm_x4(ka, a_at(ks, kStride, wm * 16, kk * 16, lane));
+#pragma unroll
+      for (int n2 = 0; n2 < S::kSN / 2; ++n2) {
+        uint32_t qf[4];
+        ldsm_x4(qf, bn_at(qs, kStride, qn0 + n2 * 16, kk * 16, lane));
+        mma(st[2 * n2], ka, qf[0], qf[1]);
+        mma(st[2 * n2 + 1], ka, qf[2], qf[3]);
+      }
+    }
+    cp_async_wait_group<0>();  // this block's dO
+    __syncthreads();
+#pragma unroll(kUnroll)
+    for (int kk = 0; kk < kD / 16; ++kk) {
+      uint32_t va[4];
+      ldsm_x4(va, a_at(vs, kStride, wm * 16, kk * 16, lane));
+#pragma unroll
+      for (int n2 = 0; n2 < S::kSN / 2; ++n2) {
+        uint32_t of[4];
+        ldsm_x4(of, bn_at(dos, kStride, qn0 + n2 * 16, kk * 16, lane));
+        mma(dpt[2 * n2], va, of[0], of[1]);
+        mma(dpt[2 * n2 + 1], va, of[2], of[3]);
+      }
+    }
+    const bool diagonal = q0 < k0 + kKeys - 1;  // some query of the block before some key
+#pragma unroll
+    for (int n = 0; n < S::kSN; ++n) {
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        const int key_l = wm * 16 + g + r * 8, q_l = qn0 + n * 8 + 2 * t;
+        float p[2], ds[2];
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          float v = exp2f(fmaf(st[n][2 * r + e], c, -lse_s[q_l + e]));  // (one rounding, as the query backward's: the same p)
+          if (diagonal && q0 + q_l + e < k0 + key_l) v = 0.0f;
+          p[e] = v;
+          ds[e] = v * (dpt[n][2 * r + e] - delta_s[q_l + e]);
+        }
+        *reinterpret_cast<uint32_t*>(pt + key_l * S::kPStride + q_l) = pack2(p[0], p[1]);
+        *reinterpret_cast<uint32_t*>(dst + key_l * S::kPStride + q_l) = pack2(ds[0], ds[1]);
+      }
+    }
+    __syncthreads();  // P^T and dS^T in every warp's view; every read of lse and delta done
+#pragma unroll
+    for (int kk = 0; kk < kQs / 16; ++kk) {
+      uint32_t da[2][4];
+#pragma unroll
+      for (int mt = 0; mt < 2; ++mt) ldsm_x4(da[mt], a_at(dst, S::kPStride, am * 32 + mt * 16, kk * 16, lane));
+#pragma unroll
+      for (int d2 = 0; d2 < S::kAD / 2; ++d2) {
+        uint32_t qf[4];
+        ldsm_x4_t(qf, bk_at(qs, kStride, kk * 16, an * (kD / S::kAN) + d2 * 16, lane));
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+          mma(dk[mt][2 * d2], da[mt], qf[0], qf[1]);
+          mma(dk[mt][2 * d2 + 1], da[mt], qf[2], qf[3]);
+        }
+      }
+    }
+    __syncthreads();  // every warp done with this block's Q
+    const bool more = s + 1 < steps;
+    float lse_next = 0.0f, delta_next = 0.0f;
+    if (more) {
+      const int64_t h = head_of(s + 1), q1 = first_of(s + 1);
+      load_tile<kQs, S::kThreads>(qs, a.q + h * T * kD, q1, T);
+      if (me < kQs) {
+        lse_next = q1 + me < T ? a.lse[h * T + q1 + me] : INFINITY;
+        delta_next = q1 + me < T ? a.delta[h * T + q1 + me] : 0.0f;
+      }
+    }
+    cp_async_commit();  // the next block's Q (an empty group past the last block: the waits count the same)
+#pragma unroll
+    for (int kk = 0; kk < kQs / 16; ++kk) {
+      uint32_t pa[2][4];
+#pragma unroll
+      for (int mt = 0; mt < 2; ++mt) ldsm_x4(pa[mt], a_at(pt, S::kPStride, am * 32 + mt * 16, kk * 16, lane));
+#pragma unroll
+      for (int d2 = 0; d2 < S::kAD / 2; ++d2) {
+        uint32_t of[4];
+        ldsm_x4_t(of, bk_at(dos, kStride, kk * 16, an * (kD / S::kAN) + d2 * 16, lane));
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+          mma(dv[mt][2 * d2], pa[mt], of[0], of[1]);
+          mma(dv[mt][2 * d2 + 1], pa[mt], of[2], of[3]);
+        }
+      }
+    }
+    __syncthreads();  // every warp done with this block's dO and P^T
+    if (more) {
+      load_tile<kQs, S::kThreads>(dos, a.d_o + head_of(s + 1) * T * kD, first_of(s + 1), T);
+      if (me < kQs) {
+        lse_s[me] = lse_next;
+        delta_s[me] = delta_next;
+      }
+    }
+    cp_async_commit();  // the next block's dO
+  }
+#pragma unroll
+  for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      const int64_t key = k0 + am * 32 + mt * 16 + g + r * 8;
+      if (key >= T) continue;
+      float* dk_row = a.d_k + (static_cast<int64_t>(kh) * T + key) * kD;
+      float* dv_row = a.d_v + (static_cast<int64_t>(kh) * T + key) * kD;
+#pragma unroll
+      for (int n = 0; n < S::kAD; ++n) {
+        const int col = an * (kD / S::kAN) + n * 8 + 2 * t;
+        *reinterpret_cast<float2*>(dk_row + col) = make_float2(dk[mt][n][2 * r] * a.scale, dk[mt][n][2 * r + 1] * a.scale);
+        *reinterpret_cast<float2*>(dv_row + col) = make_float2(dv[mt][n][2 * r], dv[mt][n][2 * r + 1]);
+      }
+    }
+}
+
 // ---- the query backward -----------------------------------------------------------------------------------------
 template <int kQs, int kKeys, int kWarps>
 struct Qb {
@@ -389,7 +564,8 @@ struct Qb {
   static_assert(kWM * kWN == kWarps && kSN % 2 == 0 && kAD % 2 == 0, "the warps' tiles");
 };
 
-template <int kQs, int kKeys, int kWarps>
+// kUnroll: dP's loop over the head dimension unrolled by so many (the same bits whatever it is)
+template <int kQs, int kKeys, int kWarps, int kUnroll>
 __global__ void __launch_bounds__(kWarps * 32, 1) causal_backward_q_kernel(const CausalAttention a) {
   using S = Qb<kQs, kKeys, kWarps>;
   extern __shared__ __align__(128) uint8_t smem[];
@@ -448,7 +624,7 @@ __global__ void __launch_bounds__(kWarps * 32, 1) causal_backward_q_kernel(const
     for (int n = 0; n < S::kSN; ++n)
 #pragma unroll
       for (int i = 0; i < 4; ++i) s[n][i] = dp[n][i] = 0.0f;
-#pragma unroll 2
+#pragma unroll(kUnroll)
     for (int kk = 0; kk < kD / 16; ++kk) {
       uint32_t oa[4];
       ldsm_x4(oa, a_at(dos, kStride, wm * 16, kk * 16, lane));
@@ -555,33 +731,80 @@ void validate(const CausalAttention& a, const char* name) {
 }
 cudaStream_t stream_now() { return static_cast<cudaStream_t>(compute_stream()); }
 
-template <int kWarps, int kKeys>
-void forward_with(const CausalAttention& a) {
+// A kernel's loop form: the CausalAttention field's, or (-1) the environment variable's, or the default
+int form_of(int field, const char* variable, int fallback, std::initializer_list<int> allowed) {
+  int form = field;
+  if (form < 0) {
+    const char* how = std::getenv(variable);
+    form = how != nullptr ? std::atoi(how) : fallback;
+  }
+  for (const int x : allowed)
+    if (form == x) return form;
+  throw std::runtime_error(std::string("causal attention: ") + variable + " (or its field): " + std::to_string(form) + " is not a form");
+}
+template <int kWarps, int kKeys, int kUnroll>
+void forward_unrolled(const CausalAttention& a) {
   using F = Fwd<kWarps, kKeys>;
   static unsigned devices = 0;
-  allow(causal_forward_kernel<kWarps, kKeys>, F::kSmem, devices, "causal_attention_forward_bf16");
+  allow(causal_forward_kernel<kWarps, kKeys, kUnroll>, F::kSmem, devices, "causal_attention_forward_bf16");
   const dim3 grid(static_cast<unsigned>(a.q_heads), static_cast<unsigned>((a.rows + F::kRows - 1) / F::kRows));
-  causal_forward_kernel<kWarps, kKeys><<<grid, F::kThreads, F::kSmem, stream_now()>>>(a);
+  causal_forward_kernel<kWarps, kKeys, kUnroll><<<grid, F::kThreads, F::kSmem, stream_now()>>>(a);
   check("causal_attention_forward_bf16");
+}
+template <int kWarps, int kKeys>
+void forward_with(const CausalAttention& a) {
+  const int unroll = form_of(a.fwd_unroll, "FRT_TRAIN_ATTENTION_FWD_UNROLL", 4, {4, 8, 16});
+  if (unroll == 8) {
+    forward_unrolled<kWarps, kKeys, 8>(a);
+  } else if (unroll == 16) {
+    forward_unrolled<kWarps, kKeys, 16>(a);
+  } else {
+    forward_unrolled<kWarps, kKeys, 4>(a);
+  }
+}
+template <int kKeys, int kQs, int kWarps, int kUnroll>
+void backward_kv_ahead_with(const CausalAttention& a, dim3 grid) {
+  using S = Kv<kKeys, kQs, kWarps>;
+  static unsigned devices = 0;
+  allow(causal_backward_kv_ahead_kernel<kKeys, kQs, kWarps, kUnroll>, S::kSmem, devices, "causal_attention_backward_bf16 (keys, ahead)");
+  causal_backward_kv_ahead_kernel<kKeys, kQs, kWarps, kUnroll><<<grid, S::kThreads, S::kSmem, stream_now()>>>(a);
 }
 template <int kKeys, int kQs, int kWarps>
 void backward_kv_with(const CausalAttention& a) {
   using S = Kv<kKeys, kQs, kWarps>;
-  static unsigned devices = 0;
-  allow(causal_backward_kv_kernel<kKeys, kQs, kWarps>, S::kSmem, devices, "causal_attention_backward_bf16 (keys)");
   const dim3 grid(static_cast<unsigned>(a.kv_heads), static_cast<unsigned>((a.rows + kKeys - 1) / kKeys));
-  causal_backward_kv_kernel<kKeys, kQs, kWarps><<<grid, S::kThreads, S::kSmem, stream_now()>>>(a);
+  const int form = form_of(a.kv_ahead, "FRT_TRAIN_ATTENTION_KV_AHEAD", 0, {0, 1, 2});
+  if (form == 1) {
+    backward_kv_ahead_with<kKeys, kQs, kWarps, 4>(a, grid);
+  } else if (form == 2) {
+    backward_kv_ahead_with<kKeys, kQs, kWarps, kD / 16>(a, grid);
+  } else {
+    static unsigned devices = 0;
+    allow(causal_backward_kv_kernel<kKeys, kQs, kWarps>, S::kSmem, devices, "causal_attention_backward_bf16 (keys)");
+    causal_backward_kv_kernel<kKeys, kQs, kWarps><<<grid, S::kThreads, S::kSmem, stream_now()>>>(a);
+  }
   check("causal_attention_backward_bf16 (keys)");
+}
+template <int kQs, int kKeys, int kWarps, int kUnroll>
+void backward_q_unrolled(const CausalAttention& a) {
+  using S = Qb<kQs, kKeys, kWarps>;
+  static unsigned devices = 0;
+  allow(causal_backward_q_kernel<kQs, kKeys, kWarps, kUnroll>, S::kSmem, devices, "causal_attention_backward_bf16 (queries)");
+  const int64_t count = a.q_count > 0 ? a.q_count : a.rows - a.q_first;
+  const dim3 grid(static_cast<unsigned>(a.q_heads), static_cast<unsigned>((count + kQs - 1) / kQs));
+  causal_backward_q_kernel<kQs, kKeys, kWarps, kUnroll><<<grid, S::kThreads, S::kSmem, stream_now()>>>(a);
+  check("causal_attention_backward_bf16 (queries)");
 }
 template <int kQs, int kKeys, int kWarps>
 void backward_q_with(const CausalAttention& a) {
-  using S = Qb<kQs, kKeys, kWarps>;
-  static unsigned devices = 0;
-  allow(causal_backward_q_kernel<kQs, kKeys, kWarps>, S::kSmem, devices, "causal_attention_backward_bf16 (queries)");
-  const int64_t count = a.q_count > 0 ? a.q_count : a.rows - a.q_first;
-  const dim3 grid(static_cast<unsigned>(a.q_heads), static_cast<unsigned>((count + kQs - 1) / kQs));
-  causal_backward_q_kernel<kQs, kKeys, kWarps><<<grid, S::kThreads, S::kSmem, stream_now()>>>(a);
-  check("causal_attention_backward_bf16 (queries)");
+  const int unroll = form_of(a.q_unroll, "FRT_TRAIN_ATTENTION_Q_UNROLL", 2, {2, 4, 16});
+  if (unroll == 4) {
+    backward_q_unrolled<kQs, kKeys, kWarps, 4>(a);
+  } else if (unroll == 16) {
+    backward_q_unrolled<kQs, kKeys, kWarps, 16>(a);
+  } else {
+    backward_q_unrolled<kQs, kKeys, kWarps, 2>(a);
+  }
 }
 
 }  // namespace

@@ -7,6 +7,7 @@
 //   values   out, lse, delta, d_q, d_k, d_v against fp64, rel-L2, printed with the GEMM path's distance beside them
 //            (the bound, 2e-2, catches a wrong term or mask, which gives a distance near 1); lse in absolute terms
 //   bits     the same call twice: every output the same bits
+//   forms    the key/value backward's forms (kv_ahead 0, 1, 2) against the default's: d_k, d_v as bits
 //   rows     the query backward of the rows in two parts (the second starting off the tiles' edges) == of all, as bits
 #include <algorithm>
 #include <chrono>
@@ -222,6 +223,38 @@ void check(int T, int Hq, int Hk, uint32_t seed) {
   };
   std::printf("      digests (%d rows, %d on %d): out %016llx lse %016llx delta %016llx d_q %016llx d_k %016llx d_v %016llx\n", T, Hq, Hk, digest(out_b), digest(lse),
               digest(delta), digest(dq), digest(dk), digest(dv));
+  // the kernels' loop forms (fwd_unroll, kv_ahead, q_unroll) against the default's: the same bits
+  const std::string shape = " (" + std::to_string(T) + " rows, " + std::to_string(Hq) + " on " + std::to_string(Hk) + ")";
+  for (const int form : {4, 8, 16}) {
+    DeviceBuffer out_f(static_cast<size_t>(T) * Hq * kD * 2), lse_f(static_cast<size_t>(Hq) * T * 4), delta_f(static_cast<size_t>(Hq) * T * 4);
+    kernels::CausalAttention a = d.a;
+    a.fwd_unroll = form;
+    a.out = static_cast<uint16_t*>(out_f.data());
+    a.lse = static_cast<float*>(lse_f.data());
+    a.delta = static_cast<float*>(delta_f.data());
+    kernels::causal_attention_forward_bf16(a);
+    expect(download<uint16_t>(out_f, out_b.size()) == out_b && download<float>(lse_f, lse.size()) == lse && download<float>(delta_f, delta.size()) == delta,
+           "forms: the forward unrolled by " + std::to_string(form) + shape + ", out, lse and delta the same bits as the default's");
+  }
+  for (const int form : {0, 1, 2}) {
+    DeviceBuffer dk_f(static_cast<size_t>(Hk) * T * kD * 4), dv_f(static_cast<size_t>(Hk) * T * kD * 4);
+    kernels::CausalAttention a = d.a;
+    a.kv_ahead = form;
+    a.d_k = static_cast<float*>(dk_f.data());
+    a.d_v = static_cast<float*>(dv_f.data());
+    kernels::causal_attention_backward_kv_bf16(a);
+    expect(download<float>(dk_f, dk.size()) == dk && download<float>(dv_f, dv.size()) == dv,
+           "forms: the key/value backward " + std::string(form == 0 ? "without the next block's loads ahead" : form == 1 ? "with them, unrolled by 4" : "with them, unrolled whole") +
+               shape + ", d_k and d_v the same bits as the default's");
+  }
+  for (const int form : {2, 4, 16}) {
+    DeviceBuffer dq_f(static_cast<size_t>(Hq) * T * kD * 4);
+    kernels::CausalAttention a = d.a;
+    a.q_unroll = form;
+    a.d_q = static_cast<float*>(dq_f.data());
+    kernels::causal_attention_backward_q_bf16(a);
+    expect(download<float>(dq_f, dq.size()) == dq, "forms: the query backward unrolled by " + std::to_string(form) + shape + ", d_q the same bits as the default's");
+  }
   if (T < 2) return;
   const int cut = T / 2 + 3;  // off every tile's edge
   size_t differ = 0;
@@ -256,25 +289,40 @@ void bench() {
     void* e1 = event_timed_create();
     void* e2 = event_timed_create();
     void* e3 = event_timed_create();
-    double fwd = 0.0, kv = 0.0, qb = 0.0;
+    // every form of each kernel, a round each in turn (ms, the mean of the rounds)
+    struct Form {
+      const char* name;
+      int kernel;  // 0 the forward, 1 the key/value backward, 2 the query backward
+      int fwd_unroll, kv_ahead, q_unroll;
+      double ms;
+    } forms[] = {{"forward unrolled by 4", 0, 4, 0, 2, 0.0},     {"by 8", 0, 8, 0, 2, 0.0},          {"by 16", 0, 16, 0, 2, 0.0},
+                 {"keys without the loads ahead", 1, 4, 0, 2, 0.0}, {"ahead, by 4", 1, 4, 1, 2, 0.0}, {"ahead, whole", 1, 4, 2, 2, 0.0},
+                 {"queries unrolled by 2", 2, 4, 0, 2, 0.0},    {"by 4", 2, 4, 0, 4, 0.0},          {"by 16", 2, 4, 0, 16, 0.0}};
+    auto run = [&](const Form& f) {
+      kernels::CausalAttention a = d.a;
+      a.fwd_unroll = f.fwd_unroll;
+      a.kv_ahead = f.kv_ahead;
+      a.q_unroll = f.q_unroll;
+      if (f.kernel == 0) kernels::causal_attention_forward_bf16(a);
+      if (f.kernel == 1) kernels::causal_attention_backward_kv_bf16(a);
+      if (f.kernel == 2) kernels::causal_attention_backward_q_bf16(a);
+    };
+    for (const Form& f : forms) run(f);  // (each form's first launch)
+    cuda_synchronize();
     const int rounds = 3;
-    for (int r = 0; r < rounds; ++r) {
-      event_record(e0);
-      kernels::causal_attention_forward_bf16(d.a);
-      event_record(e1);
-      kernels::causal_attention_backward_kv_bf16(d.a);
-      event_record(e2);
-      kernels::causal_attention_backward_q_bf16(d.a);
-      event_record(e3);
-      event_synchronize(e3);
-      fwd += event_elapsed_ms(e0, e1);
-      kv += event_elapsed_ms(e1, e2);
-      qb += event_elapsed_ms(e2, e3);
-    }
-    fwd /= rounds, kv /= rounds, qb /= rounds;
+    for (int r = 0; r < rounds; ++r)
+      for (Form& f : forms) {
+        event_record(e0);
+        run(f);
+        event_record(e1);
+        event_synchronize(e1);
+        f.ms += event_elapsed_ms(e0, e1) / rounds;
+      }
     const double pairs = static_cast<double>(T) * (T + 1) / 2.0 * Hq;  // the (row, key) pairs a head sees, every head
-    std::printf("bench %d rows, %d query heads on %d: forward %.2f ms (%.0f TFLOP/s, 2 products), keys %.2f ms (%.0f, 4), queries %.2f ms (%.0f, 3)\n", T, Hq, Hk,
-                fwd, pairs * 2 * 2 * kD / fwd / 1e9, kv, pairs * 4 * 2 * kD / kv / 1e9, qb, pairs * 3 * 2 * kD / qb / 1e9);
+    const int products[3] = {2, 4, 3};
+    std::printf("bench %d rows, %d query heads on %d (ms, TFLOP/s):", T, Hq, Hk);
+    for (const Form& f : forms) std::printf("%s %s %.2f (%.0f)", f.kernel == 0 && f.fwd_unroll == 4 ? "" : ";", f.name, f.ms, pairs * products[f.kernel] * 2 * kD / f.ms / 1e9);
+    std::printf("\n");
     event_destroy(e0);
     event_destroy(e1);
     event_destroy(e2);
