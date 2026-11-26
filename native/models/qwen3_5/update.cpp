@@ -76,9 +76,13 @@ Update::Update(Rollout& rollout, int64_t chunk, int64_t stride) : rollout_(rollo
   if (const char* how = std::getenv("FRT_TRAIN_LM_HANDOVER_SIDE")) handover_side_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_WIDE_GRADS")) wide_grads_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_WIDE_PIECES")) rollout_.wide_pieces = std::string(how) != "0";  // (the rollout's, from here on)
-  {  // the rollout's pinned products: calls of so many rows and more by an algorithm with the reference's sums (Blas::set_same_sums; 0 off)
+  // the rollout's pinned products: calls of so many rows and more by an algorithm with the reference's sums, checked
+  // against the reference's at its first call (Blas::set_same_sums; FRT_TRAIN_LM_SAME_SUMS_FROM, 128 by default, 0
+  // off). On sm_80 the update's calls of 1024 rows: the forward 15% faster at 36k rows, the backward's products of the
+  // forward too, the same bits
+  {
     const char* rows = std::getenv("FRT_TRAIN_LM_SAME_SUMS_FROM");
-    const int64_t from = rows != nullptr ? std::max<int64_t>(0, std::atoll(rows)) : 0;
+    const int64_t from = rows != nullptr ? std::max<int64_t>(0, std::atoll(rows)) : 128;
     for (auto& owned : rollout_.parts_) owned->blas->set_same_sums(from);
   }
   if (const char* rows = std::getenv("FRT_TRAIN_LM_WIDE_CHUNK")) wide_chunk = std::max<int64_t>(chunk_, std::atoll(rows));  // (the MLP's and the head's rows a call, the wide gradients' groups)
