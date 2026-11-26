@@ -666,12 +666,13 @@ double Optimizer::squares_of(const State& s) const {
   if (s.on_device.data() != nullptr) {  // read back a slice at a time: the same pieces of the sum as in host memory
     static_assert(kSlice % kGrain == 0, "a slice is whole pieces of the sum");
     std::vector<double> part;
-    const Aligned buffer(std::min(kSlice, s.count) * 4);
+    if (norm_stage_.nbytes() < static_cast<size_t>(std::min(kSlice, s.count)) * 4) norm_stage_ = PinnedBuffer(static_cast<size_t>(kSlice) * 4);
+    float* buffer = static_cast<float*>(norm_stage_.data());  // page-locked: the copies at the bus's rate
     DeviceScope scope(rollout_.parts_[static_cast<size_t>(s.holders[0])]->device);
     for (int64_t first = 0; first < s.count; first += kSlice) {
       const int64_t n = std::min(kSlice, s.count - first);
-      copy_device_to_host(buffer.data, static_cast<const float*>(s.on_device.data()) + first, static_cast<size_t>(n) * 4);
-      square_parts(buffer.data, n, part);
+      copy_device_to_host(buffer, static_cast<const float*>(s.on_device.data()) + first, static_cast<size_t>(n) * 4);
+      square_parts(buffer, n, part);
     }
     double total = 0.0;
     for (const double p : part) total += p;
@@ -986,10 +987,14 @@ Optimizer::Result Optimizer::step(double lr) {
           for (auto& buffer : b) buffer = DeviceBuffer(bytes_max);
         const size_t bytes = static_cast<size_t>(job.n) * 4;
         const auto t0 = Clock::now();
+        const float* held = s.on_device.data() != nullptr ? static_cast<const float*>(s.on_device.data()) + job.first : nullptr;  // on the device
         copy_host_to_device(b[0].data(), host(j, 0), bytes);
-        if (s.on_device.data() != nullptr) copy_device_to_host(host(j, 4), static_cast<const float*>(s.on_device.data()) + job.first, bytes);  // (write_back reads it too)
-        const float* grad = s.spilled || s.on_device.data() != nullptr ? host(j, 4) : s.grad.data() + job.first;
-        copy_host_to_device(b[1].data(), grad, bytes);
+        const float* grad = s.spilled || held != nullptr ? host(j, 4) : s.grad.data() + job.first;
+        if (held != nullptr) {
+          copy_device_to_device(b[1].data(), held, bytes);  // (queued before the step on the same stream)
+        } else {
+          copy_host_to_device(b[1].data(), grad, bytes);
+        }
         copy_host_to_device(b[2].data(), host(j, 2), bytes);
         copy_host_to_device(b[3].data(), host(j, 3), bytes);
         const auto t1 = Clock::now();
@@ -998,6 +1003,7 @@ Optimizer::Result Optimizer::step(double lr) {
         copy_device_to_host(host(j, 1), b[0].data(), bytes);
         copy_device_to_host(host(j, 2), b[2].data(), bytes);
         copy_device_to_host(host(j, 3), b[3].data(), bytes);
+        if (held != nullptr) copy_device_to_host(host(j, 4), held, bytes);  // write_back reads it (the step does not write it)
         const auto t2 = Clock::now();
         write_back(s, host(j, 0), host(j, 1), grad, job.first, job.n, r);
         in_copies += sec(t0, t1);

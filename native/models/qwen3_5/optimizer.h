@@ -247,6 +247,7 @@ class Optimizer {
     int64_t share;
   };
   PinnedBuffer ring_;
+  mutable PinnedBuffer norm_stage_;  // a device's gradient read back for its sum of squares, a slice at a time
   int64_t ring_bytes_ = 0, ring_head_ = 0, ring_used_ = 0;  // the next piece's offset (or the start), the bytes held
   std::deque<Held> held_;                                  // the rooms held, oldest first
   std::vector<std::vector<void*>> free_events_;            // by share
