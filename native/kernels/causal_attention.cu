@@ -753,7 +753,7 @@ void forward_unrolled(const CausalAttention& a) {
 }
 template <int kWarps, int kKeys>
 void forward_with(const CausalAttention& a) {
-  const int unroll = form_of(a.fwd_unroll, "FRT_TRAIN_ATTENTION_FWD_UNROLL", 4, {4, 8, 16});
+  const int unroll = form_of(a.fwd_unroll, "FRT_TRAIN_ATTENTION_FWD_UNROLL", 8, {4, 8, 16});
   if (unroll == 8) {
     forward_unrolled<kWarps, kKeys, 8>(a);
   } else if (unroll == 16) {
@@ -773,7 +773,7 @@ template <int kKeys, int kQs, int kWarps>
 void backward_kv_with(const CausalAttention& a) {
   using S = Kv<kKeys, kQs, kWarps>;
   const dim3 grid(static_cast<unsigned>(a.kv_heads), static_cast<unsigned>((a.rows + kKeys - 1) / kKeys));
-  const int form = form_of(a.kv_ahead, "FRT_TRAIN_ATTENTION_KV_AHEAD", 0, {0, 1, 2});
+  const int form = form_of(a.kv_ahead, "FRT_TRAIN_ATTENTION_KV_AHEAD", 2, {0, 1, 2});
   if (form == 1) {
     backward_kv_ahead_with<kKeys, kQs, kWarps, 4>(a, grid);
   } else if (form == 2) {
@@ -797,7 +797,7 @@ void backward_q_unrolled(const CausalAttention& a) {
 }
 template <int kQs, int kKeys, int kWarps>
 void backward_q_with(const CausalAttention& a) {
-  const int unroll = form_of(a.q_unroll, "FRT_TRAIN_ATTENTION_Q_UNROLL", 2, {2, 4, 16});
+  const int unroll = form_of(a.q_unroll, "FRT_TRAIN_ATTENTION_Q_UNROLL", 16, {2, 4, 16});
   if (unroll == 4) {
     backward_q_unrolled<kQs, kKeys, kWarps, 4>(a);
   } else if (unroll == 16) {

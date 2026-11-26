@@ -217,10 +217,11 @@ struct CausalAttention {
   // the query backward's rows: q_first .. q_first + q_count - 1 (0: to the last), d_q [q_heads][those rows][256]
   int64_t q_first = 0, q_count = 0;
   // the kernels' loop forms (the same bits whatever they are; -1: by the environment variable, unset: the default):
-  // fwd_unroll the forward's first product's loop unrolled by 4 (the default), 8 or 16 (FRT_TRAIN_ATTENTION_FWD_UNROLL);
-  // kv_ahead the key/value backward without the next query block's loads ahead (0, the default), with them and its
-  // first products' loops unrolled by 4 (1) or whole (2) (FRT_TRAIN_ATTENTION_KV_AHEAD); q_unroll the query
-  // backward's dP loop unrolled by 2 (the default), 4 or 16 (FRT_TRAIN_ATTENTION_Q_UNROLL)
+  // fwd_unroll the forward's first product's loop unrolled by 4, 8 (the default) or 16 (FRT_TRAIN_ATTENTION_FWD_UNROLL);
+  // kv_ahead the key/value backward without the next query block's loads ahead (0), with them and its first products'
+  // loops unrolled by 4 (1) or whole (2, the default) (FRT_TRAIN_ATTENTION_KV_AHEAD); q_unroll the query backward's dP
+  // loop unrolled by 2, 4 or 16 (the default) (FRT_TRAIN_ATTENTION_Q_UNROLL). The defaults are the fastest at 65536
+  // rows on sm_80's large tiles (on sm_120's small ones faster than the earlier defaults too).
   int fwd_unroll = -1, kv_ahead = -1, q_unroll = -1;
 };
 void causal_attention_forward_bf16(const CausalAttention& a);
