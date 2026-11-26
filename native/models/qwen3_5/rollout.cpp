@@ -968,19 +968,27 @@ void Rollout::rotate() {
   for (auto& part : parts_) std::swap(part->own, part->spare);
 }
 
-// mix = bf16(own of share 0 + own of share 1) on both shares.
-void Rollout::join() {
+// mix = bf16(own of share 0 + own of share 1) on both shares; with given rows, those.
+void Rollout::join(const uint16_t* given) {
+  const int64_t n = rows_ * config_.hidden;
+  Part& lead = *parts_[0];
+  if (given != nullptr) {
+    DeviceScope scope(lead.device);
+    copy_device_to_device(lead.mix, given, static_cast<size_t>(n) * 2);
+  }
   if (shares() == 1) return;
   const std::array<Operands, 2> ops = exchange();
-  const int64_t n = rows_ * config_.hidden;
   for (auto& owned : parts_) {
     Part& part = *owned;
     const Operands& o = ops[static_cast<size_t>(part.index)];
     DeviceScope scope(part.device);
     if (o.flag != nullptr) kernels::wait_sequence(o.flag, o.sequence, static_cast<int*>(part.marks.data()) + 1, o.base);
-    kernels::sum_f32_to_bf16(o.first, o.second, part.mix, n);
+    if (given == nullptr) kernels::sum_f32_to_bf16(o.first, o.second, part.mix, n);
   }
   rotate();
+  // (the other share reads the source before it marks the layer's next exchange, which the first share's queue
+  // waits for: work queued on the first share after that exchange finds the source read)
+  if (given != nullptr) transfer(lead, given, *parts_[1], parts_[1]->mix, static_cast<size_t>(n) * 2);
 }
 
 void Rollout::attention_layer(Part& part, int64_t layer) {
@@ -1224,6 +1232,10 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
     if (span_first < 0 || span_last <= span_first || span_last > c.layers) throw std::runtime_error("rollout: a span of no layers or past the model's");
     if (draws != nullptr) throw std::runtime_error("rollout: a span of the layers has no logits to draw from");
     if (span_mixer_last && !tap) throw std::runtime_error("rollout: a span through the last layer's mixer is read through a tap");
+    if (span_given_mix != nullptr && (!tap || (span_mixer_last && span_last == span_first + 1)))
+      throw std::runtime_error("rollout: a span from a given mixer output is read through a tap and goes past that layer's mixer");
+  } else if (span_given_mix != nullptr) {
+    throw std::runtime_error("rollout: a given mixer output is a span's");
   }
   const int64_t layer_first = spanned ? span_first : 0, layer_last = spanned ? span_last : c.layers;
   spanned_ = spanned;
@@ -1502,8 +1514,10 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
       each([&](Part& part) { part.arena->release(marks[static_cast<size_t>(part.index)]); });
       continue;
     }
+    const bool given = spanned && span_given_mix != nullptr && i == layer_first;
     each([&](Part& part) {
       marks[static_cast<size_t>(part.index)] = part.arena->mark();
+      if (given) return;
       norm(part, layer_name(i, "input_layernorm.weight"), part.h);
       lap("layer: norms and residual adds");
       if (c.full_attention[static_cast<size_t>(i)]) {
@@ -1512,7 +1526,7 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
         delta_layer(part, i);
       }
     });
-    join();
+    join(given ? span_given_mix : nullptr);
     const bool mixer_only = spanned && span_mixer_last && i + 1 == layer_last;
     each([&](Part& part) {
       if (tap && part.index == 0) tap("mix_" + std::to_string(i), part.mix, DType::BF16, R, c.hidden);

@@ -215,7 +215,12 @@ class Rollout {
   // but the stream and the session's state of their own layers. With span_mixer_last (and a tap, which reads the
   // span) the last layer is computed through its mixer half only: its "mix_" boundary is tapped, its MLP half not
   // computed and no "layer_" boundary of it tapped (an update that keeps the next layer's input does not read it).
+  // With span_given_mix (and a tap) the first layer's mixer output is given, the call's rows [rows, hidden] bf16 on
+  // the first share's device: its input norm and mixer are not computed, the shares' exchange of that half is made
+  // as a whole call makes it (its count and alternation, its sum not read), and the rest of the layer reads the
+  // given rows as its mixer's output (the forward's: the stream after the layer is the forward's bits).
   const float* span_stream = nullptr;
+  const uint16_t* span_given_mix = nullptr;
   int64_t span_first = 0, span_last = 0;
   bool span_mixer_last = false;
   // A span's calls without the host waiting for the devices (two devices with peer access, or one): a call's small
@@ -346,7 +351,8 @@ class Rollout {
   void delta_layer(Part& part, int64_t layer);
   void mlp(Part& part, int64_t layer);
   void output_projection(Part& part, const uint16_t* x, const std::string& weight);
-  void join();
+  // given (bf16 rows on the first share's device): those as the sublayer's output on every share, the exchange made
+  void join(const uint16_t* given = nullptr);
   // What each share reads to join: the two partial results in share order as that share reaches them, and, when the
   // other's lies on its device, the mark to wait for. exchange() queues what makes them readable; rotate() follows
   // the kernels that read them.

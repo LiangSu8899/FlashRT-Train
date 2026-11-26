@@ -145,6 +145,7 @@ class Update {
   // layer i's halves, 2 + 2 i after layer i
   float* tape(int64_t boundary) const;
   bool kept(int64_t boundary) const;  // with a stride: a boundary the forward keeps in host memory
+  bool derived(int64_t boundary) const;  // with from_mix_: a boundary not kept, computed from the layer before's kept arrays
   // with a stride: an attention layer that ends a span (not the last layer) whose mixer output the forward keeps, so
   // that the span does not compute it again (its middle boundary is its input plus the kept output: the same add)
   bool mix_kept(int64_t layer) const;
@@ -265,6 +266,7 @@ class Update {
   size_t forward_row_bytes_ = 0;  // the last forward's, a row of the first share's (0: by the bound)
   static constexpr size_t kForwardRoom = size_t(4) << 30;  // free device memory the forward's larger calls leave
   bool keep_mix_ = true;         // the spans' last attention layers' mixer outputs kept by the forward
+  bool from_mix_ = false;        // stride 1, a file: an attention layer's output not kept, computed again from its input and kept mixer output (FRT_TRAIN_LM_SPAN_FROM_MIX=1)
   bool fused_attention_ = true;  // the attention half's attention in the fused kernels (causal_attention.cu); 0: products and softmaxes
   int history_every_ = 0;        // the column form's history every so many rows (0: the form's, 4 staged, else 1)
   bool rule_ahead_ = false;      // the column form's rule reading a row ahead
@@ -318,6 +320,11 @@ class Update {
   PinnedBuffer prefetch_buffer_;
   int64_t prefetched_ = -1;  // the boundary the buffer holds (or is being read into)
   PinnedBuffer prefetch_held_;  // the span's own input (the buffer read the span before), while it goes to the device
+  int64_t held_in_ = -1;        // the boundary prefetch_held_ holds (-1: none a span reads again)
+  // a span computed from a given mixer output: a call's rows of its input and of that output, two stages in turn, an
+  // event when the call that read a stage is over
+  DeviceBuffer resume_stage_[2], resume_mix_[2];
+  std::vector<void*> call_events_;
   // with input_async_: the span's input to the device a call's rows at a time on a stream beside the compute stream
   // (an event a call: the call waits for its rows only), the copies queued at once behind the span's start
   void* input_stream_ = nullptr;

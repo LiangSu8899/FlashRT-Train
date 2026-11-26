@@ -90,6 +90,7 @@ Update::Update(Rollout& rollout, int64_t chunk, int64_t stride) : rollout_(rollo
   if (const char* rows = std::getenv("FRT_TRAIN_LM_FORWARD_ROWS")) forward_rows_ = std::max<int64_t>(-1, std::atoll(rows));  // -1: by where the boundaries go
   if (const char* how = std::getenv("FRT_TRAIN_LM_FORWARD_MEASURE")) forward_measure_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_SPAN_ATTENTION_MIX")) keep_mix_ = std::string(how) != "0";
+  if (const char* how = std::getenv("FRT_TRAIN_LM_SPAN_FROM_MIX")) from_mix_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_EVERY")) history_every_ = std::max(1, std::atoi(how));
   if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_AHEAD")) rule_ahead_ = std::string(how) == "1";
   if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_STAGED")) delta_staged_ = std::string(how) != "0";
@@ -287,6 +288,7 @@ Update::~Update() {
     if (input_stream_ != nullptr) {
       synchronize_device(rollout_.lead_part().device);
       for (void* e : input_events_) event_destroy(e);
+      for (void* e : call_events_) event_destroy(e);
       stream_destroy(input_stream_);
     }
   }
@@ -465,9 +467,15 @@ void Update::mix_add(int64_t layer, const float* x, float* mid) {
   if (slot >= 0) prefetched_mix_[slot] = -1;
 }
 
+bool Update::derived(int64_t boundary) const {
+  if (!from_mix_ || stride_ != 1 || boundary % 2 != 0 || boundary < 2) return false;
+  return mix_kept(boundary / 2 - 1);
+}
+
 bool Update::kept(int64_t boundary) const {
   const int64_t L = rollout_.config().layers;
   if (boundary == 0 || boundary == 2 * L) return true;
+  if (derived(boundary)) return false;
   return boundary % 2 == 0 && (boundary / 2) % stride_ == 0;
 }
 
@@ -535,7 +543,7 @@ void Update::forward(const SessionRows& rows, const std::vector<int64_t>& target
       flush_writes();                 // the last trajectory's, before the file changes size
       if (prefetch_.joinable()) prefetch_.join();
       prefetch_error_ = nullptr;
-      prefetched_ = -1;
+      prefetched_ = held_in_ = -1;
       prefetched_mix_[0] = prefetched_mix_[1] = -1;
       int64_t at = 0;
       for (int64_t b = 0; b < 2 * L + 1; ++b)
@@ -767,38 +775,79 @@ void Update::span(int64_t first, int64_t last) {
       b.reset();
     }
   span_first_ = span_last_ = -1;
-  const int64_t in = first == 0 ? 0 : 2 * first;
-  hold(in);
+  // a span whose input is not kept (after an attention layer with its mixer output kept, FRT_TRAIN_LM_SPAN_FROM_MIX)
+  // is computed from that layer's input and mixer output: the layer's MLP half again, then the span's layers (the
+  // same kernels on the same rows: the forward's bits). Its input and that output go to the device a call's rows at a
+  // time; the attention layer's span after it reads the same two.
+  const bool resumed = derived(2 * first);
+  const int64_t from = resumed ? first - 1 : first, in = from == 0 ? 0 : 2 * from;
+  if (!resumed) hold(in);
   const auto t_held = Clock::now();
   auto t_read = t_held;
   // the layers the rollout computes again: the span's, but an attention layer that ends it with its mixer output kept
   // (its middle boundary is its input plus that output, the add the tap makes; the layer before is computed whole)
   const bool mixed = mix_kept(last - 1);
   const int64_t computed = mixed ? last - 1 : last;
+  const int64_t own_mix = resumed ? from : mixed ? last - 1 : -1;  // the kept mixer output this span reads
+  const size_t bytes = static_cast<size_t>(aligned(T * H * 4) + kAlign), mix_bytes = static_cast<size_t>(aligned(T * H * 2) + kAlign);
   const float* held = nullptr;  // the span's input read ahead into page-locked memory, not on the device yet
+  const uint16_t* given = nullptr;  // a resumed span's kept mixer output, in page-locked memory
   if (boundary_fd_ >= 0) {
-    if (prefetch_.joinable()) prefetch_.join();
+    // the two kept arrays a span reads (its input; a resumed span's or a mixed span's kept mixer output), and those of
+    // the span after it, which a resumed span holds for its next
+    auto input_of = [&](int64_t f) {
+      const int64_t s = derived(2 * f) ? f - 1 : f;
+      return s == 0 ? int64_t{0} : 2 * s;
+    };
+    auto mix_of = [&](int64_t f) -> int64_t {
+      if (derived(2 * f)) return f - 1;
+      const int64_t l = std::min(L, f + stride_) - 1;
+      return mix_kept(l) && mix_at_[static_cast<size_t>(l)] >= 0 ? l : -1;
+    };
+    const bool again = held_in_ == in;  // the span before read them (a resumed span's): its read ahead goes on
+    if (!again && prefetch_.joinable()) prefetch_.join();
     if (prefetch_error_) std::rethrow_exception(std::exchange(prefetch_error_, nullptr));
     t_read = Clock::now();
-    if (prefetched_ == in) {  // read while the span before was computed: to the device below (the thread reads the other buffer)
+    if (again) {
+      held = static_cast<const float*>(prefetch_held_.data());
+    } else if (prefetched_ == in) {  // read while the span before was computed: to the device below (the thread reads the other buffer)
       std::swap(prefetch_buffer_, prefetch_held_);
       held = static_cast<const float*>(prefetch_held_.data());
+      held_in_ = in;
+    } else if (resumed) {
+      if (prefetch_held_.nbytes() < bytes) prefetch_held_ = PinnedBuffer(bytes);
+      transfer(false, boundary_fd_, prefetch_held_.data(), aligned(T * H * 4), boundary_at_[static_cast<size_t>(in)]);
+      held = static_cast<const float*>(prefetch_held_.data());
+      held_in_ = in;
     } else {
       boundary_read(in, tape(in));
+      held_in_ = -1;
     }
-    prefetched_ = -1;
-    // the next span's input (the spans go from the last), read from the file while this one is computed
-    if (prefetch_on_ && first >= stride_) {
-      const int64_t next = first - stride_ == 0 ? 0 : 2 * (first - stride_);
-      const size_t bytes = static_cast<size_t>(aligned(T * H * 4) + kAlign);
+    if (resumed) {  // its kept mixer output: read ahead with the input, or now into a slot
+      int slot = prefetched_mix_[0] == from ? 0 : prefetched_mix_[1] == from ? 1 : -1;
+      if (slot < 0) {
+        slot = prefetched_mix_[mix_turn_] == -1 ? mix_turn_ : 1 - mix_turn_;
+        if (prefetch_mix_[slot].nbytes() < mix_bytes) prefetch_mix_[slot] = PinnedBuffer(mix_bytes);
+        transfer(false, boundary_fd_, prefetch_mix_[slot].data(), aligned(T * H * 2), mix_at_[static_cast<size_t>(from)]);
+        prefetched_mix_[slot] = from;
+      }
+      given = static_cast<const uint16_t*>(prefetch_mix_[slot].data());
+    }
+    if (!again) prefetched_ = -1;
+    // the next span's input (the spans go from the last), read from the file while this one is computed: the one after
+    // when the next reads what this one holds
+    int64_t ahead = first - stride_;
+    if (ahead >= 0 && input_of(ahead) == in && (mix_of(ahead) == own_mix || mix_of(ahead) < 0)) ahead -= stride_;
+    if (!again && prefetch_on_ && ahead >= 0) {
+      const int64_t next = input_of(ahead);
       if (prefetch_buffer_.nbytes() < bytes) prefetch_buffer_ = PinnedBuffer(bytes);
       prefetched_ = next;
-      // and the kept mixer output of the next span's last layer (the spans go from the last: it ends at this one's first)
-      const int64_t mix_layer = mix_kept(first - 1) && mix_at_[static_cast<size_t>(first - 1)] >= 0 ? first - 1 : -1;
-      const size_t mix_bytes = static_cast<size_t>(aligned(T * H * 2) + kAlign);
+      // and the kept mixer output that span reads (the spans go from the last: one that ends at this one's first, or a
+      // resumed span's)
+      const int64_t mix_layer = mix_of(ahead);
       int turn = -1;
       if (mix_layer >= 0) {  // the slot that does not hold this span's own
-        turn = prefetched_mix_[mix_turn_] == last - 1 ? 1 - mix_turn_ : mix_turn_;
+        turn = prefetched_mix_[mix_turn_] == own_mix ? 1 - mix_turn_ : mix_turn_;
         mix_turn_ = 1 - turn;
         if (prefetch_mix_[turn].nbytes() < mix_bytes) prefetch_mix_[turn] = PinnedBuffer(mix_bytes);
         prefetched_mix_[turn] = mix_layer;
@@ -819,9 +868,10 @@ void Update::span(int64_t first, int64_t last) {
   const auto t_next = Clock::now();
   // the input read ahead goes to the device beside the calls when there are calls (each waits for its own rows: they
   // read nothing else of it), else at once
-  const bool by_calls = held != nullptr && input_async_ && computed > first;
-  if (held != nullptr && !by_calls) copy_host_to_device(tape(in), held, static_cast<size_t>(T * H) * 4);
+  const bool by_calls = !resumed && held != nullptr && input_async_ && computed > first;
+  if (held != nullptr && !by_calls && !resumed) copy_host_to_device(tape(in), held, static_cast<size_t>(T * H) * 4);
   const auto t_copied = Clock::now();
+  if (resumed) hold(2 * first);  // the span's input, the given layer's output
   for (int64_t i = first; i < last; ++i) {
     hold(1 + 2 * i);
     if (i + 1 < last || last == L) hold(2 + 2 * i);  // the next layer's input in the span, or the model's output
@@ -835,6 +885,7 @@ void Update::span(int64_t first, int64_t last) {
     const size_t at = static_cast<size_t>(row * H);
     if (name.rfind("mix_", 0) == 0) {
       const int64_t i = std::stoll(name.substr(4));
+      if (i < first) return;  // the given layer's (its middle boundary is the next span's)
       kernels::add_f32_bf16(layer_input(i) + at, static_cast<const uint16_t*>(data), tape(1 + 2 * i) + at, count * H);
     } else if (name.rfind("layer_", 0) == 0) {
       const int64_t b = 2 + 2 * std::stoll(name.substr(6));
@@ -905,6 +956,7 @@ void Update::span(int64_t first, int64_t last) {
       r.tap = nullptr;
       r.span_stream = nullptr;
       r.span_mixer_last = false;
+      r.span_given_mix = nullptr;
       r.delta_tap_ = nullptr;
     }
   } restore{rollout_};
@@ -926,7 +978,7 @@ void Update::span(int64_t first, int64_t last) {
       }
     };
   }
-  rollout_.span_first = first;
+  rollout_.span_first = from;
   rollout_.span_last = computed;
   rollout_.span_mixer_last = !mixed && mixer_last_ && last < L;  // the last layer's output is the next span's kept input
   if (computed > first) rollout_.reset(session_);
@@ -947,11 +999,37 @@ void Update::span(int64_t first, int64_t last) {
     }
     set_compute_stream(compute);
   }
+  if (resumed) {  // a call's rows of the input and of the given output to one of two stages, on the copy stream
+    if (input_stream_ == nullptr) input_stream_ = stream_create_nonblocking();
+    while (input_events_.size() < 2) input_events_.push_back(event_create());
+    while (call_events_.size() < 2) call_events_.push_back(event_create());
+    for (int s = 0; s < 2; ++s) {
+      if (resume_stage_[s].nbytes() < static_cast<size_t>(chunk_ * H) * 4) resume_stage_[s] = DeviceBuffer(static_cast<size_t>(chunk_ * H) * 4);
+      if (resume_mix_[s].nbytes() < static_cast<size_t>(chunk_ * H) * 2) resume_mix_[s] = DeviceBuffer(static_cast<size_t>(chunk_ * H) * 2);
+    }
+  }
   for (row = 0; computed > first && row < T; row += chunk_) {
     count = std::min(chunk_, T - row);
     std::vector<int64_t> pos(static_cast<size_t>(3 * count));
     for (int axis = 0; axis < 3; ++axis) std::copy_n(input_pos_.begin() + axis * T + row, count, pos.begin() + axis * count);
     if (by_calls) stream_wait_event(input_events_[static_cast<size_t>(row / chunk_)]);
+    if (resumed) {  // the stage is written again once the call before last, which read it, is over
+      const int64_t k = row / chunk_;
+      const size_t s = static_cast<size_t>(k % 2);
+      void* compute = compute_stream();
+      set_compute_stream(input_stream_);
+      if (k >= 2) stream_wait_event(call_events_[s]);
+      copy_host_to_device_async(resume_stage_[s].data(), held + row * H, static_cast<size_t>(count * H) * 4);
+      copy_host_to_device_async(resume_mix_[s].data(), given + row * H, static_cast<size_t>(count * H) * 2);
+      event_record(input_events_[s]);
+      set_compute_stream(compute);
+      stream_wait_event(input_events_[s]);
+      rollout_.span_stream = static_cast<const float*>(resume_stage_[s].data());
+      rollout_.span_given_mix = static_cast<const uint16_t*>(resume_mix_[s].data());
+      rollout_.append({SessionRows{session_, count, input_ids_.data() + row, pos.data()}});
+      event_record(call_events_[s]);
+      continue;
+    }
     rollout_.span_stream = tape(in) + row * H;
     rollout_.append({SessionRows{session_, count, input_ids_.data() + row, pos.data()}});
   }
