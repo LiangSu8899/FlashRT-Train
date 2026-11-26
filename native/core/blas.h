@@ -95,6 +95,19 @@ class Blas {
   // and a linear's when it has no unit) and `reference_batch` for the batched products.
   void set_invariant(bool on, int64_t reference_rows, int64_t reference_batch);
   bool invariant() const { return invariant_; }
+  // Same sums (with invariance): a call of at least `from_rows` rows (of batch 1, its rows the second operand's
+  // columns) runs, instead of its family's reference algorithm, the first of cuBLASLt's ranked algorithms for the call
+  // itself whose sums along the inner dimension are the reference's: the same algorithm id, split-K, reduction
+  // scheme, inner shape, custom option and cluster, and with split-K the same tile and stages too. A row's bits follow
+  // that order, not the tile of outputs a block computes (tests/native/probe_lm_reference_bits). The plan's first
+  // call computes its first rows (up to 64) with the reference's algorithm as well and keeps the other only if they
+  // are the same bits (else the reference's, with a line on stderr); a first call being captured into a graph, or
+  // accumulating into its output, keeps the reference's. 0: off (the default). The controls are for tests: kAnySums
+  // takes the first ranked algorithm whatever its sums (its first call's check then keeps the reference's where the
+  // bits differ), kUnchecked the same without the check (the bits then differ where the sums do).
+  enum class SameSums { kChecked, kAnySums, kUnchecked };
+  void set_same_sums(int64_t from_rows, SameSums control = SameSums::kChecked);
+  int64_t same_sums_from() const { return same_sums_from_; }
   static constexpr int64_t kReferenceRows = 2048, kReferenceBatch = 8;
   // The reference rows of the strided-batch products (the matmuls with pitches: the language model's and the action
   // expert's attention). Their operators (Q K^T, P V and their gradients) run at very different row counts
@@ -152,6 +165,9 @@ class Blas {
   Plan& plan(const PlanKey& key);
   // The plan after its first-call autotune (a no-op unless autotune is on): times the candidates with these operands.
   Plan& tuned(Plan& p, const void* first, const void* second, void* out, const float* alpha, const float* beta);
+  // A same-sums plan's first call (see set_same_sums), made here: the call with its algorithm, its first rows with the
+  // reference's into scratch, compared; the reference's kept (and the call made again with it) when they differ.
+  void verify_same_sums(Plan& p, const void* first, const void* second, void* out, const float* alpha, const float* beta);
 
   // The reference algorithm of a plan's operator family (the plan's key with the width fields cleared, and a linear's
   // rows per sample under a reference width).
@@ -165,6 +181,8 @@ class Blas {
   int64_t reference_rows_ = kReferenceRows, reference_batch_ = kReferenceBatch, product_reference_rows_ = kProductReferenceRows;
   int64_t reference_width_ = kReferenceWidth, samples_ = 0;
   int64_t min_reference_rows_ = kMinReferenceRows;
+  int64_t same_sums_from_ = 0;
+  SameSums same_sums_control_ = SameSums::kChecked;
   struct Family;
   std::map<PlanKey, std::unique_ptr<Family>> families_;
   DeviceBuffer workspace_;

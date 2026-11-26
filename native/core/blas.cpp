@@ -37,6 +37,12 @@ struct Blas::Plan {
   std::vector<cublasLtMatmulAlgo_t> candidates;  // the heuristic's ranked algorithms (autotune)
   bool tuned = false;
   size_t out_bytes = 0;  // the output layout's extent
+  // same sums (Blas::set_same_sums): the family's reference algorithm, and whether the plan's first call is to come
+  cublasLtMatmulAlgo_t reference{};
+  bool verify = false;
+  // the call's shape in cuBLAS's column-major terms, for the check of the first rows
+  int dtype_code = 0;
+  int64_t second_rows = 0, out_rows = 0, out_cols = 0, second_ld = 0, out_ld = 0;
   char label[96] = "";
   ~Plan() {
     if (desc) cublasLtMatmulDescDestroy(desc);
@@ -117,14 +123,27 @@ namespace {
 
 // An algorithm's configuration: cuBLASLt's id, tile, stages, split-K, reduction scheme, swizzle, custom option, inner
 // shape and cluster (each attribute read at the size cuBLASLt reports for it)
+long long algo_attribute(const cublasLtMatmulAlgo_t& algo, cublasLtMatmulAlgoConfigAttributes_t which) {
+  size_t size = 0;
+  cublasLtMatmulAlgoConfigGetAttribute(&algo, which, nullptr, 0, &size);
+  uint64_t value = 0;
+  if (size == 0 || size > sizeof(value) || cublasLtMatmulAlgoConfigGetAttribute(&algo, which, &value, size, &size) != CUBLAS_STATUS_SUCCESS) return -1;
+  return size == 2 ? static_cast<int16_t>(value) : size == 4 ? static_cast<int32_t>(value) : static_cast<long long>(value);
+}
+
+// Whether two algorithms sum along the inner dimension in the same order (Blas::set_same_sums)
+bool same_sums(const cublasLtMatmulAlgo_t& a, const cublasLtMatmulAlgo_t& b) {
+  for (const auto which : {CUBLASLT_ALGO_CONFIG_ID, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, CUBLASLT_ALGO_CONFIG_INNER_SHAPE_ID,
+                           CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID})
+    if (algo_attribute(a, which) != algo_attribute(b, which)) return false;
+  if (algo_attribute(a, CUBLASLT_ALGO_CONFIG_SPLITK_NUM) > 1)  // (where the inner dimension is cut may follow the tile)
+    for (const auto which : {CUBLASLT_ALGO_CONFIG_TILE_ID, CUBLASLT_ALGO_CONFIG_STAGES_ID})
+      if (algo_attribute(a, which) != algo_attribute(b, which)) return false;
+  return true;
+}
+
 std::string describe_algo(const cublasLtMatmulAlgo_t& algo) {
-  auto attribute = [&](cublasLtMatmulAlgoConfigAttributes_t which) -> long long {
-    size_t size = 0;
-    cublasLtMatmulAlgoConfigGetAttribute(&algo, which, nullptr, 0, &size);
-    uint64_t value = 0;
-    if (size == 0 || size > sizeof(value) || cublasLtMatmulAlgoConfigGetAttribute(&algo, which, &value, size, &size) != CUBLAS_STATUS_SUCCESS) return -1;
-    return size == 2 ? static_cast<int16_t>(value) : size == 4 ? static_cast<int32_t>(value) : static_cast<long long>(value);
-  };
+  auto attribute = [&](cublasLtMatmulAlgoConfigAttributes_t which) { return algo_attribute(algo, which); };
   char line[160];
   std::snprintf(line, sizeof(line), "id %lld tile %lld stages %lld split-k %lld reduction %lld swizzle %lld custom %lld inner %lld cluster %lld",
                 attribute(CUBLASLT_ALGO_CONFIG_ID), attribute(CUBLASLT_ALGO_CONFIG_TILE_ID), attribute(CUBLASLT_ALGO_CONFIG_STAGES_ID),
@@ -185,6 +204,14 @@ void Blas::set_invariant(bool on, int64_t reference_rows, int64_t reference_batc
   reference_batch_ = reference_batch;
   plans_.clear();
   families_.clear();
+}
+
+void Blas::set_same_sums(int64_t from_rows, SameSums control) {
+  if (from_rows < 0) throw std::runtime_error("Blas::set_same_sums: the row count must not be negative");
+  if (from_rows == same_sums_from_ && control == same_sums_control_) return;
+  same_sums_from_ = from_rows;
+  same_sums_control_ = control;
+  plans_.clear();  // (the families stay: the reference algorithms do not change)
 }
 
 void Blas::set_reference_width(int64_t samples) {
@@ -258,6 +285,84 @@ void Blas::pin_reference(Plan& p, const PlanKey& key, int64_t unit) {
   p.algo = it->second->algo;
   p.candidates.clear();
   p.tuned = true;
+  // same sums: a long call's own ranked algorithms, the first that sums as the reference does (checked at its first call)
+  if (same_sums_from_ > 0 && out_cols >= same_sums_from_ && batch == 1 && !transpose_second) {
+    constexpr int kCandidates = 16;
+    cublasLtMatmulPreferenceOpaque_t* preference = nullptr;
+    check_cublas(cublasLtMatmulPreferenceCreate(&preference), "cublasLtMatmulPreferenceCreate");
+    const size_t workspace_bytes = workspace_.nbytes();
+    check_cublas(cublasLtMatmulPreferenceSetAttribute(preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace_bytes, sizeof(workspace_bytes)),
+                 "set max workspace");
+    std::vector<cublasLtMatmulHeuristicResult_t> ranked(kCandidates);
+    int found = 0;
+    const cublasStatus_t ranked_status = cublasLtMatmulAlgoGetHeuristic(handle_, p.desc, p.first, p.second, p.out, p.out, preference, kCandidates, ranked.data(), &found);
+    cublasLtMatmulPreferenceDestroy(preference);
+    for (int i = 0; ranked_status == CUBLAS_STATUS_SUCCESS && i < found; ++i) {
+      const cublasLtMatmulHeuristicResult_t& r = ranked[static_cast<size_t>(i)];
+      if (r.state != CUBLAS_STATUS_SUCCESS || r.workspaceSize > workspace_.nbytes()) continue;
+      if (same_sums_control_ == SameSums::kChecked && !same_sums(r.algo, it->second->algo)) continue;
+      if (describe_algo(r.algo) != describe_algo(it->second->algo)) {  // (the same configuration: nothing to change)
+        p.reference = it->second->algo;
+        p.algo = r.algo;
+        p.verify = same_sums_control_ != SameSums::kUnchecked;
+        if (autotune_log_)
+          std::fprintf(stderr, "frt gemm same sums: %lld outputs a row, %lld rows: %s for the reference's %s\n", static_cast<long long>(out_rows),
+                       static_cast<long long>(out_cols), describe_algo(r.algo).c_str(), describe_algo(it->second->algo).c_str());
+        p.dtype_code = dtype_code;
+        p.second_rows = second_rows;
+        p.out_rows = out_rows;
+        p.out_cols = out_cols;
+        p.second_ld = second_ld;
+        p.out_ld = out_ld;
+      }
+      break;
+    }
+  }
+}
+
+void Blas::verify_same_sums(Plan& p, const void* first, const void* second, void* out, const float* alpha, const float* beta) {
+  p.verify = false;
+  cudaStream_t stream = static_cast<cudaStream_t>(compute_stream());
+  cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+  if (*beta != 0.0f || cudaStreamIsCapturing(stream, &capture) != cudaSuccess || capture != cudaStreamCaptureStatusNone) {
+    p.algo = p.reference;  // (no check here: the reference's algorithm for good)
+    check_cublas(cublasLtMatmul(handle_, p.desc, alpha, first, p.first, second, p.second, beta, out, p.out, out, p.out, &p.algo, workspace_.data(),
+                                workspace_.nbytes(), stream),
+                 "cublasLtMatmul");
+    return;
+  }
+  const DType dtype = static_cast<DType>(p.dtype_code & kDTypeMask);
+  const DType out_dtype = (p.dtype_code & kOutF32Flag) ? DType::F32 : dtype;
+  const size_t elem = dtype_size(out_dtype);
+  const int64_t k = std::min<int64_t>(p.out_cols, 64);
+  check_cublas(cublasLtMatmul(handle_, p.desc, alpha, first, p.first, second, p.second, beta, out, p.out, out, p.out, &p.algo, workspace_.data(),
+                              workspace_.nbytes(), stream),
+               "cublasLtMatmul (same sums)");
+  // the first k rows with the reference's algorithm, into scratch
+  DeviceBuffer scratch(static_cast<size_t>(p.out_ld * k) * elem);
+  cublasLtMatrixLayoutOpaque_t* second_k = make_layout(dtype, p.second_rows, k, p.second_ld, p.second_ld * k, 1);
+  cublasLtMatrixLayoutOpaque_t* out_k = make_layout(out_dtype, p.out_rows, k, p.out_ld, p.out_ld * k, 1);
+  const cublasStatus_t status = cublasLtMatmul(handle_, p.desc, alpha, first, p.first, second, second_k, beta, scratch.data(), out_k, scratch.data(), out_k,
+                                               &p.reference, workspace_.data(), workspace_.nbytes(), stream);
+  cublasLtMatrixLayoutDestroy(second_k);
+  cublasLtMatrixLayoutDestroy(out_k);
+  check_cublas(status, "cublasLtMatmul (same sums, the reference's first rows)");
+  std::vector<uint8_t> got(static_cast<size_t>((k - 1) * p.out_ld + p.out_rows) * elem), want(got.size());  // (the last column without its pitch)
+  if (cudaStreamSynchronize(stream) != cudaSuccess || cudaMemcpy(got.data(), out, got.size(), cudaMemcpyDeviceToHost) != cudaSuccess ||
+      cudaMemcpy(want.data(), scratch.data(), want.size(), cudaMemcpyDeviceToHost) != cudaSuccess)
+    throw std::runtime_error("Blas: the same-sums check's copies failed");
+  bool same = true;
+  for (int64_t c = 0; c < k && same; ++c)  // (a column's first out_rows elements: the rest of the pitch is not the call's)
+    same = std::memcmp(got.data() + static_cast<size_t>(c * p.out_ld) * elem, want.data() + static_cast<size_t>(c * p.out_ld) * elem,
+                       static_cast<size_t>(p.out_rows) * elem) == 0;
+  if (!same) {
+    std::fprintf(stderr, "frt gemm same sums: %lld outputs a row, %lld rows: the ranked algorithm's bits are not the reference's; the reference's kept\n",
+                 static_cast<long long>(p.out_rows), static_cast<long long>(p.out_cols));
+    p.algo = p.reference;
+    check_cublas(cublasLtMatmul(handle_, p.desc, alpha, first, p.first, second, p.second, beta, out, p.out, out, p.out, &p.algo, workspace_.data(),
+                                workspace_.nbytes(), stream),
+                 "cublasLtMatmul (same sums, the reference again)");
+  }
 }
 
 Blas::Plan& Blas::plan(const PlanKey& key) {
@@ -412,6 +517,7 @@ void Blas::linear(DType dtype, const void* x, const void* weight, const void* bi
   }
   const float alpha = 1.0f, beta = 0.0f;
   tuned(p, weight, x, y, &alpha, &beta);
+  if (p.verify) return verify_same_sums(p, weight, x, y, &alpha, &beta);
   check_cublas(cublasLtMatmul(handle_, p.desc, &alpha, weight, p.first, x, p.second, &beta, y, p.out, y, p.out, &p.algo,
                               workspace_.data(), workspace_.nbytes(), static_cast<cudaStream_t>(compute_stream())),
                "cublasLtMatmul");
@@ -461,6 +567,7 @@ void Blas::product(int kind, DType dtype, DType out_dtype, bool transpose_a, con
   Plan& p = plan({kind, dtype_code, transpose_b, transpose_a, b_cols, b_rows, a_cols, a_rows, n, m, batch, false, b_pitch, a_pitch,
                   c_pitch, b_stride, a_stride, c_stride});
   tuned(p, b, a, c, &alpha, &beta);
+  if (p.verify) return verify_same_sums(p, b, a, c, &alpha, &beta);
   check_cublas(cublasLtMatmul(handle_, p.desc, &alpha, b, p.first, a, p.second, &beta, c, p.out, c, p.out, &p.algo,
                               workspace_.data(), workspace_.nbytes(), static_cast<cudaStream_t>(compute_stream())),
                "cublasLtMatmul");
