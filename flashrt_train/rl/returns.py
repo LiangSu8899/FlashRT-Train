@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-import torch
+import numpy as np
 
 
 def gae(rewards: Sequence[float], values: Sequence[float], gamma: float, lam: float, bootstrap: float = 0.0):
@@ -27,6 +27,8 @@ def gae(rewards: Sequence[float], values: Sequence[float], gamma: float, lam: fl
     return advantages, returns
 
 
-def normalize(advantages: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
-    """Zero mean and unit deviation over the iteration's decisions."""
-    return (advantages - advantages.mean()) / (advantages.std() + eps)
+def normalize(advantages, eps: float = 1e-5) -> np.ndarray:
+    """Zero mean and unit deviation (the unbiased estimate) over the iteration's decisions: fp32 values, the mean and
+    the deviation taken in double, the result rounded to fp32."""
+    a = np.asarray(advantages, dtype=np.float32).astype(np.float64)
+    return ((a - a.mean()) / (a.std(ddof=1) + eps)).astype(np.float32)

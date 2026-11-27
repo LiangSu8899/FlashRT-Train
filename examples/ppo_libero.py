@@ -34,10 +34,9 @@ import json
 import time
 
 import numpy as np
-import torch
 
 from flashrt_train import native
-from flashrt_train.rl import checkpoint, group, ppo, readings, returns
+from flashrt_train.rl import checkpoint, group, ppo, readings, returns, value, weights
 from flashrt_train.rl.buffer import RolloutBuffer
 from flashrt_train.rl.collect import Collector
 from flashrt_train.rl.draws import Draws
@@ -45,9 +44,8 @@ from flashrt_train.rl.envs.libero import ACTION_DIM, ENV_ACTION_DIM, EnvPool, Po
 from flashrt_train.rl.flow import SDE_STEPS
 from flashrt_train.rl.phases import Phases
 from flashrt_train.rl.records import RecordLayout, Records
-from flashrt_train.rl.value import ValueHead
 
-TRAINING, EVALUATION, CHECK, STARTS = 0, 1, 2, 3  # key spaces: episodes of each kind, and the rounds' initial states
+TRAINING, EVALUATION, CHECK, STARTS, REPLAY, UPDATE = 0, 1, 2, 3, 4, 5  # key spaces: episodes of each kind, the rounds' initial states, the orders rows are read in
 
 
 def parse():
@@ -97,7 +95,9 @@ def parse():
     ap.add_argument("--eval-rounds", type=int, default=1, help="evaluation episodes per environment (the first initial states)")
     ap.add_argument("--eval-episodes", type=int, default=0,
                     help="evaluation episodes per task instead: exactly its first initial states, whatever the number of environments")
-    ap.add_argument("--buffer-device", default="cpu", help="where the prefix records wait for the update: cpu or cuda:N")
+    ap.add_argument("--records", default="device", choices=("device", "host"),
+                    help="where the prefix records wait for the update: on the policy's device (a batch of them is picked without "
+                         "leaving it), or in page-locked host memory when the device has no room for an iteration's records")
     ap.add_argument("--full-records", action="store_true", help="keep the absent camera's columns in the stored records")
     ap.add_argument("--replay-check", type=int, default=1024, help="transitions the update's forward re-reads before the first step")
     ap.add_argument("--mismatch-gradient", action="store_true",
@@ -121,7 +121,7 @@ def parse():
     ap.add_argument("--egl-device", type=int, default=0)
     ap.add_argument("--devices", default=None,
                     help="CUDA ordinals, one rank each: a data-parallel group, each rank with its share of the environments, "
-                         "rendering on its own device and keeping its records there when --buffer-device is a device")
+                         "rendering on its own device and keeping its records there")
     ap.add_argument("--arena-gib", type=float, default=16.0)
     ap.add_argument("--sim-log", default=None, help="file for the simulator processes' own output (default: dropped)")
     ap.add_argument("--json", default=None)
@@ -163,7 +163,7 @@ def run(args, link):
                     cameras=args.cameras, **({"device": devices[rank]} if devices else {}),
                     trainer_kwargs={"gemm_algo": args.gemm_algo, "adamw": args.adamw, "beta1": 0.9, "beta2": 0.95, "eps": 1e-8,
                                     "weight_decay": 0.01, "max_grad_norm": 1.0, **({"shard_optimizer": False} if world > 1 else {})})
-    trainer, dev = policy.trainer, policy.device
+    trainer = policy.trainer
     if world > 1:
         trainer.set_comm(world, rank, link.broadcast(native.comm_unique_id() if root else None))
     trainer.set_gradient_accumulation(True)
@@ -187,11 +187,7 @@ def run(args, link):
           f"{args.update_epochs} epochs x {global_batches} global batches of {args.global_batch} slots, micro-batch {args.micro_batch}, "
           f"lr {args.lr:g} / value {args.value_lr:g}, AdamW {args.adamw}", flush=True)
 
-    def synchronize():
-        trainer.synchronize()
-        torch.cuda.synchronize(dev)
-
-    phases = Phases(synchronize) if args.phases else Phases()
+    phases = Phases(trainer.synchronize) if args.phases else Phases()
     draws = Draws(args.seed)
     collector = Collector(policy, pool, prompts, action_dim=ACTION_DIM, steps=args.steps, noise_level=args.noise_level,
                           execute=args.execute, max_steps=args.max_steps, draws=draws, reward=args.reward, phases=phases,
@@ -210,17 +206,16 @@ def run(args, link):
             native.profile_reset()
         return seconds
     clock, feature_dim = collector.clock, collector.feature_dim
-    torch.manual_seed(args.seed)  # the value head's initialization
-    value_head = ValueHead(feature_dim).to(dev)
-    value_opt = torch.optim.AdamW(value_head.parameters(), lr=args.value_lr, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.01)
-    buf_dev = dev if world > 1 and args.buffer_device.startswith("cuda") else torch.device(args.buffer_device)
+    # the critic is rank 0's; its start is addressed by the run's seed
+    value_head = value.value_head(trainer, feature_dim, seed=args.seed, beta1=0.9, beta2=0.95, eps=1e-8, weight_decay=0.01) if root else None
+    values_of = value.values_of(value_head, trainer) if root else None
     records = Records(trainer.policy_record_bytes(), my_slots, horizon=policy.horizon, text_tokens=args.text_tokens,
-                      absent_cameras=[2] if args.cameras == 3 else [], device=dev, buffer_device=buf_dev, full=args.full_records,
+                      absent_cameras=[2] if args.cameras == 3 else [], trainer=trainer, placement=args.records, full=args.full_records,
                       layout=RecordLayout(cameras=args.cameras))
     if not args.full_records and not records.known_layout:
         say(f"records of {records.bytes} bytes are not the layout this package knows: stored whole", flush=True)
     say(f"prefix records: {records.bytes / 2**20:.1f} MiB each, {records.stored / 2**20:.1f} MiB stored"
-          f"{' (the absent camera left out)' if records.compact else ''}; room for {my_slots} on {buf_dev} "
+          f"{' (the absent camera left out)' if records.compact else ''}; room for {my_slots} on the {'device' if records.on_device else 'host'} "
           f"({my_slots * records.stored / 2**30:.1f} GiB); simulators hold {resident_gib([p.pid for p in pool.procs]):.1f} GiB", flush=True)
     trained = [p for p in trainer.params() if p.grad is not None]
 
@@ -264,14 +259,14 @@ def run(args, link):
         keys = [(CHECK, i) for i in everyone]
         log, plain = [], collector.act
 
-        def recording(obs, active, keys_, decision, schedule, eps_step=None, trace=False):
-            out = plain(obs, active, keys_, decision, schedule, eps_step, trace)
+        def recording(obs, active, keys_, decision, schedule, eps_step=None, trace=False, feat=None):
+            out = plain(obs, active, keys_, decision, schedule, eps_step, trace, feat)
             log.append(({i: obs[i] for i in active}, list(active), decision, schedule, eps_step,
-                        {"actions": out[0].clone(), "x": out[1][0].clone(), "v": out[1][1].clone(), "feature": out[2].clone()}))
+                        {"actions": out[0].numpy(), "x": out[1][0].numpy(), "v": out[1][1].numpy(), "feature": out[2].numpy()}))
             return out
 
         collector.act = recording
-        buf = RolloutBuffer(args.envs * horizon_chunks, policy.horizon, ACTION_DIM, feature_dim, dev)
+        buf = RolloutBuffer(args.envs * horizon_chunks, policy.horizon, ACTION_DIM, feature_dim, trainer)
         one_group = collector.episodes(everyone, states, keys, (CHECK, 0), buf, None, scene_seeds=scenes)
         collector.act = plain
         fields = {name: [0, 0] for name in ("feature", "x", "v", "actions")}
@@ -280,12 +275,12 @@ def run(args, link):
             half = len(active) // 2
             for part in ([active[half:][::-1], active[:half][::-1]] if half else [active]):
                 actions, (tx, tv), feat = plain(obs, part, dict(zip(everyone, keys)), decision, schedule, eps_step, True)
-                rows = torch.tensor([active.index(i) for i in part], device=dev)
-                got = {"actions": actions, "x": tx, "v": tv, "feature": feat}
+                rows = np.asarray([active.index(i) for i in part])
+                got = {"actions": actions.numpy(), "x": tx.numpy(), "v": tv.numpy(), "feature": feat.numpy()}
                 for name, count in fields.items():
                     ref = want[name][:, rows] if name in ("x", "v") else want[name][rows]
-                    d = int((got[name] != ref).sum())
-                    count[0], count[1] = count[0] + d, count[1] + ref.numel()
+                    d = int((got[name].view(np.uint32) != np.ascontiguousarray(ref).view(np.uint32)).sum())
+                    count[0], count[1] = count[0] + d, count[1] + ref.size
                     if d and first[name] is None:
                         first[name] = (decision, len(active), len(part))
         print(f"batch check, policy: {len(log)} decisions of up to {args.envs} episodes, each batch against its two halves in the "
@@ -311,9 +306,14 @@ def run(args, link):
               f"differ from the first time: {sim[0]} of {sim[1]}"
               + (f" (first at decision {sim_first[0]}, environment {sim_first[1]}, {sim_first[2]})" if sim[0] else ""), flush=True)
         # the collection: the same round in two groups that take turns, against the one-group round above, row by row
-        buf2 = RolloutBuffer(args.envs * horizon_chunks, policy.horizon, ACTION_DIM, feature_dim, dev)
+        buf2 = RolloutBuffer(args.envs * horizon_chunks, policy.horizon, ACTION_DIM, feature_dim, trainer)
         two_groups = collector.episodes(everyone, states, keys, (CHECK, 0), buf2, None, scene_seeds=scenes, groups=2)
-        turns = {name: int((getattr(buf, name)[: buf.n] != getattr(buf2, name)[: buf.n]).sum()) if buf.n == buf2.n else -1
+
+        def rows_of(b, name):  # a field's rows on the host: the device arrays as their bits
+            field = getattr(b, name)[: b.n]
+            return field if isinstance(field, np.ndarray) else field.numpy().view(np.uint32)
+
+        turns = {name: int((rows_of(buf, name) != rows_of(buf2, name)).sum()) if buf.n == buf2.n else -1
                  for name in ("x", "v", "x_next", "feat", "k", "reward")}
         same_rows = one_group == two_groups and buf.n == buf2.n
         print(f"batch check, collection: the round in two groups taking turns against the round in one, {buf.n} rows: "
@@ -325,7 +325,7 @@ def run(args, link):
     checked = batch_check() if args.batch_check else {}
     first_iteration = 0
     if args.resume:
-        first_iteration = checkpoint.load(args.resume, trainer, trained, value_head, value_opt)["iteration"]
+        first_iteration = checkpoint.load(args.resume, trainer, trained, value_head)["iteration"]
         say(f"resumed from {args.resume}: iteration {first_iteration}, {trainer.optimizer_steps} optimizer steps taken", flush=True)
     for iteration in range(first_iteration, args.iterations + 1):
         row = {"iteration": iteration, "cameras": args.cameras, **(checked if iteration == 0 else {}), "gemm_algo": args.gemm_algo, "adamw": args.adamw, "noise_level": args.noise_level, "tasks": which,
@@ -352,8 +352,8 @@ def run(args, link):
         if args.phases and native.profile_enabled():
             native.profile_reset()
         # this rank's transitions; on rank 0 the ledger, the group's rows as the critic reads them, in one device's order
-        buffer = RolloutBuffer(my_slots, policy.horizon, ACTION_DIM, feature_dim, dev)
-        ledger = RolloutBuffer(slots, 0, 0, feature_dim, dev) if root else None
+        buffer = RolloutBuffer(my_slots, policy.horizon, ACTION_DIM, feature_dim, trainer)
+        ledger = RolloutBuffer(slots, 0, 0, feature_dim, trainer) if root else None
         wins = episodes = 0
         places, placed = [], [[] for _ in range(world)]
         for r in range(args.rollouts):
@@ -368,7 +368,7 @@ def run(args, link):
             reports = link.gather(group.round_report(buffer, round_start, rows_of, steps, success, mine))
             if root:
                 wins, episodes = wins + sum(sum(rep["success"].values()) for rep in reports), episodes + args.envs
-                maps = group.merge_round(ledger, reports, value_head, gamma=args.gamma, lam=args.lam, max_steps=args.max_steps)
+                maps = group.merge_round(ledger, reports, values_of, gamma=args.gamma, lam=args.lam, max_steps=args.max_steps)
                 for k in range(world):
                     placed[k].append(maps[k])
             places.append(link.scatter(maps if root else None))
@@ -377,23 +377,23 @@ def run(args, link):
         shares = None
         if root:  # the advantages are normalized over the group's rows; every rank gets its own rows' back
             n = ledger.n
-            adv, ret = ledger.advantage.to(dev), ledger.returns.to(dev)
-            adv_n, all_weights = returns.normalize(adv[:n]), ledger.weight.to(dev)
+            adv, ret = ledger.advantage, ledger.returns
+            adv_n = returns.normalize(adv[:n])
             shares = []
             for k in range(world):
-                at = torch.from_numpy(np.concatenate(placed[k])).to(dev)
-                shares.append({"n": n, "advantage": adv_n[at].cpu().numpy(), "weight": all_weights[at].cpu().numpy()})
+                at = np.concatenate(placed[k])
+                shares.append({"n": n, "advantage": adv_n[at], "weight": ledger.weight[at]})
         mine_of = link.scatter(shares)
         n = mine_of["n"]
-        local_of = group.local_rows(n, places, dev)
-        adv_n, weight = torch.from_numpy(mine_of["advantage"]).to(dev), torch.from_numpy(mine_of["weight"]).to(dev)
+        local_of = group.local_rows(n, places)
+        adv_n, weight = mine_of["advantage"], mine_of["weight"]
         row_phases = {"phases_rollout": report_phases(f"rollout phases, {collector.calls} batched decisions", collector.calls, "decision")}
         transitions = ppo.Transitions(trainer, buffer, records, collector.ode, collector.sde, horizon=args.execute, dims=ENV_ACTION_DIM,
                                       phases=phases)
 
         # ---- what the update's forward makes of this rollout, before any step ----
         t1 = time.time()
-        order = torch.randperm(n, generator=torch.Generator().manual_seed(args.seed * 1000 + iteration)).to(dev)
+        order = draws.permutation((REPLAY, 0), iteration, n)  # the same on every rank
         mine_order = local_of[order]
         mine_order = mine_order[mine_order >= 0]
         check = readings.replay_check(transitions, mine_order, micro_batch=args.micro_batch, limit=args.replay_check, clip=args.clip)
@@ -415,10 +415,8 @@ def run(args, link):
         # ---- updates: an optimizer step per global batch, the same batches every epoch ----
         t2 = time.time()
         lr_scale = ppo.cosine_scale(iteration, args.lr_iterations, args.min_lr_rate)
-        for param_group in value_opt.param_groups:
-            param_group["lr"] = args.value_lr * lr_scale
-        order = torch.randperm(n, generator=torch.Generator().manual_seed(args.seed * 1000 + iteration * 10 + 1)).to(dev)
-        parts = [p for p in torch.tensor_split(order, global_batches) if p.numel()]
+        order = draws.permutation((UPDATE, 0), iteration, n)
+        parts = [p for p in np.array_split(order, global_batches) if len(p)]
         if args.mismatch_gradient:  # what the rollout's reference does to the first step's direction, before anything moves
             g = readings.first_step_gradients(transitions, parts[0], adv_n, weight, trained, clip=args.clip,
                                               global_batch=args.global_batch, micro_batch=args.micro_batch)
@@ -426,9 +424,10 @@ def run(args, link):
             print(f"[{iteration:3d}] first global batch, gradient from the rollout's log-probabilities against the rescored reference: "
                   f"cosine {g['gradient_cosine']:.6f}, norms {g['gradient_norm_rollout']:.4f} / {g['gradient_norm_rescored']:.4f}, "
                   f"{g['gradient_elements_differing']} elements differ", flush=True)
-        before = readings.stored_values(trainer, trained, dev) if iteration == 0 and root else None
-        stats = ppo.update(trainer, value_head if root else None, value_opt, transitions, adv_n, ret if root else None, weight, parts,
-                           lr=args.lr * lr_scale, epochs=args.update_epochs, global_batch=args.global_batch, micro_batch=args.micro_batch,
+        before = readings.stored_values(trainer, trained) if iteration == 0 and root else None
+        stats = ppo.update(trainer, value_head, transitions, adv_n, ret if root else None, weight, parts,
+                           lr=args.lr * lr_scale, value_lr=args.value_lr * lr_scale, epochs=args.update_epochs, global_batch=args.global_batch,
+                           micro_batch=args.micro_batch,
                            clip=args.clip, value_clip=args.value_clip, huber_delta=args.huber_delta, ledger=ledger,
                            local_of=local_of if world > 1 else None, world=world)
         sums = link.gather({name: stats[name] for name in ("loss", "clipped", "kl")})
@@ -440,18 +439,17 @@ def run(args, link):
         if args.phases:
             row_phases["phases_update"] = report_phases(f"update phases, {len(stats['loss'])} optimizer steps", len(stats["loss"]), "step")
             row.update(row_phases)
-        with torch.no_grad():
-            residual = ret[:n] - value_head(ledger.feat[:n])
-            explained = 1.0 - float(residual.var() / ret[:n].var().clamp_min(1e-12))
+        residual = ret[:n].astype(np.float64) - values_of(ledger.feat[:n]).astype(np.float64)
+        explained = 1.0 - float(residual.var(ddof=1) / max(float(ret[:n].astype(np.float64).var(ddof=1)), 1e-12))
         row.update({"update_s": t_update, "check_s": t_check, "optimizer_steps": len(stats["loss"]), "lr": args.lr * lr_scale,
                     "loss": float(np.mean(stats["loss"])), "clip_fraction": float(np.mean(stats["clipped"])),
                     "approx_kl": float(np.mean(stats["kl"])), "approx_kl_last": stats["kl"][-1], "value_loss": float(np.mean(stats["vloss"])),
                     "grad_norm": float(np.mean(stats["grad_norm"])), "clip_coefficient": float(np.mean(stats["clip_coefficient"])),
                     "value_grad_norm": float(np.mean(stats["value_grad_norm"])),
                     "first_steps": {"grad_norm": stats["grad_norm"][:4], "loss": stats["loss"][:4], "kl": stats["kl"][:4]},
-                    "explained_variance": explained, "advantage_std": float(adv[:n].std())})
+                    "explained_variance": explained, "advantage_std": float(adv[:n].astype(np.float64).std(ddof=1))})
         if before is not None:  # what the first iteration's steps moved, among the stored values
-            row["moved"] = readings.moved(trained, before, readings.stored_values(trainer, trained, dev))
+            row["moved"] = readings.moved(trained, before, readings.stored_values(trainer, trained))
             print(f"[{iteration:3d}] stored parameter values changed by this iteration's {len(stats['loss'])} steps: "
                   + ", ".join(f"{m} of {c} {dt} = {100.0 * m / c:.2f}%" for dt, (m, c) in sorted(row["moved"].items())), flush=True)
             del before
@@ -467,10 +465,10 @@ def run(args, link):
             with open(args.json, "a") as f:
                 f.write(json.dumps(row) + "\n")
         if args.checkpoint and ((iteration + 1) % args.checkpoint_every == 0 or iteration + 1 == args.iterations):
-            checkpoint.save(args.checkpoint, trainer, trained, value_head, value_opt, iteration + 1)
-    if args.save and root:
-        state = {p.name: x.cpu() for p, x in zip(trained, readings.stored_values(trainer, trained, dev))}
-        torch.save({"parameters": state, "value_head": value_head.state_dict(), "args": vars(args)}, args.save)
+            checkpoint.save(args.checkpoint, trainer, trained, value_head, iteration + 1)
+    if args.save and root:  # every parameter by name (what a rollout loads over the checkpoint), and the critic beside it
+        weights.save(trainer, args.save, extra={"args": vars(args)})
+        np.savez(args.save + ".critic.npz", *value_head.read())
     pool.close()
 
 

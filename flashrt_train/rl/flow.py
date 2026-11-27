@@ -41,7 +41,6 @@ import math
 from typing import NamedTuple
 
 import numpy as np
-import torch
 
 
 class Schedule(NamedTuple):
@@ -123,28 +122,64 @@ def excess_noise_variance(steps: int, noise_level: float) -> np.ndarray:
     return d * d * (sigma**2 / t + sigma**4 / (4.0 * t * t))
 
 
-def log_prob_elements(v, x, x_next, a, b, s, horizon: int, dims: int):
+LOG_SQRT_2PI = np.float32(0.5 * math.log(2.0 * math.pi))
+
+
+def log_base(sigma) -> np.ndarray:
+    """(-log s) - log(2 pi) / 2 in fp32 for a step's noise: the logarithm taken in double and rounded, the subtraction
+    in fp32. A step that has no noise gets 0 (it is never scored)."""
+    s = np.asarray(sigma, dtype=np.float32)
+    safe = np.where(s > 0.0, s, np.float32(1.0))
+    return np.where(s > 0.0, (-np.log(safe.astype(np.float64))).astype(np.float32) - LOG_SQRT_2PI, np.float32(0.0)).astype(np.float32)
+
+
+def coefficients(sde: Schedule, k) -> np.ndarray:
+    """Per transition, (a, b, s, base) of its scored step k: what the engine's log-probability reads
+    (`Trainer.flow_log_prob`), fp32 [n, 4]."""
+    k = np.asarray(k, dtype=np.int64)
+    return np.stack([sde.a[k], sde.b[k], sde.sigma[k], log_base(sde.sigma)[k]], axis=1).astype(np.float32)
+
+
+def log_prob_elements(v, x, x_next, coef, horizon: int, dims: int) -> np.ndarray:
     """A transition's Gaussian log-probability, element by element, over the first `horizon` actions and `dims`
-    dimensions (the ones the environment executes): [batch, horizon, dims]. a, b, s are per-sample coefficients; the
-    mean is formed as the engine forms it."""
-    mean = a[:, None, None] * x + b[:, None, None] * v
-    z = (x_next - mean) / s[:, None, None]
-    lp = -torch.log(s)[:, None, None] - 0.5 * math.log(2.0 * math.pi) - 0.5 * z * z
+    dimensions (the ones the environment executes): fp32 [batch, horizon, dims]. `coef` is `coefficients`' rows; the
+    mean is formed as the engine forms it.
+
+    This is the host's evaluation of the arithmetic the engine states for `Trainer.flow_log_prob`, every operation
+    rounded on its own in fp32: the two give the same bits."""
+    v, x, x_next = (np.asarray(t, dtype=np.float32) for t in (v, x, x_next))
+    a, b, s, base = (coef[:, j].astype(np.float32)[:, None, None] for j in range(4))
+    mean = a * x + b * v
+    z = (x_next - mean) / s
+    lp = base - np.float32(0.5) * z * z
     return lp[:, :horizon, :dims]
 
 
-def joint_log_prob(elements):
+def joint_log_prob(elements) -> np.ndarray:
     """A transition's log-probability: its elements added in a fixed order, pair by pair (neighbours, then the sums'
     neighbours, an odd one carried to the next round).
 
-    torch's own `sum` over a [batch, ...] tensor adds a row's elements in an order that depends on the batch (on CUDA,
-    below 16 rows a row's sum is not always the bits the same row has inside a larger tensor), so a rollout summed over
-    its whole store and an update summed over a short last micro-batch would differ in the last place, and the ratio of
-    an untouched policy would not be exactly 1. Here every addition is elementwise over the batch, so a row's sum is the
-    same bits in any batch; the rollout and the update both use this function."""
-    flat = elements.reshape(elements.shape[0], -1)
+    A sum whose order depends on the batch (a framework's own reduction over a short batch is not always the bits of
+    the same rows reduced inside a long one) would give a rollout summed over its whole store and an update summed
+    over a short last micro-batch different last places, and the ratio of an untouched policy would not be exactly 1.
+    Here a row's sum is the same bits in any batch; the engine adds in this order (`Trainer.flow_log_prob`)."""
+    flat = np.asarray(elements, dtype=np.float32).reshape(len(elements), -1)
     while flat.shape[1] > 1:
         n = flat.shape[1]
         pairs = flat[:, 0 : n - n % 2 : 2] + flat[:, 1::2]
-        flat = torch.cat([pairs, flat[:, n - 1 :]], dim=1) if n % 2 else pairs
+        flat = np.concatenate([pairs, flat[:, n - 1 :]], axis=1) if n % 2 else pairs
     return flat[:, 0]
+
+
+def log_prob_gradient(v, x, x_next, coef, g_log_prob, horizon: int, dims: int) -> np.ndarray:
+    """The gradient at v of a loss whose gradient at each transition's log-probability is `g_log_prob` [batch]: the
+    chain back through the elements' sum, the Gaussian's exponent and the mean, operation for operation in fp32 as the
+    engine runs it (`Trainer.flow_ppo_backward`). Zero outside the scored part."""
+    v, x, x_next = (np.asarray(t, dtype=np.float32) for t in (v, x, x_next))
+    a, b, s = (coef[:, j].astype(np.float32)[:, None, None] for j in range(3))
+    z = (x_next - (a * x + b * v)) / s
+    g = np.zeros_like(v)
+    g[:, :horizon, :dims] = (np.asarray(g_log_prob, dtype=np.float32) + np.float32(0.0))[:, None, None]
+    g_square = -g
+    g_z = g_square * (np.float32(0.5) * z) + (g_square * z) * np.float32(0.5)
+    return (-(g_z / s)) * b

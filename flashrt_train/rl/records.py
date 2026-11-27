@@ -2,7 +2,8 @@
 
 `Trainer.policy_export` hands the prefix out as flat records (every layer's keys and values, the action tokens' mask,
 the rotary tables); `Trainer.policy_import` takes any of them back in any batch and order, and the update then runs
-the action expert alone. This store holds an iteration's records on a device of the host's choice.
+the action expert alone. This store holds an iteration's records: on the trainer's device, where a batch of them is
+picked by index without leaving it, or in page-locked host memory when the device has no room for them.
 
 An absent camera's keys and values are never read (its tokens are padding), so its columns can be left out of the
 store and come back as zeros. That needs the record's layout, which is checked against the engine's record size; a
@@ -11,9 +12,13 @@ layout this file does not know is stored whole.
 
 from __future__ import annotations
 
+import ctypes
+import math
 from dataclasses import dataclass
 
-import torch
+import numpy as np
+
+from flashrt_train import device, native
 
 
 @dataclass(frozen=True)
@@ -39,41 +44,117 @@ class RecordLayout:
 
 
 class Records:
-    """`capacity` records on `buffer_device`, handed back on `device`."""
+    """`capacity` records for `trainer`: on its device (`placement="device"`), or in page-locked host memory
+    (`"host"`). With `trainer=None` the store is plain host memory (tests of the layout)."""
 
-    def __init__(self, record_bytes: int, capacity: int, *, horizon: int, text_tokens: int, absent_cameras=(), device="cpu",
-                 buffer_device="cpu", full: bool = False, layout: RecordLayout = RecordLayout()):
-        self.bytes, self.layout = record_bytes, layout
-        self.dev, self.buf = torch.device(device), torch.device(buffer_device)
+    def __init__(self, record_bytes: int, capacity: int, *, horizon: int, text_tokens: int, absent_cameras=(), trainer=None,
+                 placement: str = "device", full: bool = False, layout: RecordLayout = RecordLayout()):
+        if placement not in ("device", "host"):
+            raise ValueError(f"placement {placement!r}: device or host")
+        self.bytes, self.layout, self.trainer = record_bytes, layout, trainer
+        self.on_device = placement == "device" and trainer is not None
         self.keys = layout.keys(text_tokens, horizon)
         self.kv = layout.key_value_bytes(self.keys)
-        keep = torch.ones(self.keys, dtype=torch.bool)
+        keep = np.ones(self.keys, dtype=bool)
         for c in absent_cameras:
             keep[c * layout.camera_tokens:(c + 1) * layout.camera_tokens] = False
         self.known_layout = layout.record_bytes(text_tokens, horizon) == record_bytes
         self.compact = bool(absent_cameras) and not full and self.known_layout
-        self.keep = torch.nonzero(keep).squeeze(1).to(self.buf)
         self.kept = int(keep.sum()) if self.compact else self.keys
         self.stored = layout.key_value_bytes(self.kept) + (self.bytes - self.kv)
-        self.data = torch.empty(capacity, self.stored, dtype=torch.uint8, device=self.buf)
-
-    def _columns(self, flat, n, keys):
-        return flat.view(n, 2 * self.layout.layers, keys, self.layout.head_dim * 2)
-
-    def put(self, rows, rec) -> None:
-        rec = rec.to(self.buf)
+        # a record as units of `unit` bytes, and for every unit of a stored record the unit of the whole record it holds
+        column = layout.head_dim * 2
+        self.unit = math.gcd(math.gcd(column, record_bytes), self.stored)
         if self.compact:
-            n = rec.shape[0]
-            kv = self._columns(rec[:, : self.kv], n, self.keys).index_select(2, self.keep).reshape(n, -1)
-            rec = torch.cat([kv, rec[:, self.kv:]], dim=1)
-        self.data[rows] = rec
+            per = column // self.unit
+            columns = np.arange(2 * layout.layers * self.keys).reshape(2 * layout.layers, self.keys)[:, keep].reshape(-1)
+            kept_units = (columns[:, None] * per + np.arange(per)[None, :]).reshape(-1)
+            tail = np.arange(self.kv // self.unit, record_bytes // self.unit)
+            self._source = np.concatenate([kept_units, tail]).astype(np.int64)
+        self._maps = {}     # by batch: for every stored unit of the batch, the unit of the batch's whole records
+        self._pinned = 0
+        if self.on_device or trainer is None:
+            self.data = device.Array(trainer, (capacity, self.stored), np.uint8)
+        else:
+            self._pinned = native.host_alloc(max(capacity * self.stored, 1))
+            flat = np.ctypeslib.as_array((ctypes.c_uint8 * (capacity * self.stored)).from_address(self._pinned))
+            self.data = flat.reshape(capacity, self.stored)
+            self._staging_address = 0
+            self._staging = None
 
-    def get(self, idx):
-        rec = self.data[idx.to(self.buf)]
+    def close(self) -> None:
+        if self._pinned:
+            self.data = None
+            self._staging = None
+            if self._staging_address:
+                native.host_free(self._staging_address)
+            native.host_free(self._pinned)
+            self._pinned = self._staging_address = 0
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    @property
+    def in_place(self) -> bool:
+        """Whether a batch's records can be exported straight into the store's rows (`rows`)."""
+        return self.on_device and not self.compact
+
+    def rows(self, row0: int, n: int):
+        """The store's rows [row0, row0 + n) as the engine's export target (only when `in_place`)."""
+        return self.data[row0:row0 + n]
+
+    def _map(self, n: int):
+        if n not in self._maps:
+            whole = self.bytes // self.unit
+            index = (np.arange(n, dtype=np.int64)[:, None] * whole + self._source[None, :]).reshape(-1)
+            self._maps[n] = device.from_numpy(self.trainer, index)
+        return self._maps[n]
+
+    def _units(self, array, n: int, nbytes: int):
+        return array.reshape(n * nbytes // self.unit, self.unit)
+
+    def put(self, row0: int, rec) -> None:
+        """Stores a batch's whole records (a device array [n, record bytes]) at rows row0 on."""
+        n = rec.shape[0]
         if self.compact:
-            n, kept_bytes = rec.shape[0], self.layout.key_value_bytes(self.kept)
-            full = torch.zeros(n, self.bytes, dtype=torch.uint8, device=self.buf)
-            self._columns(full[:, : self.kv], n, self.keys).index_copy_(2, self.keep, self._columns(rec[:, :kept_bytes], n, self.kept))
-            full[:, self.kv:] = rec[:, kept_bytes:]
-            rec = full
-        return rec.to(self.dev).contiguous()
+            small = device.Array(self.trainer, (n, self.stored), np.uint8)
+            self._units(rec, n, self.bytes).take(self._map(n), out=self._units(small, n, self.stored))
+            rec = small
+        if self._pinned:
+            self.trainer.copy(self._pinned + row0 * self.stored, rec, n * self.stored)
+        else:
+            self.data[row0:row0 + n].copy_(rec)
+
+    def get(self, idx, out=None):
+        """The whole records of rows `idx` (an int64 array [n] where the store's arithmetic runs) into `out` (an array
+        [n, record bytes], made here when None); returns it."""
+        n = len(idx)
+        if out is None:
+            out = device.Array(self.trainer, (n, self.bytes), np.uint8)
+        if not self.compact:
+            if self._pinned:
+                return self._from_host(idx.numpy(), out)
+            return self.data.take(idx, out=out)
+        stored = device.Array(self.trainer, (n, self.stored), np.uint8)
+        if self._pinned:
+            self._from_host(idx.numpy(), stored)
+        else:
+            self.data.take(idx, out=stored)
+        out.zero_()
+        self._units(out, n, self.bytes).put(self._map(n), self._units(stored, n, self.stored))
+        return out
+
+    def _from_host(self, rows: np.ndarray, dst):
+        """Rows of a host store into a device array: gathered into page-locked staging, then one copy."""
+        n = len(rows)
+        if self._staging is None or self._staging.shape[0] < n:
+            if self._staging_address:
+                native.host_free(self._staging_address)
+            self._staging_address = native.host_alloc(n * self.stored)
+            self._staging = np.ctypeslib.as_array((ctypes.c_uint8 * (n * self.stored)).from_address(self._staging_address)).reshape(n, self.stored)
+        np.take(self.data, rows, axis=0, out=self._staging[:n])
+        self.trainer.copy(dst, self._staging_address, n * self.stored)
+        return dst

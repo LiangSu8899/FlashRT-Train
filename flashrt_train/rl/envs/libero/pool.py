@@ -7,15 +7,40 @@ replies are gathered in order.
 
 import os
 import pathlib
+import pickle
 import runpy
 import subprocess
+import zipfile
 
 import numpy as np
-import torch
 
 from . import wire
 
 MAX_STEPS = {"libero_spatial": 220, "libero_object": 280, "libero_goal": 300, "libero_10": 520, "libero_90": 400}
+
+
+class _ArrayUnpickler(pickle.Unpickler):
+    """Unpickles a numpy array and nothing else."""
+
+    _ALLOWED = {("numpy.core.multiarray", "_reconstruct"), ("numpy._core.multiarray", "_reconstruct"), ("numpy", "ndarray"), ("numpy", "dtype"),
+                ("_codecs", "encode")}
+
+    def find_class(self, module, name):
+        if (module, name) not in self._ALLOWED:
+            raise pickle.UnpicklingError(f"an initial-state file holds an array, not {module}.{name}")
+        return super().find_class(module, name)
+
+
+def read_init_states(path) -> np.ndarray:
+    """A suite's initial states of one task: the simulator's package saves them as a pickled numpy array inside the
+    archive its tensor framework writes; the array is read from the archive directly."""
+    with zipfile.ZipFile(path) as archive:
+        name = next(n for n in archive.namelist() if n.endswith("data.pkl"))
+        with archive.open(name) as f:
+            states = _ArrayUnpickler(f).load()
+    if not isinstance(states, np.ndarray):
+        raise ValueError(f"{path}: not an array of initial states")
+    return np.asarray(states, dtype=np.float64)
 
 
 class Tasks:
@@ -35,8 +60,7 @@ class Tasks:
         return " ".join(text[start:text.index(")", start)].split())
 
     def init_states(self, task):
-        states = torch.load(self._init_dir / (self.names[task] + ".pruned_init"), weights_only=False)
-        return np.asarray(states, dtype=np.float64)
+        return read_init_states(self._init_dir / (self.names[task] + ".pruned_init"))
 
 
 class EnvPool:

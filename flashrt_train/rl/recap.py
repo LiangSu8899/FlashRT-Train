@@ -20,16 +20,17 @@ did, no importance weight, no trust region. Experience is labeled and the policy
 What this module holds is the arithmetic, checked on a CPU (`tests/rl/test_recap.py`). The stages of the paper's
 algorithm 1 that use it are programs of their own (`examples/recap_value.py`, `recap_policy.py`, `recap_collect.py`;
 docs/RL.md, "Advantage-conditioned improvement"): the value function there is the policy's own vision-language
-backbone trained whole, and the policy is trained whole by the engine's supervised step. `DistributionalValueHead` is
-the smaller form, a head on features someone else computed. The paper's pi0.6 has no public weights and also trains
-discrete actions; on pi0.5 the algorithm is reproduced, its numbers are not.
+backbone trained whole, and the policy is trained whole by the engine's supervised step. The value function trains in
+the host's framework (`flashrt_train.hosts.openpi.value`: the distributional loss under autograd and a head on
+features); this module imports none. The paper's pi0.6 has no public weights and also trains discrete actions; on
+pi0.5 the algorithm is reproduced, its numbers are not.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 
-import torch
+import numpy as np
 
 BINS = 201
 POSITIVE, NEGATIVE = "Advantage: positive", "Advantage: negative"
@@ -57,39 +58,36 @@ def returns_to_go(episode_rewards: Sequence[float]) -> list[float]:
     return out
 
 
-def bin_centers(bins: int = BINS, device=None) -> torch.Tensor:
-    return torch.linspace(-1.0, 0.0, bins, device=device)
+def bin_centers(bins: int = BINS) -> np.ndarray:
+    return np.linspace(-1.0, 0.0, bins, dtype=np.float32)
 
 
-def bin_index(returns: torch.Tensor, bins: int = BINS) -> torch.Tensor:
-    """The bin of a return in [-1, 0]: the nearest center."""
-    return ((returns + 1.0) * (bins - 1)).round().clamp(0, bins - 1).long()
+def bin_index(returns, bins: int = BINS) -> np.ndarray:
+    """The bin of a return in [-1, 0]: the nearest center (a tie to the even one)."""
+    return np.clip(np.rint((np.asarray(returns, dtype=np.float32) + np.float32(1.0)) * np.float32(bins - 1)), 0, bins - 1).astype(np.int64)
 
 
-def expected_value(logits: torch.Tensor) -> torch.Tensor:
+def _log_softmax(logits) -> np.ndarray:
+    z = np.asarray(logits, dtype=np.float64)
+    z = z - z.max(axis=-1, keepdims=True)
+    return z - np.log(np.exp(z).sum(axis=-1, keepdims=True))
+
+
+def expected_value(logits) -> np.ndarray:
     """The mean of the predicted distribution over the bins' centers."""
-    return torch.softmax(logits.float(), dim=-1) @ bin_centers(logits.shape[-1], logits.device)
+    logits = np.asarray(logits)
+    return (np.exp(_log_softmax(logits)) @ bin_centers(logits.shape[-1]).astype(np.float64)).astype(np.float32)
 
 
-def distributional_loss(logits: torch.Tensor, returns: torch.Tensor) -> torch.Tensor:
-    """Per sample: the cross-entropy between the predicted distribution and the return's bin (eq. 1)."""
-    return torch.nn.functional.cross_entropy(logits.float(), bin_index(returns, logits.shape[-1]), reduction="none")
+def distributional_loss(logits, returns) -> np.ndarray:
+    """Per sample: the cross-entropy between the predicted distribution and the return's bin (eq. 1).
 
-
-class DistributionalValueHead(torch.nn.Module):
-    """An MLP from a feature to the logits of the return's bins."""
-
-    def __init__(self, dim: int, hidden: tuple[int, ...] = (1024, 512, 256), bins: int = BINS):
-        super().__init__()
-        layers, last = [], dim
-        for width in hidden:
-            layers += [torch.nn.Linear(last, width), torch.nn.ReLU()]
-            last = width
-        layers.append(torch.nn.Linear(last, bins))
-        self.net = torch.nn.Sequential(*layers)
-
-    def forward(self, x):
-        return self.net(x)
+    These four are the definitions on the host, for the labels and the tests. The value function itself trains on
+    the host's model in the host's framework; its head and the same loss under autograd are
+    `flashrt_train.hosts.openpi.value`."""
+    logits = np.asarray(logits)
+    index = bin_index(returns, logits.shape[-1])
+    return (-np.take_along_axis(_log_softmax(logits), index[:, None], axis=-1)[:, 0]).astype(np.float32)
 
 
 def n_step_advantages(episode_rewards: Sequence[float], values: Sequence[float], n: int) -> list[float]:
@@ -110,7 +108,7 @@ def thresholds(advantages: Sequence[float], tasks: Sequence, positive_share: flo
     by_task: dict = {}
     for a, task in zip(advantages, tasks):
         by_task.setdefault(task, []).append(float(a))
-    return {task: float(torch.quantile(torch.tensor(v, dtype=torch.float64), 1.0 - positive_share)) for task, v in by_task.items()}
+    return {task: float(np.quantile(np.asarray(v, dtype=np.float64), 1.0 - positive_share)) for task, v in by_task.items()}
 
 
 def indicators(advantages: Sequence[float], tasks: Sequence, threshold: dict) -> list[bool]:
@@ -137,19 +135,21 @@ def flow_time(uniform: float) -> float:
     return float(uniform) ** (2.0 / 3.0) * 0.999 + 0.001
 
 
-def flow_matching_point(action: torch.Tensor, noise: torch.Tensor, time: torch.Tensor):
+def flow_matching_point(action, noise, time):
     """The supervised sample of an action at a time (per sample): the point `(1 - t) a + t eps` and the velocity the
-    policy should return there, `eps - a` (the conventions of `flow`)."""
-    t = time.reshape(-1, *([1] * (action.dim() - 1))).to(action.dtype)
+    policy should return there, `eps - a` (the conventions of `flow`). Host arrays."""
+    action, noise = np.asarray(action), np.asarray(noise)
+    t = np.asarray(time, dtype=action.dtype).reshape(-1, *([1] * (action.ndim - 1)))
     return (1.0 - t) * action + t * noise, noise - action
 
 
-def flow_matching_loss(velocity: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+def flow_matching_loss(velocity, target) -> np.ndarray:
     """Per sample: the mean squared error over the chunk's elements."""
-    return ((velocity.float() - target.float()) ** 2).flatten(1).mean(dim=1)
+    d = np.asarray(velocity, dtype=np.float32) - np.asarray(target, dtype=np.float32)
+    return (d * d).reshape(len(d), -1).mean(axis=1)
 
 
-def guided(v_plain: torch.Tensor, v_marked: torch.Tensor, beta: float) -> torch.Tensor:
+def guided(v_plain, v_marked, beta: float):
     """The velocity of the policy sharpened towards the mark (eq. 12-13): the density `p(a|o) (p(a|I,o) / p(a|o))^beta`
     has the score, and so the velocity, `v + beta (v_I - v)`. beta = 1 is the marked policy, 0 the unmarked one."""
     return v_plain + beta * (v_marked - v_plain)

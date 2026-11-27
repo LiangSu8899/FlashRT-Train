@@ -29,11 +29,11 @@ import json
 import time
 
 import numpy as np
-import torch
 
 import os
 import shutil
 
+from flashrt_train import device as arrays
 from flashrt_train import native, train_state
 from flashrt_train.rl import group, recap, weights
 from flashrt_train.rl.draws import Draws
@@ -77,7 +77,6 @@ def parse():
 def run(args, link):
     world, rank, root = link.world, link.rank, link.root
     devices = [int(d) for d in args.devices.split(",")]
-    dev = torch.device("cuda", devices[rank])
     per_rank = args.global_batch // world
     if args.global_batch % world or per_rank % args.micro_batch:
         raise SystemExit(f"a global batch of {args.global_batch} is not {world} devices x whole micro-batches of {args.micro_batch}")
@@ -96,6 +95,7 @@ def run(args, link):
     trainer = native.Trainer(args.checkpoint, objective="flow_matching", adamw=args.adamw, text_tokens=args.text_tokens,
                              suffix_len=args.horizon, cameras=2, max_grad_norm=float(backwards), device=devices[rank],
                              arena_bytes=int(args.arena_gib * (1 << 30)))
+    held = {}  # device arrays by micro-batch size
     if args.weights_in:
         weights.load(trainer, args.weights_in)
     if world > 1:
@@ -166,13 +166,18 @@ def run(args, link):
                 texts.append(recap.marked_prompt(text[int(data.task[j])], mark_of(j) if keep else None))
                 times[b] = recap.flow_time(draws.uniform(recap.TIME, (SAMPLES, j), epoch))
                 noise[b] = draws.normal(recap.TARGET_NOISE, (SAMPLES, j), epoch, (args.horizon, ACTION_DIM))
-            frames = data.frames(rows)
-            images = [device_images(frames["image"], dev), device_images(frames["wrist_image"], dev)]
+            frames, n = data.frames(rows), len(part)
+            if n not in held:  # a micro-batch's device arrays, kept and reused
+                size = frames["image"].shape[1:3]
+                held[n] = {"pixels": arrays.Array(trainer, (n, *size, 3), np.uint8),
+                           "images": [arrays.Array(trainer, (n, 3, *size), arrays.BF16) for _ in range(2)],
+                           "tokens": arrays.Array(trainer, (n, args.text_tokens), np.int64),
+                           "actions": arrays.Array(trainer, (n, args.horizon, ACTION_DIM)), "noise": arrays.Array(trainer, (n, args.horizon, ACTION_DIM))}
+            on = held[n]
+            images = [device_images(trainer, frames[key], out=on["images"][slot], pixels=on["pixels"]) for slot, key in enumerate(("image", "wrist_image"))]
             tokens, masks = prompts(texts)
-            tokens = torch.from_numpy(tokens).to(dev)
-            actions = torch.from_numpy(model_actions(data.action_chunks(rows, args.horizon), q01, q99, ACTION_DIM)).to(dev).contiguous()
-            eps = torch.from_numpy(noise).to(dev).contiguous()
-            r = trainer.forward_backward(images, tokens, masks, actions, eps, actions_dtype="f32", time=times)
+            actions = on["actions"].set(model_actions(data.action_chunks(rows, args.horizon), q01, q99, ACTION_DIM))
+            r = trainer.forward_backward(images, on["tokens"].set(tokens), masks, actions, on["noise"].set(noise), actions_dtype="f32", time=times)
             loss += r.loss_mean * len(part) / per_rank
         result = trainer.optimizer_step(lr)
         losses = link.gather(loss)
@@ -196,7 +201,7 @@ def run(args, link):
     trainer.synchronize()
     if root and args.weights_out:
         weights.save(trainer, args.weights_out, extra={"steps": args.steps, "marks": args.marks, "data": args.data, "seed": args.seed})
-        free, total = torch.cuda.mem_get_info(dev)
+        free, total = trainer.device_memory()
         print(f"parameters -> {args.weights_out}  ({time.time() - t0:.0f} s; {(total - free) / 2**30:.1f} GiB of device {devices[rank]} in use)", flush=True)
 
 

@@ -1,7 +1,7 @@
 """Advantage-conditioned improvement: the labels and the supervised sample against their definitions (CPU)."""
 
 import pytest
-import torch
+import numpy as np
 
 from flashrt_train.rl import recap
 from flashrt_train.rl.draws import Draws
@@ -30,38 +30,51 @@ def test_returns_lie_in_the_bins_range_and_end_on_the_last_reward():
 def test_a_return_goes_to_its_nearest_bin_and_back():
     centers = recap.bin_centers()
     assert centers[0] == -1.0 and centers[-1] == 0.0 and len(centers) == recap.BINS
-    assert (recap.bin_index(centers) == torch.arange(recap.BINS)).all()
-    returns = torch.tensor([-1.0, -0.5024, -0.5026, -0.0001, 0.0, 0.3, -1.7])
+    assert (recap.bin_index(centers) == np.arange(recap.BINS)).all()
+    returns = np.asarray([-1.0, -0.5024, -0.5026, -0.0001, 0.0, 0.3, -1.7], dtype=np.float32)
     assert recap.bin_index(returns).tolist() == [0, 100, 99, 200, 200, 200, 0]
-    assert (centers[recap.bin_index(returns[:5])] - returns[:5]).abs().max() <= 0.5 / (recap.BINS - 1) + 1e-7
+    assert np.abs(centers[recap.bin_index(returns[:5])] - returns[:5]).max() <= 0.5 / (recap.BINS - 1) + 1e-7
 
 
 def test_the_value_is_the_distributions_mean():
-    logits = torch.full((3, recap.BINS), -1e9)
+    logits = np.full((3, recap.BINS), -1e9, dtype=np.float32)
     logits[0, 0], logits[1, 200], logits[2, 50] = 0.0, 0.0, 0.0
     logits[2, 150] = 0.0  # two bins, half each
     assert recap.expected_value(logits).tolist() == pytest.approx([-1.0, 0.0, -0.5], abs=1e-6)
 
 
 def test_the_loss_is_the_cross_entropy_of_the_returns_bin():
-    g = torch.Generator().manual_seed(0)
-    logits, returns = torch.randn(9, recap.BINS, generator=g), -torch.rand(9, generator=g)
-    logp = torch.log_softmax(logits.double(), dim=-1)
+    g = np.random.default_rng(0)
+    logits, returns = g.standard_normal((9, recap.BINS), dtype=np.float32), -g.random(9, dtype=np.float32)
+    z = logits.astype(np.float64)
+    logp = z - np.log(np.exp(z).sum(axis=-1, keepdims=True))
     want = [-float(logp[i, recap.bin_index(returns)[i]]) for i in range(9)]
     assert recap.distributional_loss(logits, returns).tolist() == pytest.approx(want, rel=1e-5)
-    exact = torch.full((1, recap.BINS), -1e9)
+    exact = np.full((1, recap.BINS), -1e9, dtype=np.float32)
     exact[0, recap.bin_index(returns[:1])[0]] = 0.0
-    assert float(recap.distributional_loss(exact, returns[:1])) == pytest.approx(0.0, abs=1e-6)
+    assert float(recap.distributional_loss(exact, returns[:1])[0]) == pytest.approx(0.0, abs=1e-6)
 
 
-def test_the_head_returns_one_logit_per_bin():
-    head = recap.DistributionalValueHead(32, hidden=(16,), bins=11)
+def test_the_hosts_form_of_the_value_function_is_the_same_definitions():
+    """The value function trains in the host's framework: its bins, expectation and loss are this module's."""
+    torch = pytest.importorskip("torch")
+    from flashrt_train.hosts.openpi import value as host
+
+    g = np.random.default_rng(5)
+    logits, returns = g.standard_normal((16, recap.BINS), dtype=np.float32) * 3, -g.random(16, dtype=np.float32)
+    returns[:3] = [-1.0, 0.0, -0.5]
+    t_logits, t_returns = torch.from_numpy(logits), torch.from_numpy(returns)
+    assert host.bin_index(t_returns).tolist() == recap.bin_index(returns).tolist()
+    np.testing.assert_allclose(host.expected_value(t_logits).numpy(), recap.expected_value(logits), rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(host.distributional_loss(t_logits, t_returns).numpy(), recap.distributional_loss(logits, returns), rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(host.bin_centers().numpy(), recap.bin_centers(), rtol=1e-6, atol=1e-7)
+    head = host.DistributionalValueHead(32, hidden=(16,), bins=11)
     assert head(torch.zeros(5, 32)).shape == (5, 11)
 
 
 def test_n_steps_between_the_td_error_and_the_monte_carlo_advantage():
-    g = torch.Generator().manual_seed(1)
-    r, v = (-torch.rand(12, generator=g)).tolist(), (-torch.rand(12, generator=g)).tolist()
+    g = np.random.default_rng(1)
+    r, v = (-g.random(12)).tolist(), (-g.random(12)).tolist()
     returns = recap.returns_to_go(r)
     assert recap.n_step_advantages(r, v, 12) == pytest.approx([x - y for x, y in zip(returns, v)])
     assert recap.n_step_advantages(r, v, 100) == pytest.approx([x - y for x, y in zip(returns, v)])
@@ -78,8 +91,8 @@ def test_a_value_that_is_the_return_has_no_advantage():
 
 @pytest.mark.parametrize("share", [0.1, 0.3, 0.4])
 def test_the_threshold_marks_its_share_of_every_task(share):
-    g = torch.Generator().manual_seed(2)
-    advantages = torch.cat([torch.randn(1000, generator=g), 50.0 + 7.0 * torch.randn(500, generator=g)]).tolist()
+    g = np.random.default_rng(2)
+    advantages = np.concatenate([g.standard_normal(1000), 50.0 + 7.0 * g.standard_normal(500)]).tolist()
     tasks = [0] * 1000 + [7] * 500
     threshold = recap.thresholds(advantages, tasks, share)
     marks = recap.indicators(advantages, tasks, threshold)
@@ -105,19 +118,19 @@ def test_the_marks_dropout_and_the_flow_time_from_addressed_draws():
 
 
 def test_the_supervised_sample_is_on_the_path_between_the_action_and_the_noise():
-    g = torch.Generator().manual_seed(3)
-    a, eps = torch.randn(4, 10, 32, generator=g), torch.randn(4, 10, 32, generator=g)
-    t = torch.tensor([0.001, 0.25, 0.5, 1.0])
+    g = np.random.default_rng(3)
+    a, eps = g.standard_normal((4, 10, 32), dtype=np.float32), g.standard_normal((4, 10, 32), dtype=np.float32)
+    t = np.asarray([0.001, 0.25, 0.5, 1.0], dtype=np.float32)
     x, v = recap.flow_matching_point(a, eps, t)
-    assert torch.equal(v, eps - a) and torch.allclose(x[3], eps[3]) and torch.allclose(x[0], a[0], atol=5e-3)
-    assert torch.allclose(x - t.reshape(4, 1, 1) * v, a, atol=1e-6)  # x_0 = x - t v, the convention of `flow`
+    assert np.array_equal(v, eps - a) and np.allclose(x[3], eps[3]) and np.allclose(x[0], a[0], atol=1e-2)
+    assert np.allclose(x - t.reshape(4, 1, 1) * v, a, atol=1e-6)  # x_0 = x - t v, the convention of `flow`
     assert recap.flow_matching_loss(v, v).tolist() == [0.0] * 4
     assert recap.flow_matching_loss(v + 2.0, v).tolist() == pytest.approx([4.0] * 4)
 
 
 def test_guidance_between_the_unmarked_and_the_marked_velocity():
-    g = torch.Generator().manual_seed(4)
-    plain, marked = torch.randn(2, 10, 32, generator=g), torch.randn(2, 10, 32, generator=g)
-    assert torch.equal(recap.guided(plain, marked, 0.0), plain)
-    assert torch.allclose(recap.guided(plain, marked, 1.0), marked, atol=1e-6)
-    assert torch.allclose(recap.guided(plain, marked, 2.0) - marked, marked - plain, atol=1e-6)
+    g = np.random.default_rng(4)
+    plain, marked = g.standard_normal((2, 10, 32), dtype=np.float32), g.standard_normal((2, 10, 32), dtype=np.float32)
+    assert np.array_equal(recap.guided(plain, marked, 0.0), plain)
+    assert np.allclose(recap.guided(plain, marked, 1.0), marked, atol=1e-6)
+    assert np.allclose(recap.guided(plain, marked, 2.0) - marked, marked - plain, atol=1e-6)

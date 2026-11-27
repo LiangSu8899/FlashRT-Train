@@ -24,7 +24,6 @@ import multiprocessing
 import queue
 
 import numpy as np
-import torch
 
 
 class Link:
@@ -105,22 +104,20 @@ def round_report(buffer, first_row: int, rows_of: dict, steps: dict, success: di
         for d, row in enumerate(rows):
             decision[row - first_row], env[row - first_row] = d, env_ids[i]
         if rows and rows[-1] in buffer.after:
-            after[env_ids[i]] = buffer.after[rows[-1]].cpu().numpy()
-    return {"decision": decision, "env": env, "feat": buffer.feat[first_row:buffer.n].cpu().numpy(),
-            "reward": buffer.reward[first_row:buffer.n].cpu().numpy(), "after": after,
+            after[env_ids[i]] = np.asarray(buffer.after[rows[-1]], dtype=np.float32)
+    return {"decision": decision, "env": env, "feat": buffer.feat[first_row:buffer.n].numpy(),
+            "reward": buffer.reward[first_row:buffer.n].copy(), "after": after,
             "steps": {env_ids[i]: steps[i] for i in rows_of}, "success": {env_ids[i]: bool(success[i]) for i in rows_of}}
 
 
-def merge_round(ledger, reports: list, value_head, *, gamma: float, lam: float, max_steps: int) -> list:
+def merge_round(ledger, reports: list, values_of, *, gamma: float, lam: float, max_steps: int) -> list:
     """Rank 0: the ranks' rows of one round into the ledger, in the order one process would have written them (by
-    decision, then by environment), their values and their episodes' returns. Returns, per rank, the ledger's row of
-    each of the rank's rows."""
+    decision, then by environment), their values (`values_of`, as `RolloutBuffer.set_values` takes it) and their
+    episodes' returns. Returns, per rank, the ledger's row of each of the rank's rows."""
     decision = np.concatenate([r["decision"] for r in reports])
     env = np.concatenate([r["env"] for r in reports])
     order = np.lexsort((env, decision))
-    dev = ledger.feat.device
-    first = ledger.append_features(torch.from_numpy(np.concatenate([r["feat"] for r in reports])[order]).to(dev),
-                                   torch.from_numpy(np.concatenate([r["reward"] for r in reports])[order]).to(dev))
+    first = ledger.append_features(np.concatenate([r["feat"] for r in reports])[order], np.concatenate([r["reward"] for r in reports])[order])
     place = np.empty(len(order), dtype=np.int64)
     place[order] = first + np.arange(len(order))
     rows_of = {}
@@ -130,16 +127,16 @@ def merge_round(ledger, reports: list, value_head, *, gamma: float, lam: float, 
     for r in reports:
         steps.update(r["steps"])
         for e, feat in r["after"].items():
-            ledger.after[rows_of[e][-1]] = torch.from_numpy(feat).to(dev)
-    ledger.set_values(value_head, first=first)
+            ledger.after[rows_of[e][-1]] = feat
+    ledger.set_values(values_of, first=first)
     ledger.close_episodes(rows_of, steps, gamma=gamma, lam=lam, max_steps=max_steps)
     bounds = np.cumsum([0] + [len(r["decision"]) for r in reports])
     return [place[bounds[k]:bounds[k + 1]] for k in range(len(reports))]
 
 
-def local_rows(count: int, places, device):
+def local_rows(count: int, places) -> np.ndarray:
     """For a rank whose rows stand at `places` in the ledger: the map from a ledger row to the rank's row (-1 where
     the row is another rank's)."""
-    local_of = torch.full((count,), -1, dtype=torch.long, device=device)
-    local_of[torch.as_tensor(places, dtype=torch.long, device=device)] = torch.arange(len(places), device=device)
+    local_of = np.full(count, -1, dtype=np.int64)
+    local_of[np.asarray(places, dtype=np.int64)] = np.arange(len(places))
     return local_of

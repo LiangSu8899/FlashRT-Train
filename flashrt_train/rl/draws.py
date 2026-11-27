@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import numpy as np
 
-NOISE, STEP_NOISE, STEP_INDEX = 0, 1, 2
+NOISE, STEP_NOISE, STEP_INDEX, VALUE_INIT, ORDER = 0, 1, 2, 3, 4  # streams: what a draw is
 
 
 class Draws:
@@ -41,3 +41,8 @@ class Draws:
         """An integer in [0, n) shared by every episode of a collection round at the same decision index (the
         sampler takes one schedule per batch)."""
         return int(self._generator(STEP_INDEX, round_key[0], round_key[1], decision).integers(0, n))
+
+    def permutation(self, key: tuple[int, int], index: int, n: int) -> np.ndarray:
+        """A permutation of [0, n) for one use (`key`, counted by `index`): the order an update reads an iteration's
+        rows in."""
+        return self._generator(ORDER, key[0], key[1], index).permutation(n).astype(np.int64)

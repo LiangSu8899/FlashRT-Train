@@ -2,8 +2,8 @@
 
 import numpy as np
 import pytest
-import torch
 
+from flashrt_train import device
 from flashrt_train.rl import group
 from flashrt_train.rl.buffer import RolloutBuffer
 
@@ -14,34 +14,34 @@ CUT = (1, 4)  # the episodes the step limit cut: they leave a feature past their
 def collect(envs, generator_of, capacity=32):
     """What a collector leaves for these environments' round: rows by decision, then by environment; an episode's
     features and rewards depend on the episode alone."""
-    buf = RolloutBuffer(capacity, 2, 3, 4, "cpu")
+    buf = RolloutBuffer(capacity, 2, 3, 4, None)
     rows_of, drawn = {j: [] for j in range(len(envs))}, {e: generator_of(e) for e in envs}
     for d in range(max(LENGTHS[e] for e in envs)):
         active = [j for j, e in enumerate(envs) if d < LENGTHS[e]]
-        feat = torch.stack([torch.randn(4, generator=drawn[envs[j]]) for j in active])
-        row0 = buf.append(torch.zeros(len(active), 2, 3), torch.zeros(len(active), 2, 3), torch.zeros(len(active), 2, 3), 1, feat)
+        feat = np.stack([drawn[envs[j]].standard_normal(4, dtype=np.float32) for j in active])
+        zeros = device.from_numpy(None, np.zeros((len(active), 2, 3), dtype=np.float32))
+        row0 = buf.append(zeros, zeros, zeros, 1, device.from_numpy(None, feat))
         for k, j in enumerate(active):
             rows_of[j].append(row0 + k)
             buf.reward[row0 + k] = 5.0 if d == LENGTHS[envs[j]] - 1 and envs[j] not in CUT else 0.0
     for j, e in enumerate(envs):
         if e in CUT:
-            buf.after[rows_of[j][-1]] = torch.randn(4, generator=drawn[e])
+            buf.after[rows_of[j][-1]] = drawn[e].standard_normal(4, dtype=np.float32)
     steps = {j: 10 * LENGTHS[e] for j, e in enumerate(envs)}
     return buf, rows_of, steps, {j: envs[j] not in CUT for j in range(len(envs))}
 
 
 @pytest.mark.parametrize("world", [1, 2, 3])
 def test_the_ledger_is_one_process_buffer(world):
-    torch.manual_seed(0)
-    head = torch.nn.Linear(4, 1)
-    value = lambda feat: head(feat)[:, 0]  # noqa: E731
-    generator_of = lambda e: torch.Generator().manual_seed(100 + e)  # noqa: E731
+    w = np.random.default_rng(0).standard_normal(4).astype(np.float32)
+    value = lambda feat: feat.numpy() @ w + np.float32(0.1)  # noqa: E731
+    generator_of = lambda e: np.random.default_rng(100 + e)  # noqa: E731
     everyone = sorted(LENGTHS)
     one, rows_of, steps, _ = collect(everyone, generator_of)
     one.set_values(value)
     one.close_episodes(rows_of, steps, gamma=0.99, lam=0.95, max_steps=50)
 
-    ledger = RolloutBuffer(32, 0, 0, 4, "cpu")
+    ledger = RolloutBuffer(32, 0, 0, 4, None)
     reports, buffers = [], []
     for rank in range(world):
         mine = group.share(len(everyone), rank, world)
@@ -50,15 +50,16 @@ def test_the_ledger_is_one_process_buffer(world):
         reports.append(group.round_report(buf, 0, rows, stp, success, mine))
     places = group.merge_round(ledger, reports, value, gamma=0.99, lam=0.95, max_steps=50)
     assert ledger.n == one.n == sum(LENGTHS.values())
-    for name in ("feat", "reward", "value", "advantage", "returns", "weight"):
-        assert torch.equal(getattr(ledger, name)[:one.n], getattr(one, name)[:one.n]), name
+    assert np.array_equal(ledger.feat.numpy()[:one.n], one.feat.numpy()[:one.n])
+    for name in ("reward", "value", "advantage", "returns", "weight"):
+        assert np.array_equal(getattr(ledger, name)[:one.n], getattr(one, name)[:one.n]), name
     assert sorted(ledger.after) == sorted(one.after) and ledger.after_value == one.after_value
     seen = np.concatenate(places)
     assert sorted(seen.tolist()) == list(range(one.n))
     for rank, buf in enumerate(buffers):  # a rank's row and its place hold the same feature
-        assert torch.equal(buf.feat[:buf.n], ledger.feat[torch.from_numpy(places[rank])])
-        local_of = group.local_rows(one.n, places[rank], "cpu")
-        assert int((local_of >= 0).sum()) == buf.n and torch.equal(local_of[torch.from_numpy(places[rank])], torch.arange(buf.n))
+        assert np.array_equal(buf.feat.numpy()[:buf.n], ledger.feat.numpy()[places[rank]])
+        local_of = group.local_rows(one.n, places[rank])
+        assert int((local_of >= 0).sum()) == buf.n and np.array_equal(local_of[places[rank]], np.arange(buf.n))
     if world == 1:
         assert places[0].tolist() == list(range(one.n))
 

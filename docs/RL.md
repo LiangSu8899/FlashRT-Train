@@ -3,7 +3,12 @@
 The engine's policy schedule ([POLICY.md](POLICY.md)) gives a rollout and an
 update that share one arithmetic. `flashrt_train.rl` is the host side built on
 it: the algorithm, the buffers, the checks an iteration runs on itself. It
-uses nothing of the engine but `flashrt_train.native.Trainer`.
+reaches the engine through `flashrt_train.native` alone, and it has no tensor
+framework under it: what the engine reads lives on the device in
+`flashrt_train.device.Array`s, the loss between the update's forward and its
+backward is the engine's own stated arithmetic, the critic is an engine head,
+and the rest is numpy. The loop's process imports numpy, and SentencePiece for
+the prompt.
 
 This page states which paper each piece comes from, where the papers are
 silent or disagree with themselves, and what this package does there.
@@ -43,11 +48,11 @@ and `tests/rl/test_flow.py` checks the coefficients against it.
 | Euler step of the flow ODE | `flow.flow_schedule(steps)`: `a = 1`, `b = -d` |
 | flow-SDE transition (πRL eq. 8–9): mean `x - d v - σ² d / (2t) · x_1`, std `σ √d`, `σ = level · √(t / (1 - t))` | `flow.flow_schedule(steps, level)` as `x' = a x + b v + s ε` |
 | one stochastic step per environment step, the rest deterministic (πRL § 4.2.3) | `flow.one_stochastic_step`, drawn in `collect.Collector.episodes` |
-| log-probability of the scored transition | `flow.log_prob_elements`, `flow.joint_log_prob` |
+| log-probability of the scored transition | `Trainer.flow_log_prob` in the engine; `flow.log_prob_elements`, `flow.joint_log_prob` are the same arithmetic on the host |
 | a chunk is one decision; its reward is the chunk's (πRL § 4.3.1) | `collect.Collector.episodes`, `buffer.RolloutBuffer` |
 | GAE (πRL eq. 13) | `returns.gae` |
-| clipped objective and ratio (πRL eq. 14–15) | `ppo.surrogate` |
-| critic on the language model's output (πRL § 4.3.2, π0.5) | `Trainer.policy_prefix_features`, `value.ValueHead` |
+| clipped objective and ratio (πRL eq. 14–15) | `Trainer.flow_ppo_backward` in the engine (the surrogate and its gradient at the velocity); `ppo.surrogate`, `ppo.surrogate_gradient` on the host |
+| critic on the language model's output (πRL § 4.3.2, π0.5) | `Trainer.policy_prefix_features`, `native.ValueHead` (started by `value.initial_values`) |
 | the action expert trains, the prefix does not (πRL app. B.2) | `Trainer(frozen=["paligemma."])` |
 | the prefix computed once per observation (π0 app.) | kept through the update as well: `records.Records`, `ppo.Transitions.forward` |
 
@@ -67,7 +72,8 @@ Each is an argument or a small function, not a property of the engine.
 | an episode cut by the step limit | an end (no bootstrap) | bootstrap from the critic's value of the observation after the last chunk (`Collector(bootstrap=True)`: one more prefix per cut episode) |
 | weighting of decisions | every episode weighs the same | every decision weighs the same |
 | value loss | Huber, clipped to the rollout's value | plain squared error |
-| critic head | MLP (1024, 512, 256) on the mean valid prefix token | distributional |
+| critic head | MLP (1024, 512, 256) on the mean valid prefix token, started uniformly in ±1/√(fan in) from addressed draws | distributional |
+| advantage normalization's arithmetic | fp32 advantages, mean and deviation in fp64, the result rounded to fp32 | a device reduction (its order belongs to the framework that runs it) |
 | gradient clipping | policy and critic each at norm 1 | jointly |
 | reward at success | 5 (the paper states 1) | 1 |
 | optimizer precision | fp32 master weights under the bf16 model | the host's in-place bf16 AdamW |
@@ -98,12 +104,25 @@ divides by is then the rollout's own log-probability, and nothing is rescored
 or reweighted. The host keeps its half of that:
 
 - the mean of the transition is formed as the engine forms it, `a x + b v`;
-- a transition's log-probability is added up in a fixed order
-  (`flow.joint_log_prob`), in the rollout and in the update alike. A
-  framework's own reduction over a short batch is not always the bits of the
-  same rows reduced inside a long one;
+- a transition's log-probability is added up in a fixed order, pair by pair,
+  in the rollout and in the update alike. A framework's own reduction over a
+  short batch is not always the bits of the same rows reduced inside a long
+  one;
 - the readings use the quantity the update consumes, not a quantity upstream
   of it.
+
+The loss itself is the engine's (`Trainer.flow_log_prob`,
+`Trainer.flow_ppo_backward`), stated operation by operation: every product,
+sum and quotient rounded on its own in fp32, in the order a tensor framework
+evaluates the same expression and its autograd walks back through it. A host
+that forms the loss in such a framework gets the engine's gradient at the
+velocity bit for bit, signed zeros included, and where the two branches of
+the clipped objective tie (every decision, before a parameter moves) each
+passes half. `tests/native/test_policy_update` holds the kernels to a host
+evaluation of that arithmetic and `tools/policy_update_check.py` to torch's
+evaluation and autograd on the same device, each with a control that must
+differ; `flow.py`, `ppo.py` and `value.py` carry the same formulas in numpy
+for the closed-form tests.
 
 `readings.replay_check` runs before the first step of every iteration:
 velocity elements that differ, and the log-ratio as the update forms it. Both
@@ -125,15 +144,17 @@ defect; the right is where it cannot happen here, or the check that shows it.
 | optimizer steps smaller than half a bf16 spacing are rounded away, so most of the trained weights never move while the loss and the gradients look normal | fp32 master weights by default; `tools/policy_accumulation.py` and the first iteration's line report the share of stored values that changed |
 | a learning rate or noise level tuned while most weights were frozen by rounding is carried over to an optimizer that moves them | the two optimizers are separate arms, never one recipe; a recipe is quoted with its optimizer |
 | the critic's gradient reaches features the policy shares | the critic reads features the engine returned as values; there is no graph between them |
+| a value depends on the batch it was computed in, so the rollout's value and the update's differ for the same feature | the critic's layers run one algorithm whatever the row count: a row alone is the row among a thousand, bit for bit (`tests/native/test_policy_update`) |
 | conditional log-probabilities of a denoising chain are averaged instead of added, which takes a root of the ratio and loosens the clip | one scored transition per decision, its elements added; a chain's joint probability, when a method needs it, is the sum of its transitions and is tested as such |
 | a trajectory's noise depends on a global stream's position, so it changes with the batch it was merged into | every draw is addressed by seed, purpose, episode and decision (`draws.Draws`); `examples/ppo_libero.py --batch-check` |
 | the training loss converges and the policy fails in the environment | the same adapter and schedule serve evaluation and rollout; an evaluation runs before the first update |
 
 ## Randomness
 
-A rollout's draws (the initial noise, which step is stochastic, that step's
-noise) are functions of the run's seed and of what they are for, not of a
-stream's position: `draws.Draws` addresses a counter-based generator by
+A run's draws (the initial noise, which step is stochastic, that step's
+noise, the critic's starting weights, the order an update reads an
+iteration's rows in) are functions of the run's seed and of what they are
+for, not of a stream's position: `draws.Draws` addresses a counter-based generator by
 (seed, purpose) and (episode key, decision index). With a width-invariant
 engine the policy's part of a trajectory is then a function of the weights,
 the observations and the key alone, whatever shares the batch, and a
@@ -170,14 +191,14 @@ per-sample coefficients in the engine.
 
 ```
 flashrt_train/rl/
-  flow.py       schedule, flow-SDE transition, log-probability
+  flow.py       schedule, flow-SDE transition, log-probability (the host's form of the engine's)
   draws.py      addressed random draws
   collect.py    episodes from a pool of environments
-  records.py    kept prefixes between the rollout and the update
+  records.py    kept prefixes between the rollout and the update: on the device, or in page-locked host memory
   buffer.py     an iteration's transitions, GAE at episode end
   returns.py    GAE, advantage normalization
-  value.py      critic head, value loss
-  ppo.py        the likelihood-ratio update
+  value.py      the critic head's start, the value loss as a formula
+  ppo.py        the likelihood-ratio update: engine calls per micro-batch, nothing back to the host until the step
   recap.py      advantage-conditioned improvement: reward, return bins, n-step advantage, marks
   experience.py episodes kept frame by frame: demonstrations and rollouts as one kind of data
   weights.py    a policy's parameters between a training stage and a rollout
@@ -185,7 +206,10 @@ flashrt_train/rl/
   checkpoint.py the run's state between two iterations
   group.py      the loop on several devices: what the ranks tell each other
   phases.py     wall time by phase
-  envs/libero/  simulator processes behind pipes; pi0.5's LIBERO conventions
+  envs/views.py     a flow policy over camera views and a prompt: the device side of an observation
+  envs/libero/      simulator processes behind pipes; pi0.5's LIBERO conventions
+  envs/synthetic/   no simulator: episodes of addressed length, views of addressed pixels (checks and timings)
+flashrt_train/device.py   arrays on the trainer's device, allocated and copied through the C ABI
 examples/
   ppo_libero.py           arguments and wiring
   eval_libero.py          success rate of a checkpoint, episode by episode
@@ -199,7 +223,9 @@ tools/
 tests/rl/         closed-form tests of the pieces above (CPU)
 ```
 
-`flashrt_train.rl` imports torch and nothing of a simulator;
+`flashrt_train.rl` imports numpy and nothing of a simulator
+(`recap.py`, whose value function trains on the host's model, is the one
+module that imports torch, and only its own stages load it);
 `flashrt_train.rl.envs.libero` adds SentencePiece in the trainer's process,
 and the simulator runs in its own Python (`envs/libero/server.py`).
 
@@ -219,9 +245,15 @@ need for a chunk: with too few environments a turn still waits for the
 simulators, and with more groups than that the batches get small and the
 policy slower per sample.
 
-The critic's values are set after a round (`buffer.RolloutBuffer.set_values`),
-from the stored features in chunks of a fixed size, so a value does not depend
-on the batch its decision was served in.
+The critic's values are set after a round (`buffer.RolloutBuffer.set_values`)
+from the stored features; the head computes a row the same way in any batch,
+so a value does not depend on the batch its decision was served in.
+
+A decision's prefix records go from the engine straight into the store's rows
+on the device (`records.Records`, `--records device`), and a micro-batch of
+them is picked there by index. `--records host` keeps them in page-locked
+host memory instead, for a device that has no room for an iteration's
+records: the same bits, a copy each way.
 
 ## Stopping and resuming
 
@@ -229,12 +261,12 @@ on the batch its decision was served in.
 between two iterations: the trained parameters as stored, the optimizer's
 state of each (AdamW's two moments and, with fp32 master weights, the master
 copy the stored value is the rounding of; `Trainer.read_state`), the step
-count, the critic and its optimizer. The bytes go between the device and the
-file through host memory, so a checkpoint allocates nothing on the device, and
-on the host they are one buffer: released, it goes back to the system, where a
-buffer per parameter and state would stay with the process's allocator (several
-times the checkpoint's size, in a process that otherwise holds under a
-gigabyte). There is no generator state to keep,
+count, the critic and its optimizer's state. The file is a safetensors
+container: the parameters as tensors of their own dtype and shape, the states
+as byte tensors. The bytes go between the device and the file through one
+small host buffer, a range at a time, so a checkpoint allocates nothing on the
+device and the host never holds more than that buffer. There is no generator
+state to keep,
 because nothing in the loop draws from a stream: the noise, the stochastic
 step and the initial state of every episode are addressed. A run resumed at
 iteration k is the run that did not stop, field for field.
@@ -384,7 +416,18 @@ leaf operations are printed under each table (`native.profile_report`).
 
 ```
 PYTHONPATH=. python -m pytest tests/rl          # formulas, CPU
+build/tests/test_policy_update                  # the update's arithmetic and the critic head, GPU, no checkpoint
+FRT_TRAIN_LIB=build/libflashrt_train.so python tools/policy_update_check.py --checkpoint $CKPT   # the same against torch on the device
+FRT_TRAIN_LIB=build/libflashrt_train.so python tools/policy_iteration.py --checkpoint $CKPT      # iterations of the loop, no simulator
 ```
+
+`tools/policy_iteration.py` runs the loop on `envs/synthetic` and prints a
+digest of everything an iteration computed (the rollout's fields, the
+rollout's log-probabilities, the parameters after the update): two builds or
+two record placements of one arithmetic print the same lines (another
+micro-batch size is another order of the gradient's sum, and prints other
+parameters). With `--phases` it prints where an iteration's time goes without
+a simulator in the way.
 
 The gates that need a checkpoint and a device are the policy schedule's
 ([POLICY.md](POLICY.md), `tools/policy_loop.py`, `tools/policy_accumulation.py`);

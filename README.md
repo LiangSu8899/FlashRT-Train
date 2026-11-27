@@ -172,6 +172,10 @@ choice by choice. Around the algorithm:
 - **The prefix computed once.** A transition's prefix is kept as a record and
   the update evaluates the action expert against it, on one device or as a
   data-parallel group whose records never move.
+- **No tensor framework under the loop.** The surrogate, its gradient and the
+  critic are the engine's, stated operation by operation and held bit for bit
+  to a framework's evaluation of the same expressions; the buffers live on the
+  device through the C ABI; the rest is numpy.
 
 [examples/ppo_libero.py](examples/ppo_libero.py) is the loop on LIBERO;
 `tests/rl` holds the formula tests (CPU). Usage in
@@ -307,7 +311,8 @@ device and in a group.
 ```
 native/        C++/CUDA engine: shared semantic contract, per-target bundles, C ABI
 flashrt_train/ Python package: frontends (torch, jax); data/ = frame cache, GPU augmentation, prefetch;
-               rl/ = on-policy improvement; train_state = a run's state saved and restored
+               rl/ = on-policy improvement (numpy and the engine, no tensor framework); device = arrays on the
+               trainer's device through the C ABI; train_state = a run's state saved and restored
 examples/      loops over the packages (on-policy fine-tuning and evaluation on LIBERO)
 tests/         kernel-level and step-level tests against the host reference; formula tests of rl/
 tools/         host reference dumps, the sigma-level assessment, the policy schedule's gates

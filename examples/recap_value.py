@@ -33,6 +33,7 @@ import time
 import numpy as np
 import torch
 
+from flashrt_train.hosts.openpi import value as host_value
 from flashrt_train.rl import recap
 from flashrt_train.rl.envs.libero import Prompts, Tasks
 from flashrt_train.rl.experience import Experience
@@ -179,7 +180,7 @@ def run(args):
             for group_ in opt.param_groups:
                 group_["lr"] = args.lr * min(1.0, (step + 1) / max(warmup, 1))
             views, tokens, masks = batch(rows)
-            loss = recap.distributional_loss(value(views, tokens, masks), torch.from_numpy(returns[rows]).to(dev)).mean()
+            loss = host_value.distributional_loss(value(views, tokens, masks), torch.from_numpy(returns[rows]).to(dev)).mean()
             opt.zero_grad(set_to_none=True)
             loss.backward()
             norm = torch.nn.utils.clip_grad_norm_(value.trained(), 1.0)
@@ -203,7 +204,7 @@ def run(args):
             for lo in range(0, data.n, args.eval_batch):
                 rows = list(range(lo, min(lo + args.eval_batch, data.n)))
                 views, tokens, masks = batch(rows)
-                values[rows] = recap.expected_value(value(views, tokens, masks)).float().cpu().numpy()
+                values[rows] = host_value.expected_value(value(views, tokens, masks)).float().cpu().numpy()
         out_rows = np.flatnonzero(held[data.episode])
 
         def explained(rows):

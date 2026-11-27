@@ -6,7 +6,7 @@ The collector does not know the simulator. It needs
     `receive(ids)`; reset and receive return one `(header, observation)` per environment, a step's header carrying
     `steps` (environment steps taken) and `success`;
   * a policy adapter over a `Trainer`: `observation(observations, prompts)` (the engine's inputs for a batch, on the
-    device), `prefix(inputs)` (the kept prefix), `env_actions(raw)` (the environment's actions from the model's), `horizon`, `device`, `trainer`.
+    device), `prefix(inputs)` (the kept prefix), `env_actions(raw)` (the environment's actions from the model's), `horizon`, `trainer`.
 
 Every environment step is one prefix and one sampled chunk. In a stochastic rollout one denoising step, drawn for the
 round among the steps that have noise (or among `scored_steps` of them), is the flow-SDE transition and the others are
@@ -23,7 +23,9 @@ from __future__ import annotations
 
 import time
 
-import torch
+import numpy as np
+
+from flashrt_train import device
 
 from .draws import NOISE, STEP_NOISE, Draws
 from .flow import flow_schedule, one_stochastic_step, stochastic_steps
@@ -35,7 +37,7 @@ class Collector:
                  draws: Draws, reward: float = 1.0, phases: Phases | None = None, sde_step: str = "euler-maruyama",
                  bootstrap: bool = False, scored_steps=None):
         self.policy, self.pool, self.prompts = policy, pool, prompts
-        self.trainer, self.dev = policy.trainer, policy.device
+        self.trainer = policy.trainer
         self.action_dim, self.steps, self.execute, self.max_steps, self.reward = action_dim, steps, execute, max_steps, reward
         self.draws = draws
         self.bootstrap = bootstrap  # an episode the step limit cut leaves the feature of its last observation
@@ -46,55 +48,71 @@ class Collector:
         self.clock = {"policy": 0.0, "sim": 0.0}
         self.phases = phases or Phases()
         self.calls = 0  # batched decisions served
+        self._held = None  # device arrays of a decision, sized for the widest batch served so far
+
+    def _arrays(self, n: int):
+        """A decision's device arrays, kept and reused: the noise, the actions, the stochastic step's noise and the
+        sampler's trace (one block per step), the features, a batch of records. A narrower batch uses their first
+        elements."""
+        if self._held is None or self._held["n"] < n:
+            t, chunk = self.trainer, (n, self.policy.horizon, self.action_dim)
+            steps = (self.steps * n, self.policy.horizon, self.action_dim)
+            self._held = {"n": n, "noise": device.Array(t, chunk), "actions": device.Array(t, chunk), "eps": device.Array(t, steps),
+                          "x": device.Array(t, steps), "v": device.Array(t, steps), "feat": device.Array(t, (n, self.feature_dim)),
+                          "records": None}
+        return self._held
 
     def _normals(self, stream, keys, decision):
-        block = self.draws.normals(stream, keys, [decision] * len(keys), (self.policy.horizon, self.action_dim))
-        return torch.from_numpy(block).to(self.dev)
+        return self.draws.normals(stream, keys, [decision] * len(keys), (self.policy.horizon, self.action_dim))
 
-    def _prefix(self, obs, active):
+    def _prefix(self, obs, active, feat):
         policy, phases = self.policy, self.phases
         held = policy.observation([obs[i] for i in active], [self.prompts[i] for i in active])
         phases.lap("observation to device")
         policy.prefix(held)
         phases.lap("prefix")
-        feat = torch.empty(len(active), self.feature_dim, device=self.dev)
         self.trainer.policy_prefix_features(feat)
         phases.lap("prefix feature")
-        return held, feat
+        return held
 
     def features(self, obs, active):
-        """The prefix features of the active environments' observations; no chunk is sampled."""
+        """The prefix features of the active environments' observations (a device array [n, feature_dim], valid until
+        the next decision); no chunk is sampled."""
         t0 = time.time()
         self.phases.start()
-        held, feat = self._prefix(obs, active)
+        feat = self._arrays(len(active))["feat"][: len(active)]
+        self._prefix(obs, active, feat)
         self.trainer.synchronize()
-        del held
         self.clock["policy"] += time.time() - t0
         return feat
 
-    def act(self, obs, active, keys, decision, schedule, eps_step=None, trace=False):
+    def act(self, obs, active, keys, decision, schedule, eps_step=None, trace=False, feat=None):
         """Prefix and one sampled chunk for the active environments at their `decision`-th decision: (raw actions,
-        (trace x, trace v), prefix feature). `keys` maps an environment to its episode's key."""
+        (trace x, trace v), prefix feature), device arrays valid until the next decision (the trace
+        [steps, n, horizon, action_dim]). `keys` maps an environment to its episode's key; `feat`: where the features
+        go (a device array [n, feature_dim]) instead of the collector's own."""
         t0 = time.time()
-        policy, trainer, dev, phases = self.policy, self.trainer, self.dev, self.phases
+        policy, trainer, phases = self.policy, self.trainer, self.phases
         self.calls += 1
         phases.start()
-        held, feat = self._prefix(obs, active)  # the observation stays alive until the sampler has run
-        t, a, b, s = schedule
         n = len(active)
-        noise = self._normals(NOISE, [keys[i] for i in active], decision)
+        held = self._arrays(n)
+        chunk, steps = (n, policy.horizon, self.action_dim), (len(schedule[0]), n, policy.horizon, self.action_dim)
+        feat = held["feat"][:n] if feat is None else feat
+        self._prefix(obs, active, feat)  # the observation's arrays are the policy's until its next observation
+        t, a, b, s = schedule
+        noise = held["noise"].first(n, chunk).set(self._normals(NOISE, [keys[i] for i in active], decision))
         eps = None
         if s is not None:  # noise only where the schedule has a nonzero sigma
-            eps = torch.zeros(len(t), n, policy.horizon, self.action_dim, device=dev)
-            eps[eps_step] = self._normals(STEP_NOISE, [keys[i] for i in active], decision)
-        actions = torch.empty_like(noise)
-        tx = torch.empty(len(t), n, policy.horizon, self.action_dim, device=dev) if trace else None
-        tv = torch.empty_like(tx) if trace else None
+            eps = held["eps"].first(steps[0], steps).zero_()
+            eps[eps_step].set(self._normals(STEP_NOISE, [keys[i] for i in active], decision))
+        actions = held["actions"].first(n, chunk)
+        tx = held["x"].first(steps[0], steps) if trace else None
+        tv = held["v"].first(steps[0], steps) if trace else None
         phases.lap("noise")
         trainer.policy_sample_schedule(noise, actions, times=t, a=a, b=b, sigma=s, step_noise=eps, trace_x=tx, trace_v=tv)
         trainer.synchronize()
         phases.lap("sampler")
-        del held
         self.clock["policy"] += time.time() - t0
         return actions, (tx, tv), feat
 
@@ -137,28 +155,36 @@ class Collector:
                         elif not success[i] and buffer is not None and self.bootstrap:
                             cut.append((i, row0 + j))
                     if cut:  # the step limit cut these episodes: what the critic will value past their last decision
-                        feat = self.features(obs, [i for i, _ in cut])
+                        feat = self.features(obs, [i for i, _ in cut]).numpy()
                         for (_, row), f in zip(cut, feat):
-                            buffer.after[row] = f.clone()
+                            buffer.after[row] = f.copy()
                     g["active"], g["sent"], g["decision"] = still, None, g["decision"] + 1
                 active, decision = g["active"], g["decision"]
                 if not active:
                     continue
                 row0 = None
                 if buffer is not None:
+                    n = len(active)
                     k = self.stochastic[self.draws.index(round_key, decision, len(self.stochastic))]
-                    raw, (tx, tv), feat = self.act(obs, active, keys, decision, one_stochastic_step(self.ode, self.sde, k), eps_step=k, trace=True)
+                    raw, (tx, tv), _ = self.act(obs, active, keys, decision, one_stochastic_step(self.ode, self.sde, k), eps_step=k, trace=True,
+                                                feat=buffer.feat[buffer.next_rows(n)])
                     t0 = time.time()
                     self.phases.start()
-                    n = len(active)
                     if records is not None:
-                        rec = torch.empty(n, records.bytes, dtype=torch.uint8, device=self.dev)
-                        self.trainer.policy_export(rec)
-                        self.phases.lap("record export")
-                        records.put(slice(buffer.n, buffer.n + n), rec)
-                        self.phases.lap("record store")
+                        if records.in_place:  # straight into the store's rows
+                            self.trainer.policy_export(records.rows(buffer.n, n))
+                            self.phases.lap("record export")
+                        else:
+                            held = self._arrays(n)
+                            if held["records"] is None or held["records"].shape[0] < held["n"]:
+                                held["records"] = device.Array(self.trainer, (held["n"], records.bytes), np.uint8)
+                            rec = held["records"][:n]
+                            self.trainer.policy_export(rec)
+                            self.phases.lap("record export")
+                            records.put(buffer.n, rec)
+                            self.phases.lap("record store")
                     x_next = tx[k + 1] if k + 1 < self.steps else raw
-                    row0 = buffer.append(tx[k], tv[k], x_next, k, feat)
+                    row0 = buffer.append(tx[k], tv[k], x_next, k)
                     self.phases.lap("transition store")
                     self.clock["policy"] += time.time() - t0
                 else:

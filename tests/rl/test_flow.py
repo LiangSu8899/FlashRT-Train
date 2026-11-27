@@ -4,9 +4,18 @@ import math
 
 import numpy as np
 import pytest
-import torch
 
-from flashrt_train.rl.flow import excess_noise_variance, flow_schedule, joint_log_prob, log_prob_elements, one_stochastic_step, stochastic_steps
+from flashrt_train.rl.flow import (
+    coefficients,
+    excess_noise_variance,
+    flow_schedule,
+    joint_log_prob,
+    log_base,
+    log_prob_elements,
+    log_prob_gradient,
+    one_stochastic_step,
+    stochastic_steps,
+)
 
 
 @pytest.mark.parametrize("steps", [1, 3, 5, 10])
@@ -115,44 +124,63 @@ def test_one_stochastic_step_replaces_one_step_only():
 
 
 def test_log_probability_is_the_gaussian_density_of_the_transition():
-    g = torch.Generator().manual_seed(0)
+    g = np.random.default_rng(0)
     n, horizon, dim = 6, 10, 32
-    x, v, eps = (torch.randn(n, horizon, dim, generator=g) for _ in range(3))
+    x, v, eps = (g.standard_normal((n, horizon, dim), dtype=np.float32) for _ in range(3))
     sde = flow_schedule(5, 0.5)
-    k = torch.tensor([0, 1, 2, 3, 4, 2])
-    a, b, s = (torch.from_numpy(c)[k] for c in (sde.a, sde.b, sde.sigma))
-    mean = a[:, None, None] * x + b[:, None, None] * v
-    x_next = mean + s[:, None, None] * eps
-    got = log_prob_elements(v, x, x_next, a, b, s, 10, 7)
-    assert got.shape == (n, 10, 7)
-    want = torch.distributions.Normal(mean, s[:, None, None].expand_as(mean)).log_prob(x_next)[:, :10, :7]
-    torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
+    k = np.asarray([0, 1, 2, 3, 4, 2])
+    coef = coefficients(sde, k)
+    a, b, s = (coef[:, j][:, None, None] for j in range(3))
+    mean = a * x + b * v
+    x_next = mean + s * eps
+    got = log_prob_elements(v, x, x_next, coef, 10, 7)
+    assert got.shape == (n, 10, 7) and got.dtype == np.float32
+    z = (x_next.astype(np.float64) - mean) / s
+    want = (-np.log(s.astype(np.float64)) - 0.5 * math.log(2.0 * math.pi) - 0.5 * z * z)[:, :10, :7]
+    np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
     assert joint_log_prob(got).shape == (n,)
-    torch.testing.assert_close(joint_log_prob(got), want.reshape(n, -1).double().sum(1).float(), rtol=1e-5, atol=1e-4)
+    np.testing.assert_allclose(joint_log_prob(got), want.reshape(n, -1).sum(1), rtol=1e-5, atol=1e-4)
+
+
+def test_the_base_of_a_step_is_its_normalization_in_fp32():
+    sde = flow_schedule(5, 0.5)
+    base = log_base(sde.sigma)
+    assert base.dtype == np.float32
+    np.testing.assert_allclose(base, -np.log(sde.sigma.astype(np.float64)) - 0.5 * math.log(2.0 * math.pi), rtol=1e-6)
+    assert log_base(np.asarray([0.0, 0.25], dtype=np.float32))[0] == 0.0  # a step without noise is never scored
 
 
 def test_log_probability_gradient_is_the_score_of_the_velocity():
     """d log p / d v = b (x_next - mean) / s^2 on the scored elements and zero elsewhere."""
-    g = torch.Generator().manual_seed(1)
-    x, eps = torch.randn(3, 10, 32, generator=g), torch.randn(3, 10, 32, generator=g)
-    v = torch.randn(3, 10, 32, generator=g, dtype=torch.float64).requires_grad_(True)
-    a, b, s = torch.tensor([0.9, 0.8, 0.95]).double(), torch.tensor([-0.3, -0.25, -0.2]).double(), torch.tensor([0.2, 0.3, 0.1]).double()
-    x, eps = x.double(), eps.double()
-    x_next = (a[:, None, None] * x + b[:, None, None] * v + s[:, None, None] * eps).detach()
-    joint_log_prob(log_prob_elements(v, x, x_next, a, b, s, 10, 7)).sum().backward()
-    want = torch.zeros_like(v)
-    want[:, :10, :7] = (b[:, None, None] * eps / s[:, None, None])[:, :10, :7]
-    torch.testing.assert_close(v.grad, want, rtol=1e-9, atol=1e-9)
+    g = np.random.default_rng(1)
+    x, eps, v = (g.standard_normal((3, 10, 32), dtype=np.float32) for _ in range(3))
+    coef = np.asarray([[0.9, -0.3, 0.2, 0.0], [0.8, -0.25, 0.3, 0.0], [0.95, -0.2, 0.1, 0.0]], dtype=np.float32)
+    a, b, s = (coef[:, j][:, None, None] for j in range(3))
+    x_next = (a * x + b * v) + s * eps
+    weights = np.asarray([1.0, -2.5, 0.5], dtype=np.float32)  # the loss's gradient at each transition's log-probability
+    got = log_prob_gradient(v, x, x_next, coef, weights, 10, 7)
+    residual = (x_next.astype(np.float64) - (a.astype(np.float64) * x + b.astype(np.float64) * v))
+    want = np.zeros_like(got, dtype=np.float64)
+    want[:, :10, :7] = (weights[:, None, None] * b * residual / (s.astype(np.float64) ** 2))[:, :10, :7]
+    np.testing.assert_allclose(got, want, rtol=2e-5, atol=1e-5)
+    assert not got[:, :, 7:].any()
+    # against a finite difference of the summed log-probability, in double
+    def joint(vv):
+        zz = (x_next - (a * x + b * vv)) / s
+        return (-0.5 * zz * zz)[:, :10, :7].reshape(3, -1).sum(1)
+    step = np.zeros((3, 10, 32))
+    step[1, 4, 3] = 1e-4
+    slope = (joint(v.astype(np.float64) + step) - joint(v.astype(np.float64) - step))[1] / 2e-4
+    assert got[1, 4, 3] == pytest.approx(weights[1] * slope, rel=1e-3)
 
 
-@pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
-def test_joint_log_probability_of_a_row_does_not_depend_on_the_batch(device):
-    g = torch.Generator().manual_seed(2)
-    x = (torch.randn(513, 10, 7, generator=g) * 3 + 2).to(device)
+def test_joint_log_probability_of_a_row_does_not_depend_on_the_batch():
+    g = np.random.default_rng(2)
+    x = (g.standard_normal((513, 10, 7), dtype=np.float32) * 3 + 2).astype(np.float32)
     whole = joint_log_prob(x)
     for width in [1, 2, 3, 7, 9, 11, 15, 16, 64]:
-        idx = torch.randperm(513, generator=g)[:width].to(device)
-        assert torch.equal(joint_log_prob(x[idx]), whole[idx])
+        idx = g.permutation(513)[:width]
+        assert np.array_equal(joint_log_prob(x[idx]), whole[idx])
     row = [np.float32(v) for v in x.reshape(513, -1)[0].tolist()]  # the definition, one row in float32 by hand
     while len(row) > 1:
         carry = [row[-1]] if len(row) % 2 else []
@@ -161,10 +189,7 @@ def test_joint_log_probability_of_a_row_does_not_depend_on_the_batch(device):
 
 
 def test_joint_log_probability_is_the_sum():
-    g = torch.Generator().manual_seed(3)
+    g = np.random.default_rng(3)
     for width in (1, 2, 3, 7, 64, 69, 70, 71):
-        x = torch.randn(5, width, generator=g, dtype=torch.float64)
-        torch.testing.assert_close(joint_log_prob(x), x.sum(1), rtol=1e-13, atol=1e-13)
-    y = torch.randn(4, 10, 7, generator=g, dtype=torch.float64, requires_grad=True)
-    joint_log_prob(y).sum().backward()
-    assert torch.equal(y.grad, torch.ones_like(y))
+        x = g.standard_normal((5, width), dtype=np.float32)
+        np.testing.assert_allclose(joint_log_prob(x), x.astype(np.float64).sum(1), rtol=1e-5, atol=1e-5)

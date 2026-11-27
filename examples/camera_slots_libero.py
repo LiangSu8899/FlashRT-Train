@@ -16,6 +16,7 @@ same noise go through all three, and the prefix features and the actions are com
 import argparse
 import json
 
+import numpy as np
 
 from flashrt_train.rl.collect import Collector
 from flashrt_train.rl.draws import Draws
@@ -51,11 +52,12 @@ class Reading:
         self.sq, self.ref_sq, self.n, self.max, self.differing = 0.0, 0.0, 0, 0.0, 0
 
     def add(self, got, ref):
-        d = (got.double() - ref.double())
+        """`got`, `ref`: host arrays."""
+        d = got.astype(np.float64) - ref.astype(np.float64)
         self.sq += float((d * d).sum())
-        self.ref_sq += float((ref.double() ** 2).sum())
-        self.n += d.numel()
-        self.max = max(self.max, float(d.abs().max()))
+        self.ref_sq += float((ref.astype(np.float64) ** 2).sum())
+        self.n += d.size
+        self.max = max(self.max, float(np.abs(d).max()))
         self.differing += int((got != ref).sum())
 
     def row(self):
@@ -98,11 +100,12 @@ def main():
             if not active:
                 break
             raw, _, feat = reference.act(obs, active, keys, decision, reference.ode)
+            raw, feat = raw.numpy(), feat.numpy()  # the collector's arrays are its own until its next decision
             executed = raw[:, : args.execute, :ENV_ACTION_DIM]
             for name, collector in arms.items():
                 raw_arm, _, feat_arm = collector.act(obs, active, keys, decision, collector.ode)
-                readings[name]["feature"].add(feat_arm, feat)
-                readings[name]["action"].add(raw_arm[:, : args.execute, :ENV_ACTION_DIM], executed)
+                readings[name]["feature"].add(feat_arm.numpy(), feat)
+                readings[name]["action"].add(raw_arm.numpy()[:, : args.execute, :ENV_ACTION_DIM], executed)
             chunks = reference.policy.env_actions(raw)[:, : args.execute]
             replies = pool.step(active, [chunks[j] for j in range(len(active))])
             still = []
