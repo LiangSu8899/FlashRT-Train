@@ -156,7 +156,8 @@ reported as that, and the plan is read again before the next stage starts.
   host memory beside the optimizer's gradients: the stride follows the length,
   the kept boundaries can go to a local disk, and the rollout's attention
   caches give their memory to the update for its time. The attention half's
-  backward grows with the square of the length; a fused form is not built.
+  backward grows with the square of the length; it runs as fused kernels that
+  keep no [heads, rows, keys] array, and its cost is still the square.
 - **The cost of owning the runtime.** The class of defect found in a host's
   cache becomes this project's to prevent. The answer here is a narrow
   workload and accounting tools that compute, from a run's own trajectories,

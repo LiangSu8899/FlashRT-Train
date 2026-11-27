@@ -23,7 +23,12 @@ in fp32, norms and softmaxes sum in a fixed order. The image tower computes in
 fp32 from fp32 weights. A row's result depends on the row and its session only:
 the products run one algorithm per shape whatever the rows of a call (width
 invariance), so a trajectory scored again, alone or in other company, gets the
-bits it was sampled with.
+bits it was sampled with. A call of many rows may run another of cuBLASLt's
+ranked algorithms for its own shape when that algorithm sums along the inner
+dimension as the pinned one does (the same split, reduction and inner tile); the
+plan's first call checks it against the pinned algorithm's bits and keeps the
+pinned one where they differ. A row's bits follow the order of its sums, not the
+tile of outputs a block computes.
 
 A model can be cut in two shares, one per device (heads, the MLP's width and the
 vocabulary halved); the cut is part of the arithmetic, the devices are not: two
@@ -42,6 +47,13 @@ distribution and their log-probabilities (the head the update's score centering
 reads). The draft head proposes tokens that the next call verifies with sampled
 drafts; what is emitted is distributed as the model's own tokens. Calls of a
 recurring shape are captured as graphs and replayed.
+
+The attention layers read the pool through a paged kernel: the query heads of a
+key/value head and a session's query tokens share one pass over its keys, and a
+long context is cut into chunks of keys with a partial result each, merged in
+chunk order. The chunk's length is part of the arithmetic (the update's forward
+scores with the rollout's); the rows a block takes, its tiles, and the order the
+blocks take the chunks are not.
 
 `lm_serve.Server` is the loop's view of the sessions: requests, prefix reuse
 across a conversation's turns, the room in the pool. `lm_vision.Tower` is the
@@ -67,8 +79,11 @@ weight, a trajectory at a time.
   boundaries in a file the forward also keeps the mixer output of an attention
   layer that ends a span, so the span does not compute that layer again (its
   middle boundary is its input plus the kept output, the forward's own add). The
-  forward's calls take more rows when the boundaries stay in memory (a row's bits
-  do not depend on its call's rows).
+  forward's calls take more rows where the devices have room: with the
+  boundaries in memory, and with them in a file when every share's device holds
+  the wider call's arena (sized from the first call's high-water mark) and a
+  margin; the arenas go back to their first size for the backward. A row's bits
+  do not depend on its call's rows.
 - **Loss** (`lm_rl/loss.py`). Advantages within a group, `(r - mean) / (std + eps)`;
   groups whose rewards do not vary are dropped; every generated token of the batch
   weighs the same. Per generated token the loss is
@@ -85,10 +100,16 @@ weight, a trajectory at a time.
   kept before every chunk, the recurrence's backward by state column in the
   forward's sum order, a chunk's history (the part that reads only its rows and
   its state before) on a second stream while the chunk after it runs its rule.
+  The history and the rule run in staged kernels that hold a chunk of rows'
+  inputs in shared memory and keep the history every few rows; the column
+  kernels before them give the same bits and stay behind a switch.
   The attention runs in three fused kernels (the forward of every row
   with its log-sum-exp and the row's sum of the output times its adjoint, then
   the keys' and values' adjoints by key block, the queries' by query block),
-  without the [heads, rows, keys] arrays, every sum in a fixed order. The
+  without the [heads, rows, keys] arrays, every sum in a fixed order. Each
+  kernel has a few loop forms (unrolling, the next block's loads issued ahead)
+  that take the same operands in the same order, so the same bits; the default
+  is the form measured fastest, and a switch chooses any other. The
   projections' weight gradients take a group of calls a product (the MLP's and
   the head's calls are that wide; the attention's and the Gated DeltaNet's
   adjoints of a group are gathered first, and so are a Gated DeltaNet layer's
@@ -117,11 +138,15 @@ parameters are fp32 and are their own masters.
 Where the states live: the gradients accumulate in host memory (a host thread
 adds them as their copies arrive from the devices); the masters and the two
 moments in host memory or in files on a local disk, read and written a slice at
-a time with direct I/O while the devices compute the slices. With a budget of a
-share's device memory (`--grad-device-gb`) the parameters that share alone holds
-may accumulate there instead, added on the device as their gradients are made
-(the same adds, fewer bytes through the file); the step reads them back. A step reports its
-first-order change of the loss (the gradients times the change of the weights
+a time with direct I/O while the devices compute the slices. With the states in
+files the gradients take a budget of host memory (`--grad-host-gb`: a figure, or
+what the container's limit leaves after its unreclaimable use); the rest
+accumulate in a fourth file beside the states, each slice read, added and
+written back as it arrives, and the step reads them with the masters. With a
+budget of a share's device memory (`--grad-device-gb`) the parameters that share
+alone holds may accumulate there instead, added on the device as their gradients
+are made; the step takes them by a device copy. Every placement adds the same
+values in the same order: the same bits. A step reports its first-order change of the loss (the gradients times the change of the weights
 the rollout computes with), which a check reads against the batch scored again.
 
 ## The loop
@@ -160,6 +185,35 @@ attention outputs too); in host memory they are copied at the computation's pace
 | `tools/lm_step_check.py` | the update phase on trajectories a small decoder samples: scores against the sampler's bits; the step's change against its prediction; the tower trained; the long path; the attention caches made again |
 | `tools/lm_update_check.py` | recorded trajectories of a real run: scores against the records, the backward's time, two runs against each other (a race between the shares), a step of a batch |
 | `tools/lm_score_check.py`, `tools/lm_rl_replay_check.py` | the rollout's scores against a host's; a run's trajectories scored again |
+| `tests/native/test_paged_attention` | the rollout's attention against fp64; a sequence alone against a batch, verify against decode, other physical blocks, every block shape and chunk order, as bits; `bench` times a launch after a second of warm-up launches |
+| `tests/native/test_causal_attention` | the update's fused attention against fp64, beside the GEMM path's rounding points; the same call twice, every loop form against the default, a query block in two parts, as bits |
+| `tests/native/test_same_sums` | long calls under same sums against the pinned algorithm's bits; the control without the first call's check, which differs |
+| `tests/native/probe_lm_reference_bits`, `bench_lm_reference` | which of cuBLASLt's algorithms give a pinned product's bits on this device, and what each reference row count costs at the update's call sizes |
+
+## On another hardware class
+
+The arithmetic above is the contract; a hardware class changes the following,
+and a new one is brought up by running the checks above on it before any timing.
+
+- **The pinned algorithms are the device's.** cuBLASLt ranks algorithms per
+  device, so within a device a row's bits do not depend on its call, and across
+  classes they differ. Same sums depends on the device's ranked algorithms
+  summing as the pinned one; where they do not, the first call's check keeps the
+  pinned one (`FRT_TRAIN_GEMM_ALGO_LOG=1` lists the choices).
+- **Forms and shapes are chosen by timing on the device.** The fused kernels'
+  loop forms, the paged kernel's block rows and tiles, the staged or column
+  Gated DeltaNet kernels: none changes bits, so each class takes its fastest.
+- **The kernels use warp-level matrix instructions** (sm_80 and later). A class
+  with wider ones runs them as they are; a kernel written for those may sum in
+  another order, which a bundle may choose: its rollout and its update take the
+  same kernel, so a run's records still carry the update's bits on that class.
+- **Memory is read from the device and the host.** A share's weights, the
+  attention caches and the update's arrays per device; the gradient budget per
+  host; a local disk for the boundaries and the states. The stride by length and
+  the call rows by free memory read the device; a long trajectory's forward with
+  its boundaries in a file runs at the disk's write rate.
+- **Across classes** a run's results are compared at the noise floor
+  ([EQUIVALENCE.md](EQUIVALENCE.md)), not as bits.
 
 ## Not built
 
