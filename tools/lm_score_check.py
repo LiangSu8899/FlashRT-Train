@@ -19,7 +19,8 @@ import sys
 
 import numpy as np
 
-from flashrt_train import lm, lm_serve
+from flashrt_train import lm
+from flashrt_train.lm import serve
 
 IMAGE = 7
 
@@ -33,7 +34,7 @@ def synthetic(rng, decoder, length):
     if decoder.embed_dtype == np.uint16:  # bf16 codes of the values
         bits = values.view(np.uint32)
         values = ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16).astype(np.uint16)
-    return np.asarray(ids, dtype=np.int64), [lm_serve.Image(values, (h, w))], IMAGE
+    return np.asarray(ids, dtype=np.int64), [serve.Image(values, (h, w))], IMAGE
 
 
 def recorded(path, decoder):
@@ -56,7 +57,7 @@ def recorded(path, decoder):
             end += 1
         rows = image_rows[at : end + 1]
         grid = (int(pos[1, rows].max() - pos[1, rows].min() + 1), int(pos[2, rows].max() - pos[2, rows].min() + 1))
-        images.append(lm_serve.Image(embeds[at : end + 1], grid))
+        images.append(serve.Image(embeds[at : end + 1], grid))
         at = end + 1
     return ids, images, token
 
@@ -105,7 +106,7 @@ def main():
         streams = []
         for s in sessions:
             decoder.reset(s)
-            rows, position, _ = lm_serve.prompt_rows(s, ids[:-1], 0, 0, image_token, decoder.hidden, lambda i: images[i])
+            rows, position, _ = serve.prompt_rows(s, ids[:-1], 0, 0, image_token, decoder.hidden, lambda i: images[i])
             for at in range(0, ids.size - 1, a.rows):
                 decoder.step([piece(rows, at, min(ids.size - 1, at + a.rows))], [])
             streams.append(lm.Stream(session=s, seed=1000 + s, next=int(ids[-1]), position=position))
@@ -125,7 +126,7 @@ def main():
         """log p of the generated tokens, the trajectory given again to an empty session."""
         decoder.reset(session)
         whole = np.concatenate([ids, tokens])
-        rows, _, _ = lm_serve.prompt_rows(session, whole, 0, 0, image_token, decoder.hidden, lambda i: images[i])
+        rows, _, _ = serve.prompt_rows(session, whole, 0, 0, image_token, decoder.hidden, lambda i: images[i])
         targets = np.append(whole[1:], whole[-1])
         out = np.empty(whole.size, dtype=np.float32)
         for at in range(0, whole.size, a.rows):

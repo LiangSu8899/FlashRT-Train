@@ -12,7 +12,7 @@ weights the decoder computes with.
                 first-order prediction, which the optimizer counts (the gradients times the change of the weights)]
 
 The update takes the decoder's sessions: every one is reset first, and whoever serves requests on the decoder forgets
-what its sessions held (lm_serve.Server.forget) before and after. For its time the attention caches are made for the
+what its sessions held (serve.Server.forget) before and after. For its time the attention caches are made for the
 longest trajectory alone (the rollout's are made again after it): a long trajectory's update needs that memory. The
 stride follows a trajectory's length (the bits do not): up to short_rows rows every boundary of the stream stays on
 the device and no span is computed again (stride 0); longer, the stride `stride`; longer than long_rows, long_stride,
@@ -28,8 +28,9 @@ from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 
-from flashrt_train import lm, lm_serve
-from flashrt_train.lm_rl import loss
+from flashrt_train import lm
+from flashrt_train.lm import serve
+from flashrt_train.lm.rl import loss
 
 
 @dataclass
@@ -64,7 +65,7 @@ def _rows_of(decoder: lm.Decoder, s: Sample, image_token: int):
     if image is None and s.images is not None:
         encoded = s.images()
         image = lambda i: encoded[i]  # noqa: E731
-    rows, _, _ = lm_serve.prompt_rows(0, s.ids, 0, 0, image_token, decoder.hidden, image)
+    rows, _, _ = serve.prompt_rows(0, s.ids, 0, 0, image_token, decoder.hidden, image)
     generated = s.generated
     scoring = generated - 1  # token j is scored by row j - 1
     at_ids = np.full((s.ids.size, s.head_ids.shape[1]), -1, dtype=np.int64)
@@ -77,7 +78,7 @@ def update_step(decoder: lm.Decoder, optimizer: lm.Optimizer, samples: Sequence[
                 check: bool = False, log: Callable[[str], None] = print, tower=None, pixel_dtype: str = "bf16", long_rows: int = 40000, long_stride: int = 2,
                 boundary_dir: Optional[str] = None, short_rows: int = 12000, longest_rows: int = 100000, longest_stride: int = 1,
                 train_decoder: bool = True) -> dict:
-    """One update with the batch of samples. tower: the image tower (lm_vision.Tower) whose parameters the optimizer
+    """One update with the batch of samples. tower: the image tower (vision.Tower) whose parameters the optimizer
     trains too (Optimizer.add_vision), given its samples' frames as the rollout gave them (pixel_dtype). Returns what
     it measured (see the keys)."""
     began = time.time()

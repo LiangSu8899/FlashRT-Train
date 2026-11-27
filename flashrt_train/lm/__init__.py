@@ -356,7 +356,7 @@ class Update:
 
     def backward(self, dense: np.ndarray, rows: np.ndarray, tokens: np.ndarray, values: np.ndarray, keep: bool = True) -> None:
         """The loss's gradient at a row's logits: dense[row] times the row's distribution, but for the listed
-        (row, token) places where it is values[i] (flashrt_train/lm_rl/loss.py makes them)."""
+        (row, token) places where it is values[i] (flashrt_train/lm/rl/loss.py makes them)."""
         d = np.ascontiguousarray(dense, dtype=np.float32)
         r = np.ascontiguousarray(rows, dtype=np.int32)
         t = np.ascontiguousarray(tokens, dtype=np.int64)

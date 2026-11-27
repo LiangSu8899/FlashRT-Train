@@ -143,7 +143,8 @@ def _runs(is_image):
 def engine(a):
     from safetensors.numpy import save_file
 
-    from flashrt_train import lm, lm_serve, lm_vision
+    from flashrt_train import lm
+    from flashrt_train.lm import serve, vision
 
     with open(os.path.join(a.model, "config.json")) as f:
         image_token = int(json.load(f)["image_token_id"])
@@ -170,7 +171,7 @@ def engine(a):
     frames = [np.asarray(f) for f in list(t["frames"])[:images_in]]
     devices = [int(d) for d in a.devices.split(",")] if a.devices else []
     decoder = lm.Decoder(a.model, 1, (n + 16 + 255) // 256 * 256, a.profile, devices, layers=a.layers)
-    tower = lm_vision.Tower(a.model, devices[0] if devices else 0)
+    tower = vision.Tower(a.model, devices[0] if devices else 0)
     images = tower.encode(frames, decoder.embed_dtype, "bf16")
 
     def as_f32(x):  # bf16 codes (a bf16 decoder's) or fp32 values
@@ -181,13 +182,13 @@ def engine(a):
 
         given, at, placed = load(a.image_rows)["image_embeds"].astype(np.float32), 0, []
         print(f"the image rows of {os.path.basename(a.image_rows)} against the native tower's: rel-L2 {_rel(given, native):.3e} "
-              f"(after rounding to the decoder's dtype {_rel(as_f32(lm_vision.bf16_codes(given)) if decoder.embed_dtype == np.uint16 else given, native):.3e})", flush=True)
+              f"(after rounding to the decoder's dtype {_rel(as_f32(vision.bf16_codes(given)) if decoder.embed_dtype == np.uint16 else given, native):.3e})", flush=True)
         for im in images:
             part = given[at:at + im.embeds.shape[0]]
             at += im.embeds.shape[0]
-            placed.append(lm_serve.Image(np.ascontiguousarray(lm_vision.bf16_codes(part).reshape(part.shape) if decoder.embed_dtype == np.uint16 else part), im.grid))
+            placed.append(serve.Image(np.ascontiguousarray(vision.bf16_codes(part).reshape(part.shape) if decoder.embed_dtype == np.uint16 else part), im.grid))
         images = placed
-    rows, _, count = lm_serve.prompt_rows(0, ids, 0, 0, image_token, decoder.hidden, lambda i: images[i])
+    rows, _, count = serve.prompt_rows(0, ids, 0, 0, image_token, decoder.hidden, lambda i: images[i])
     update = lm.Update(decoder, a.chunk, a.stride)
     targets = np.append(ids[1:], ids[-1])
     lp, _ = update.forward(rows, targets, None)
@@ -206,7 +207,7 @@ def engine(a):
     image_rows = np.flatnonzero(ids == image_token)
     tower.vision.zero()
     tower.backward(frames, np.ascontiguousarray(adjoint[image_rows]), "bf16")
-    pixels = lm_vision.round_bf16(np.concatenate([tower.processor.patches(f) for f in frames]))
+    pixels = vision.round_bf16(np.concatenate([tower.processor.patches(f) for f in frames]))
     grids = np.asarray([[1, *tower.processor.grid(*f.shape[:2])] for f in frames], dtype=np.int64)
     out = {"input_ids": ids, "position_ids": np.concatenate([np.arange(n, dtype=np.int64)[None], rows.pos]), "image_rows": image_rows.astype(np.int64),
            "pixel_values": pixels.astype(np.float32), "image_grid_thw": grids, "scoring": scoring.astype(np.int64), "targets": targets,

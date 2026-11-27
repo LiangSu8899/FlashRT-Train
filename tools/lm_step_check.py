@@ -1,5 +1,5 @@
 """An update step on a small model, end to end through the Python path, without simulators: the decoder samples its
-own trajectories, the update phase (flashrt_train.lm_rl.update) runs on them, and the step is read.
+own trajectories, the update phase (flashrt_train.lm.rl.update) runs on them, and the step is read.
 
   lm_step_check.py --model DIR [--shares 1|2] [--lr 1e-4] [--tower] [--long | --file] [--state-dir DIR [--grad-host-bytes N]]
 
@@ -30,8 +30,9 @@ import tempfile
 
 import numpy as np
 
-from flashrt_train import lm, lm_serve, lm_vision
-from flashrt_train.lm_rl import update as update_mod
+from flashrt_train import lm
+from flashrt_train.lm import serve, vision
+from flashrt_train.lm.rl import update as update_mod
 
 
 def main() -> int:
@@ -58,8 +59,8 @@ def main() -> int:
         image_token = int(json.load(f).get("image_token_id") or -1) if a.tower else -1
     dec = lm.Decoder(a.model, 4, 1024, "fp32_stream", [0, 0] if a.shares == 2 else [])
     dec.set_heads(8)
-    tower = lm_vision.Tower(a.model, 0) if a.tower else None
-    server = lm_serve.Server(dec, image_token, drafts=0, seed=3)
+    tower = vision.Tower(a.model, 0) if a.tower else None
+    server = serve.Server(dec, image_token, drafts=0, seed=3)
     rng = np.random.default_rng(5)
     text_vocab = dec.vocab - 16 if a.tower else dec.vocab  # the prompts' text below the special tokens
 

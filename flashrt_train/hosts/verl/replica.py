@@ -6,7 +6,7 @@ hold a share each (``tensor_model_parallel_size`` 1 or 2). The actor answers ver
 
     generate(prompt_ids, sampling_params, request_id, image_data) -> TokenOutput
 
-from a serving loop (flashrt_train/lm_serve.py) that runs on a thread of its own: every call carries the whole
+from a serving loop (flashrt_train/lm/serve.py) that runs on a thread of its own: every call carries the whole
 conversation, the loop finds the session that holds its beginning and computes what is new. The adapter holds no
 arithmetic of the language model; an image's embeddings are the host's (the family's vision tower from transformers,
 flashrt_train/hosts/transformers).
@@ -97,7 +97,8 @@ class FlashRTServer:
         return self.config
 
     def _build(self):
-        from flashrt_train import lm, lm_serve
+        from flashrt_train import lm
+        from flashrt_train.lm import serve
         from flashrt_train.hosts.transformers.qwen3_5_vision import VisionTower
 
         s, config = self.settings, self.config
@@ -124,7 +125,7 @@ class FlashRTServer:
             raise ValueError("a model in two shares drafts from a list: set rollout.custom.flashrt.draft_list")
         if s.get("draft_window") is not None:
             self.decoder.set_draft_window(int(s["draft_window"]))
-        self.server = lm_serve.Server(self.decoder, self.tower.image_token, drafts=drafts, prefill_rows=int(s.get("prefill_rows", 256)),
+        self.server = serve.Server(self.decoder, self.tower.image_token, drafts=drafts, prefill_rows=int(s.get("prefill_rows", 256)),
                                       seed=int(getattr(config, "seed", 0) or 0) + self.replica_rank)
         generation = getattr(self.model_config, "generation_config", None)
         eos = getattr(generation, "eos_token_id", None) if generation is not None else None

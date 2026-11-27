@@ -11,10 +11,10 @@ and writes, per trajectory, what an update needs: the tokens, which of them the 
 log-probabilities they were sampled with. A trajectory's episode is stateless on the simulator's side: every call
 replays its native actions, so a lost call restarts the trajectory and nothing else.
 
-    python -m flashrt_train.lm_rl.rollout --model DIR --episodes FILE --run DIR --family-root DIR \\
+    python -m flashrt_train.lm.rl.rollout --model DIR --episodes FILE --run DIR --family-root DIR \\
         --sim-python PY --libero-mesa DIR --libero-config DIR [--devices 0,1] [--sessions 6] ...
 
-The image rows come from the native tower and the processor written out in numpy (flashrt_train/lm_vision.py);
+The image rows come from the native tower and the processor written out in numpy (flashrt_train/lm/vision.py);
 --vision host computes them with the family's tower from transformers instead, for comparisons.
 
 The loop is a Collector (the simulators, the decoder and its server, made once); collect() runs a list of
@@ -33,9 +33,9 @@ from typing import Any, Optional
 
 import numpy as np
 
-from flashrt_train.lm_rl import protocol
-from flashrt_train.lm_rl.chat import THINK_END, Chat
-from flashrt_train.lm_rl.sims import EpisodeLost, Sims, libero_variables
+from flashrt_train.lm.rl import protocol
+from flashrt_train.lm.rl.chat import THINK_END, Chat
+from flashrt_train.lm.rl.sims import EpisodeLost, Sims, libero_variables
 
 MAX_RESTARTS = 2  # of a trajectory whose simulator call was lost: a third lost run in a row fails it
 DRAFT_ROOM = 16   # rows a step's drafts may take past a session's last token
@@ -159,7 +159,8 @@ class Collector:
         self.cameras = self.facts["cameras"]
         print(f"{len(self.episodes)} episodes x {a.n}; {a.sims} simulators ready after {time.time() - began:.0f} s", flush=True)
 
-        from flashrt_train import lm, lm_serve, lm_vision
+        from flashrt_train import lm
+        from flashrt_train.lm import serve, vision
 
         if a.vision == "host":  # the host's libraries first: loaded after the decoder's they do not resolve
             import torch  # noqa: F401
@@ -179,7 +180,7 @@ class Collector:
             def encode(frames):
                 return host_tower.encode([Picture.frombytes("RGB", (w, h), data) for h, w, data in frames], decoder.embed_dtype, host_pixels)
         else:
-            tower = lm_vision.Tower(a.model, devices[0])
+            tower = vision.Tower(a.model, devices[0])
 
             def encode(frames):
                 return tower.encode([np.frombuffer(data, dtype=np.uint8).reshape(h, w, 3) for h, w, data in frames], decoder.embed_dtype, a.pixel_dtype)
@@ -191,7 +192,7 @@ class Collector:
             decoder.set_draft_list(load_file(a.draft_list)["ids"])
         if a.heads:
             decoder.set_heads(a.heads)
-        self.server = lm_serve.Server(decoder, self.chat.image_pad, drafts=a.drafts, prefill_rows=a.prefill_rows, seed=a.seed)
+        self.server = serve.Server(decoder, self.chat.image_pad, drafts=a.drafts, prefill_rows=a.prefill_rows, seed=a.seed)
         print(f"decoder ready after {time.time() - began:.0f} s", flush=True)
         self.episodes_log = open(os.path.join(a.run, "episodes.jsonl"), "a")
         self.stats_path = os.path.join(a.run, "flashrt_stats.jsonl")

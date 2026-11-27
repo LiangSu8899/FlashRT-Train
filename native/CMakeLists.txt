@@ -92,7 +92,7 @@ endif()
 set_target_properties(flashrt_train_native PROPERTIES CUDA_SEPARABLE_COMPILATION ON POSITION_INDEPENDENT_CODE ON)
 
 # The C ABI (native/api/flashrt_train.h, flashrt_lm.h) as one shared library for the host bindings
-# (flashrt_train/native.py, flashrt_train/lm.py).
+# (flashrt_train/native.py, flashrt_train/lm/__init__.py).
 add_library(flashrt_train SHARED api/flashrt_train.cpp api/flashrt_lm.cpp)
 target_link_libraries(flashrt_train PRIVATE flashrt_train_native)
 target_include_directories(flashrt_train PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

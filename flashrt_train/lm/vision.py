@@ -16,7 +16,7 @@ from typing import Sequence
 import numpy as np
 
 from flashrt_train import lm
-from flashrt_train.lm_serve import Image
+from flashrt_train.lm.serve import Image
 
 
 def round_bf16(x: np.ndarray) -> np.ndarray:

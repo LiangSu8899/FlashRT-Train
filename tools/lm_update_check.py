@@ -6,9 +6,9 @@ against what the rollout recorded, and how long each takes.
                      [--twice] [--step [--lr 1e-6] [--state-dir DIR [--grad-host-gb G]] [--group-by all|index] [--rewards 1,0,...]]
                      [--long-rows 40000 --long-stride 2 --boundary-dir DIR] [--ab "VAR=a,VAR2=b;VAR=c" --rounds 2]
 
-A trajectory of the loop (flashrt_train.lm_rl.rollout --heads k --save-frames) is given to lm.Update's forward
+A trajectory of the loop (flashrt_train.lm.rl.rollout --heads k --save-frames) is given to lm.Update's forward
 `--chunk` rows a call: the log-probabilities of its generated tokens and of the recorded heads' tokens are compared
-with the recorded ones (the same bits with the run's tower). The loss's terms are made by flashrt_train.lm_rl.loss
+with the recorded ones (the same bits with the run's tower). The loss's terms are made by flashrt_train.lm.rl.loss
 with the trajectory alone in its batch and an advantage of one, and the backward runs through every layer; without
 --keep each group of gradients is freed when it is whole and only its squares are counted (a model whose gradients
 do not fit its devices). FRT_TRAIN_LM_UPDATE_REPORT=1 makes the library print the backward's time by kind of piece.
@@ -16,12 +16,12 @@ do not fit its devices). FRT_TRAIN_LM_UPDATE_REPORT=1 makes the library print th
 --stride k keeps the input of every k-th layer in host memory and computes each span of k layers again in the
 backward (0: every boundary kept on the first device, which bounds --max-tokens by its memory). A trajectory of more
 than --long-rows rows takes --long-stride instead; with --boundary-dir the kept boundaries of every trajectory with a
-stride go to a file there (as flashrt_train.lm_rl.update places them).
+stride go to a file there (as flashrt_train.lm.rl.update places them).
 
 --twice runs each trajectory's forward and backward a second time: the scores and the gradient's squares must be the
 same bits (the devices run the shares at once; a race between them shows here first).
 
---step makes the chosen trajectories one batch of an update step instead (flashrt_train.lm_rl.update: advantages
+--step makes the chosen trajectories one batch of an update step instead (flashrt_train.lm.rl.update: advantages
 within groups of --group-by, every trajectory one group with all, the episode's with index; the optimizer's step,
 its states in --state-dir or host memory; --grad-host-gb: the gradients' budget of host memory, the others in the
 state files), scores the batch again after the step and prints the loss's change next
@@ -43,8 +43,9 @@ import time
 
 import numpy as np
 
-from flashrt_train import lm, lm_serve, lm_vision
-from flashrt_train.lm_rl import loss, update as update_step
+from flashrt_train import lm
+from flashrt_train.lm import serve, vision
+from flashrt_train.lm.rl import loss, update as update_step
 
 
 def ab(a, decoder, first, rows, targets, at_ids, ids, prompt, mask, t, name):
@@ -147,7 +148,7 @@ def main():
         def encode(frames):
             return host.encode([Picture.fromarray(f) for f in frames], decoder.embed_dtype, pixels)
     else:
-        tower = lm_vision.Tower(a.model, devices[0] if devices else 0)
+        tower = vision.Tower(a.model, devices[0] if devices else 0)
 
         def encode(frames):
             return tower.encode(list(frames), decoder.embed_dtype, a.pixel_dtype)
@@ -201,7 +202,7 @@ def main():
         if where != update._where:
             update.set_boundary_dir(where)
         images = encode(t["frames"])
-        rows, _, _ = lm_serve.prompt_rows(0, ids, 0, 0, image_token, decoder.hidden, lambda i: images[i])
+        rows, _, _ = serve.prompt_rows(0, ids, 0, 0, image_token, decoder.hidden, lambda i: images[i])
         generated = prompt + np.flatnonzero(mask)  # indices into ids; token j is scored by row j - 1
         scoring = generated - 1
         k = t["head_ids"].shape[1]

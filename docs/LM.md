@@ -9,8 +9,21 @@ family's. The recipe implemented is one published recipe's (GRPO groups, the
 DAPO filter, REINFORCE with score centering, AdamW), with no trainer framework
 around it. Why the project owns this layer: [DIRECTION.md](DIRECTION.md).
 
+## The pipeline's card
+
+| | |
+|---|---|
+| Contract | the arithmetic below; one profile, `fp32_stream`, with the image tower in fp32 |
+| Native pipeline | `flashrt_train/lm/`: the binding (`__init__.py`), the serving loop (`serve.py`), the tower's processor (`vision.py`), the loop (`rl/`) |
+| Host entries | none on the update side. On the rollout side `flashrt_train/hosts/verl/` puts the decoder behind the call a trainer framework makes to its serving engine; `hosts/vllm/` and `hosts/transformers/` are references to measure against |
+| Roles in the C ABI (`native/api/flashrt_lm.h`) | version: `frt_lm_abi_version`. Load: `frt_lm_create`, `frt_lm_vision_create`. Sampling: `frt_lm_step`, `frt_lm_propose`, `frt_lm_fork`. Scoring again: `frt_lm_score`, `frt_lm_score_at`, `frt_lm_update_forward`. Update: `frt_lm_update_backward`, `frt_lm_vision_backward`, `frt_lm_optimizer_step`. State: `frt_lm_optimizer_save`. Weights to the next rollout: written back by the optimizer's step. Devices: a model cut in shares |
+| Stages | update step, rollout, loop: native. Simulators and the tasks' protocol: the environment family's. No data path: the trajectories are the loop's own |
+| The loop's imports | numpy and `tokenizers`; `safetensors` to read a draft list. torch and PIL only with `--vision host`, a comparison |
+| Targets | `cuda_sm80`: every check of this page. `cuda_sm90`: builds, not run |
+| Not built | the last section |
+
 ```
-        Collector (flashrt_train/lm_rl/rollout.py)           update_step (lm_rl/update.py)
+        Collector (flashrt_train/lm/rl/rollout.py)           update_step (lm/rl/update.py)
  sims <-> chat/protocol <-> Server <-> Rollout  --trajectories-->  Update -> Optimizer -> Rollout's weights
                                        (native/models/qwen3_5)                            (the next rollout)
 ```
@@ -55,8 +68,8 @@ chunk order. The chunk's length is part of the arithmetic (the update's forward
 scores with the rollout's); the rows a block takes, its tiles, and the order the
 blocks take the chunks are not.
 
-`lm_serve.Server` is the loop's view of the sessions: requests, prefix reuse
-across a conversation's turns, the room in the pool. `lm_vision.Tower` is the
+`lm.serve.Server` is the loop's view of the sessions: requests, prefix reuse
+across a conversation's turns, the room in the pool. `lm.vision.Tower` is the
 processor in numpy and the native tower (`vision.h`).
 
 ## The update step
@@ -84,7 +97,7 @@ weight, a trajectory at a time.
   the wider call's arena (sized from the first call's high-water mark) and a
   margin; the arenas go back to their first size for the backward. A row's bits
   do not depend on its call's rows.
-- **Loss** (`lm_rl/loss.py`). Advantages within a group, `(r - mean) / (std + eps)`;
+- **Loss** (`lm/rl/loss.py`). Advantages within a group, `(r - mean) / (std + eps)`;
   groups whose rewards do not vary are dropped; every generated token of the batch
   weighs the same. Per generated token the loss is
   `A (-log p(a) + sum_h sg[q_h - rho p_h] log p_h) / N` over the sampler's head
@@ -151,7 +164,7 @@ the rollout computes with), which a check reads against the batch scored again.
 
 ## The loop
 
-`flashrt_train.lm_rl.train`: a `Collector` runs a step's groups of trajectories
+`flashrt_train.lm.rl.train`: a `Collector` runs a step's groups of trajectories
 to their ends (the simulators in processes of their own; a trajectory's episode
 is replayed from its native actions, so a lost call restarts that trajectory
 only); the server forgets its sessions; `update_step` runs the update on the

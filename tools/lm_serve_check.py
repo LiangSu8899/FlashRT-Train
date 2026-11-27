@@ -1,4 +1,4 @@
-"""The serving loop (flashrt_train/lm_serve.py) on a checkpoint, without a host: what it must hold whatever the model.
+"""The serving loop (flashrt_train/lm/serve.py) on a checkpoint, without a host: what it must hold whatever the model.
 
   lm_serve_check.py <checkpoint dir> [--profile fp32_stream] [--devices 0,1] [--turns 3] [--conversations 4]
 
@@ -16,7 +16,8 @@ import sys
 
 import numpy as np
 
-from flashrt_train import lm, lm_serve
+from flashrt_train import lm
+from flashrt_train.lm import serve as lm_serve
 
 IMAGE, STOP = 7, 3
 

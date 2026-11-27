@@ -89,7 +89,7 @@ class Update {
   // The whole backward of the trajectory forward() was given: the loss's gradient at a row's logits is
   // dense[row] * p[row, :] with p the row's distribution, but for the listed (row, token) places, where it is
   // values[i] (each place once; the caller has p there from the scores): what a policy-gradient loss with a
-  // centering term over a short list gives (flashrt_train/lm_rl/loss.py). Accumulates every gradient of the decoder.
+  // centering term over a short list gives (flashrt_train/lm/rl/loss.py). Accumulates every gradient of the decoder.
   void backward(const std::vector<float>& dense, const std::vector<int32_t>& rows, const std::vector<int64_t>& tokens, const std::vector<float>& values);
   // Its pieces, in the order backward() runs them; each takes the adjoint the update holds one step back. With a
   // stride the boundaries a piece reads are on the device only for the span of the layers asked for last (span(l0,

@@ -1,4 +1,4 @@
-"""What the loop recorded (flashrt_train.lm_rl.rollout --heads k --save-frames) against the same trajectories given
+"""What the loop recorded (flashrt_train.lm.rl.rollout --heads k --save-frames) against the same trajectories given
 again and scored, without a host: the forward an update runs over a trajectory.
 
   lm_rl_replay_check.py --model DIR --run DIR [--devices 0,1] [--profile fp32_stream] [--rows 256] [--limit 3]
@@ -22,7 +22,8 @@ import sys
 
 import numpy as np
 
-from flashrt_train import lm, lm_serve, lm_vision
+from flashrt_train import lm
+from flashrt_train.lm import serve, vision
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from lm_score_check import piece  # noqa: E402
@@ -69,7 +70,7 @@ def main():
         def encode(frames):
             return host.encode([Picture.fromarray(f) for f in frames], decoder.embed_dtype, pixels)
     else:
-        tower = lm_vision.Tower(a.model, devices[0] if devices else 0)
+        tower = vision.Tower(a.model, devices[0] if devices else 0)
 
         def encode(frames):
             return tower.encode(list(frames), decoder.embed_dtype, a.pixel_dtype)
@@ -86,7 +87,7 @@ def main():
         ids, prompt, mask, recorded = t["ids"].astype(np.int64), int(t["prompt"]), t["mask"].astype(bool), t["log_probs"]
         images = encode(t["frames"])
         decoder.reset(0)
-        rows, _, _ = lm_serve.prompt_rows(0, ids, 0, 0, image_token, decoder.hidden, lambda i: images[i])
+        rows, _, _ = serve.prompt_rows(0, ids, 0, 0, image_token, decoder.hidden, lambda i: images[i])
         generated = prompt + np.flatnonzero(mask)  # indices into ids; token j is scored by row j - 1
         heads = "head_ids" in t
         k = t["head_ids"].shape[1] if heads else 0

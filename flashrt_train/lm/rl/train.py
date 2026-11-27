@@ -11,7 +11,7 @@ global norm clipped), as one loop on one decoder:
 The rollouts and the update compute with the same decoder: the update's forward gives the sampled tokens the
 sampler's own bits, so the score centering's residuals are zero and nothing is scored twice for an "old" policy.
 
-    python -m flashrt_train.lm_rl.train <the loop's options, rollout.py> --heads 32 --n 8 --groups 8 --steps 1 \\
+    python -m flashrt_train.lm.rl.train <the loop's options, rollout.py> --heads 32 --n 8 --groups 8 --steps 1 \\
         [--lr 1e-6] [--state-dir DIR] [--check] [--save DIR]
 
 A step writes one line to <run>/train.jsonl (and prints it after STEP). The episodes of a step are the file's next
@@ -28,7 +28,7 @@ import time
 import numpy as np
 
 from flashrt_train import lm
-from flashrt_train.lm_rl import rollout, update
+from flashrt_train.lm.rl import rollout, update
 
 
 def host_room() -> int:

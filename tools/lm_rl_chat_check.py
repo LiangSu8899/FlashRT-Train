@@ -1,4 +1,4 @@
-"""Does flashrt_train.lm_rl.chat lay a conversation out as the host's chat template did? Recorded trajectories
+"""Does flashrt_train.lm.rl.chat lay a conversation out as the host's chat template did? Recorded trajectories
 (``input_ids`` with the ``generated`` mask, as tools/lm_score_check.py reads them) are taken apart into the system
 text, each turn's text and the answers' own tokens, built again turn by turn, and compared token for token.
 
@@ -9,7 +9,7 @@ import sys
 import numpy as np
 from safetensors.numpy import load_file
 
-from flashrt_train.lm_rl.chat import REASONING, Chat
+from flashrt_train.lm.rl.chat import REASONING, Chat
 
 
 def check(chat: Chat, path: str) -> tuple[int, int, int]:

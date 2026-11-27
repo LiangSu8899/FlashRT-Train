@@ -1,6 +1,6 @@
 """The Qwen3.5-family vision tower as the host runs it, for a decoder that takes image embeddings as given rows.
 
-The native decoder has no vision tower yet. A host that serves it (flashrt_train/lm_serve.py) computes an image's
+The native decoder has no vision tower yet. A host that serves it (flashrt_train/lm/serve.py) computes an image's
 embeddings with the family's own tower and processor from transformers and hands them over: the arithmetic of the
 image rows is then the host's, the same the trainer's forward uses. The tower is built from the checkpoint's
 ``vision_config`` and its ``model.visual.*`` weights alone; the language model is not loaded.
@@ -15,7 +15,7 @@ from typing import Optional, Sequence
 import numpy as np
 import torch
 
-from flashrt_train.lm_serve import Image
+from flashrt_train.lm.serve import Image
 
 
 class VisionTower:

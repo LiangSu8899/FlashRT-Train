@@ -17,7 +17,8 @@ import numpy as np
 import torch
 from safetensors.numpy import load_file
 
-from flashrt_train import lm, lm_serve
+from flashrt_train import lm
+from flashrt_train.lm import serve
 from flashrt_train.hosts.transformers.qwen3_5_vision import VisionTower
 
 
@@ -42,7 +43,7 @@ def main():
     got = np.concatenate([i.embeds for i in images]).astype(np.float32)
     want = t["image_embeds"].astype(np.float32)
     print(f"image rows: {got.shape[0]} of {len(images)} images; the tower's against the recorded: relative {np.linalg.norm(got - want) / np.linalg.norm(want):.3e}")
-    rows, position, count = lm_serve.prompt_rows(0, ids, 0, 0, tower.image_token, decoder.hidden, lambda i: images[i])
+    rows, position, count = serve.prompt_rows(0, ids, 0, 0, tower.image_token, decoder.hidden, lambda i: images[i])
     recorded = t["position_ids"][-3:].astype(np.int64)
     print(f"positions: {int((rows.pos != recorded).sum())} of {rows.pos.size} differ from the recorded; {count} images placed")
     targets = np.append(ids[1:], ids[-1])
