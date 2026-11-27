@@ -313,6 +313,7 @@ native/        C++/CUDA engine: shared semantic contract, per-target bundles, C 
 flashrt_train/ Python package: frontends (torch, jax); data/ = frame cache, GPU augmentation, prefetch;
                rl/ = on-policy improvement (numpy and the engine, no tensor framework); device = arrays on the
                trainer's device through the C ABI; train_state = a run's state saved and restored
+apps/          train_pi05: supervised training from pre-processed batches, no framework and no Python
 examples/      loops over the packages (on-policy fine-tuning and evaluation on LIBERO)
 tests/         kernel-level and step-level tests against the host reference; formula tests of rl/
 tools/         host reference dumps, the sigma-level assessment, the policy schedule's gates

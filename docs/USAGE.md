@@ -398,3 +398,46 @@ described in the README's engine section; each is a `Trainer` argument or the
 [native/api/flashrt_train.h](../native/api/flashrt_train.h): one `frt_trainer_config`
 struct, `frt_trainer_step`, per-parameter read/write, and `frt_abi_version()`
 (hosts should check it; the field set grows with the version).
+
+## 8. Training without Python
+
+`apps/train_pi05` is the step with what a run needs around it and nothing
+else: no framework, no interpreter. It is built with the library (`train_pi05`
+beside `libflashrt_train.so`), includes only the C ABI's header and links only
+the shared library. It owns no data pipeline: it trains from a set of
+pre-processed batches that a host writes once, the way the host prepares them
+for its own trainer.
+
+```bash
+# a batch set: flashrt_train/batches.py (BatchWriter), or any writer of the layout native/runtime/batches.h states
+python -c "from flashrt_train import batches; batches.write_synthetic('$DATA/set', batches=64, batch=8)"
+
+build/train_pi05 --checkpoint $CKPT --batches $DATA/set --steps 30000 \
+    --profile openpi_bf16 --adamw foreach --lr 2.5e-5 --warmup-steps 1000 --decay-steps 30000 --decay-lr 2.5e-6 \
+    --state $RUN/state --state-every 1000 --weights-out $RUN/model.safetensors --log $RUN/log.jsonl
+build/train_pi05 ... --state $RUN/state --resume          # goes on from the saved step
+```
+
+- **Batches.** A directory of flat files, the batches back to back: the
+  images as `uint8` pixels (the engine maps them) or as the bf16 images the
+  step takes (a host that augments on its side), the tokens and their masks,
+  the actions, the noise and the times of the objective. The set is read in
+  order, one batch ahead of the step, and wraps at its end.
+- **State.** `--state` is the layout `flashrt_train.train_state` writes: a run
+  saved by the executable resumes in the Python binding and the reverse.
+  `SIGINT` and `SIGTERM` finish the step, save and exit with code 3.
+- **Weights.** `--weights-out` is a safetensors file of every parameter under
+  its checkpoint name, in the dtype the trainer holds it in.
+- **Log.** One JSON line per step: the batch, the loss in full precision, the
+  gradient norm, the clip coefficient, the learning rate, the step's time.
+
+`tools/train_app_check.py` holds the executable to the binding on the same
+batches: every step's loss, gradient norm and learning rate, the parameters
+after the last step, the weights file, a run stopped and resumed, and the
+executable's state restored by the binding are the same bytes, next to a
+control that must differ.
+
+```bash
+PYTHONPATH=. FRT_TRAIN_LIB=build/libflashrt_train.so python tools/train_app_check.py --checkpoint $CKPT [--images bf16] [--adamw fused_fp32_master]
+```
+
