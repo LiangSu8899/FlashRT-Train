@@ -110,6 +110,14 @@ void ada_rms_norm_from_inv_bf16(const uint16_t* x, const float* inv, const DTens
                                 int64_t len, int64_t dim);
 void layer_norm_from_stats_bf16(const uint16_t* x, const float* mean, const float* inv, const uint16_t* weight, const uint16_t* bias,
                                 uint16_t* out, int64_t rows, int64_t dim);
+// A row's norm in one launch: the statistics and the outputs together, the same operations in the same order as the
+// statistic kernels followed by the elementwise one (the same bits), without the second pass over the rows. inv (and
+// mean) receive the rows' statistics as those kernels write them. Rows too long for one block (row_norm_fits false)
+// take the separate launches.
+bool row_norm_fits(int64_t dim);
+void rms_norm_rows_bf16(const uint16_t* x, const DTensor& weight, uint16_t* out, float* inv, float eps, int64_t rows, int64_t dim);
+void layer_norm_rows_bf16(const uint16_t* x, const uint16_t* weight, const uint16_t* bias, uint16_t* out, float* mean, float* inv, float eps,
+                          int64_t rows, int64_t dim);
 
 // The policy schedule's fused boundaries: one launch for what gated_residual_bf16, row_inv_rms and
 // ada_rms_norm_from_inv_bf16 compute between two products of an action expert layer, and one for rope_bf16 on the

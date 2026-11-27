@@ -44,6 +44,13 @@ const int64_t kMlpChunkSamples = [] {
   return env ? std::max<int64_t>(1, std::atoll(env)) : int64_t{8};
 }();
 
+// The policy schedule's prefix runs the same MLP over this many samples at a time under invariant GEMM algorithms
+// (FRT_TRAIN_POLICY_MLP_CHUNK_SAMPLES overrides; never fewer than the training forward's chunk).
+const int64_t kPolicyMlpChunkSamples = [] {
+  const char* env = std::getenv("FRT_TRAIN_POLICY_MLP_CHUNK_SAMPLES");
+  return env ? std::max<int64_t>(1, std::atoll(env)) : int64_t{32};
+}();
+
 // The VLM MLP's gate and up projections as one GEMM over their adjacent weights (one [2F, D] matrix in the parameter
 // layout, one [2F, D] gradient): the same forward products; the input gradient is one fp32 accumulation over both
 // instead of two accumulated through bf16 (FRT_TRAIN_MLP_GATE_UP=split restores the two GEMMs).
@@ -657,9 +664,9 @@ void Step::siglip_layer(const DTensor& h_in_layer, DTensor& h_out, int64_t B, in
                                                static_cast<const float*>(param(base + "layer_norm1.weight")),
                                                static_cast<const float*>(param(base + "layer_norm1.bias")), u16(c.ln1), B * T, D);
   } else {
-    kernels::row_mean_inv_std(u16(h_in), f32(c.ln1_mean), f32(c.ln1_inv), kEps, B * T, D);
-    kernels::layer_norm_from_stats_bf16(u16(h_in), f32(c.ln1_mean), f32(c.ln1_inv), static_cast<uint16_t*>(param(base + "layer_norm1.weight")),
-                                        static_cast<uint16_t*>(param(base + "layer_norm1.bias")), u16(c.ln1), B * T, D);
+    kernels::layer_norm_rows_bf16(u16(h_in), static_cast<uint16_t*>(param(base + "layer_norm1.weight")),
+                                  static_cast<uint16_t*>(param(base + "layer_norm1.bias")), u16(c.ln1), f32(c.ln1_mean), f32(c.ln1_inv), kEps, B * T,
+                                  D);
   }
   // Temporaries the backward never reads (q/k/v before the head permute, the mixed values, the projections) are scoped
   // so a cache the forward keeps holds only what the backward uses.
@@ -734,9 +741,9 @@ void Step::siglip_layer(const DTensor& h_in_layer, DTensor& h_out, int64_t B, in
                                                static_cast<const float*>(param(base + "layer_norm2.weight")),
                                                static_cast<const float*>(param(base + "layer_norm2.bias")), u16(c.ln2), B * T, D);
   } else {
-    kernels::row_mean_inv_std(u16(c.h_mid), f32(c.ln2_mean), f32(c.ln2_inv), kEps, B * T, D);
-    kernels::layer_norm_from_stats_bf16(u16(c.h_mid), f32(c.ln2_mean), f32(c.ln2_inv), static_cast<uint16_t*>(param(base + "layer_norm2.weight")),
-                                        static_cast<uint16_t*>(param(base + "layer_norm2.bias")), u16(c.ln2), B * T, D);
+    kernels::layer_norm_rows_bf16(u16(c.h_mid), static_cast<uint16_t*>(param(base + "layer_norm2.weight")),
+                                  static_cast<uint16_t*>(param(base + "layer_norm2.bias")), u16(c.ln2), f32(c.ln2_mean), f32(c.ln2_inv), kEps, B * T,
+                                  D);
   }
   c.fc1_pre = linear(c.ln2, base + "mlp.fc1", true, kVisionMlp);
   if (!lean) {
@@ -864,9 +871,9 @@ void Step::siglip_temporal(const DTensor& h_in, int64_t S, int64_t F, int64_t la
   c.t_ln1_mean = alloc(DType::F32, {R});
   c.t_ln1_inv = alloc(DType::F32, {R});
   c.t_ln1 = alloc(DType::BF16, {R, D});
-  kernels::row_mean_inv_std(u16(h_in), f32(c.t_ln1_mean), f32(c.t_ln1_inv), kEps, R, D);
-  kernels::layer_norm_from_stats_bf16(u16(h_in), f32(c.t_ln1_mean), f32(c.t_ln1_inv), static_cast<uint16_t*>(param(base + "layer_norm1.weight")),
-                                      static_cast<uint16_t*>(param(base + "layer_norm1.bias")), u16(c.t_ln1), R, D);
+  kernels::layer_norm_rows_bf16(u16(h_in), static_cast<uint16_t*>(param(base + "layer_norm1.weight")),
+                                static_cast<uint16_t*>(param(base + "layer_norm1.bias")), u16(c.t_ln1), f32(c.t_ln1_mean), f32(c.t_ln1_inv), kEps, R,
+                                D);
   const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
   if (fused_temporal_attention_) {
     // q, k, v stay in the frame-major rows the projections wrote; one kernel attends over the frames of every
@@ -1000,9 +1007,7 @@ void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTens
     kernels::rms_norm_from_inv_f32_to_bf16(f32(prefix_in), f32(c.inv_p), static_cast<const float*>(param(layer_name(kVlm, layer, "input_layernorm.weight"))),
                                            u16(c.hn_p), B * P, DV);
   } else {
-    kernels::row_inv_rms(u16(prefix_in), f32(c.inv_p), kEps, B * P, DV);
-    kernels::rms_norm_from_inv_bf16(u16(prefix_in), f32(c.inv_p), param_tensor(layer_name(kVlm, layer, "input_layernorm.weight")), u16(c.hn_p),
-                                    B * P, DV);
+    kernels::rms_norm_rows_bf16(u16(prefix_in), param_tensor(layer_name(kVlm, layer, "input_layernorm.weight")), u16(c.hn_p), f32(c.inv_p), kEps, B * P, DV);
   }
   for (int blk = 0; blk < blocks_; ++blk) {
     ExpertBlockCache& e = c.blocks[blk];
@@ -1122,9 +1127,8 @@ void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTens
                                              static_cast<const float*>(param(layer_name(kVlm, layer, "post_attention_layernorm.weight"))), u16(c.hn2_p),
                                              B * P, DV);
     } else {
-      kernels::row_inv_rms(u16(c.r1_p), f32(c.inv2_p), kEps, B * P, DV);
-      kernels::rms_norm_from_inv_bf16(u16(c.r1_p), f32(c.inv2_p), param_tensor(layer_name(kVlm, layer, "post_attention_layernorm.weight")),
-                                      u16(c.hn2_p), B * P, DV);
+      kernels::rms_norm_rows_bf16(u16(c.r1_p), param_tensor(layer_name(kVlm, layer, "post_attention_layernorm.weight")), u16(c.hn2_p), f32(c.inv2_p),
+                                  kEps, B * P, DV);
     }
     const ParamView& gate_w = weights_.get(layer_name(kVlm, layer, "mlp.gate_proj.weight"));
     const ParamView& up_w = weights_.get(layer_name(kVlm, layer, "mlp.up_proj.weight"));
@@ -2216,8 +2220,7 @@ void Step::policy_vlm_layer(const DTensor& prefix_in, DTensor& prefix_out, int64
   const int64_t B = prefix_in.shape[0], P = prefix_len(), S = config_.suffix_len, H = kHeads, HD = kHeadDim, DV = kVlmDim, K_A = P + S;
   const int64_t K_P = key_pitch(), K_P32 = probs_pitch(K_P);
   DTensor inv_p = alloc(DType::F32, {B * P}), hn_p = alloc(DType::BF16, {B, P, DV});
-  kernels::row_inv_rms(u16(prefix_in), f32(inv_p), kEps, B * P, DV);
-  kernels::rms_norm_from_inv_bf16(u16(prefix_in), f32(inv_p), param_tensor(layer_name(kVlm, layer, "input_layernorm.weight")), u16(hn_p), B * P, DV);
+  kernels::rms_norm_rows_bf16(u16(prefix_in), param_tensor(layer_name(kVlm, layer, "input_layernorm.weight")), u16(hn_p), f32(inv_p), kEps, B * P, DV);
   {  // keys (rotated) and values of the prefix rows, kept for every evaluation
     const size_t mark = arena_.mark();
     DTensor k_p = linear(hn_p, layer_name(kVlm, layer, "self_attn.k_proj"), false, HD);
@@ -2253,13 +2256,16 @@ void Step::policy_vlm_layer(const DTensor& prefix_in, DTensor& prefix_out, int64
     kernels::add_bf16(u16(prefix_in), u16(o), u16(r1), r1.numel());
     arena_.release(mark);
   }
-  kernels::row_inv_rms(u16(r1), f32(inv2), kEps, B * P, DV);
-  kernels::rms_norm_from_inv_bf16(u16(r1), f32(inv2), param_tensor(layer_name(kVlm, layer, "post_attention_layernorm.weight")), u16(hn2), B * P, DV);
+  kernels::rms_norm_rows_bf16(u16(r1), param_tensor(layer_name(kVlm, layer, "post_attention_layernorm.weight")), u16(hn2), f32(inv2), kEps, B * P, DV);
   const ParamView& gate_w = weights_.get(layer_name(kVlm, layer, "mlp.gate_proj.weight"));
   const ParamView& up_w = weights_.get(layer_name(kVlm, layer, "mlp.up_proj.weight"));
   const bool fused = fused_gate_up(gate_w, up_w);
-  for (int64_t s0 = 0; s0 < B; s0 += kMlpChunkSamples) {  // the same GEMM calls and chunks as joint_layer
-    const int64_t n = std::min(kMlpChunkSamples, B - s0);
+  // The training forward's chunks, so that without invariant algorithms the two schedules make the same GEMM calls.
+  // With them a row's product does not depend on its call's rows, and nothing here is kept for a backward: the
+  // rollout then runs kPolicyMlpChunkSamples at a time (the same bits, fewer and larger products).
+  const int64_t chunk = blas_.invariant() ? std::max(kMlpChunkSamples, kPolicyMlpChunkSamples) : kMlpChunkSamples;
+  for (int64_t s0 = 0; s0 < B; s0 += chunk) {
+    const int64_t n = std::min(chunk, B - s0);
     const Blas::SampleScope chunk_samples(blas_, n);
     const size_t mark = arena_.mark();
     const DTensor x = view(hn2, s0 * P * DV, {n, P, DV});

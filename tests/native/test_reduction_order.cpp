@@ -163,6 +163,67 @@ void test_norm_statistics(int64_t rows, int64_t dim) {
   expect_bitwise(name, download<float>(inv2, rows), inv2_ref);
 }
 
+// A row's norm in one launch (rms_norm_rows_bf16, layer_norm_rows_bf16) against the statistic kernels followed by the
+// elementwise kernel: the same bits, the outputs and the statistics both; `offset` shifts the rows off 16-byte
+// alignment (the scalar loads and stores). The control is the same norm of a row with one element's sign turned.
+void test_norm_rows(int64_t rows, int64_t dim, bool f32_weight, int64_t offset = 0) {
+  const float eps = 1e-6f;
+  auto x = random_bf16(rows * dim + offset, 3.0f);
+  const auto wb = random_bf16(dim, 0.5f), bb = random_bf16(dim, 0.5f);
+  std::vector<float> wf(dim);
+  for (int64_t d = 0; d < dim; ++d) wf[d] = L(wb[d]);
+  Dev dx = upload(x), dwb = upload(wb), dbb = upload(bb), dwf = upload(wf);
+  Dev inv_a(rows * 4), inv_b(rows * 4), mean_a(rows * 4), mean_b(rows * 4), out_a((rows * dim + offset) * 2), out_b((rows * dim + offset) * 2);
+  const uint16_t* xp = dx.as<uint16_t>() + offset;
+  const DTensor weight = f32_weight ? DTensor{dwf.as<float>(), {dim}, DType::F32} : DTensor{dwb.as<uint16_t>(), {dim}, DType::BF16};
+  char name[128];
+  const char* form = offset ? ", unaligned" : (kernels::row_norm_fits(dim) ? "" : ", rows too long for a block");
+  // RMS norm
+  kernels::row_inv_rms(xp, inv_a.as<float>(), eps, rows, dim);
+  kernels::rms_norm_from_inv_bf16(xp, inv_a.as<float>(), weight, out_a.as<uint16_t>() + offset, rows, dim);
+  kernels::rms_norm_rows_bf16(xp, weight, out_b.as<uint16_t>() + offset, inv_b.as<float>(), eps, rows, dim);
+  const auto rms_ref = download<uint16_t>(out_a, rows * dim + offset);
+  auto rms_got = download<uint16_t>(out_b, rows * dim + offset);
+  std::copy(rms_ref.begin(), rms_ref.begin() + offset, rms_got.begin());  // the bytes before the rows are not written
+  // the control: one element of the first row with its sign turned changes that row's outputs
+  auto moved = x;
+  moved[offset + dim / 2] ^= 0x8000;
+  Dev dm = upload(moved), out_c((rows * dim + offset) * 2), inv_c(rows * 4);
+  kernels::rms_norm_rows_bf16(dm.as<uint16_t>() + offset, weight, out_c.as<uint16_t>() + offset, inv_c.as<float>(), eps, rows, dim);
+  auto control = download<uint16_t>(out_c, rows * dim + offset);
+  std::copy(rms_ref.begin(), rms_ref.begin() + offset, control.begin());
+  std::snprintf(name, sizeof name, "rms norm in one launch %lldx%lld %s%s", (long long)rows, (long long)dim, f32_weight ? "f32 w" : "bf16 w", form);
+  expect_bitwise(name, rms_got, rms_ref);
+  if (control == rms_ref) {
+    std::printf("[FAIL] %s: the control did not differ\n", name);
+    ++failures;
+  }
+  expect_bitwise("  its inv", download<float>(inv_b, rows), download<float>(inv_a, rows));
+  if (f32_weight) return;  // the layer norm's parameters are bf16
+  kernels::row_mean_inv_std(xp, mean_a.as<float>(), inv_a.as<float>(), eps, rows, dim);
+  kernels::layer_norm_from_stats_bf16(xp, mean_a.as<float>(), inv_a.as<float>(), dwb.as<uint16_t>(), dbb.as<uint16_t>(), out_a.as<uint16_t>() + offset,
+                                      rows, dim);
+  kernels::layer_norm_rows_bf16(xp, dwb.as<uint16_t>(), dbb.as<uint16_t>(), out_b.as<uint16_t>() + offset, mean_b.as<float>(), inv_b.as<float>(), eps,
+                                rows, dim);
+  const auto ln_ref = download<uint16_t>(out_a, rows * dim + offset);
+  auto ln_got = download<uint16_t>(out_b, rows * dim + offset);
+  std::copy(ln_ref.begin(), ln_ref.begin() + offset, ln_got.begin());
+  kernels::layer_norm_rows_bf16(dm.as<uint16_t>() + offset, dwb.as<uint16_t>(), dbb.as<uint16_t>(), out_c.as<uint16_t>() + offset, mean_b.as<float>(),
+                                inv_c.as<float>(), eps, rows, dim);
+  control = download<uint16_t>(out_c, rows * dim + offset);
+  std::copy(ln_ref.begin(), ln_ref.begin() + offset, control.begin());
+  std::snprintf(name, sizeof name, "layer norm in one launch %lldx%lld%s", (long long)rows, (long long)dim, form);
+  expect_bitwise(name, ln_got, ln_ref);
+  if (control == ln_ref) {
+    std::printf("[FAIL] %s: the control did not differ\n", name);
+    ++failures;
+  }
+  kernels::layer_norm_rows_bf16(xp, dwb.as<uint16_t>(), dbb.as<uint16_t>(), out_b.as<uint16_t>() + offset, mean_b.as<float>(), inv_b.as<float>(), eps,
+                                rows, dim);
+  expect_bitwise("  its mean", download<float>(mean_b, rows), download<float>(mean_a, rows));
+  expect_bitwise("  its inv", download<float>(inv_b, rows), download<float>(inv_a, rows));
+}
+
 // The first k_len entries of every row of a [rows, pitch] buffer.
 std::vector<uint16_t> keys_only(const std::vector<uint16_t>& v, int64_t rows, int64_t k_len, int64_t pitch) {
   std::vector<uint16_t> out(static_cast<size_t>(rows * k_len));
@@ -353,6 +414,13 @@ int main() {
   test_norm_statistics(256, 1152);
   test_norm_statistics(37, 2048);
   test_norm_statistics(50, 1024);
+  test_norm_rows(552, 2048, true);     // the language model's RMS norm: fp32 weight
+  test_norm_rows(552, 2048, false);
+  test_norm_rows(256, 1152, false);    // the vision tower's layer norm
+  test_norm_rows(37, 1152, false, 1);  // off 16-byte alignment
+  test_norm_rows(19, 1030, true);      // a last chunk that is not whole
+  test_norm_rows(19, 1030, false);
+  test_norm_rows(5, 12000, false);     // rows too long for one block: the separate launches
   test_softmax(64, 256, false);
   test_softmax(64, 1018, true);
   test_softmax(16, 1018, false);
