@@ -210,6 +210,57 @@ __device__ __forceinline__ void qk_tile(float (&s)[kNTiles][4], const uint16_t* 
   }
 }
 
+// Where a sequence's tiles lie in the cache, a tile after another: the logical block of the next tile's first key and
+// its slot, followed by additions (a tile reaches into at most one more block: block_size >= 32), and the physical
+// blocks of that block and of the one after it, the latter read from the block table a block ahead of its use. A
+// tile's loads then wait on nothing (a division and a table read on the way to every tile's addresses before).
+struct TileCursor {
+  int block, slot;  // the next tile's first key: block * block_size + slot
+  int here, next;   // table[block], table[block + 1] (0 past the table's width)
+};
+__device__ __forceinline__ TileCursor tile_cursor(const Args& a, const int32_t* table, int key) {
+  TileCursor c;
+  c.block = key / a.block_size;
+  c.slot = key - c.block * a.block_size;
+  c.here = table[c.block];
+  c.next = c.block + 1 < a.table_width ? table[c.block + 1] : 0;
+  return c;
+}
+__device__ __forceinline__ void advance(const Args& a, const int32_t* table, TileCursor& c) {
+  c.slot += kKeysPerTile;
+  if (c.slot >= a.block_size) {
+    c.slot -= a.block_size;
+    ++c.block;
+    c.here = c.next;
+    c.next = c.block + 1 < a.table_width ? table[c.block + 1] : 0;
+  }
+}
+// The 32 keys of the cursor's tile (key0 its first key) and / or their values into tiles; keys from key_end on are zeros.
+template <int kThreads>
+__device__ __forceinline__ void load_tile(const Args& a, const TileCursor& c, int64_t head_offset, uint16_t* k_dst, uint16_t* v_dst, int key0,
+                                          int key_end) {
+  constexpr int kStep = kThreads / kPieces, kPer = kKeysPerTile / kStep;  // a thread's rows: tid / kPieces + i * kStep
+  static_assert(kThreads % kPieces == 0 && kKeysPerTile % kStep == 0, "the rows of a tile spread evenly over the threads");
+  const int keys = min(kKeysPerTile, key_end - key0);
+  const int64_t base0 = static_cast<int64_t>(c.here) * a.block_stride + head_offset;
+  const int64_t base1 = static_cast<int64_t>(c.next) * a.block_stride + head_offset;
+  const int piece = threadIdx.x % kPieces, r0 = threadIdx.x / kPieces;
+#pragma unroll
+  for (int i = 0; i < kPer; ++i) {
+    const int r = r0 + i * kStep;
+    const bool valid = r < keys;
+    int slot = c.slot + r;
+    int64_t base = base0;
+    if (slot >= a.block_size) {
+      slot -= a.block_size;
+      base = base1;
+    }
+    const int64_t offset = valid ? base + static_cast<int64_t>(slot) * a.slot_stride + piece * 8 : 0;
+    if (k_dst) cp_async_16(k_dst + r * kSmemStride + piece * 8, a.k + offset, valid);
+    if (v_dst) cp_async_16(v_dst + r * kSmemStride + piece * 8, a.v + offset, valid);
+  }
+}
+
 // first_chunk[i] = the chunks of the sequences before i (a sequence without query tokens has none). With an order, the
 // batch's chunks a chunk of every sequence after another: chunk k of sequence j (its k-th, the window's skipped ones
 // not counted) after the first k of every sequence and chunk k of the sequences before j.
@@ -285,28 +336,11 @@ __global__ void __launch_bounds__((Shape<kRows, kBuffers>::kThreads), 1) k_paged
   }
   const int32_t* table = a.block_table + static_cast<int64_t>(seq) * a.table_width;
   const int64_t head_offset = static_cast<int64_t>(head) * a.head_stride;
-  // the 32 keys from key0 (a multiple of 32) and / or their values into tiles; keys from key_end on are zeros
-  const auto load_tile = [&](uint16_t* k_dst, uint16_t* v_dst, int key0) {
-    const int block0 = key0 / a.block_size, slot0 = key0 - block0 * a.block_size;
-    const int keys = min(kKeysPerTile, key_end - key0);
-    const int64_t base0 = static_cast<int64_t>(table[block0]) * a.block_stride + head_offset;
-    const int64_t base1 = slot0 + keys > a.block_size ? static_cast<int64_t>(table[block0 + 1]) * a.block_stride + head_offset : 0;
-    const int piece = tid % kPieces;
-    for (int r = tid / kPieces; r < kKeysPerTile; r += kThreads / kPieces) {
-      const bool valid = r < keys;
-      int slot = slot0 + r;
-      int64_t base = base0;
-      if (slot >= a.block_size) {
-        slot -= a.block_size;
-        base = base1;
-      }
-      const int64_t offset = valid ? base + static_cast<int64_t>(slot) * a.slot_stride + piece * 8 : 0;
-      if (k_dst) cp_async_16(k_dst + r * kSmemStride + piece * 8, a.k + offset, valid);
-      if (v_dst) cp_async_16(v_dst + r * kSmemStride + piece * 8, a.v + offset, valid);
-    }
-  };
-  load_tile(k_tiles, kBuffers == 2 ? v_tiles : nullptr, key_begin);
+  // the cursor of the keys' loads; with one tile the values' loads run a tile behind and have their own
+  TileCursor kc = tile_cursor(a, table, key_begin), vc = kc;
+  load_tile<kThreads>(a, kc, head_offset, k_tiles, kBuffers == 2 ? v_tiles : nullptr, key_begin, key_end);
   cp_async_commit();
+  advance(a, table, kc);
 
   float m[2] = {neg_inf(), neg_inf()}, l[2] = {0.0f, 0.0f};
   float o[32][4];
@@ -324,15 +358,22 @@ __global__ void __launch_bounds__((Shape<kRows, kBuffers>::kThreads), 1) k_paged
     cp_async_wait_all();
     __syncthreads();  // K of tile j visible to every warp; every warp is done with tile j - 1
     if (kBuffers == 2) {  // tile j + 1 into the other buffers, during all of tile j
-      if (j + 1 < tiles) load_tile(k_tiles + (buffer ^ 1) * kTileElems, v_tiles + (buffer ^ 1) * kTileElems, key0 + kKeysPerTile);
+      if (j + 1 < tiles) {
+        load_tile<kThreads>(a, kc, head_offset, k_tiles + (buffer ^ 1) * kTileElems, v_tiles + (buffer ^ 1) * kTileElems, key0 + kKeysPerTile, key_end);
+        advance(a, table, kc);
+      }
     } else {  // V of tile j, during Q K
-      load_tile(nullptr, v_tile, key0);
+      load_tile<kThreads>(a, vc, head_offset, nullptr, v_tile, key0, key_end);
+      advance(a, table, vc);
     }
     cp_async_commit();
     if (active) qk_tile(s, q_smem, k_tile, warp, lane);
     if (kBuffers == 1) {
       __syncthreads();  // every warp is done with K of tile j: K of tile j + 1 from here on
-      if (j + 1 < tiles) load_tile(k_tile, nullptr, key0 + kKeysPerTile);
+      if (j + 1 < tiles) {
+        load_tile<kThreads>(a, kc, head_offset, k_tile, nullptr, key0 + kKeysPerTile, key_end);
+        advance(a, table, kc);
+      }
       cp_async_commit();
     }
     float rescale[2] = {1.0f, 1.0f};
@@ -494,6 +535,8 @@ __global__ void __launch_bounds__((PairShape<kRows, kBuffers>::kThreads), 1) k_p
   }
   const int32_t* table = a.block_table + static_cast<int64_t>(seq) * a.table_width;
   const int64_t head_offset = static_cast<int64_t>(head) * a.head_stride;
+  // A tile's addresses from its first key, without k_paged_attention's cursor: the cursor's registers would cost this
+  // block a place on the multiprocessor (three of it fit by registers, two with them).
   const auto load_tile = [&](uint16_t* k_dst, uint16_t* v_dst, int key0) {
     const int block0 = key0 / a.block_size, slot0 = key0 - block0 * a.block_size;
     const int keys = min(kKeysPerTile, key_end - key0);

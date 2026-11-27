@@ -572,14 +572,20 @@ void bench(int sequences, int len, int n_q, int chunk, int reps, int kv_heads, i
   p.scratch_bytes = flashrt_train::kernels::paged_attention_scratch_bytes(sequences, g.kv_heads, g.group, n_q, p.max_total_keys, chunk);
   Device<uint8_t> scratch(static_cast<size_t>(p.scratch_bytes));
   p.scratch = scratch.p;
+  // a second of launches first: a card coming out of idle can run its first hundreds of milliseconds at a lower clock
+  // (an A800 at 1140 of 1410 MHz, no throttle reason given), and a point of a millisecond a launch is timed inside that
+  const auto warm = std::chrono::steady_clock::now();
+  for (int i = 0; i < 3 || std::chrono::steady_clock::now() - warm < std::chrono::seconds(1); ++i) {
+    flashrt_train::kernels::paged_attention_bf16(p);
+    check(cudaDeviceSynchronize(), "paged attention");
+  }
   std::vector<double> ms;
-  for (int i = 0; i < reps + 3; ++i) {
+  for (int i = 0; i < reps; ++i) {
     check(cudaDeviceSynchronize(), "sync");
     const auto t0 = std::chrono::steady_clock::now();
     flashrt_train::kernels::paged_attention_bf16(p);
     check(cudaDeviceSynchronize(), "paged attention");
-    const double t = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    if (i >= 3) ms.push_back(t);
+    ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   }
   std::sort(ms.begin(), ms.end());
   const double median = ms[ms.size() / 2];
