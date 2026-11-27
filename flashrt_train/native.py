@@ -16,7 +16,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
-ABI_VERSION = 19
+ABI_VERSION = 20
 BF16, F32, I64 = 0, 1, 2
 _DTYPE_NAMES = {BF16: "bf16", F32: "f32", I64: "i64"}
 
@@ -191,6 +191,35 @@ def _load():
     lib.frt_trainer_set_comm.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
     lib.frt_trainer_comm_world.argtypes = [ctypes.c_void_p]
     lib.frt_trainer_comm_world.restype = ctypes.c_int
+    vp, i64, u64, f32 = ctypes.c_void_p, ctypes.c_int64, ctypes.c_uint64, ctypes.c_float
+    lib.frt_device_alloc.argtypes = [vp, u64, ctypes.POINTER(vp)]
+    lib.frt_device_free.argtypes = [vp, vp]
+    lib.frt_host_alloc.argtypes = [u64, ctypes.POINTER(vp)]
+    lib.frt_host_free.argtypes = [vp]
+    lib.frt_device_memory.argtypes = [vp, ctypes.POINTER(u64), ctypes.POINTER(u64)]
+    lib.frt_copy.argtypes = [vp, vp, vp, u64]
+    lib.frt_zero.argtypes = [vp, vp, u64]
+    lib.frt_gather_rows.argtypes = [vp, vp, vp, vp, i64, u64]
+    lib.frt_scatter_rows.argtypes = [vp, vp, vp, vp, i64, u64]
+    lib.frt_images_to_model.argtypes = [vp, vp, vp, i64, i64, i64]
+    lib.frt_flow_log_prob.argtypes = [vp, vp, vp, vp, vp, vp, i64, i64, i64, vp, vp]
+    lib.frt_flow_ppo_backward.argtypes = [vp] + [vp] * 8 + [i64, i64, i64, f32, f32, vp, vp]
+    lib.frt_value_head_create.argtypes = [vp, i64, ctypes.POINTER(i64), ctypes.c_int, vp] + [ctypes.c_double] * 5 + [ctypes.POINTER(vp)]
+    lib.frt_value_head_destroy.argtypes = [vp]
+    lib.frt_value_head_destroy.restype = None
+    lib.frt_value_head_values.argtypes = [vp, vp, vp, i64, vp]
+    lib.frt_value_head_backward.argtypes = [vp, vp, vp, vp, vp, vp, i64, f32, f32, f32, vp]
+    lib.frt_value_head_zero_gradients.argtypes = [vp]
+    lib.frt_value_head_step.argtypes = [vp, ctypes.c_double, ctypes.POINTER(f32)]
+    lib.frt_value_head_tensors.argtypes = [vp]
+    lib.frt_value_head_tensors.restype = i64
+    lib.frt_value_head_tensor_floats.argtypes = [vp, i64]
+    lib.frt_value_head_tensor_floats.restype = i64
+    lib.frt_value_head_read.argtypes = [vp, ctypes.c_int, i64, vp]
+    lib.frt_value_head_write.argtypes = [vp, ctypes.c_int, i64, vp]
+    lib.frt_value_head_steps.argtypes = [vp]
+    lib.frt_value_head_steps.restype = i64
+    lib.frt_value_head_set_steps.argtypes = [vp, i64]
     if lib.frt_abi_version() != ABI_VERSION:
         raise RuntimeError(f"libflashrt_train ABI {lib.frt_abi_version()} does not match the binding's {ABI_VERSION}")
     _lib = lib
@@ -226,6 +255,15 @@ def _bytes_ptr(t: Any) -> tuple[int, int]:
     if iface is not None:
         return int(iface["data"][0]), int(np.prod(iface["shape"], dtype=np.int64)) * np.dtype(iface["typestr"]).itemsize
     raise TypeError(f"not a device or host buffer: {type(t)}")
+
+
+def _any_ptr(t: Any) -> int:
+    """Address of a buffer in device or host memory, or of a raw address given as an int."""
+    return int(t) if isinstance(t, int) else _bytes_ptr(t)[0]
+
+
+def _opt_ptr(t: Any):
+    return ctypes.c_void_p(_any_ptr(t)) if t is not None else None
 
 
 def _host_array(a: Any, dtype) -> np.ndarray:
@@ -714,6 +752,63 @@ class Trainer:
         ptr, nbytes = _bytes_ptr(src)
         self._check(self._lib.frt_trainer_write_param_bytes(self._h, index, int(offset), ctypes.c_void_p(ptr), nbytes))
 
+    # ---- a loop without a tensor framework: memory, copies, and the on-policy update's own arithmetic ----
+
+    def device_alloc(self, nbytes: int) -> int:
+        """Device memory on the trainer's device (an address); the caller frees it with `device_free`.
+        `flashrt_train.device.Array` wraps one with a shape and a dtype."""
+        out = ctypes.c_void_p()
+        self._check(self._lib.frt_device_alloc(self._h, int(nbytes), ctypes.byref(out)))
+        return int(out.value)
+
+    def device_free(self, address: int) -> None:
+        if getattr(self, "_h", None):
+            self._check(self._lib.frt_device_free(self._h, ctypes.c_void_p(int(address))))
+
+    def device_memory(self) -> tuple[int, int]:
+        """(free, total) bytes of the trainer's device now."""
+        free, total = ctypes.c_uint64(), ctypes.c_uint64()
+        self._check(self._lib.frt_device_memory(self._h, ctypes.byref(free), ctypes.byref(total)))
+        return int(free.value), int(total.value)
+
+    def copy(self, dst: Any, src: Any, nbytes: int) -> None:
+        """`nbytes` from `src` to `dst`: either a device buffer, a host array or a raw address; complete on return."""
+        self._check(self._lib.frt_copy(self._h, ctypes.c_void_p(_any_ptr(dst)), ctypes.c_void_p(_any_ptr(src)), int(nbytes)))
+
+    def zero(self, dst: Any, nbytes: int) -> None:
+        self._check(self._lib.frt_zero(self._h, ctypes.c_void_p(_any_ptr(dst)), int(nbytes)))
+
+    def gather_rows(self, dst: Any, src: Any, rows: Any, n: int, row_bytes: int) -> None:
+        """dst[r] = src[rows[r]] for rows of `row_bytes` bytes; `rows`: device int64 [n]."""
+        self._check(self._lib.frt_gather_rows(self._h, _opt_ptr(dst), _opt_ptr(src), _opt_ptr(rows), int(n), int(row_bytes)))
+
+    def scatter_rows(self, dst: Any, src: Any, rows: Any, n: int, row_bytes: int) -> None:
+        """dst[rows[r]] = src[r]."""
+        self._check(self._lib.frt_scatter_rows(self._h, _opt_ptr(dst), _opt_ptr(src), _opt_ptr(rows), int(n), int(row_bytes)))
+
+    def images_to_model(self, pixels: Any, images: Any, batch: int, height: int, width: int) -> None:
+        """Views (device uint8 [batch, height, width, 3]) as the model's images (device bf16 [batch, 3, height, width]):
+        ((u * (1 / 255)) * 2) - 1 in fp32 (the reciprocal rounded to fp32 first), rounded to bf16."""
+        self._check(self._lib.frt_images_to_model(self._h, _opt_ptr(pixels), _opt_ptr(images), int(batch), int(height), int(width)))
+
+    def flow_log_prob(self, v: Any, x: Any, x_next: Any, coef: Any, n: int, *, horizon: int, dims: int, rows: Any | None = None,
+                      elements: Any | None = None, log_prob: Any | None = None) -> None:
+        """The log-probability of the stochastic step x' ~ N(a x + b v, s^2) over the scored part of the chunk (the
+        first `horizon` actions and `dims` dimensions): `elements` (device f32 [n, horizon, dims]) and `log_prob` (device
+        f32 [n], the elements added pair by pair in a fixed order). `v`, `x`: the call's rows; `x_next` and `coef`
+        (a, b, s, base per row) are a store's, read at rows[r] (device int64 [n]; None: at r)."""
+        self._check(self._lib.frt_flow_log_prob(self._h, _opt_ptr(v), _opt_ptr(x), _opt_ptr(x_next), _opt_ptr(coef), _opt_ptr(rows), int(n),
+                                                int(horizon), int(dims), _opt_ptr(elements), _opt_ptr(log_prob)))
+
+    def flow_ppo_backward(self, v: Any, x: Any, x_next: Any, coef: Any, old_log_prob: Any, advantage: Any, weight: Any, n: int, cotangent: Any, *,
+                          horizon: int, dims: int, clip: float, scale: float, rows: Any | None = None, stats: Any | None = None) -> None:
+        """PPO's clipped surrogate over those log-probabilities and its gradient at `v`, into `cotangent` (device f32
+        [n, suffix_len, action_dim]): what `policy_backward` takes. `stats` (device f32 [n, 3]): every decision's loss, 1
+        where the clipped branch is the larger, old - new log-probability."""
+        self._check(self._lib.frt_flow_ppo_backward(self._h, _opt_ptr(v), _opt_ptr(x), _opt_ptr(x_next), _opt_ptr(coef), _opt_ptr(old_log_prob),
+                                                    _opt_ptr(advantage), _opt_ptr(weight), _opt_ptr(rows), int(n), int(horizon), int(dims),
+                                                    float(clip), float(scale), _opt_ptr(cotangent), _opt_ptr(stats)))
+
     @property
     def optimizer_steps(self) -> int:
         """Optimizer steps taken (AdamW's bias correction follows from it)."""
@@ -726,3 +821,97 @@ class Trainer:
     def write_param(self, index: int, src: Any) -> None:
         nbytes = int(src.numel() * src.element_size()) if hasattr(src, "element_size") else int(src.nbytes)
         self._check(self._lib.frt_trainer_write_param(self._h, index, ctypes.c_void_p(_device_ptr(src)), nbytes))
+
+
+def host_alloc(nbytes: int) -> int:
+    """Page-locked host memory (an address); `host_free` releases it."""
+    out = ctypes.c_void_p()
+    if _load().frt_host_alloc(int(nbytes), ctypes.byref(out)) != 0:
+        raise RuntimeError(_load().frt_last_error().decode(errors="replace"))
+    return int(out.value)
+
+
+def host_free(address: int) -> None:
+    if _load().frt_host_free(ctypes.c_void_p(int(address))) != 0:
+        raise RuntimeError(_load().frt_last_error().decode(errors="replace"))
+
+
+class ValueHead:
+    """A critic head on a trainer's device (native/api/flashrt_train.h, frt_value_head): an fp32 MLP from a feature to a
+    scalar, its clipped Huber loss, gradients accumulated over micro-batches, AdamW with clipping.
+
+    `init`: per layer the weight [out, in] and the bias [out] (fp32 host arrays), `len(hidden) + 1` layers."""
+
+    VALUES, EXP_AVG, EXP_AVG_SQ, GRADIENT = 0, 1, 2, 3
+
+    def __init__(self, trainer: Trainer, in_features: int, hidden: Sequence[int], init: Sequence[np.ndarray], *, beta1: float = 0.9,
+                 beta2: float = 0.999, eps: float = 1e-8, weight_decay: float = 0.01, max_grad_norm: float = 1.0):
+        widths = [int(in_features), *[int(w) for w in hidden], 1]
+        shapes = [s for l in range(len(widths) - 1) for s in ((widths[l + 1], widths[l]), (widths[l + 1],))]
+        if len(init) != len(shapes) or any(tuple(a.shape) != s for a, s in zip(init, shapes)):
+            raise ValueError(f"init must be the layers' weights and biases, shapes {shapes}")
+        flat = np.ascontiguousarray(np.concatenate([np.asarray(a, dtype=np.float32).ravel() for a in init]))
+        hid = (ctypes.c_int64 * max(len(hidden), 1))(*[int(w) for w in hidden])
+        handle = ctypes.c_void_p()
+        self._lib, self._trainer, self.shapes = trainer._lib, trainer, shapes
+        trainer._check(self._lib.frt_value_head_create(trainer._h, widths[0], hid, len(hidden), flat.ctypes.data, beta1, beta2, eps, weight_decay,
+                                                       max_grad_norm, ctypes.byref(handle)))
+        self._h = handle
+
+    def close(self) -> None:
+        if getattr(self, "_h", None) and getattr(self._trainer, "_h", None):
+            self._lib.frt_value_head_destroy(self._h)
+        self._h = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def values(self, features: Any, n: int, out: Any, *, rows: Any | None = None) -> Any:
+        """out (device f32 [n]) = the values of the features (device f32 [*, in_features]) at rows[r] (None: at r)."""
+        self._trainer._check(self._lib.frt_value_head_values(self._h, _opt_ptr(features), _opt_ptr(rows), int(n), _opt_ptr(out)))
+        return out
+
+    def backward(self, features: Any, old_values: Any, returns: Any, weight: Any, n: int, *, clip: float, delta: float, scale: float,
+                 rows: Any | None = None, stats: Any | None = None) -> None:
+        """One micro-batch of the clipped Huber loss, its gradient added to the running sum; `stats` (device f32 [n]):
+        every decision's loss."""
+        self._trainer._check(self._lib.frt_value_head_backward(self._h, _opt_ptr(features), _opt_ptr(old_values), _opt_ptr(returns),
+                                                               _opt_ptr(weight), _opt_ptr(rows), int(n), float(clip), float(delta), float(scale),
+                                                               _opt_ptr(stats)))
+
+    def zero_gradients(self) -> None:
+        self._trainer._check(self._lib.frt_value_head_zero_gradients(self._h))
+
+    def step(self, lr: float) -> float:
+        """Clip and AdamW on the accumulated gradients; returns the gradient's norm before clipping."""
+        norm = ctypes.c_float()
+        self._trainer._check(self._lib.frt_value_head_step(self._h, float(lr), ctypes.byref(norm)))
+        return float(norm.value)
+
+    def read(self, which: int = 0) -> list[np.ndarray]:
+        """The head's tensors (weight and bias per layer): their values, one of AdamW's moments, or the accumulated
+        gradient."""
+        out = []
+        for i, shape in enumerate(self.shapes):
+            a = np.empty(shape, dtype=np.float32)
+            self._trainer._check(self._lib.frt_value_head_read(self._h, int(which), i, a.ctypes.data))
+            out.append(a)
+        return out
+
+    def write(self, which: int, tensors: Sequence[np.ndarray]) -> None:
+        if len(tensors) != len(self.shapes) or any(tuple(a.shape) != s for a, s in zip(tensors, self.shapes)):
+            raise ValueError(f"tensors must have shapes {self.shapes}")
+        for i, a in enumerate(tensors):
+            a = np.ascontiguousarray(a, dtype=np.float32)
+            self._trainer._check(self._lib.frt_value_head_write(self._h, int(which), i, a.ctypes.data))
+
+    @property
+    def steps(self) -> int:
+        return int(self._lib.frt_value_head_steps(self._h))
+
+    @steps.setter
+    def steps(self, steps: int) -> None:
+        self._trainer._check(self._lib.frt_value_head_set_steps(self._h, int(steps)))

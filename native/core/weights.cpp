@@ -114,6 +114,27 @@ ModelWeights ModelWeights::load(const std::string& safetensors_path, const OutOf
   return weights;
 }
 
+ModelWeights ModelWeights::from_host(const std::vector<HostTensor>& tensors, size_t alignment) {
+  if (tensors.empty()) throw std::runtime_error("ModelWeights: no tensors");
+  ModelWeights weights;
+  size_t cursor = 0;
+  for (const HostTensor& t : tensors) {
+    if (!t.data) throw std::runtime_error("ModelWeights: tensor without values: " + t.name);
+    if (weights.index_.count(t.name)) throw std::runtime_error("ModelWeights: duplicate parameter " + t.name);
+    cursor = (cursor + alignment - 1) / alignment * alignment;
+    const size_t nbytes = static_cast<size_t>(numel(t.shape)) * sizeof(float);
+    weights.index_[t.name] = weights.params_.size();
+    weights.params_.push_back({t.name, DType::F32, DType::F32, t.shape, cursor, nbytes, true, cursor});
+    cursor += nbytes;
+  }
+  weights.grad_bytes_ = cursor;
+  weights.buffer_ = DeviceBuffer(cursor);
+  zero_device(weights.buffer_.data(), cursor);  // the padding between tensors
+  for (size_t i = 0; i < tensors.size(); ++i) copy_host_to_device(weights.device_ptr(weights.params_[i]), tensors[i].data, weights.params_[i].nbytes);
+  cuda_synchronize();
+  return weights;
+}
+
 // Resolves a name against the stored names: as given, through the checkpoint's tied-parameter aliases, and without a
 // leading "model." (checkpoints exported without the policy wrapper store the same tensors under the shorter names).
 const ParamView* ModelWeights::find(const std::string& name) const {

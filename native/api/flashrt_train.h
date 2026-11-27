@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define FRT_TRAIN_ABI_VERSION 19
+#define FRT_TRAIN_ABI_VERSION 20
 
 typedef struct frt_trainer frt_trainer;
 
@@ -295,6 +295,84 @@ int frt_policy_backward(frt_trainer* trainer, const float* cotangent, frt_step_r
 
 int64_t frt_trainer_prefix_len(const frt_trainer* trainer);  /* 3 * 256 + text length of the last prepared step */
 int frt_trainer_synchronize(frt_trainer* trainer);
+
+/* ---- A loop without a tensor framework ----
+   What a host needs when no framework holds its tensors: memory on the trainer's device, copies in and out of it, rows
+   picked out of a store, and the arithmetic of an on-policy update that is not the model's. Every pointer below is
+   device memory on the trainer's device unless it says HOST. The arithmetic is stated operation by operation
+   (native/kernels/kernels.h, "an on-policy update's own arithmetic"): each product, sum and quotient rounded on its own
+   in fp32, in the order a tensor framework evaluates the same expression, so a host that forms the loss there has
+   these bits. */
+
+/* Device memory of the trainer's device, and page-locked host memory (uploads from it do not stall the device). The
+   memory is the caller's until it is freed; a trainer's device memory must be freed before the trainer is destroyed. */
+int frt_device_alloc(frt_trainer* trainer, uint64_t nbytes, void** out);
+int frt_device_free(frt_trainer* trainer, void* memory);
+int frt_host_alloc(uint64_t nbytes, void** out);
+int frt_host_free(void* memory);
+/* Free and total bytes of the trainer's device, as the driver reports them now. */
+int frt_device_memory(frt_trainer* trainer, uint64_t* free_bytes, uint64_t* total_bytes);
+/* nbytes from src to dst, either of them device or host memory (the address says which), behind the work queued so
+   far; complete on return. */
+int frt_copy(frt_trainer* trainer, void* dst, const void* src, uint64_t nbytes);
+int frt_zero(frt_trainer* trainer, void* dst, uint64_t nbytes);
+/* Rows of row_bytes bytes by index (rows: device int64 [n]): dst[r] = src[rows[r]], and dst[rows[r]] = src[r]. */
+int frt_gather_rows(frt_trainer* trainer, void* dst, const void* src, const int64_t* rows, int64_t n, uint64_t row_bytes);
+int frt_scatter_rows(frt_trainer* trainer, void* dst, const void* src, const int64_t* rows, int64_t n, uint64_t row_bytes);
+/* Camera views as the model's images: pixels uint8 [batch, height, width, 3] to bf16 [batch, 3, height, width],
+   ((u * (1 / 255)) * 2) - 1 in fp32 (the reciprocal rounded to fp32 first), rounded to bf16. */
+int frt_images_to_model(frt_trainer* trainer, const uint8_t* pixels, void* images, int64_t batch, int64_t height, int64_t width);
+
+/* The log-probability of a stochastic step x' ~ N(a x + b v, s^2) of the sampler's schedule (frt_policy_sample_schedule),
+   over the first `horizon` actions and `dims` dimensions of the chunk (the part an environment executes):
+   element = base - ((z / 2) z) with z = (x' - (a x + b v)) / s and base = (-log s) - log(2 pi) / 2, and a row's
+   log-probability its elements added pair by pair in a fixed order (neighbours, then the sums' neighbours, an odd one
+   carried), so that it does not depend on the rows beside it.
+   v, x: f32 [n, suffix_len, A], the call's rows. x_next (f32 [*, suffix_len, A]) and coef (f32 [*, 4] = a, b, s, base)
+   belong to a store and are read at rows[r] (device int64 [n]; NULL: at r). elements (f32 [n, horizon, dims]) and
+   log_prob (f32 [n]) are outputs; either may be NULL. */
+int frt_flow_log_prob(frt_trainer* trainer, const float* v, const float* x, const float* x_next, const float* coef, const int64_t* rows, int64_t n,
+                      int64_t horizon, int64_t dims, float* elements, float* log_prob);
+/* PPO's clipped surrogate over those log-probabilities and its gradient at v: per decision
+   loss = max(-adv ratio, -adv clamp(ratio, 1 - clip, 1 + clip)) weight, ratio = exp(log_prob - old_log_prob), and
+   cotangent (f32 [n, suffix_len, A]) = d (scale * sum of the losses) / d v, what frt_policy_backward takes. A tie
+   between the two branches gives each half the gradient (the ratio of an untouched policy is exactly 1).
+   old_log_prob, advantage, weight (f32 [*]) belong to the store, like x_next and coef. stats (f32 [n, 3], or NULL):
+   every decision's loss, 1 where the clipped branch is the larger, old_log_prob - log_prob. */
+int frt_flow_ppo_backward(frt_trainer* trainer, const float* v, const float* x, const float* x_next, const float* coef, const float* old_log_prob,
+                          const float* advantage, const float* weight, const int64_t* rows, int64_t n, int64_t horizon, int64_t dims, float clip,
+                          float scale, float* cotangent, float* stats);
+
+/* A critic head on the trainer's device: an fp32 MLP from a feature (frt_policy_prefix_features) to a scalar, linear
+   layers of the `hidden` widths with ReLU between and a last linear to one output; its clipped Huber loss; AdamW with
+   clipping in the host framework's default implementation. A row's value does not depend on the rows it is computed
+   with. init: HOST f32, per layer the weight [out, in] then the bias [out], back to back. */
+typedef struct frt_value_head frt_value_head;
+int frt_value_head_create(frt_trainer* trainer, int64_t in_features, const int64_t* hidden, int hidden_layers, const float* init, double beta1,
+                          double beta2, double eps, double weight_decay, double max_grad_norm, frt_value_head** out);
+void frt_value_head_destroy(frt_value_head* head);
+/* values (f32 [n]) of the features (f32 [*, in_features]) at rows[r] (device int64 [n]; NULL: at r). */
+int frt_value_head_values(frt_value_head* head, const float* features, const int64_t* rows, int64_t n, float* values);
+/* One micro-batch of the value loss, forward and backward: per decision
+   max(huber(returns - value), huber(returns - held)) weight, held the value kept within `clip` of old_values,
+   huber(e) = e^2 / 2 inside |e| < delta and delta (|e| - delta / 2) outside; the gradient of scale * sum is added to
+   the head's running sum (the first backward after frt_value_head_zero_gradients starts it). old_values, returns,
+   weight (f32 [*]) are read at rows[r] like the features. stats (f32 [n], or NULL): every decision's loss. */
+int frt_value_head_backward(frt_value_head* head, const float* features, const float* old_values, const float* returns, const float* weight,
+                            const int64_t* rows, int64_t n, float clip, float delta, float scale, float* stats);
+int frt_value_head_zero_gradients(frt_value_head* head);
+/* Clip and AdamW at `lr` on the accumulated gradients; grad_norm: the norm before clipping. */
+int frt_value_head_step(frt_value_head* head, double lr, float* grad_norm);
+/* The head's state, tensor by tensor (weight and bias of each layer in order, frt_value_head_tensors() of them, each
+   frt_value_head_tensor_floats() fp32 values): `which` 0 the values, 1 and 2 AdamW's moments, 3 (read only) the
+   accumulated gradient; dst and src are host or device memory. With the values, the moments and the step count, a head
+   resumes on the same bits. */
+int64_t frt_value_head_tensors(const frt_value_head* head);
+int64_t frt_value_head_tensor_floats(const frt_value_head* head, int64_t tensor);
+int frt_value_head_read(const frt_value_head* head, int which, int64_t tensor, void* dst);
+int frt_value_head_write(frt_value_head* head, int which, int64_t tensor, const void* src);
+int64_t frt_value_head_steps(const frt_value_head* head);
+int frt_value_head_set_steps(frt_value_head* head, int64_t steps);
 
 #ifdef __cplusplus
 }  /* extern "C" */

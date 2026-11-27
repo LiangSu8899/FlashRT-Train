@@ -35,6 +35,13 @@ using ParamDTypeFn = std::function<DType(const std::string& name, DType stored)>
 // casts of them); the copies live in a second buffer with the fp32 layout halved and are refreshed with the fp32 values.
 using ShadowFn = std::function<bool(const std::string& name)>;
 
+// A parameter given in host memory rather than read from a checkpoint (ModelWeights::from_host).
+struct HostTensor {
+  std::string name;
+  std::vector<int64_t> shape;
+  const float* data = nullptr;  // fp32, numel(shape) values
+};
+
 // All parameters of a checkpoint in one contiguous device allocation, in file order: one gradient buffer and one
 // optimizer-state buffer of the same layout serve every parameter, so the clip and the optimizer run as a few launches.
 class ModelWeights {
@@ -43,6 +50,10 @@ class ModelWeights {
   // low-rank pairs), under their engine names (core/adapter.h adapter_param_name).
   static ModelWeights load(const std::string& safetensors_path, const OutOfGraphFn& out_of_graph = {}, const ParamDTypeFn& dtype_for = {},
                            size_t alignment = 64, const ShadowFn& shadow_for = {}, const std::vector<std::string>& adapters = {});
+
+  // The same layout over fp32 tensors handed over in host memory, in the order given, every one in the training graph
+  // (a small head that has no checkpoint of its own).
+  static ModelWeights from_host(const std::vector<HostTensor>& tensors, size_t alignment = 64);
 
   const ParamView& get(const std::string& name) const;  // resolves checkpoint aliases
   bool contains(const std::string& name) const;

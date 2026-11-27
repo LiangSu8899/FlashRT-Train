@@ -169,7 +169,7 @@ algorithm cannot run a shape.
 
 ## 4. The API
 
-C ABI 19 (`native/api/flashrt_train.h`), wrapped by `flashrt_train.native.Trainer`:
+C ABI 20 (`native/api/flashrt_train.h`), wrapped by `flashrt_train.native.Trainer`:
 
 | call | what it does |
 |---|---|
@@ -185,10 +185,18 @@ C ABI 19 (`native/api/flashrt_train.h`), wrapped by `flashrt_train.native.Traine
 | `policy_backward(d_v)` then `optimizer_step(lr)` | the backward from the host's d loss / d v; the loss is the host's (PPO surrogate, weighted regression, anything of v) |
 | `set_gradient_accumulation(on)`, `zero_gradients()` | every backward adds its gradients to a running sum in each gradient's dtype, the host's `.grad +=`; the optimizer step uses the sum and `zero_gradients()` starts the next. A global batch too large for one backward is then one step over several micro-batches, the loss scaled by the host. In a group (`set_comm`) each rank accumulates its own micro-batches, any number of them, and the optimizer step, called on every rank, reduces the sums once: the ranks may hold unequal shares of a global batch, each scaling its loss by world / (the global batch) |
 | `state_bytes(i, which)`, `state_range(i)`, `read_state` / `write_state`, `optimizer_steps`, `reset_optimizer_state()` | the optimizer's state of a parameter (AdamW's two moments and, with fp32 master weights, the master copy), the bytes of it this trainer holds (all, or a rank's slice of a sharded optimizer) and the step count: with `read_param_bytes` / `write_param_bytes`, everything a checkpoint needs to resume on the same bits, moved in ranges through host memory |
+| `flow_log_prob(v, x, x_next, coef, n, horizon, dims, rows, elements, log_prob)` | the log-probability of the schedule's stochastic step x' ~ N(a·x + b·v, s²) over the scored part of the chunk: element by element, and a row's elements added pair by pair in a fixed order, so a row's sum does not depend on the rows beside it. `x_next` and `coef` belong to a store and are read through `rows` |
+| `flow_ppo_backward(v, x, x_next, coef, old_log_prob, advantage, weight, n, cotangent, horizon, dims, clip, scale, rows, stats)` | PPO's clipped surrogate over those log-probabilities and its gradient at v, what `policy_backward` takes: every operation rounded on its own in fp32, in the order a tensor framework's autograd walks the same expression, a tie between the two branches giving each half. The per-decision readings (loss, clipped, old − new) stay on the device until the host reads them |
+| `native.ValueHead(trainer, dim, hidden, init)`: `values`, `backward`, `zero_gradients`, `step`, `read` / `write`, `steps` | a critic head on the trainer's device: an fp32 MLP on the prefix features, its clipped Huber loss, gradients accumulated over micro-batches, AdamW with clipping. A row's value is the same bits alone or in any batch |
+| `device_alloc` / `device_free`, `copy`, `zero`, `gather_rows` / `scatter_rows`, `images_to_model`; `native.host_alloc` / `host_free` | what a host without a tensor framework needs: memory on the trainer's device (wrapped by `flashrt_train.device.Array`), copies either way, rows of a store by index, camera pixels as the model's images, page-locked host memory |
 | `native.profile_reset()`, `native.profile_report(per)` | with `FRT_TRAIN_SYNC_PROFILE` set: wall time by range and by leaf operation since the last reset, each closed by a device synchronization, for a host that drives the engine call by call |
 
 The engine owns the forward, the backward and the optimizer; the host owns
-the environment, the noise, the loss and the replay buffer. After
+the environment, the noise, the loss and the replay buffer. A host with a
+tensor framework forms any loss of v there and hands back its gradient; a
+host without one uses the engine's (`flow_ppo_backward`), which is that
+framework's arithmetic for the flow-SDE surrogate, bit for bit
+(`tools/policy_update_check.py`). After
 `optimizer_step` the next `policy_prefix` runs on the updated weights:
 rollout and update share the parameters, nothing is copied or reloaded.
 

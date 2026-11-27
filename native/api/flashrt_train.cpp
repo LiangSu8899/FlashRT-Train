@@ -26,6 +26,7 @@
 #include "models/pi05/config.h"
 #include "models/pi05/objectives.h"
 #include "models/pi05/step.h"
+#include "rl/value_head.h"
 
 using namespace flashrt_train;
 using namespace flashrt_train::pi05;
@@ -1521,6 +1522,334 @@ int frt_trainer_synchronize(frt_trainer* trainer) {
   } catch (const std::exception& e) {
     return fail(e.what());
   }
+}
+
+// ---- a loop without a tensor framework ----
+
+int frt_device_alloc(frt_trainer* trainer, uint64_t nbytes, void** out) {
+  if (!trainer || !out) return fail("trainer and out are required");
+  try {
+    trainer->make_current();
+    void* p = nullptr;
+    check_cuda(cudaMalloc(&p, std::max<uint64_t>(nbytes, 1)), "cudaMalloc");
+    *out = p;
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+int frt_device_free(frt_trainer* trainer, void* memory) {
+  if (!trainer) return fail("trainer is required");
+  if (!memory) return 0;
+  try {
+    trainer->make_current();
+    cuda_synchronize();  // nothing queued may still name the memory
+    check_cuda(cudaFree(memory), "cudaFree");
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+int frt_host_alloc(uint64_t nbytes, void** out) {
+  if (!out) return fail("out is required");
+  try {
+    void* p = nullptr;
+    check_cuda(cudaMallocHost(&p, std::max<uint64_t>(nbytes, 1)), "cudaMallocHost");
+    *out = p;
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+int frt_host_free(void* memory) {
+  if (!memory) return 0;
+  try {
+    check_cuda(cudaFreeHost(memory), "cudaFreeHost");
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+int frt_device_memory(frt_trainer* trainer, uint64_t* free_bytes, uint64_t* total_bytes) {
+  if (!trainer || !free_bytes || !total_bytes) return fail("trainer, free_bytes and total_bytes are required");
+  try {
+    trainer->make_current();
+    size_t free = 0, total = 0;
+    check_cuda(cudaMemGetInfo(&free, &total), "cudaMemGetInfo");
+    *free_bytes = free;
+    *total_bytes = total;
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+int frt_copy(frt_trainer* trainer, void* dst, const void* src, uint64_t nbytes) {
+  if (!trainer || !dst || !src) return fail("trainer, dst and src are required");
+  try {
+    trainer->make_current();
+    if (nbytes) copy_bytes(dst, src, nbytes);
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+int frt_zero(frt_trainer* trainer, void* dst, uint64_t nbytes) {
+  if (!trainer || !dst) return fail("trainer and dst are required");
+  try {
+    trainer->make_current();
+    if (nbytes) kernels::zero_bytes(dst, static_cast<int64_t>(nbytes));
+    trainer->finish();
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+int frt_gather_rows(frt_trainer* trainer, void* dst, const void* src, const int64_t* rows, int64_t n, uint64_t row_bytes) {
+  if (!trainer || !dst || !src || !rows || n < 0) return fail("trainer, dst, src and rows are required");
+  try {
+    trainer->make_current();
+    kernels::gather_rows(dst, src, rows, n, static_cast<int64_t>(row_bytes));
+    trainer->finish();
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+int frt_scatter_rows(frt_trainer* trainer, void* dst, const void* src, const int64_t* rows, int64_t n, uint64_t row_bytes) {
+  if (!trainer || !dst || !src || !rows || n < 0) return fail("trainer, dst, src and rows are required");
+  try {
+    trainer->make_current();
+    kernels::scatter_rows(dst, src, rows, n, static_cast<int64_t>(row_bytes));
+    trainer->finish();
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+int frt_images_to_model(frt_trainer* trainer, const uint8_t* pixels, void* images, int64_t batch, int64_t height, int64_t width) {
+  if (!trainer || !pixels || !images || batch < 0 || height <= 0 || width <= 0) return fail("trainer, pixels, images and a shape are required");
+  try {
+    trainer->make_current();
+    kernels::images_u8_to_bf16(pixels, static_cast<uint16_t*>(images), batch, height, width);
+    trainer->finish();
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+namespace {
+// The chunk's shape and the scored part of it, checked.
+struct Scored {
+  int64_t all_horizon, all_dims;
+};
+Scored scored_part(const frt_trainer* trainer, int64_t n, int64_t horizon, int64_t dims) {
+  const int64_t S = trainer->model_config.suffix_len, A = trainer->weights->get("model.action_out_proj.weight").shape[0];
+  if (n < 0 || horizon <= 0 || horizon > S || dims <= 0 || dims > A) {
+    throw std::runtime_error("the scored part must lie inside the chunk [" + std::to_string(S) + ", " + std::to_string(A) + "]");
+  }
+  return {S, A};
+}
+}  // namespace
+
+int frt_flow_log_prob(frt_trainer* trainer, const float* v, const float* x, const float* x_next, const float* coef, const int64_t* rows, int64_t n,
+                      int64_t horizon, int64_t dims, float* elements, float* log_prob) {
+  if (!trainer || !v || !x || !x_next || !coef) return fail("trainer, v, x, x_next and coef are required");
+  try {
+    trainer->make_current();
+    const Scored part = scored_part(trainer, n, horizon, dims);
+    const int64_t width = horizon * dims;
+    const size_t mark = trainer->arena->mark();
+    try {
+      float* scratch = static_cast<float*>(trainer->arena->alloc(static_cast<size_t>(std::max<int64_t>(n * width, 1)) * sizeof(float)));
+      kernels::flow_log_prob_elements_f32(v, x, x_next, coef, rows, scratch, n, part.all_horizon, part.all_dims, horizon, dims);
+      const int64_t nbytes = n * width * static_cast<int64_t>(sizeof(float));
+      if (elements && nbytes) kernels::copy_rows(elements, nbytes, scratch, nbytes, nbytes, 1);
+      if (log_prob) kernels::pairwise_row_sums_f32(scratch, log_prob, n, width);
+    } catch (...) {
+      trainer->arena->release(mark);
+      throw;
+    }
+    trainer->arena->release(mark);
+    trainer->finish();
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+int frt_flow_ppo_backward(frt_trainer* trainer, const float* v, const float* x, const float* x_next, const float* coef, const float* old_log_prob,
+                          const float* advantage, const float* weight, const int64_t* rows, int64_t n, int64_t horizon, int64_t dims, float clip,
+                          float scale, float* cotangent, float* stats) {
+  if (!trainer || !v || !x || !x_next || !coef || !old_log_prob || !advantage || !weight || !cotangent) {
+    return fail("trainer, v, x, x_next, coef, old_log_prob, advantage, weight and cotangent are required");
+  }
+  try {
+    trainer->make_current();
+    const Scored part = scored_part(trainer, n, horizon, dims);
+    const int64_t width = horizon * dims;
+    const size_t mark = trainer->arena->mark();
+    try {
+      const size_t rows_floats = static_cast<size_t>(std::max<int64_t>(n, 1));
+      float* scratch = static_cast<float*>(trainer->arena->alloc(rows_floats * static_cast<size_t>(width) * sizeof(float)));
+      float* log_prob = static_cast<float*>(trainer->arena->alloc(rows_floats * sizeof(float)));
+      float* g_log_prob = static_cast<float*>(trainer->arena->alloc(rows_floats * sizeof(float)));
+      float* own_stats = stats ? stats : static_cast<float*>(trainer->arena->alloc(rows_floats * 3 * sizeof(float)));
+      kernels::flow_log_prob_elements_f32(v, x, x_next, coef, rows, scratch, n, part.all_horizon, part.all_dims, horizon, dims);
+      kernels::pairwise_row_sums_f32(scratch, log_prob, n, width);
+      // the bounds as the host's framework rounds them: 1 - clip and 1 + clip in double, then to fp32
+      const float lo = static_cast<float>(1.0 - static_cast<double>(clip)), hi = static_cast<float>(1.0 + static_cast<double>(clip));
+      kernels::ppo_surrogate_f32(log_prob, old_log_prob, advantage, weight, rows, lo, hi, scale, g_log_prob, own_stats, n);
+      kernels::flow_log_prob_backward_f32(v, x, x_next, coef, rows, g_log_prob, cotangent, n, part.all_horizon, part.all_dims, horizon, dims);
+    } catch (...) {
+      trainer->arena->release(mark);
+      throw;
+    }
+    trainer->arena->release(mark);
+    trainer->finish();
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+struct frt_value_head {
+  frt_trainer* trainer = nullptr;
+  std::unique_ptr<rl::ValueHead> head;
+};
+
+int frt_value_head_create(frt_trainer* trainer, int64_t in_features, const int64_t* hidden, int hidden_layers, const float* init, double beta1,
+                          double beta2, double eps, double weight_decay, double max_grad_norm, frt_value_head** out) {
+  if (!trainer || !init || !out || hidden_layers < 0 || (hidden_layers > 0 && !hidden)) return fail("trainer, the widths, init and out are required");
+  try {
+    trainer->make_current();
+    AdamWConfig config;
+    config.beta1 = beta1;
+    config.beta2 = beta2;
+    config.eps = eps;
+    config.weight_decay = weight_decay;
+    config.max_grad_norm = max_grad_norm;
+    auto h = std::make_unique<frt_value_head>();
+    h->trainer = trainer;
+    h->head = std::make_unique<rl::ValueHead>(in_features, std::vector<int64_t>(hidden, hidden + hidden_layers), init, config);
+    *out = h.release();
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+void frt_value_head_destroy(frt_value_head* head) {
+  if (!head) return;
+  try {
+    head->trainer->make_current();
+    cuda_synchronize();
+  } catch (...) {
+  }
+  delete head;
+}
+
+int frt_value_head_values(frt_value_head* head, const float* features, const int64_t* rows, int64_t n, float* values) {
+  if (!head || !features || !values || n < 0) return fail("head, features and values are required");
+  try {
+    head->trainer->make_current();
+    head->head->values(features, rows, n, values);
+    head->trainer->finish();
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+int frt_value_head_backward(frt_value_head* head, const float* features, const float* old_values, const float* returns, const float* weight,
+                            const int64_t* rows, int64_t n, float clip, float delta, float scale, float* stats) {
+  if (!head || !features || !old_values || !returns || !weight || n < 0) return fail("head, features, old_values, returns and weight are required");
+  try {
+    frt_trainer* trainer = head->trainer;
+    trainer->make_current();
+    const size_t mark = trainer->arena->mark();
+    try {
+      float* own = stats ? stats : static_cast<float*>(trainer->arena->alloc(static_cast<size_t>(std::max<int64_t>(n, 1)) * sizeof(float)));
+      head->head->backward(features, old_values, returns, weight, rows, n, clip, delta, scale, own);
+    } catch (...) {
+      trainer->arena->release(mark);
+      throw;
+    }
+    trainer->arena->release(mark);
+    trainer->finish();
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+int frt_value_head_zero_gradients(frt_value_head* head) {
+  if (!head) return fail("head is required");
+  head->head->zero_gradients();
+  return 0;
+}
+
+int frt_value_head_step(frt_value_head* head, double lr, float* grad_norm) {
+  if (!head) return fail("head is required");
+  try {
+    head->trainer->make_current();
+    const float norm = head->head->step(lr);
+    if (grad_norm) *grad_norm = norm;
+    head->trainer->finish();
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+int64_t frt_value_head_tensors(const frt_value_head* head) { return head ? head->head->tensors() : 0; }
+
+int64_t frt_value_head_tensor_floats(const frt_value_head* head, int64_t tensor) {
+  try {
+    return head ? head->head->tensor_floats(tensor) : 0;
+  } catch (const std::exception& e) {
+    fail(e.what());
+    return 0;
+  }
+}
+
+int frt_value_head_read(const frt_value_head* head, int which, int64_t tensor, void* dst) {
+  if (!head || !dst) return fail("head and dst are required");
+  try {
+    head->trainer->make_current();
+    head->head->read(which, tensor, dst);
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+int frt_value_head_write(frt_value_head* head, int which, int64_t tensor, const void* src) {
+  if (!head || !src) return fail("head and src are required");
+  try {
+    head->trainer->make_current();
+    head->head->write(which, tensor, src);
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+int64_t frt_value_head_steps(const frt_value_head* head) { return head ? head->head->steps() : 0; }
+
+int frt_value_head_set_steps(frt_value_head* head, int64_t steps) {
+  if (!head || steps < 0) return fail("head and a step count are required");
+  head->head->set_steps(steps);
+  return 0;
 }
 
 }  // extern "C"

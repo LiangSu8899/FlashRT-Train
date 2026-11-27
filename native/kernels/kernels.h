@@ -774,4 +774,42 @@ struct CausalConvBackward {
 };
 void causal_conv_silu_backward_bf16(const CausalConvBackward& p);
 
+// ---- an on-policy update's own arithmetic (policy_update.cu) --------------------------------------
+// Every operation rounded on its own in fp32, in the order a tensor framework evaluates the expression operation by
+// operation: a host that forms the same loss there, or evaluates the stated arithmetic itself, has these bits.
+
+// A view's pixels as the model's input: src uint8 [batch, height, width, 3], dst bf16 [batch, 3, height, width],
+// ((u * (1 / 255)) * 2) - 1 in fp32, the reciprocal itself rounded to fp32 (a framework's division by a scalar on the
+// device), and rounded to bf16.
+void images_u8_to_bf16(const uint8_t* src, uint16_t* dst, int64_t batch, int64_t height, int64_t width);
+// Rows of `width` bytes by device indices: dst[r] = src[rows[r]] and dst[rows[r]] = src[r], r < n.
+void gather_rows(void* dst, const void* src, const int64_t* rows, int64_t n, int64_t width);
+void scatter_rows(void* dst, const void* src, const int64_t* rows, int64_t n, int64_t width);
+// The Gaussian log-probability of a transition x' ~ N(a x + b v, s^2), element by element over the first `horizon`
+// actions and `dims` dimensions of [all_horizon, all_dims]: out [n, horizon, dims] =
+// base - ((z / 2) z), z = (x' - (a x + b v)) / s. v and x are the call's rows [n, all_horizon, all_dims]; x_next and
+// coef = (a, b, s, base) per row belong to a store and are read at rows[r] (null: at r).
+void flow_log_prob_elements_f32(const float* v, const float* x, const float* x_next, const float* coef, const int64_t* rows, float* out, int64_t n,
+                                int64_t all_horizon, int64_t all_dims, int64_t horizon, int64_t dims);
+// out[r] = the row's `width` elements added pair by pair (neighbours, then the sums' neighbours, an odd one carried to
+// the next round), so a row's sum does not depend on the rows beside it. The elements are overwritten.
+void pairwise_row_sums_f32(float* elements, float* out, int64_t rows, int64_t width);
+// PPO's clipped surrogate per decision, loss = max(-adv ratio, -adv clamp(ratio, lo, hi)) weight with
+// ratio = exp(logp - old), and the gradient of scale * sum(loss) at logp (a tie between the branches gives each half).
+// old, advantage, weight belong to a store (read at rows[r], null: at r). stats [n, 3] = (loss, 1 where the clipped
+// branch is the larger, old - logp).
+void ppo_surrogate_f32(const float* logp, const float* old, const float* advantage, const float* weight, const int64_t* rows, float lo, float hi,
+                       float scale, float* g_logp, float* stats, int64_t n);
+// The gradient at v [n, all_horizon, all_dims] from the gradient at each row's log-probability (flow_log_prob_elements
+// summed by pairwise_row_sums): the elements outside the scored part get zero.
+void flow_log_prob_backward_f32(const float* v, const float* x, const float* x_next, const float* coef, const int64_t* rows, const float* g_logp,
+                                float* cotangent, int64_t n, int64_t all_horizon, int64_t all_dims, int64_t horizon, int64_t dims);
+void relu_f32(const float* x, float* y, int64_t n);                            // y may alias x
+void relu_backward_f32(const float* y, const float* dy, float* dx, int64_t n);  // dx = dy where y > 0; dx may alias dy
+// A value loss per decision: max(huber(returns - value), huber(returns - held)) weight, held the value kept within
+// `clip` of the rollout's (old); the gradient of scale * sum(loss) at value. old, returns, weight belong to a store
+// (read at rows[r], null: at r). stats [n] = the loss.
+void clipped_huber_f32(const float* value, const float* old, const float* returns, const float* weight, const int64_t* rows, float clip, float delta,
+                       float half_delta, float scale, float* g_value, float* stats, int64_t n);
+
 }  // namespace flashrt_train::kernels
