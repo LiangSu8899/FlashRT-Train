@@ -64,6 +64,10 @@ reference dumps, every test and benchmark command:
 **[docs/USAGE.md](docs/USAGE.md)**. How a result
 is judged: **[docs/EQUIVALENCE.md](docs/EQUIVALENCE.md)**. The numbers below
 with their method and machine state: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
+The two ways the engine is called, a native pipeline per model and a host's
+own loop, and what each must show: **[docs/PIPELINES.md](docs/PIPELINES.md)**,
+**[docs/HOSTS.md](docs/HOSTS.md)**; what exists for each model, on one card:
+[π0.5](docs/PI05.md), [the language-model policy](docs/LM.md).
 
 ## Speed
 
@@ -308,7 +312,7 @@ examples/      loops over the packages (on-policy fine-tuning and evaluation on 
 tests/         kernel-level and step-level tests against the host reference; formula tests of rl/
 tools/         host reference dumps, the sigma-level assessment, the policy schedule's gates
 benchmarks/    same-window A/B receipts (data) and the figure script
-docs/          architecture, equivalence, the policy schedule, on-policy improvement, roadmap
+docs/          architecture, equivalence, pipelines and hosts, a page per model, the policy schedule, on-policy improvement, roadmap
 ```
 
 ## License

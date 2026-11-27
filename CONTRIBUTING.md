@@ -13,8 +13,10 @@ comment or a document elsewhere, this file wins; fix the other one.
 
 Before opening a PR:
 
-1. Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (what lives where and why)
-   and [docs/EQUIVALENCE.md](docs/EQUIVALENCE.md) (what "correct" means here).
+1. Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (what lives where and why),
+   [docs/EQUIVALENCE.md](docs/EQUIVALENCE.md) (what "correct" means here) and
+   [docs/PIPELINES.md](docs/PIPELINES.md) (the two kinds of caller and what a
+   pipeline must show).
 2. Build the native engine and the Python package locally.
 3. Run the smallest reference test that covers your change, then the kernel
    test suite.
@@ -122,8 +124,15 @@ directory holds, what it does not, and which test accepts it. In short:
   contract, and `tests/native/test_reduction_order.cpp` checks the statistics
   bit for bit against a host evaluation of the stated arithmetic.
 
-### 6. Hosts
+### 6. Pipelines and hosts
 
+- A native pipeline (`flashrt_train/rl`, `flashrt_train/lm/rl`) is a host: it
+  reaches the engine through the C ABI's binding and by no other road. What it
+  needs and the ABI lacks is added as a new function; a function that exists
+  keeps its meaning and its arguments. The contract a pipeline meets is
+  [docs/PIPELINES.md](docs/PIPELINES.md), a host integration's
+  [docs/HOSTS.md](docs/HOSTS.md).
+- A change to a pipeline keeps the model's card (the head of its page) true.
 - Frontends adapt to host frameworks; they do not modify them. Where a host
   function has to be mirrored, the mirror carries a source fingerprint check
   and fails when the upstream changes.

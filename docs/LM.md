@@ -11,6 +11,8 @@ around it. Why the project owns this layer: [DIRECTION.md](DIRECTION.md).
 
 ## The pipeline's card
 
+The card's format and the contract behind it: [PIPELINES.md](PIPELINES.md).
+
 | | |
 |---|---|
 | Contract | the arithmetic below; one profile, `fp32_stream`, with the image tower in fp32 |

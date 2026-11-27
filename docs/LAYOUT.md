@@ -46,7 +46,7 @@ toolchain under `native/targets/<target>/`, a model's bundle under
 | `benchmarks/` | step, GEMM, optimizer, softmax benchmarks and the interleaved A/B driver; every run prints the receipt lines below | correctness tests | same-window interleaved A/B only |
 | `tools/hosts/<host>/dump_reference.py` | the host's reference dump with the doubled-batch arm and one-code draws | private hosts | prints the determinism receipt line |
 | `tools/` | `sigma_assess.py`, `kernel_provenance.py`, `cross_device_gate.py`, `privacy_scan.sh` | experiment logs, measured numbers | CI |
-| `docs/` | ARCHITECTURE, EQUIVALENCE, LAYOUT, ROADMAP, TARGETS | measured numbers from private hosts | the PR that changes the code |
+| `docs/` | ARCHITECTURE, EQUIVALENCE, LAYOUT, ROADMAP, TARGETS; PIPELINES and HOSTS (the two kinds of caller); one page per model, opening with its card | measured numbers from private hosts | the PR that changes the code |
 
 ## Receipt lines
 
