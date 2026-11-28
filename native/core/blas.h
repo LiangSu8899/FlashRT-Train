@@ -146,6 +146,21 @@ class Blas {
     Blas& blas_;
     int64_t saved_;
   };
+  // The rows per sample the linears inside a scope are declared at, whatever row count they are called with: a pass
+  // over part of a layout's rows (the policy schedule's prefix over the rows that hold tokens) runs the algorithms of
+  // the whole layout, so what it computes for a row is what the whole pass computes for it. Without the declaration
+  // the unit would be the rows computed, and with it the reference shape and the algorithm picked there.
+  class UnitScope {
+   public:
+    UnitScope(Blas& blas, int64_t rows_per_sample) : blas_(blas), saved_(blas.unit_rows_) { blas.unit_rows_ = rows_per_sample; }
+    ~UnitScope() { blas_.unit_rows_ = saved_; }
+    UnitScope(const UnitScope&) = delete;
+    UnitScope& operator=(const UnitScope&) = delete;
+
+   private:
+    Blas& blas_;
+    int64_t saved_;
+  };
 
  private:
   struct Plan;
@@ -180,6 +195,7 @@ class Blas {
   bool invariant_ = false;
   int64_t reference_rows_ = kReferenceRows, reference_batch_ = kReferenceBatch, product_reference_rows_ = kProductReferenceRows;
   int64_t reference_width_ = kReferenceWidth, samples_ = 0;
+  int64_t unit_rows_ = 0;  // UnitScope: the declared rows per sample (0: the rows computed over the samples)
   int64_t min_reference_rows_ = kMinReferenceRows;
   int64_t same_sums_from_ = 0;
   SameSums same_sums_control_ = SameSums::kChecked;

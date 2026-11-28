@@ -106,6 +106,8 @@ class Gates:
                      expect=lambda o: "POLICY_UPDATE PASS" in o)
         else:
             self.skip("pi05", "the update's arithmetic against torch", "torch is not installed (tests/native/test_policy_update covers the kernels)")
+        self.run("pi05", "a sample beside prompts of every length", [sys.executable, "tools/policy_text_rows_check.py", "--checkpoint", a.checkpoint],
+                 expect=lambda o: "POLICY_TEXT_ROWS PASS" in o)
         loop = [sys.executable, "tools/policy_iteration.py", "--checkpoint", a.checkpoint, "--envs", "8", "--chunks", "6", "--global-batch", "16",
                 "--micro-batch", "8", "--arena-gib", str(a.arena_gib), "--iterations", "2"]
 

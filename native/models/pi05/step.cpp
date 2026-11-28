@@ -47,8 +47,10 @@ const int64_t kMlpChunkSamples = [] {
 // The policy schedule's prefix runs the same MLP over this many samples at a time under invariant GEMM algorithms
 // (FRT_TRAIN_POLICY_MLP_CHUNK_SAMPLES overrides; never fewer than the training forward's chunk).
 // The policy schedule's prefix pass over the text columns up to the batch's last valid one (the columns behind it are
-// padding in every sample: no row reads them, and their keys and values are stored as zeros). "all" computes every
-// column, as the training forward without dynamic text does.
+// padding in every sample: no row reads them, and their keys and values are stored as zeros). The linears stay
+// declared at the whole layout's rows per sample (Blas::UnitScope): the pinned algorithm of a linear is picked at its
+// rows per sample, and a batch's row count must not choose it. "all" computes every column, as the training forward
+// without dynamic text does.
 const bool kPolicyValidTextRows = [] {
   const char* env = std::getenv("FRT_TRAIN_POLICY_TEXT_ROWS");
   if (!env || std::string(env) == "valid") return true;
@@ -2574,6 +2576,9 @@ void Step::policy_prefix(const StepInputs& in, PolicyState& ps) {
     copy_tokens(ps.rope_sin_s, S, 0, ps.rope_sin, K_A, P, S, HD, B);
   }
   DTensor other = alloc(DType::BF16, {B, R, DV});
+  // The layers' linears are declared at the whole layout's rows per sample: the algorithms pinned for it, whatever
+  // rows this batch computes (a sample's bits must not follow the batch's longest prompt).
+  const Blas::UnitScope whole_layout(blas_, P);
   for (int64_t layer = 0; layer < kLayers; ++layer) {
     NvtxRange layer_range("policy.vlm." + std::to_string(layer));
     const size_t layer_mark = arena_.mark();

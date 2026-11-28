@@ -226,6 +226,7 @@ void Blas::set_reference_width(int64_t samples) {
 // batched product, the sample count unknown or not dividing the rows).
 int64_t Blas::width_unit(const PlanKey& key) const {
   if (!invariant_ || reference_width_ <= 0 || samples_ <= 0 || std::get<0>(key) == kProduct || std::get<0>(key) == kPackedProduct) return 0;
+  if (unit_rows_ > 0) return unit_rows_;  // declared (UnitScope)
   const int64_t rows = std::get<9>(key);
   return rows % samples_ == 0 ? rows / samples_ : 0;
 }
