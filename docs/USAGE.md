@@ -445,3 +445,25 @@ control that must differ.
 PYTHONPATH=. FRT_TRAIN_LIB=build/libflashrt_train.so python tools/train_app_check.py --checkpoint $CKPT [--images bf16] [--adamw fused_fp32_master]
 ```
 
+## 9. Every check in one command
+
+`tools/sandbox/gates.py` runs what needs no simulator and no dataset, in four
+tiers, each only where what it needs is at hand: the packages' formula tests
+(CPU); the kernel-level tests (a device and a build); the π0.5 gates (a
+checkpoint: the step's digest, the C ABI, width invariance, the policy
+schedule, the update's arithmetic, iterations of the on-policy loop on the
+synthetic environment with the records in either place, the framework-free
+executable against the binding); the language-model pipeline's tests on its
+small models. It is what to run first on a new card and after a change.
+
+```bash
+python tools/sandbox/make_lm_models.py $WORK/lm          # the language model's small models, from nothing (the host's packages)
+PYTHONPATH=. python tools/sandbox/gates.py --build build --checkpoint $CKPT --lm-models $WORK/lm \
+    [--anchor "<grads> <params> <exp_avg> <exp_avg_sq>"] [--reference-lib other/libflashrt_train.so] [--only kernels,pi05]
+```
+
+The last line is a receipt, `sandbox gates: passed=<n> failed=<n> skipped=<n>`,
+and the exit code the number of failures. `--anchor` holds the training step's
+digest to a known one (a Tier 1 change keeps it); `--reference-lib` holds the
+language model's update to another build's bits under seven configurations.
+

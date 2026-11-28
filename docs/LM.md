@@ -11,7 +11,8 @@ around it. Why the project owns this layer: [DIRECTION.md](DIRECTION.md).
 
 ## The pipeline's card
 
-The card's format and the contract behind it: [PIPELINES.md](PIPELINES.md).
+The card's format and the contract behind it: [PIPELINES.md](PIPELINES.md). The small models its checks run on are made
+from nothing by `tools/sandbox/make_lm_models.py`, and `tools/sandbox/gates.py` runs the checks ([USAGE.md](USAGE.md) § 9).
 
 | | |
 |---|---|

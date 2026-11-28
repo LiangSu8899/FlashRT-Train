@@ -20,6 +20,7 @@ import argparse
 import json
 import os
 import pathlib
+import shutil
 import struct
 import subprocess
 import sys
@@ -69,11 +70,20 @@ def main():
     ap.add_argument("--horizon", type=int, default=50)
     ap.add_argument("--device", type=int, default=0)
     ap.add_argument("--arena-gib", type=float, default=0.0)
-    ap.add_argument("--keep", default=None, help="a directory to work in and leave (default: a temporary one)")
+    ap.add_argument("--keep", default=None, help="a directory to work in and leave (default: a temporary one, removed at the end: a run "
+                    "writes the model's weights and its optimizer state several times over, tens of gigabytes)")
     args = ap.parse_args()
     app = args.app or str(pathlib.Path(native._find_library()).resolve().parent / "train_pi05")
     work = args.keep or tempfile.mkdtemp(prefix="frt_train_app_")
     os.makedirs(work, exist_ok=True)
+    try:
+        return check(args, app, work)
+    finally:
+        if not args.keep:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+def check(args, app, work):
     data, steps, half = os.path.join(work, "batches"), args.steps, args.steps // 2
     batches.write_synthetic(data, batches=steps + 1, batch=args.batch, cameras=args.cameras, text_tokens=args.text_tokens, horizon=args.horizon,
                             images=args.images, seed=7)
@@ -151,11 +161,13 @@ def main():
             f.seek(start + lo)
             crc = zlib.crc32(f.read(hi - lo), crc)
     report("the weights file holds them", crc == binding_crc and len(header) == parameter_count, f"{len(header)} tensors")
+    os.remove(weights)
 
     # ---- stopped part way and resumed by the executable ----
     part = os.path.join(work, "state_part")
     part_crc, _ = run(half, "--state", part)
     resumed_crc, out = run(steps, "--state", part, "--resume")
+    shutil.rmtree(part, ignore_errors=True)  # the states are the size of the model several times over: gone as soon as read
     report(f"stopped after {half} steps: the binding's parameters there", part_crc == half_crc)
     report("resumed by the executable: the same parameters at the end", resumed_crc == app_crc, out.strip().splitlines()[0])
 
@@ -167,6 +179,7 @@ def main():
            state_crc(other) == binding_state and info["optimizer_steps"] == steps and info["extra"]["step"] == steps,
            f"{info['optimizer_steps']} optimizer steps")
     other.close()
+    shutil.rmtree(state, ignore_errors=True)
 
     # ---- the control ----
     report("control: one more step moves the parameters", control_crc != app_crc)
