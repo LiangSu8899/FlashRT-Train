@@ -25,7 +25,7 @@ inline constexpr bool kFusedVisionAttention = true;    // SigLIP's attention as 
 inline constexpr bool kFusedTemporalAttention = true;  // the image history's causal attention as one kernel (FRT_TRAIN_TEMPORAL_ATTENTION=fused|split)
 inline constexpr bool kPolicyFused = true;             // a rollout's evaluations through the fused boundaries (FRT_TRAIN_POLICY_FUSED=1|0)
 inline constexpr bool kPolicyGraph = false;            // the sampler's steps as a device graph (FRT_TRAIN_POLICY_GRAPH=0|1; set_policy_graph)
-inline constexpr bool kPolicyPrefixGraph = false;      // with the sampler's graph, the prefix as one too (FRT_TRAIN_POLICY_PREFIX_GRAPH=0|1)
+inline constexpr bool kPolicyPrefixGraph = false;      // with the sampler's graph, the prefix as one too (FRT_TRAIN_POLICY_PREFIX_GRAPH=0|1); not timed on this class
 inline constexpr bool kPolicyValidTextRows = true;     // the prefix pass over the rows that hold tokens (FRT_TRAIN_POLICY_TEXT_ROWS=valid|all)
 inline constexpr int64_t kPolicyRowMultiple = 1;       // those rows rounded up to a multiple of this (FRT_TRAIN_POLICY_ROW_MULTIPLE)
 inline constexpr int64_t kPolicyMlpChunkSamples = 32;  // samples a call of the prefix's MLP under pinned algorithms (FRT_TRAIN_POLICY_MLP_CHUNK_SAMPLES)
