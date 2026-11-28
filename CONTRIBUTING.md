@@ -121,7 +121,7 @@ directory holds, what it does not, and which test accepts it. In short:
   every multiply-add that may be contracted is spelled `std::fma` or kept apart
   on purpose, and reductions state their order (partials over fixed chunks,
   combined in chunk order). A compiler's contraction choice is not part of the
-  contract, and `tests/native/test_reduction_order.cpp` checks the statistics
+  contract, and `tests/native/kernels/test_reduction_order.cpp` checks the statistics
   bit for bit against a host evaluation of the stated arithmetic.
 
 ### 6. Pipelines and hosts

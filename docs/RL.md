@@ -83,7 +83,7 @@ Two of these deserve a note.
 
 *Optimizer precision.* At the learning rates of this recipe an AdamW step is
 far below half the spacing of most bf16 weights, and an in-place bf16 update
-rounds it away at every step; `tools/policy_accumulation.py` reports the share
+rounds it away at every step; `tools/pi05/policy_accumulation.py` reports the share
 of stored values a step changes for either optimizer. With fp32 master weights
 every step accumulates.
 
@@ -118,8 +118,8 @@ evaluates the same expression and its autograd walks back through it. A host
 that forms the loss in such a framework gets the engine's gradient at the
 velocity bit for bit, signed zeros included, and where the two branches of
 the clipped objective tie (every decision, before a parameter moves) each
-passes half. `tests/native/test_policy_update` holds the kernels to a host
-evaluation of that arithmetic and `tools/policy_update_check.py` to torch's
+passes half. `tests/native/kernels/test_policy_update` holds the kernels to a host
+evaluation of that arithmetic and `tools/pi05/policy_update_check.py` to torch's
 evaluation and autograd on the same device, each with a control that must
 differ; `flow.py`, `ppo.py` and `value.py` carry the same formulas in numpy
 for the closed-form tests.
@@ -141,10 +141,10 @@ defect; the right is where it cannot happen here, or the check that shows it.
 | defect | here |
 |---|---|
 | the rollout's log-probability and the update's differ before a parameter moves, because a GEMM or a reduction depends on the batch | invariant GEMM algorithms in the engine; fixed-order sums in the host; `readings.replay_check` every iteration |
-| optimizer steps smaller than half a bf16 spacing are rounded away, so most of the trained weights never move while the loss and the gradients look normal | fp32 master weights by default; `tools/policy_accumulation.py` and the first iteration's line report the share of stored values that changed |
+| optimizer steps smaller than half a bf16 spacing are rounded away, so most of the trained weights never move while the loss and the gradients look normal | fp32 master weights by default; `tools/pi05/policy_accumulation.py` and the first iteration's line report the share of stored values that changed |
 | a learning rate or noise level tuned while most weights were frozen by rounding is carried over to an optimizer that moves them | the two optimizers are separate arms, never one recipe; a recipe is quoted with its optimizer |
 | the critic's gradient reaches features the policy shares | the critic reads features the engine returned as values; there is no graph between them |
-| a value depends on the batch it was computed in, so the rollout's value and the update's differ for the same feature | the critic's layers run one algorithm whatever the row count: a row alone is the row among a thousand, bit for bit (`tests/native/test_policy_update`) |
+| a value depends on the batch it was computed in, so the rollout's value and the update's differ for the same feature | the critic's layers run one algorithm whatever the row count: a row alone is the row among a thousand, bit for bit (`tests/native/kernels/test_policy_update`) |
 | conditional log-probabilities of a denoising chain are averaged instead of added, which takes a root of the ratio and loosens the clip | one scored transition per decision, its elements added; a chain's joint probability, when a method needs it, is the sum of its transitions and is tested as such |
 | a trajectory's noise depends on a global stream's position, so it changes with the batch it was merged into | every draw is addressed by seed, purpose, episode and decision (`draws.Draws`); `examples/ppo_libero.py --batch-check` |
 | the training loss converges and the policy fails in the environment | the same adapter and schedule serve evaluation and rollout; an evaluation runs before the first update |
@@ -370,7 +370,7 @@ So the algorithm is reproduced; the paper's numbers are not comparable.
 
 **Experience** (`experience.py`). A set is a directory: every frame of every
 episode with the action taken at it, and the episodes' task, outcome and
-source. A demonstration (`tools/libero_demonstrations.py`) and a rollout
+source. A demonstration (`tools/data/libero_demonstrations.py`) and a rollout
 (`recap_collect.py`, which asks the simulator for the views after every step
 of a chunk) are the same kind of data, and the stages take any number of sets.
 
@@ -417,11 +417,11 @@ leaf operations are printed under each table (`native.profile_report`).
 ```
 PYTHONPATH=. python -m pytest tests/rl          # formulas, CPU
 build/tests/test_policy_update                  # the update's arithmetic and the critic head, GPU, no checkpoint
-FRT_TRAIN_LIB=build/libflashrt_train.so python tools/policy_update_check.py --checkpoint $CKPT   # the same against torch on the device
-FRT_TRAIN_LIB=build/libflashrt_train.so python tools/policy_iteration.py --checkpoint $CKPT      # iterations of the loop, no simulator
+FRT_TRAIN_LIB=build/libflashrt_train.so python tools/pi05/policy_update_check.py --checkpoint $CKPT   # the same against torch on the device
+FRT_TRAIN_LIB=build/libflashrt_train.so python tools/pi05/policy_iteration.py --checkpoint $CKPT      # iterations of the loop, no simulator
 ```
 
-`tools/policy_iteration.py` runs the loop on `envs/synthetic` and prints a
+`tools/pi05/policy_iteration.py` runs the loop on `envs/synthetic` and prints a
 digest of everything an iteration computed (the rollout's fields, the
 rollout's log-probabilities, the parameters after the update): two builds or
 two record placements of one arithmetic print the same lines (another
@@ -430,5 +430,5 @@ parameters). With `--phases` it prints where an iteration's time goes without
 a simulator in the way.
 
 The gates that need a checkpoint and a device are the policy schedule's
-([POLICY.md](POLICY.md), `tools/policy_loop.py`, `tools/policy_accumulation.py`);
+([POLICY.md](POLICY.md), `tools/pi05/policy_loop.py`, `tools/pi05/policy_accumulation.py`);
 the loop's own check is the replay reading every iteration prints.

@@ -137,7 +137,7 @@ the A800 node at batch 8 (end-to-end samples/s, hosts' feed → cache):
 | any | full step, 624 ms | 4–128 | ≈ equal | none |
 
 Rule: the cache pays when the step needs more samples per second than the
-hosts' feed delivers on your core budget; `tools/bench_data_path.py
+hosts' feed delivers on your core budget; `tools/data/bench_data_path.py
 --host-feed` under `taskset` measures both in one run. Details in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) § 6, usage in
 [docs/USAGE.md](docs/USAGE.md) § 5.
@@ -190,7 +190,7 @@ policy trained by the engine's supervised step in a data-parallel group.
 ## Status
 
 Pre-alpha. The native π0.5 training step (`native/`) runs on sm80 and is tested
-against the openpi PyTorch host (`tools/dump_reference_openpi.py` produces the
+against the openpi PyTorch host (`tools/hosts/openpi/dump_reference_openpi.py` produces the
 reference; `tests/native/` holds the kernel, forward, backward and step tests).
 Partial-parameter forms (frozen parameters by name fragment, PEFT LoRA
 adapters) are taken by every entry point and gated like the full step.
@@ -225,7 +225,7 @@ and optimizer states stay in the trainer and are read or written per parameter.
 [flashrt_train/native.py](flashrt_train/native.py) wraps it with ctypes for
 PyTorch tensors (`data_ptr()`) or anything with a CUDA array interface:
 
-`tests/native/test_c_abi` checks that a step through the library and the same
+`tests/native/pi05/test_c_abi` checks that a step through the library and the same
 step through the engine's C++ interface are bit for bit the same.
 
 Activation memory is budgeted automatically: the first step at a batch size
@@ -289,7 +289,7 @@ shadows, the update waits for the whole gradient and the gather follows the
 optimizer's step. Under gradient accumulation nothing is reduced behind a
 backward: every rank sums its own backwards, as many as it has, and the
 optimizer step reduces the sums once, so the ranks of a group can hold unequal
-shares of one batch. `tools/data_parallel_check.py` runs a few steps in each of
+shares of one batch. `tools/pi05/data_parallel_check.py` runs a few steps in each of
 these forms on two or more GPUs and checks that every rank ends on the same
 parameters.
 
@@ -302,7 +302,7 @@ is sharded), and `read_state` / `write_state`, `read_param_bytes` /
 sharded group's ranks write can therefore be restored into a group that shares
 the state differently. `flashrt_train.train_state` saves a run this way
 (`save_training_state` on every rank into one directory, `load_training_state`
-into a trainer that has not stepped); `tools/resume_check.py` checks a run
+into a trainer that has not stepped); `tools/pi05/resume_check.py` checks a run
 stopped and resumed through it against the run that did not stop, on one
 device and in a group.
 
@@ -317,10 +317,12 @@ flashrt_train/ the Python side, over the C ABI: native.py = the binding; rl/ = �
                prefetch; hosts/ = what a host's own loop needs; device, batches, train_state = arrays on the device,
                batch sets, a run's state
 examples/      entry scripts of the loops (on-policy fine-tuning and evaluation on LIBERO, RECAP's stages)
-tests/         kernel-level and step-level tests against the host reference; formula tests of rl/
-tools/         checks that take a checkpoint, host reference dumps and timing, the sigma-level assessment;
-               sandbox/ = every check that needs no simulator and no dataset, in one command
-benchmarks/    measured data by machine and the figure script
+tests/         native/kernels, native/pi05, native/lm = kernel-level and model-level tests against the host
+               reference; rl/, hosts/ = formula tests on the CPU
+tools/         pi05/, lm/ = each pipeline's checks that take a checkpoint; hosts/<host>/ = a host's reference dumps and
+               timing; data/ = the frame cache and the data path; sandbox/ = every check that needs no simulator and no
+               dataset, in one command; sigma_assess.py = the sigma-level assessment
+benchmarks/    native/ = the benchmark and probe programs; <machine>/ = measured data; the figure script
 docs/          architecture, equivalence, pipelines and hosts, a page per model, the policy schedule, on-policy improvement, roadmap
 ```
 

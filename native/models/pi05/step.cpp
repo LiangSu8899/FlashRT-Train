@@ -87,7 +87,7 @@ bool fused_gate_up_setting() {
 
 // A rollout's velocity evaluations through the fused boundaries and the schedule's conditioning computed once
 // (Step::policy_conditions), or call by call as the taped evaluation runs them (FRT_TRAIN_POLICY_FUSED=0). The same bits.
-// Read when a step is built, so one process can hold a step of each form (tools/policy_fused_check.py).
+// Read when a step is built, so one process can hold a step of each form (tools/pi05/policy_fused_check.py).
 bool policy_fused_setting() {
   const char* env = std::getenv("FRT_TRAIN_POLICY_FUSED");
   if (!env || std::strcmp(env, "1") == 0) return true;

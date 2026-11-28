@@ -84,7 +84,7 @@ class Blas {
   // Width invariance: every call runs the algorithm the heuristic picks for its operator at a reference width (a
   // linear's row count; a batched product's row count and batch), whatever the call's own width. cuBLASLt's first
   // choice changes with the row count (tile, split-K), and with it the fp32 accumulation order of every row; one
-  // algorithm computes a row the same way in any GEMM (tests/native/probe_row_invariance.cpp), so a sample's result
+  // algorithm computes a row the same way in any GEMM (benchmarks/native/probe_row_invariance.cpp), so a sample's result
   // no longer depends on the batch it is computed in: a rollout at one width and a training batch at another are the
   // same bits. It covers the calls that compute a row from a row (every forward product, the backward's input
   // gradients); the backward's sums over rows (weight gradients) belong to a batch and keep the per-shape choice.
@@ -99,7 +99,7 @@ class Blas {
   // columns) runs, instead of its family's reference algorithm, the first of cuBLASLt's ranked algorithms for the call
   // itself whose sums along the inner dimension are the reference's: the same algorithm id, split-K, reduction
   // scheme, inner shape, custom option and cluster, and with split-K the same tile and stages too. A row's bits follow
-  // that order, not the tile of outputs a block computes (tests/native/probe_lm_reference_bits). The plan's first
+  // that order, not the tile of outputs a block computes (benchmarks/native/probe_lm_reference_bits). The plan's first
   // call computes its first rows (up to 64) with the reference's algorithm as well and keeps the other only if they
   // are the same bits (else the reference's, with a line on stderr); a first call being captured into a graph, or
   // accumulating into its output, keeps the reference's. 0: off (the default). The controls are for tests: kAnySums
@@ -114,7 +114,7 @@ class Blas {
   // under one algorithm: a training batch's joint rows, a rollout's prefix rows, and the action tokens' few rows of
   // every velocity evaluation, which is where most of the calls are. The algorithm picked for a few hundred rows runs
   // those at about the speed of their own choice and costs the long shapes some; the one picked for thousands of
-  // rows does the opposite (tests/native/bench_policy_attention times both by shape).
+  // rows does the opposite (benchmarks/native/bench_policy_attention times both by shape).
   // FRT_TRAIN_GEMM_PRODUCT_REFERENCE_ROWS sets it at construction.
   static constexpr int64_t kProductReferenceRows = 256;
   static constexpr int64_t kReferenceWidth = 8;    // samples

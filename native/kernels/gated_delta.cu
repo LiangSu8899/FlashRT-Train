@@ -231,7 +231,7 @@ __device__ __forceinline__ float combine8(const float* p) {
 }
 
 // The rule written plainly, one element at a time: the reference of scan_columns_kernel below, which computes the same
-// values in the same order (tests/native/test_gated_delta compares them code for code). One block per (value head,
+// values in the same order (tests/native/kernels/test_gated_delta compares them code for code). One block per (value head,
 // session), thread v owning column v of the state. Shared memory: the state [128 keys][128 values] fp32, the
 // token's q' and k' and the head's outputs.
 __global__ void scan_plain_kernel(const uint16_t* qkv, const uint16_t* a, const uint16_t* b, const uint16_t* z, const float* a_log,

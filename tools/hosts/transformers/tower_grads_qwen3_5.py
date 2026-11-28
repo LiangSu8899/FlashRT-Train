@@ -1,4 +1,4 @@
-"""The host's side of tools/lm_tower_check.py: the same loss of the same rows through the Qwen3.5-family model in
+"""The host's side of tools/lm/lm_tower_check.py: the same loss of the same rows through the Qwen3.5-family model in
 transformers, autograd from the log-probabilities back through the decoder and the image tower.
 
   tower_grads_qwen3_5.py <checkpoint dir> <the engine's file> <out file> [--form fp32|stream] [--max-memory 76GiB]

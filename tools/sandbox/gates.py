@@ -102,13 +102,13 @@ class Gates:
         for name in ("test_c_abi", "test_width_invariance", "test_policy_rollout"):
             self.run("pi05", name, [tests / name, a.checkpoint], expect=lambda o: "FAIL" not in o)
         if importlib.util.find_spec("torch") is not None:
-            self.run("pi05", "the update's arithmetic against torch", [sys.executable, "tools/policy_update_check.py", "--checkpoint", a.checkpoint],
+            self.run("pi05", "the update's arithmetic against torch", [sys.executable, "tools/pi05/policy_update_check.py", "--checkpoint", a.checkpoint],
                      expect=lambda o: "POLICY_UPDATE PASS" in o)
         else:
-            self.skip("pi05", "the update's arithmetic against torch", "torch is not installed (tests/native/test_policy_update covers the kernels)")
-        self.run("pi05", "a sample beside prompts of every length", [sys.executable, "tools/policy_text_rows_check.py", "--checkpoint", a.checkpoint],
+            self.skip("pi05", "the update's arithmetic against torch", "torch is not installed (tests/native/kernels/test_policy_update covers the kernels)")
+        self.run("pi05", "a sample beside prompts of every length", [sys.executable, "tools/pi05/policy_text_rows_check.py", "--checkpoint", a.checkpoint],
                  expect=lambda o: "POLICY_TEXT_ROWS PASS" in o)
-        loop = [sys.executable, "tools/policy_iteration.py", "--checkpoint", a.checkpoint, "--envs", "8", "--chunks", "6", "--global-batch", "16",
+        loop = [sys.executable, "tools/pi05/policy_iteration.py", "--checkpoint", a.checkpoint, "--envs", "8", "--chunks", "6", "--global-batch", "16",
                 "--micro-batch", "8", "--arena-gib", str(a.arena_gib), "--iterations", "2"]
 
         def lines(o):
@@ -120,7 +120,7 @@ class Gates:
         self.record("pi05", "the two placements print the same lines", "PASS" if same else "FAIL", f"{len(on_device)} lines")
         if (self.build / "train_pi05").exists():
             # the whole model trains there: the arena is what the device has left (0), not the loop's
-            self.run("pi05", "the executable against the binding", [sys.executable, "tools/train_app_check.py", "--checkpoint", a.checkpoint, "--batch", "1",
+            self.run("pi05", "the executable against the binding", [sys.executable, "tools/pi05/train_app_check.py", "--checkpoint", a.checkpoint, "--batch", "1",
                                                                      "--arena-gib", "0"], expect=lambda o: "TRAIN_APP PASS" in o)
         else:
             self.skip("pi05", "the executable against the binding", "train_pi05 is not built")
@@ -146,7 +146,7 @@ class Gates:
 
             def bits(lib, config):
                 env = dict(self.env, FRT_TRAIN_LIB=str(lib))
-                done = subprocess.run([sys.executable, "tools/lm_step_check.py", *config.format(m=m, s=os.path.join(scratch, "states")).split()],
+                done = subprocess.run([sys.executable, "tools/lm/lm_step_check.py", *config.format(m=m, s=os.path.join(scratch, "states")).split()],
                                       capture_output=True, text=True, env=env, cwd=ROOT, timeout=900)
                 found = [re.sub(r"; the gradients.*", "", line) for line in (done.stdout + done.stderr).splitlines() if "step's bits" in line]
                 return found[0] if found else None

@@ -1,4 +1,4 @@
-// Fused masked attention forward for the joint layers (a prototype: tests/native/test_attention.cpp measures it against
+// Fused masked attention forward for the joint layers (a prototype: tests/native/kernels/test_attention.cpp measures it against
 // the GEMM + softmax + GEMM path; the step keeps that path while this kernel is slower). One kernel computes, per 64
 // query rows, the row statistics of the scaled logits and the output P V without materializing the [rows, keys]
 // logits or probabilities.

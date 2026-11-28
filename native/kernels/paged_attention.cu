@@ -44,7 +44,7 @@
 //     thirds of the shared memory or less.
 // A launch whose blocks all run at once with two tiles takes two; one with more blocks than that takes one, when
 // that at least doubles the blocks at once (a long context on a device whose multiprocessor holds one block of two
-// tiles). Launches of at most 16 rows take two. tests/native/test_paged_attention bench times a launch either way.
+// tiles). Launches of at most 16 rows take two. tests/native/kernels/test_paged_attention bench times a launch either way.
 // Up to 32 rows a group of 16 rows is spread over two warps (k_paged_attention_pair below): the block's four warps
 // all work, a thread carries half the accumulators, and a block of 24 rows with two tiles is small enough for a
 // multiprocessor to hold two of it; a launch with more blocks than run at once takes that one.

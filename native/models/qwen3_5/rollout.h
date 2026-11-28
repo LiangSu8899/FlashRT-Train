@@ -35,7 +35,7 @@
 // shares exchange those partial results, and each adds them in share order and rounds once. That is the only
 // crossing per sublayer, and the only change of arithmetic: an output projection's accumulation is cut in two.
 // The cut is the arithmetic, the devices are not: the same device named twice runs the two shares one after the
-// other and gives the bits two devices give (tests/native/test_lm_shares). One device named once is the uncut model.
+// other and gives the bits two devices give (tests/native/lm/test_lm_shares). One device named once is the uncut model.
 namespace flashrt_train::qwen3_5 {
 
 // A session's rows of one call: `count` tokens after what the session holds, with their rotary positions along the

@@ -312,7 +312,7 @@ whose parameters and inputs are all frozen is not walked. Two checks apply:
   half is frozen (the action tokens' query rows alone); a difference there is
   an accumulation-order difference, read at one code.
 - **Against the host (Tier 1 / 2 as for the full step).** The host's dump of
-  the same form (`tools/dump_reference_openpi.py --freeze ... | --lora`): m1,
+  the same form (`tools/hosts/openpi/dump_reference_openpi.py --freeze ... | --lora`): m1,
   m2 over the trainable parameters, m3 with the clip norm over the trainable
   gradients only (as `clip_grad_norm_` skips `None`), and the LoRA factors
   under their own names (`<linear>.lora_A.weight`, `.lora_B.weight`, fp32,
@@ -329,7 +329,7 @@ computed in. cuBLASLt's own first choice of algorithm changes with a GEMM's
 row count (tile, split-K), and with it the fp32 accumulation order of every
 row: a sample alone and the same sample in a batch of eight differ in every
 element, in the host and in the engine alike
-(`tools/rollout_mismatch_openpi.py`, `tests/native/test_width_invariance
+(`tools/hosts/openpi/rollout_mismatch_openpi.py`, `tests/native/pi05/test_width_invariance
 --heuristic`). Three statements replace that, all Tier 1:
 
 - **Width (Tier 1).** With `gemm_algo = "invariant"` every row-wise product
@@ -369,7 +369,7 @@ element, in the host and in the engine alike
 Against the host the policy schedule is read like the training forward (Tier
 2): the engine's velocity at a host rollout's (x, t) next to the host's own
 difference between two batch widths and between its two schedules
-(`tools/rollout_mismatch_openpi.py --engine`).
+(`tools/hosts/openpi/rollout_mismatch_openpi.py --engine`).
 
 The statements hold for one device model and one cuBLAS release (the
 reference algorithm is the heuristic's deterministic answer for a fixed
@@ -441,14 +441,14 @@ direct bf16 update), is in [BENCHMARKS.md](BENCHMARKS.md) § 4.1.
 
 An assessment of one batch on the public path, with openpi installed and the
 public π0.5 base checkpoint converted to safetensors (see the header of
-`tools/dump_reference_openpi.py`):
+`tools/hosts/openpi/dump_reference_openpi.py`):
 
 ```bash
 # the host: reference, doubled batch, one-code draws
-python tools/dump_reference_openpi.py --checkpoint pi05_base/model.safetensors --out ref --batch 1
-python tools/dump_reference_openpi.py --checkpoint pi05_base/model.safetensors --out ref_dup --batch 1 --duplicate-batch
+python tools/hosts/openpi/dump_reference_openpi.py --checkpoint pi05_base/model.safetensors --out ref --batch 1
+python tools/hosts/openpi/dump_reference_openpi.py --checkpoint pi05_base/model.safetensors --out ref_dup --batch 1 --duplicate-batch
 for s in 1 2; do
-  python tools/dump_reference_openpi.py --checkpoint pi05_base/model.safetensors --out ref_hp$s --batch 1 --perturb-seed $s
+  python tools/hosts/openpi/dump_reference_openpi.py --checkpoint pi05_base/model.safetensors --out ref_hp$s --batch 1 --perturb-seed $s
 done
 
 # the engine: the measurements, every row written out

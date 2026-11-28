@@ -11,6 +11,6 @@ OUT=${OUT:-$HERE}
 NVCC=${NVCC:-nvcc}
 ARCH=${ARCH:-sm_80}
 mkdir -p "$OUT"
-"$NVCC" -O3 -std=c++17 -arch=$ARCH -I "$ROOT/native" "$ROOT/native/kernels/paged_attention.cu" "$ROOT/tests/native/test_paged_attention.cpp" -o "$OUT/test_paged_attention"
+"$NVCC" -O3 -std=c++17 -arch=$ARCH -I "$ROOT/native" "$ROOT/native/kernels/paged_attention.cu" "$ROOT/tests/native/kernels/test_paged_attention.cpp" -o "$OUT/test_paged_attention"
 "$NVCC" -O3 -std=c++17 -arch=$ARCH -cudart shared -shared -Xcompiler -fPIC -I "$ROOT/native" "$ROOT/native/kernels/paged_attention.cu" "$HERE/paged_attention_capi.cpp" -o "$OUT/libfrt_paged_attention.so"
 ls -la "$OUT/test_paged_attention" "$OUT/libfrt_paged_attention.so"

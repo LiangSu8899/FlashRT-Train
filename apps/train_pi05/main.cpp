@@ -5,7 +5,7 @@
 // log line per step, the run's state saved as it goes and at a signal, a resume from it, the trained weights written
 // out. It owns no data pipeline: a host writes the batches once (flashrt_train/batches.py, or its own writer of the
 // same layout). The same batches through the Python binding take the same steps bit for bit
-// (tools/train_app_check.py).
+// (tools/pi05/train_app_check.py).
 //
 //   train_pi05 --checkpoint model.safetensors --batches DIR --steps N [--profile openpi_bf16] [--adamw foreach]
 //              [--lr 2.5e-5 --warmup-steps 1000 --decay-steps 30000 --decay-lr 2.5e-6 --schedule factor|openpi] [--beta1 --beta2 --eps

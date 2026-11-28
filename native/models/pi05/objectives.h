@@ -1,6 +1,6 @@
 #pragma once
 // Objectives by name: the public flow-matching objective is registered here; a private build registers its own with
-// register_objective before the tests and benchmarks ask for it (FRT_TRAIN_OBJECTIVE, see tests/native/host_form.h).
+// register_objective before the tests and benchmarks ask for it (FRT_TRAIN_OBJECTIVE, see tests/native/pi05/host_form.h).
 #include <functional>
 #include <memory>
 #include <string>

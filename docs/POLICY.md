@@ -14,7 +14,7 @@ bits, what was measured, and what the result is not.
 
 ## 1. The mismatch, measured in the host
 
-`tools/rollout_mismatch_openpi.py` rolls openpi's PyTorch π0.5 out with its
+`tools/hosts/openpi/rollout_mismatch_openpi.py` rolls openpi's PyTorch π0.5 out with its
 own `sample_actions` schedule (ten steps, recorded) and recomputes the
 velocity of every recorded (x, t) the ways a trainer would. On the A800 node
 of [BENCHMARKS.md](BENCHMARKS.md) § 1, rollout at width 8:
@@ -97,7 +97,7 @@ the language model a second time.
 
 ## 3. Gates
 
-`tests/native/test_policy_rollout` (and `test_width_invariance` for the
+`tests/native/pi05/test_policy_rollout` (and `test_width_invariance` for the
 training forward itself); every row is "0 elements differ" on the A800:
 
 | gate | statement | elements compared |
@@ -107,10 +107,10 @@ training forward itself); every row is "0 elements differ" on the A800:
 | width, policy schedule | a sample's velocity alone vs in batches of 2, 4, 5, 8 in other orders | 30 400 |
 | replay | a ten-step rollout at width 4, its transitions in shuffled minibatches of 3 through the policy schedule, and through the training forward | 64 000 each |
 | update | gradients of the kept-prefix update (prefix exported at width 4 in another order, imported at 3) vs the training step's backward | 548 769 856 (action expert); 1 352 704 (LoRA adapter) |
-| loop, through the C ABI | `tools/policy_loop.py`: rollout at width W, every stochastic transition recomputed in minibatches of another size, prefix kept and recomputed | 115 200 (W 8) to 921 600 (W 64) |
+| loop, through the C ABI | `tools/pi05/policy_loop.py`: rollout at width W, every stochastic transition recomputed in minibatches of another size, prefix kept and recomputed | 115 200 (W 8) to 921 600 (W 64) |
 | chunks | the schedule, width, replay and update gates and the training forward's width gate again with the language model's MLP run two samples at a time (`FRT_TRAIN_MLP_CHUNK_SAMPLES=2`): a chunk of a batch must read as its own samples, not as the batch | the same counts |
-| accumulation | `tools/policy_accumulation.py`: a sum of one backward is that backward; two backwards accumulated are torch's `gA + gB` in each gradient's dtype, in either order; `zero_gradients()` starts over; under the in-place and the fp32-master AdamW | 430 098 464 (action expert) each |
-| fused evaluation | `tools/policy_fused_check.py`: a rollout through the fused boundaries and the shared conditioning (below) vs the call-by-call evaluation, a trainer of each form in one process: the ODE and the stochastic sampler with its trace, eager and as a graph, the scheduled sampler, one evaluation at per-sample times, a rollout after an optimizer step; two layouts, widths 1 to 32 | every action and trace element of each case |
+| accumulation | `tools/pi05/policy_accumulation.py`: a sum of one backward is that backward; two backwards accumulated are torch's `gA + gB` in each gradient's dtype, in either order; `zero_gradients()` starts over; under the in-place and the fp32-master AdamW | 430 098 464 (action expert) each |
+| fused evaluation | `tools/pi05/policy_fused_check.py`: a rollout through the fused boundaries and the shared conditioning (below) vs the call-by-call evaluation, a trainer of each form in one process: the ODE and the stochastic sampler with its trace, eager and as a graph, the scheduled sampler, one evaluation at per-sample times, a rollout after an optimizer step; two layouts, widths 1 to 32 | every action and trace element of each case |
 
 The training step's own digests are unchanged by the refactor that shares
 the prefix embedding and the rotary tables between the two schedules.
@@ -145,7 +145,7 @@ whole layout gives (the schedule, width, replay and update gates above run
 with text of several lengths in one batch). The linears of the pass stay
 declared at the whole layout's rows per sample (`Blas::UnitScope`): a linear's
 pinned algorithm is the one picked at its rows per sample, and the rows a
-batch computes must not pick another. `tools/policy_text_rows_check.py`
+batch computes must not pick another. `tools/pi05/policy_text_rows_check.py`
 computes one observation beside a second whose prompt takes every length and
 compares its feature and velocity with the whole layout's. The keys and values
 keep the whole layout; the rows without a token (the columns cut, a sample's
@@ -167,7 +167,7 @@ pays for it; a reference of 1 gives those widths the algorithms of their own
 size and costs the wide ones a little. Rollouts and the updates that replay
 them must share one reference (it is part of the arithmetic), so a loop picks
 it for the widths it collects at, and a deployment that only serves single
-observations picks 1. `tools/policy_fused_check.py --no-gates` under
+observations picks 1. `tools/pi05/policy_fused_check.py --no-gates` under
 `FRT_TRAIN_GEMM_REFERENCE_WIDTH` times the sampler by width for a candidate.
 
 The batched products of an attention (Q Kᵀ and P V) are pinned apart from the
@@ -183,7 +183,7 @@ whose backward runs the same operators over a batch's joint rows, pays for it
 (set the variable to 2048 for a run that is all such steps). Only the
 strided-batch products of the language model's and the action expert's
 attention are pinned there; every other product keeps the fixed reference.
-`tests/native/bench_policy_attention` times the two products at each of
+`benchmarks/native/bench_policy_attention` times the two products at each of
 those shapes for any list of references, and reports a reference whose
 algorithm cannot run a shape.
 
@@ -217,7 +217,7 @@ the environment, the noise, the loss and the replay buffer. A host with a
 tensor framework forms any loss of v there and hands back its gradient; a
 host without one uses the engine's (`flow_ppo_backward`), which is that
 framework's arithmetic for the flow-SDE surrogate, bit for bit
-(`tools/policy_update_check.py`). After
+(`tools/pi05/policy_update_check.py`). After
 `optimizer_step` the next `policy_prefix` runs on the updated weights:
 rollout and update share the parameters, nothing is copied or reloaded.
 
@@ -248,7 +248,7 @@ per sample at widths 8 / 32 / 64 and the kept-prefix update 6.66 / 2.32 / 1.70 m
 per transition. Ten training forwards, the rollout without the schedule,
 take 7.5× the rollout at width 8.
 
-The sampler as a device graph (`set_policy_graph`, `tools/policy_sampler_graph.py`;
+The sampler as a device graph (`set_policy_graph`, `tools/pi05/policy_sampler_graph.py`;
 ten velocity steps with the trace, without the prefix):
 
 | width | eager | as a graph | |
@@ -268,7 +268,7 @@ What a single sample pays for is the number of kernels and the 50-row GEMMs,
 not their dispatch.
 
 The loop, same process and window, the action expert training
-(`tools/policy_loop.py --host`; sigma 0.1; the loop around the host's model
+(`tools/pi05/policy_loop.py --host`; sigma 0.1; the loop around the host's model
 is the tool's, openpi ships no on-policy trainer; a side's rollout is the
 lower of its two arms' medians):
 

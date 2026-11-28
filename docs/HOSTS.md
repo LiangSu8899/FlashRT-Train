@@ -52,7 +52,7 @@ read, then stated, then checked. Four steps, in this order.
    never a patched one.
 3. **Dump the host's reference and run the checks.** The host's own step on
    fixed inputs, its doubled batch and its one-code draws
-   (`tools/dump_reference_openpi.py`, `tools/dump_reference_openpi_jax.py`);
+   (`tools/hosts/openpi/dump_reference_openpi.py`, `tools/hosts/openpi/dump_reference_openpi_jax.py`);
    the engine against it (`tests/native/` m1 to m3; `tools/sigma_assess.py`);
    the partial-parameter forms against the host's dumps of the same forms.
    What the readings mean: [EQUIVALENCE.md](EQUIVALENCE.md).

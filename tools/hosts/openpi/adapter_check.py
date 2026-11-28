@@ -30,7 +30,6 @@ import torch
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "tools"))
 
 import dump_reference_openpi as host_tools  # noqa: E402  (the host's model, its checkpoint names, a synthetic batch)
 

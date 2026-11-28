@@ -3176,7 +3176,7 @@ void causal_mask(uint8_t* allowed, int64_t batch, int64_t len) { FRT_LAUNCH(k_ca
 // The elementwise work between two of the action expert's products as one launch each, for a rollout's evaluations.
 // Each is the arithmetic of the kernels it stands for, element by element and in their order (gated_residual_bf16,
 // row_inv_rms and ada_rms_norm_from_inv_bf16; rope_bf16 and the copies behind the prefix's keys and values), so the
-// results are theirs bit for bit: tools/policy_fused_check.py compares the two forms of a rollout.
+// results are theirs bit for bit: tools/pi05/policy_fused_check.py compares the two forms of a rollout.
 namespace {
 
 // One block per token row, a thread per 16-byte vector of it, four threads per chunk of the row statistic (the lanes

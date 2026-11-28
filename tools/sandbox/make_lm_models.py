@@ -11,7 +11,7 @@ small model" takes these, on any card.
     <out dir>/tiny4v   the same decoder with the tower: config.json, model.safetensors, preprocessor_config.json
 
 The references are the host's (tools/hosts/transformers/dump_reference_qwen3_5.py, dump_gradients_qwen3_5.py;
-tools/dump_reference_lm_vision.py); this file only runs them in order and merges the tower into the decoder.
+tools/hosts/transformers/dump_reference_lm_vision.py); this file only runs them in order and merges the tower into the decoder.
 """
 
 import json

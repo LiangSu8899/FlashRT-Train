@@ -3,7 +3,7 @@
 Between two steps a trainer's state is its trained parameters (those with a gradient), the optimizer's state of each
 (AdamW's two moments and, under fp32 master weights, the master copy the stored value is the rounding of) and the
 optimizer's step count. A trainer restored from them takes, given the same inputs and learning rates, the steps the
-saving run would have taken, bit for bit (`tools/resume_check.py` checks this on one device and in a group).
+saving run would have taken, bit for bit (`tools/pi05/resume_check.py` checks this on one device and in a group).
 
 The optimizer's state is addressed by parameter and byte, the same for any group. A trainer holds all of a state, or
 its rank's slice of it once the optimizer is sharded (`Trainer.state_range`), and every rank of a data-parallel group

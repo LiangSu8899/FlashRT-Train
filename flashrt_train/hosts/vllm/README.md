@@ -42,7 +42,7 @@ its captured graphs.
 
 **Paged attention.** A query token's output depends on its own rows, the keys
 below its limit, the chunk size and the scale; not on the batch, the sequence's
-other query tokens, or the physical blocks. `tests/native/test_paged_attention`
+other query tokens, or the physical blocks. `tests/native/kernels/test_paged_attention`
 checks these as bf16 codes (alone against in a batch, verify against decoding
 alone, other physical blocks), with NaN in every unused cache slot, and the
 accuracy against an fp64 reference. Inside the engine,

@@ -1,0 +1,173 @@
+"""An update step on a small model, end to end through the Python path, without simulators: the decoder samples its
+own trajectories, the update phase (flashrt_train.lm.rl.update) runs on them, and the step is read.
+
+  lm_step_check.py --model DIR [--shares 1|2] [--lr 1e-4] [--tower] [--long | --file] [--state-dir DIR [--grad-host-bytes N]]
+
+The trajectories: three groups of four, each trajectory two turns (a prompt, an answer, an injected turn, an
+answer) with mixed rewards in every group, the sampler's top-8 heads kept; a fourth group of two with one reward
+(the filter drops it). Checks:
+  pool    the attention caches made again at half their size and back (Decoder.resize_pool): the same requests with
+          the same seeds give the same tokens and log-probabilities, as bits; a resize while a session holds rows
+          is refused
+  scores  the update's forward gives the sampled tokens and the heads' tokens the sampler's log-probabilities, bits
+  step    the kept groups and trajectories; after the step the batch's loss (residuals as they were) moves as the
+          step's first-order prediction says, within 20% (a reading of the whole chain: gradients, the optimizer, the
+          weights handed back). On a small model the change resolves at lr 1e-4; at 1e-5 and below it is partly or
+          wholly below what the layers' bf16 outputs resolve and the ratio is printed, not judged.
+--tower: a model with an image tower (config.json's vision_config and image_token_id; a small one can be made with
+tools/hosts/transformers/dump_reference_lm_vision.py --make-tiny --out-hidden <the decoder's width> merged into a decoder's checkpoint):
+every turn shows an image and the tower is trained too. --long: every trajectory takes the long path (stride 1, the
+kept boundaries in a file, the caches made for the update). --file: every trajectory takes stride 2 with its kept
+boundaries in a file (the place of a trajectory with a stride when a boundary directory is given). --state-dir: the
+optimizer's states in files there; --grad-host-bytes: the gradients' budget of host memory, the others in the state
+files (the step's bits are printed: two runs that differ in the budget alone give the same).
+"""
+import argparse
+import atexit
+import json
+import os
+import shutil
+import sys
+import tempfile
+
+import numpy as np
+
+from flashrt_train import lm
+from flashrt_train.lm import serve, vision
+from flashrt_train.lm.rl import update as update_mod
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--shares", type=int, default=1)
+    ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--tower", action="store_true")
+    ap.add_argument("--long", action="store_true")
+    ap.add_argument("--file", action="store_true")
+    ap.add_argument("--state-dir", default=None)
+    ap.add_argument("--grad-host-bytes", type=int, default=0, help="with --state-dir: the gradients' budget of host memory (the others in the state files)")
+    ap.add_argument("--grad-device-bytes", default="", help="a share's device memory for the gradients of the parameters it alone holds (bytes a share, comma-separated)")
+    ap.add_argument("--frozen-decoder", action="store_true", help="with --tower: the step moves the tower alone")
+    a = ap.parse_args()
+    failures = 0
+
+    def expect(ok: bool, text: str) -> None:
+        nonlocal failures
+        print(("ok    " if ok else "FAIL  ") + text, flush=True)
+        failures += not ok
+
+    with open(os.path.join(a.model, "config.json")) as f:
+        image_token = int(json.load(f).get("image_token_id") or -1) if a.tower else -1
+    dec = lm.Decoder(a.model, 4, 1024, "fp32_stream", [0, 0] if a.shares == 2 else [])
+    dec.set_heads(8)
+    tower = vision.Tower(a.model, 0) if a.tower else None
+    server = serve.Server(dec, image_token, drafts=0, seed=3)
+    rng = np.random.default_rng(5)
+    text_vocab = dec.vocab - 16 if a.tower else dec.vocab  # the prompts' text below the special tokens
+
+    # pool
+    prompts = [np.random.default_rng(k).integers(0, text_vocab, size=40 + 7 * k) for k in range(3)]
+
+    def answers():
+        out = []
+        for k, ids in enumerate(prompts):
+            r = server.submit(ids, 32, (), 1.0, seed=1000 + k)
+            while not r.done:
+                server.tick()
+            out.append((list(r.tokens), np.asarray(r.log_probs, dtype=np.float32)))
+        server.forget()
+        return out
+
+    pool = dec.free_rows()
+    first = answers()
+    r = server.submit(prompts[0], 4, (), 1.0, seed=1)
+    while not r.done:
+        server.tick()
+    try:
+        dec.resize_pool(pool // 2)
+        refused = False
+    except RuntimeError:
+        refused = True
+    server.forget()
+    dec.resize_pool(pool // 2)
+    small = answers()
+    dec.resize_pool(pool)
+    back = answers()
+    def equal(x, y):
+        return x[0] == y[0] and np.array_equal(x[1].view(np.uint32), y[1].view(np.uint32))
+
+    same = all(equal(x, y) for x, y in zip(first, small)) and all(equal(x, y) for x, y in zip(first, back))
+    expect(same and refused, f"pool: {pool} rows -> {pool // 2} -> {pool}, the answers the same bits ({same}); a resize with a session holding rows refused ({refused})")
+
+    # the trajectories
+    def answer(ids, n, encoded):
+        for _ in range(50):  # an answer that samples the image token would read as an image: drawn again
+            r = server.submit(ids, n, (), 1.0, image=(lambda i: encoded[i]) if encoded else None, seed=int(rng.integers(1 << 62)))
+            while not r.done:
+                server.tick()
+            if image_token < 0 or image_token not in r.tokens:
+                return r
+        raise RuntimeError("every answer sampled the image token")
+
+    samples = []
+    for g in range(3):
+        frames = [rng.integers(0, 256, size=(16, 16, 3), dtype=np.uint8) for _ in range(2)] if tower else []
+        encoded = tower.encode(frames, dec.embed_dtype, "fp32") if tower else []
+        image_rows = encoded[0].embeds.shape[0] if tower else 0
+        prompt = np.concatenate([rng.integers(0, text_vocab, size=12), np.full(image_rows, image_token), rng.integers(0, text_vocab, size=int(rng.integers(8, 40)))])
+        rewards = rng.permutation([1.0, 1.0, 0.0, 0.0])
+        for j in range(4):
+            a1 = answer(prompt, int(rng.integers(10, 30)), encoded)
+            injected = np.concatenate([rng.integers(0, text_vocab, size=4), np.full(image_rows, image_token), rng.integers(0, text_vocab, size=int(rng.integers(4, 12)))])
+            ids2 = np.concatenate([prompt, a1.tokens, injected])
+            a2 = answer(ids2, int(rng.integers(10, 30)), encoded)
+            ids = np.concatenate([ids2, a2.tokens]).astype(np.int64)
+            mask = np.concatenate([np.ones(len(a1.tokens)), np.zeros(injected.size), np.ones(len(a2.tokens))]).astype(bool)
+            lps = np.concatenate([a1.log_probs, np.zeros(injected.size), a2.log_probs]).astype(np.float32)
+            hid = np.concatenate([np.concatenate(a1.head_ids)[: len(a1.tokens)], np.concatenate(a2.head_ids)[: len(a2.tokens)]])
+            hlp = np.concatenate([np.concatenate(a1.head_log_probs)[: len(a1.tokens)], np.concatenate(a2.head_log_probs)[: len(a2.tokens)]])
+            samples.append(update_mod.Sample(ids=ids, prompt=prompt.size, mask=mask, log_probs=lps, head_ids=hid.astype(np.int64), head_log_probs=hlp,
+                                             reward=float(rewards[j]), group=g, name=f"g{g}t{j}", frames=frames or None,
+                                             # the loop's form: the image rows encoded again when the update reaches the trajectory
+                                             images=(lambda f=frames: tower.encode(f, dec.embed_dtype, "fp32")) if tower else None))
+    for j in range(2):  # a group without variance
+        s0 = samples[0]
+        samples.append(update_mod.Sample(**{**s0.__dict__, "reward": 1.0, "group": "same", "name": f"same{j}"}))
+    server.forget()
+
+    opt = lm.Optimizer(dec, state_dir=a.state_dir, grad_host_bytes=a.grad_host_bytes)
+    for share, n in enumerate(int(x) for x in a.grad_device_bytes.split(",") if x):
+        opt.set_grad_device_bytes(share, n)
+    if tower:
+        opt.add_vision(tower.vision)
+    extra = {}
+    if a.long or a.file:  # the boundaries' files: gone when the process ends
+        boundaries = tempfile.mkdtemp(prefix="frt_lm_step_check_")
+        atexit.register(shutil.rmtree, boundaries, ignore_errors=True)
+        extra = dict(boundary_dir=boundaries, short_rows=0)
+        if a.long:
+            extra.update(long_rows=0, long_stride=1)
+    out = update_mod.update_step(dec, opt, samples, a.lr, image_token, chunk=32, stride=2, check=True, tower=tower, pixel_dtype="fp32",
+                                 train_decoder=not a.frozen_decoder, **extra)
+    expect(out["same_bits"] == out["compared"] and out["head_same_bits"] == out["head_compared"],
+           f"scores: the sampled tokens {out['same_bits']} of {out['compared']}, the heads' {out['head_same_bits']} of {out['head_compared']} the sampler's bits")
+    ratio = out["measured"] / out["predicted"] if out["predicted"] else float("nan")
+    text = (f"step: {out['kept']} of {out['samples']} trajectories in {out['kept_groups']} of {out['groups']} groups; lr {a.lr:g}, norm {out['norm']:.4f}, "
+            f"{out['parameters']} states, {out['changed']} weights changed; the loss {out['loss']:+.6e} -> {out['loss_after']:+.6e}: change {out['measured']:+.4e}, "
+            f"predicted {out['predicted']:+.4e} (ratio {ratio:.3f}; the tower's part {out['predicted_tower']:+.4e}, {out['changed_tower']} weights)")
+    in_host, in_file = opt.grad_placement()
+    print(f"note  the step's bits: norm {out['norm']!r}, predicted {out['predicted']!r}, changed {out['changed']}, loss after {out['loss_after']!r}; "
+          f"the gradients {in_host} B in host memory, {in_file} B in the file" + (f", {opt.grad_device_used()} B in device memory" if a.grad_device_bytes else ""))
+    if a.frozen_decoder:
+        print("note  " + text + " (the tower alone)")
+    elif a.lr >= 1e-4:
+        expect(out["kept"] == 12 and out["kept_groups"] == 3 and out["measured"] < 0 and out["predicted"] < 0 and abs(ratio - 1.0) <= 0.2, text)
+    else:
+        print("note  " + text + " (not judged at this lr)")
+    print(f"{failures} FAILED" if failures else "all ok")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

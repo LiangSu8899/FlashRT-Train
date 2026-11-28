@@ -15,7 +15,7 @@
 #   BASE           the pi0.5 base model.safetensors (the policy's and the value function's starting weights)
 #   CKPT_DIR       a pi0.5 LIBERO checkpoint directory: the rollouts' architecture and action statistics
 #   STATS          the dataset's norm_stats.json (default: $CKPT_DIR/assets/physical-intelligence/libero/norm_stats.json)
-#   DEMOS          the demonstrations as experience sets, $DEMOS/task<k> (tools/libero_demonstrations.py)
+#   DEMOS          the demonstrations as experience sets, $DEMOS/task<k> (tools/data/libero_demonstrations.py)
 #   LIBERO, SIM_PYTHON, LIBERO_CONFIG   the simulator's checkout, its Python, its configuration directory
 #   OPENPI         openpi's src directory (the value function runs on the host's model)
 #   FRT_TRAIN_LIB  libflashrt_train.so;  TOKENIZER (optional) the PaliGemma SentencePiece model

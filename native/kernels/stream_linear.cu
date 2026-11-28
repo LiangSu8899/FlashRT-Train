@@ -2,7 +2,7 @@
 //
 // Why a kernel of its own. A decode step gives a model's projections a handful of rows, so a projection's time is the
 // time to read its weights once: its floor is the weights' bytes over the device's read rate
-// (tests/native/bench_read_rate), and the general GEMM of a few rows stops short of it. This one does nothing but
+// (benchmarks/native/bench_read_rate), and the general GEMM of a few rows stops short of it. This one does nothing but
 // read: a warp owns a slab of output columns, reads their weight rows from memory straight into the registers of the
 // tensor-core product (16-byte loads, no shared memory, no barrier between warps) and keeps the products'
 // accumulators in registers until the end.
@@ -12,7 +12,7 @@
 // tile computes a row's sums from that row alone, every row of a call sees the same sequence of products, and the
 // number of row tiles a warp carries (16, 32 or 64 rows a pass; more rows are more passes) changes which products run
 // beside each other and none of their operands. So a row computed alone at a decode step, among draft rows at a verify
-// step, or among a prompt's rows gets the same bits (tests/native/test_stream_linear).
+// step, or among a prompt's rows gets the same bits (tests/native/kernels/test_stream_linear).
 //
 // Arithmetic of an element, per segment of `in` (segments are equal, contiguous and a multiple of 32 wide): the fp32
 // accumulator starts at 0; for every 32 inputs in order, two products add 16 terms each to it (mma.sync

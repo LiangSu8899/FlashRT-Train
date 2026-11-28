@@ -17,7 +17,7 @@ measured it says so.
 | Host, PyTorch | openpi `PI0Pytorch` (openpi 215abfb, transformers 4.53.2 with `transformers_replace`), π0.5 config, bf16 weights with openpi's fp32 parameters, TF32 on, foreach AdamW, `clip_grad_norm_(1.0)`; **checkpointing on** = `gradient_checkpointing_enable()` as `scripts/train_pytorch.py` configures it; **checkpointing off** = `gradient_checkpointing_disable()` (openpi still forces the action expert's per-layer checkpointing on in this form, see § 3) |
 | Host, JAX | openpi's JAX `Pi0` (same commit), `scripts/train.py`'s `train_step` under `jax.jit`: `compute_loss(train=True)`, `clip_by_global_norm(1.0)`, optax AdamW on fp32 parameters, bf16 compute, rematerialized blocks (openpi's fixed setting) |
 | Host, LeRobot | LeRobot `PI05Policy` (lerobot 3f797de, transformers 5.16.1, peft 0.21.2, torch 2.7.1+cu126, Python 3.12), one `lerobot_train.py` step without accumulation: `policy.forward` (the mean flow-matching loss), backward, `clip_grad_norm_(1.0)`, the policy's AdamW preset (wd 0.01); its forms in § 5 |
-| Inputs | synthetic, the host's shapes: three 224×224 cameras, 200 prompt tokens (160 valid on sample 0, 17 fewer per further sample), 50×32 actions; identical generator for both hosts and the engine (`tools/dump_reference_openpi.py`, `tools/openpi_jax.py`) |
+| Inputs | synthetic, the host's shapes: three 224×224 cameras, 200 prompt tokens (160 valid on sample 0, 17 fewer per further sample), 50×32 actions; identical generator for both hosts and the engine (`tools/hosts/openpi/dump_reference_openpi.py`, `tools/hosts/openpi/openpi_jax.py`) |
 | Checkpoint | `lerobot/pi05_base` (`model.safetensors`, fp32), the same file for every arm |
 | Weights of the step | forward, backward, gradient clipping, one AdamW step; the loss is the mean flow-matching loss; `lr` from the host's schedule |
 
@@ -57,7 +57,7 @@ settles to the per-sample ratio at large batch.
 Receipt S30/S31 (2026-11-08, same engine build, GPU 1 of the same node, host
 and engine interleaved). Host times are CUDA-event intervals between module
 boundaries on the host's single stream
-(`tools/profile_host_openpi.py`: the SigLIP tower from its embeddings to its
+(`tools/hosts/openpi/profile_host_openpi.py`: the SigLIP tower from its embeddings to its
 final layer norm, joint layer *i* from the language model's `input_layernorm`
 to the action expert's `mlp`, the action head, clipping and the optimizer
 step timed directly; recomputed forwards are seen as repeated forward hooks in
@@ -157,7 +157,7 @@ engine's per-sample cost (70 ms) is what remains below it.
 
 ### 4.1 The engine against the JAX host's gradients
 
-`tools/dump_reference_openpi_jax.py` writes the JAX host's step in the
+`tools/hosts/openpi/dump_reference_openpi_jax.py` writes the JAX host's step in the
 PyTorch dump's layout (the PyTorch dump's inputs, so all three see one batch;
 f32 matmuls at `highest` precision, the reference arithmetic, under which the
 JAX step is bit-reproducible between processes; gradients and updated
@@ -227,7 +227,7 @@ is the third host, for timing: its trainer offers several forms of the same
 step and every one of them is measured against the engine in the openpi form
 (`openpi_bf16`, foreach AdamW, automatic activation budget). Receipt S46,
 2026-11-08, `benchmarks/a800/lerobot.json`; the host tool is
-[tools/bench_host_lerobot.py](../tools/bench_host_lerobot.py) (USAGE § 2.3).
+[tools/hosts/lerobot/bench_host_lerobot.py](../tools/hosts/lerobot/bench_host_lerobot.py) (USAGE § 2.3).
 Order: engine, bf16, bf16 + checkpointing, the three again, then each other
 form once, the engine again at the end (132.7 / 344.3 / 623.2 ms, the same
 as at the start). Inputs: three 224×224 cameras, a 32-dim state, a 50×32
@@ -369,7 +369,7 @@ keyframe every two frames, and openpi's PyTorch trainer and LeRobot's both
 sample frames at random across episodes. This section measures that feed on
 the machine of § 1 (128 cores, two tenants' loads on the box at the time, load
 average 8–16) with synthetic LeRobot v3 datasets written by
-`tools/make_lerobot_synthetic.py` through LeRobot's own writer (no one's
+`tools/hosts/lerobot/make_lerobot_synthetic.py` through LeRobot's own writer (no one's
 recordings), and the cache that `flashrt_train.data` puts under it. Commands in
 [USAGE.md](USAGE.md) § 5; the logs are `s48.log`, `s49.log`, `s49b.log`, the
 JSON beside them is summarized in `benchmarks/a800/data_path.json`.
@@ -452,7 +452,7 @@ and wrote nothing.
 
 ### 6.3 The step fed by the cache
 
-`tools/bench_data_path.py` runs the engine step at batch 8 on synthetic
+`tools/data/bench_data_path.py` runs the engine step at batch 8 on synthetic
 inputs, then the same step fed by `CachedLeRobotDataset` through a DataLoader
 (8 workers), `DevicePrefetcher` (the next batch uploaded on a side stream) and
 `GpuImageAugment` (random crop, ±5° rotation, color jitter on the device,
@@ -473,7 +473,7 @@ reads are hidden.
 
 The speedup a faster step buys is paid out only while the feed keeps up, so
 the question is at which core budget per device the hosts' feed falls behind
-and the cache does not. `tools/bench_data_path.py --host-feed` runs the same
+and the cache does not. `tools/data/bench_data_path.py --host-feed` runs the same
 engine step three ways in one process, under `taskset` to a core budget:
 alone on a fixed batch; fed the hosts' way (`LeRobotDataset` decoding video in
 its workers, LeRobot's CPU image transforms, the resize to 224×224 on the

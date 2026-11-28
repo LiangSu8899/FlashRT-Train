@@ -45,11 +45,11 @@ describes) and openpi's `src/` on `PYTHONPATH`.
 
 ```bash
 # the reference dump: forward, backward, clip, one AdamW step, a second forward (about 25 GB at batch 1)
-python tools/dump_reference_openpi.py --checkpoint $CKPT --out $REF --batch 1 --seed 1234
+python tools/hosts/openpi/dump_reference_openpi.py --checkpoint $CKPT --out $REF --batch 1 --seed 1234
 # the host's own noise: the same step with the one-code perturbation (tools/sigma_assess.py reads these as the control)
-python tools/dump_reference_openpi.py --checkpoint $CKPT --out ${REF}_hp1 --batch 1 --seed 1234 --perturb-seed 12345
+python tools/hosts/openpi/dump_reference_openpi.py --checkpoint $CKPT --out ${REF}_hp1 --batch 1 --seed 1234 --perturb-seed 12345
 # the host's second run of the same samples (the batch doubled): the yardstick of the scalar readings
-python tools/dump_reference_openpi.py --checkpoint $CKPT --out ${REF}_dup --batch 1 --seed 1234 --duplicate-batch
+python tools/hosts/openpi/dump_reference_openpi.py --checkpoint $CKPT --out ${REF}_dup --batch 1 --seed 1234 --duplicate-batch
 ```
 
 The dump runs the host in its reference arithmetic (TF32 off after
@@ -61,12 +61,12 @@ checkpointing as configured, foreach AdamW).
 
 An environment with openpi's JAX dependencies (`jax[cuda12] 0.5.3`, `flax`,
 `optax`, `augmax`) and openpi's `src/` on `PYTHONPATH`. The JAX model is built
-from the same safetensors checkpoint: [tools/openpi_jax.py](../tools/openpi_jax.py)
+from the same safetensors checkpoint: [tools/hosts/openpi/openpi_jax.py](../tools/hosts/openpi/openpi_jax.py)
 inverts openpi's JAX→PyTorch conversion, so the two hosts start from identical
 fp32 weights.
 
 ```bash
-XLA_PYTHON_CLIENT_MEM_FRACTION=0.95 python tools/bench_host_openpi_jax.py --checkpoint $CKPT --batch 1 4 8   # step time (section 4)
+XLA_PYTHON_CLIENT_MEM_FRACTION=0.95 python tools/hosts/openpi/bench_host_openpi_jax.py --checkpoint $CKPT --batch 1 4 8   # step time (section 4)
 ```
 
 (The fp32 train state is 43.5 GB and the jitted step donates it; XLA's
@@ -78,10 +78,10 @@ tests read it:
 
 ```bash
 # the PyTorch dump's inputs, so both hosts and the engine see one batch (about 70 GB: fp32 gradients and masters)
-XLA_PYTHON_CLIENT_MEM_FRACTION=0.95 python tools/dump_reference_openpi_jax.py --checkpoint $CKPT --out $REF_JAX \
+XLA_PYTHON_CLIENT_MEM_FRACTION=0.95 python tools/hosts/openpi/dump_reference_openpi_jax.py --checkpoint $CKPT --out $REF_JAX \
     --inputs $REF/inputs.safetensors
 # the host's second run of the same samples (the batch doubled): the host pair the tests read scalars against
-XLA_PYTHON_CLIENT_MEM_FRACTION=0.95 python tools/dump_reference_openpi_jax.py --checkpoint $CKPT --out ${REF_JAX}_dup \
+XLA_PYTHON_CLIENT_MEM_FRACTION=0.95 python tools/hosts/openpi/dump_reference_openpi_jax.py --checkpoint $CKPT --out ${REF_JAX}_dup \
     --inputs $REF/inputs.safetensors --duplicate-batch
 ```
 
@@ -111,11 +111,11 @@ random weights:
 
 ```bash
 export PYTHONPATH=<lerobot>/src HF_HUB_OFFLINE=1
-python tools/bench_host_lerobot.py --checkpoint <lerobot pi05_base dir> --batch 1 4 8 --steps 6 --warmup 2                 # --policy.dtype=bfloat16
-python tools/bench_host_lerobot.py --checkpoint <dir> --batch 1 4 8 --gradient-checkpointing                                 # + gradient checkpointing
-python tools/bench_host_lerobot.py --checkpoint <dir> --batch 1 4 --dtype float32 [--amp]                                   # the config default (TF32), use_amp
-python tools/bench_host_lerobot.py --checkpoint <dir> --batch 1 4 8 --lora | --train-expert-only | --freeze-vision-encoder   # partial-parameter forms
-python tools/bench_host_lerobot.py --checkpoint <dir> --batch 1 4 8 --compile                                                # compile_model, max-autotune
+python tools/hosts/lerobot/bench_host_lerobot.py --checkpoint <lerobot pi05_base dir> --batch 1 4 8 --steps 6 --warmup 2                 # --policy.dtype=bfloat16
+python tools/hosts/lerobot/bench_host_lerobot.py --checkpoint <dir> --batch 1 4 8 --gradient-checkpointing                                 # + gradient checkpointing
+python tools/hosts/lerobot/bench_host_lerobot.py --checkpoint <dir> --batch 1 4 --dtype float32 [--amp]                                   # the config default (TF32), use_amp
+python tools/hosts/lerobot/bench_host_lerobot.py --checkpoint <dir> --batch 1 4 8 --lora | --train-expert-only | --freeze-vision-encoder   # partial-parameter forms
+python tools/hosts/lerobot/bench_host_lerobot.py --checkpoint <dir> --batch 1 4 8 --compile                                                # compile_model, max-autotune
 ```
 
 One step is `policy.forward` (the mean flow-matching loss), backward,
@@ -157,9 +157,9 @@ which saves the initial adapter under `<out>/adapter`):
 
 ```bash
 # the host in LeRobot's three forms (openpi's PyTorch model with the same requires_grad sets / PEFT targets)
-python tools/dump_reference_openpi.py --checkpoint $CKPT --out $REF_FV --freeze vision_tower
-python tools/dump_reference_openpi.py --checkpoint $CKPT --out $REF_EO --freeze paligemma.
-python tools/dump_reference_openpi.py --checkpoint $CKPT --out $REF_LORA --lora          # PEFT in the host's environment
+python tools/hosts/openpi/dump_reference_openpi.py --checkpoint $CKPT --out $REF_FV --freeze vision_tower
+python tools/hosts/openpi/dump_reference_openpi.py --checkpoint $CKPT --out $REF_EO --freeze paligemma.
+python tools/hosts/openpi/dump_reference_openpi.py --checkpoint $CKPT --out $REF_LORA --lora          # PEFT in the host's environment
 # the engine in each form, the same tests
 FRT_TRAIN_FROZEN=paligemma. build/tests/test_partial_forms $CKPT 1                        # trainable grads vs the full step
 FRT_TRAIN_FROZEN=paligemma. build/tests/test_backward_reference $CKPT $REF_EO ${REF_EO}_dup
@@ -198,8 +198,8 @@ build/tests/test_step_reference     $CKPT $REF_JAX ${REF_JAX}_dup
 `test_kernels_forward`, `test_kernels_backward`, `test_attention`,
 `test_reduction_order`, `test_activation_policy`, `test_dynamic_text`,
 `test_adamw_torch` are the kernel- and policy-level tests (no dump needed;
-`test_adamw_torch` reads `tools/dump_adamw_reference.py`'s output). The
-sources are `tests/native/test_m{0,1,2,3}_*.cpp`; the binaries carry the names
+`test_adamw_torch` reads `tools/hosts/torch/dump_adamw_reference.py`'s output). The
+sources are `tests/native/pi05/test_m{0,1,2,3}_*.cpp` (the kernel-level ones in `tests/native/kernels/`); the binaries carry the names
 above. What each line of output means, and how a `[beyond]` reading is
 judged against the host's own draws, is in [EQUIVALENCE.md](EQUIVALENCE.md);
 `tools/sigma_assess.py` does that judgement from the tests' CSVs
@@ -216,13 +216,13 @@ steps, both of the host's forms where it has two. The scripts:
 build/tests/bench_step $CKPT 8 6 2 --activation-budget-gib auto            # batch 8, 6 timed steps after 2 warm-up
 FRT_TRAIN_SYNC_PROFILE=1 build/tests/bench_step $CKPT 8 4 2 --activation-budget-gib auto   # per-range breakdown
 # openpi PyTorch host, production form (TF32 on, checkpointing on, foreach AdamW) and without checkpointing
-python tools/bench_host_openpi.py --checkpoint $CKPT --batch 1 4 8 --steps 6 --warmup 2
-python tools/bench_host_openpi.py --checkpoint $CKPT --batch 1 4 8 --steps 6 --warmup 2 --no-gradient-checkpointing
-python tools/profile_host_openpi.py --checkpoint $CKPT --batch 1 4 8          # the host's time by sub-structure
+python tools/hosts/openpi/bench_host_openpi.py --checkpoint $CKPT --batch 1 4 8 --steps 6 --warmup 2
+python tools/hosts/openpi/bench_host_openpi.py --checkpoint $CKPT --batch 1 4 8 --steps 6 --warmup 2 --no-gradient-checkpointing
+python tools/hosts/openpi/profile_host_openpi.py --checkpoint $CKPT --batch 1 4 8          # the host's time by sub-structure
 # openpi JAX host
-python tools/bench_host_openpi_jax.py --checkpoint $CKPT --batch 1 4 8
+python tools/hosts/openpi/bench_host_openpi_jax.py --checkpoint $CKPT --batch 1 4 8
 # LeRobot host, each of its forms (section 2.3)
-PYTHONPATH=<lerobot>/src HF_HUB_OFFLINE=1 python tools/bench_host_lerobot.py --checkpoint <lerobot pi05_base dir> --batch 1 4 8 --steps 6 --warmup 2
+PYTHONPATH=<lerobot>/src HF_HUB_OFFLINE=1 python tools/hosts/lerobot/bench_host_lerobot.py --checkpoint <lerobot pi05_base dir> --batch 1 4 8 --steps 6 --warmup 2
 ```
 
 `--activation-budget-gib auto` is the engine's default policy (keep as many
@@ -237,7 +237,7 @@ from a LeRobot dataset (openpi's PyTorch trainer and LeRobot's both do), where
 every sample decodes one video frame per camera on the CPU inside a DataLoader
 worker. `flashrt_train.data` is the path that keeps up with the step:
 
-- `build_frame_cache` / `tools/build_frame_cache.py`: decode every camera of
+- `build_frame_cache` / `tools/data/build_frame_cache.py`: decode every camera of
   the dataset once, sequentially (the cheap order), into one flat
   `uint8 [total_frames, H, W, 3]` file per camera, optionally resized to the
   model's input size on the way. 224×224 frames are 150 KB each. Frames are
@@ -247,7 +247,7 @@ worker. `flashrt_train.data` is the path that keeps up with the step:
   stalls outright.
 - `CachedLeRobotDataset`: the items `LeRobotDataset` returns (frames, action
   windows with their `_is_pad` masks, the scalar columns, the task string),
-  frames read from the cache instead of decoded. `tools/check_frame_cache.py`
+  frames read from the cache instead of decoded. `tools/data/check_frame_cache.py`
   compares it with `LeRobotDataset` on random items bit for bit.
 - `GpuImageAugment`: crop, rotation and color jitter on the device on the
   uint8 batch, output the engine's bf16 images in [-1, 1].
@@ -256,13 +256,13 @@ worker. `flashrt_train.data` is the path that keeps up with the step:
 
 ```bash
 export PYTHONPATH=$PWD:<lerobot>/src
-python tools/make_lerobot_synthetic.py --root $DATA/synth --episodes 30 --frames 200 --cameras 3   # a dataset without anyone's recordings
-python tools/bench_dataloader_lerobot.py --root $DATA/synth --repo-id synthetic/pi05_cams --batch 8 --workers 0 4 16 --engine-step-ms 624
-python tools/build_frame_cache.py --root $DATA/synth --repo-id synthetic/pi05_cams --cache $DATA/synth_cache --workers 16 [--size 224 224]
-python tools/check_frame_cache.py --root $DATA/synth --repo-id synthetic/pi05_cams --cache $DATA/synth_cache
-FRT_TRAIN_LIB=build/libflashrt_train.so python tools/bench_data_path.py --root $DATA/synth --repo-id synthetic/pi05_cams \
+python tools/hosts/lerobot/make_lerobot_synthetic.py --root $DATA/synth --episodes 30 --frames 200 --cameras 3   # a dataset without anyone's recordings
+python tools/hosts/lerobot/bench_dataloader_lerobot.py --root $DATA/synth --repo-id synthetic/pi05_cams --batch 8 --workers 0 4 16 --engine-step-ms 624
+python tools/data/build_frame_cache.py --root $DATA/synth --repo-id synthetic/pi05_cams --cache $DATA/synth_cache --workers 16 [--size 224 224]
+python tools/data/check_frame_cache.py --root $DATA/synth --repo-id synthetic/pi05_cams --cache $DATA/synth_cache
+FRT_TRAIN_LIB=build/libflashrt_train.so python tools/data/bench_data_path.py --root $DATA/synth --repo-id synthetic/pi05_cams \
     --cache $DATA/synth_cache --batch 8 --workers 0 4 8 --checkpoint $CKPT        # loader rates, and the step fed by the cache vs alone
-taskset -c 0-7 env FRT_TRAIN_LIB=build/libflashrt_train.so python tools/bench_data_path.py --root $DATA/synth --repo-id synthetic/pi05_cams \
+taskset -c 0-7 env FRT_TRAIN_LIB=build/libflashrt_train.so python tools/data/bench_data_path.py --root $DATA/synth --repo-id synthetic/pi05_cams \
     --cache $DATA/synth_cache --batch 8 --skip-loader --host-feed --checkpoint $CKPT --engine-workers 6 [--adapter <peft dir>]
     # at a core budget: the step alone, fed the hosts' way (LeRobotDataset + CPU transforms), fed from the cache
 ```
@@ -288,18 +288,18 @@ build/tests/test_policy_rollout $CKPT --time-only --reference-width 0 --widths 1
 FRT_TRAIN_SYNC_PROFILE=1 build/tests/test_policy_rollout $CKPT --time-only --widths 32      # where a rollout's time goes
 
 # the sampler as a device graph: replayed rollouts against eager ones bit for bit, and the time by width
-PYTHONPATH=$PWD FRT_TRAIN_LIB=build/libflashrt_train.so python tools/policy_sampler_graph.py --checkpoint $CKPT --widths 1 2 8 32
+PYTHONPATH=$PWD FRT_TRAIN_LIB=build/libflashrt_train.so python tools/pi05/policy_sampler_graph.py --checkpoint $CKPT --widths 1 2 8 32
 # a rollout's fused evaluation against the call-by-call one bit for bit, and the time of each by width
-PYTHONPATH=$PWD FRT_TRAIN_LIB=build/libflashrt_train.so python tools/policy_fused_check.py --checkpoint $CKPT --widths 1 2 8 32
+PYTHONPATH=$PWD FRT_TRAIN_LIB=build/libflashrt_train.so python tools/pi05/policy_fused_check.py --checkpoint $CKPT --widths 1 2 8 32
 # the attention's two products at a rollout's, a prefix's and a training batch's shapes, by the reference they are pinned at
 build/tests/bench_policy_attention 30 256 8 2048 8                         # reps, then (reference rows, reference batch) pairs
 # gradient accumulation: backwards summed as the host's `.grad +=`, bit for bit, under each AdamW form
-PYTHONPATH=$PWD FRT_TRAIN_LIB=build/libflashrt_train.so python tools/policy_accumulation.py --checkpoint $CKPT --adamw fused_fp32_master
+PYTHONPATH=$PWD FRT_TRAIN_LIB=build/libflashrt_train.so python tools/pi05/policy_accumulation.py --checkpoint $CKPT --adamw fused_fp32_master
 # the host's own rollout against its own recomputation (and, with --engine, the engine next to it)
-PYTHONPATH=$PWD:$OPENPI/src FRT_TRAIN_LIB=build/libflashrt_train.so python tools/rollout_mismatch_openpi.py \
+PYTHONPATH=$PWD:$OPENPI/src FRT_TRAIN_LIB=build/libflashrt_train.so python tools/hosts/openpi/rollout_mismatch_openpi.py \
     --checkpoint $CKPT --width 8 --engine
 # the loop: rollout, replay, update, rollout; engine and (--host) openpi's model, prefix kept and recomputed
-PYTHONPATH=$PWD:$OPENPI/src FRT_TRAIN_LIB=build/libflashrt_train.so python tools/policy_loop.py \
+PYTHONPATH=$PWD:$OPENPI/src FRT_TRAIN_LIB=build/libflashrt_train.so python tools/pi05/policy_loop.py \
     --checkpoint $CKPT --width 32 --minibatch 32 --host
 ```
 
@@ -350,13 +350,13 @@ PYTHONPATH=$PWD FRT_TRAIN_LIB=build/libflashrt_train.so python examples/ppo_libe
 #   --gemm-algo heuristic         the control arm: GEMM algorithms picked per call shape, as a framework does
 #   --phases                      the rollout and the update timed phase by phase
 # advantage-conditioned improvement (RECAP's algorithm 1), stage by stage; RL.md lists the stages
-python tools/libero_demonstrations.py --dataset <LeRobot LIBERO dataset> --libero <LIBERO> --suite libero_10 --out <demos>
+python tools/data/libero_demonstrations.py --dataset <LeRobot LIBERO dataset> --libero <LIBERO> --suite libero_10 --out <demos>
 BASE=<pi05 base model.safetensors> CKPT_DIR=<pi05 LIBERO checkpoint dir> DEMOS=<demos> LIBERO=<LIBERO> SIM_PYTHON=<sim venv>/bin/python \
 LIBERO_CONFIG=<dir> OPENPI=<openpi>/src FRT_TRAIN_LIB=build/libflashrt_train.so \
 V_PRE_STEPS=... PI_PRE_STEPS=... PI_0_STEPS=... V_K_STEPS=... PI_K_STEPS=... examples/recap_algorithm1.sh <output directory>
 PYTHONPATH=. python -m pytest tests/rl tests/test_train_state.py           # formulas and the state's round trip, CPU
 # a run stopped and resumed against the run that did not stop, on one device and in a group
-PYTHONPATH=$PWD FRT_TRAIN_LIB=build/libflashrt_train.so python tools/resume_check.py --checkpoint $CKPT --dir <scratch directory> --devices 0,1
+PYTHONPATH=$PWD FRT_TRAIN_LIB=build/libflashrt_train.so python tools/pi05/resume_check.py --checkpoint $CKPT --dir <scratch directory> --devices 0,1
 ```
 
 ## 7. Driving the engine from a host
@@ -371,7 +371,7 @@ A robot with fewer than three cameras passes `image_masks` (host `[batch, 3]`,
 and `policy_forward`, as the host's observation carries its image masks: the
 absent camera's tokens are padding, attended by nothing and left out of the
 positions. Any image stands in for it. The reference gates run on a dump made
-with `tools/dump_reference_openpi.py --absent-cameras 2`.
+with `tools/hosts/openpi/dump_reference_openpi.py --absent-cameras 2`.
 
 ```python
 import os
@@ -435,14 +435,14 @@ build/train_pi05 ... --state $RUN/state --resume          # goes on from the sav
 - **Log.** One JSON line per step: the batch, the loss in full precision, the
   gradient norm, the clip coefficient, the learning rate, the step's time.
 
-`tools/train_app_check.py` holds the executable to the binding on the same
+`tools/pi05/train_app_check.py` holds the executable to the binding on the same
 batches: every step's loss, gradient norm and learning rate, the parameters
 after the last step, the weights file, a run stopped and resumed, and the
 executable's state restored by the binding are the same bytes, next to a
 control that must differ.
 
 ```bash
-PYTHONPATH=. FRT_TRAIN_LIB=build/libflashrt_train.so python tools/train_app_check.py --checkpoint $CKPT [--images bf16] [--adamw fused_fp32_master]
+PYTHONPATH=. FRT_TRAIN_LIB=build/libflashrt_train.so python tools/pi05/train_app_check.py --checkpoint $CKPT [--images bf16] [--adamw fused_fp32_master]
 ```
 
 ## 9. Every check in one command

@@ -83,7 +83,7 @@ Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, 
   // a row's result must not depend on the rows it is computed with: every linear runs the algorithm of one reference
   // row count. A rollout's calls are a few rows (decode, verify, a few sessions) and a few hundred (a turn's
   // observation), not a training batch's thousands; the algorithms cuBLASLt ranks first at kReferenceRows run those at
-  // about the speed of each call's own first choice (tests/native/probe_pinned_gemm lists the candidates by shape).
+  // about the speed of each call's own first choice (benchmarks/native/probe_pinned_gemm lists the candidates by shape).
   // Whatever replays a rollout bit for bit must use the same reference. FRT_TRAIN_LM_REFERENCE_ROWS overrides it.
   int64_t reference_rows = kReferenceRows;
   if (const char* rows = std::getenv("FRT_TRAIN_LM_REFERENCE_ROWS")) reference_rows = std::atoll(rows);

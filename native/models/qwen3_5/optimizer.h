@@ -28,7 +28,7 @@
 // (Rollout's provenance of every parameter). The draft head's parameters are not trained.
 //
 // What a step does with a parameter: torch's sequence of foreach operations, each rounded to fp32
-// (kernels::adamw_step_foreach, compared with torch in tests/native/test_adamw_torch.cpp), on the device that holds the
+// (kernels::adamw_step_foreach, compared with torch in tests/native/kernels/test_adamw_torch.cpp), on the device that holds the
 // parameter, a slice of at most kSlice elements at a time.
 //
 // Where the states live. The gradients accumulate in host memory (fp32, one array a state). The masters and the two

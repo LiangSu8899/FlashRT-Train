@@ -195,16 +195,16 @@ attention outputs too); in host memory they are copied at the computation's pace
 
 | Check | What it compares |
 |---|---|
-| `tests/native/test_lm_update` | every piece of the backward and the chain against a host's fp32 gradients on a small model; chunkings; strides and the boundaries in a file, as bits |
-| `tests/native/test_lm_optimizer` | masters against the checkpoint; two steps against torch's AdamW in fp64; the weights handed back; a rollout made from the saved masters; the states in files against host memory, as bits |
-| `tests/native/test_lm_vision` | the tower's stages and gradients against an fp64 reference (`tools/dump_reference_lm_vision.py`, with an fp32 host's reading beside it); an image alone against a call of many |
-| `tools/lm_step_check.py` | the update phase on trajectories a small decoder samples: scores against the sampler's bits; the step's change against its prediction; the tower trained; the long path; the attention caches made again |
-| `tools/lm_update_check.py` | recorded trajectories of a real run: scores against the records, the backward's time, two runs against each other (a race between the shares), a step of a batch |
-| `tools/lm_score_check.py`, `tools/lm_rl_replay_check.py` | the rollout's scores against a host's; a run's trajectories scored again |
-| `tests/native/test_paged_attention` | the rollout's attention against fp64; a sequence alone against a batch, verify against decode, other physical blocks, every block shape and chunk order, as bits; `bench` times a launch after a second of warm-up launches |
-| `tests/native/test_causal_attention` | the update's fused attention against fp64, beside the GEMM path's rounding points; the same call twice, every loop form against the default, a query block in two parts, as bits |
-| `tests/native/test_same_sums` | long calls under same sums against the pinned algorithm's bits; the control without the first call's check, which differs |
-| `tests/native/probe_lm_reference_bits`, `bench_lm_reference` | which of cuBLASLt's algorithms give a pinned product's bits on this device, and what each reference row count costs at the update's call sizes |
+| `tests/native/lm/test_lm_update` | every piece of the backward and the chain against a host's fp32 gradients on a small model; chunkings; strides and the boundaries in a file, as bits |
+| `tests/native/lm/test_lm_optimizer` | masters against the checkpoint; two steps against torch's AdamW in fp64; the weights handed back; a rollout made from the saved masters; the states in files against host memory, as bits |
+| `tests/native/lm/test_lm_vision` | the tower's stages and gradients against an fp64 reference (`tools/hosts/transformers/dump_reference_lm_vision.py`, with an fp32 host's reading beside it); an image alone against a call of many |
+| `tools/lm/lm_step_check.py` | the update phase on trajectories a small decoder samples: scores against the sampler's bits; the step's change against its prediction; the tower trained; the long path; the attention caches made again |
+| `tools/lm/lm_update_check.py` | recorded trajectories of a real run: scores against the records, the backward's time, two runs against each other (a race between the shares), a step of a batch |
+| `tools/lm/lm_score_check.py`, `tools/lm/lm_rl_replay_check.py` | the rollout's scores against a host's; a run's trajectories scored again |
+| `tests/native/kernels/test_paged_attention` | the rollout's attention against fp64; a sequence alone against a batch, verify against decode, other physical blocks, every block shape and chunk order, as bits; `bench` times a launch after a second of warm-up launches |
+| `tests/native/kernels/test_causal_attention` | the update's fused attention against fp64, beside the GEMM path's rounding points; the same call twice, every loop form against the default, a query block in two parts, as bits |
+| `tests/native/kernels/test_same_sums` | long calls under same sums against the pinned algorithm's bits; the control without the first call's check, which differs |
+| `benchmarks/native/probe_lm_reference_bits`, `bench_lm_reference` | which of cuBLASLt's algorithms give a pinned product's bits on this device, and what each reference row count costs at the update's call sizes |
 
 ## On another hardware class
 

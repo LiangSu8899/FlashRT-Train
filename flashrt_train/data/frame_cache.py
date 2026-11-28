@@ -8,7 +8,7 @@ a million frames are 150 GB, which a local NVMe holds and serves at any training
 positional I/O (`pwrite`/`pread`), not memory maps: on a FUSE network share mmap writeback stalls for hours, positional
 writes stream. Put the cache on a local disk anyway; that is where the random reads are free. The frames are the library's own
 decoded pixels (the same decoder, the same timestamps), so a sample read from the cache is the sample the dataset
-would have returned, byte for byte (tools/check_frame_cache.py is that check).
+would have returned, byte for byte (tools/data/check_frame_cache.py is that check).
 """
 
 from __future__ import annotations
