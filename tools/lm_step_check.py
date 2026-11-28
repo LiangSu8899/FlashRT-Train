@@ -23,8 +23,10 @@ optimizer's states in files there; --grad-host-bytes: the gradients' budget of h
 files (the step's bits are printed: two runs that differ in the budget alone give the same).
 """
 import argparse
+import atexit
 import json
 import os
+import shutil
 import sys
 import tempfile
 
@@ -140,10 +142,12 @@ def main() -> int:
     if tower:
         opt.add_vision(tower.vision)
     extra = {}
-    if a.long:
-        extra = dict(long_rows=0, long_stride=1, boundary_dir=tempfile.mkdtemp(prefix="frt_lm_step_check_"), short_rows=0)
-    elif a.file:
-        extra = dict(boundary_dir=tempfile.mkdtemp(prefix="frt_lm_step_check_"), short_rows=0)
+    if a.long or a.file:  # the boundaries' files: gone when the process ends
+        boundaries = tempfile.mkdtemp(prefix="frt_lm_step_check_")
+        atexit.register(shutil.rmtree, boundaries, ignore_errors=True)
+        extra = dict(boundary_dir=boundaries, short_rows=0)
+        if a.long:
+            extra.update(long_rows=0, long_stride=1)
     out = update_mod.update_step(dec, opt, samples, a.lr, image_token, chunk=32, stride=2, check=True, tower=tower, pixel_dtype="fp32",
                                  train_decoder=not a.frozen_decoder, **extra)
     expect(out["same_bits"] == out["compared"] and out["head_same_bits"] == out["head_compared"],
