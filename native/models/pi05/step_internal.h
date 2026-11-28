@@ -14,6 +14,7 @@
 
 #include "core/profile.h"
 #include "kernels/kernels.h"
+#include "models/pi05/bundle.h"
 #include "models/pi05/step.h"
 
 namespace flashrt_train {
@@ -36,16 +37,14 @@ inline std::string layer_name(const std::string& base, int64_t layer, const std:
 
 // The VLM MLP runs over this many samples at a time, in the forward and in the backward's recompute alike (identical
 // GEMM shapes, so the recompute is bit-identical); bounds its activation memory independently of the batch.
-// FRT_TRAIN_MLP_CHUNK_SAMPLES overrides the default of 8 (read once per process). Measured on a 32 GB GPU with the optimizer:
+// FRT_TRAIN_MLP_CHUNK_SAMPLES overrides the bundle's default (read once per process). Measured on a 32 GB GPU with the optimizer:
 // B=8 4 → 8 samples 1218 → 1199 ms; B=16 4 / 8 / 16 samples 2370 / 2327 / 2370 ms (at 16 the recompute no longer has
 // room to keep the attention probabilities).
 inline const int64_t kMlpChunkSamples = [] {
   const char* env = std::getenv("FRT_TRAIN_MLP_CHUNK_SAMPLES");
-  return env ? std::max<int64_t>(1, std::atoll(env)) : int64_t{8};
+  return env ? std::max<int64_t>(1, std::atoll(env)) : bundle::kMlpChunkSamples;
 }();
 
-// The policy schedule's prefix runs the same MLP over this many samples at a time under invariant GEMM algorithms
-// (FRT_TRAIN_POLICY_MLP_CHUNK_SAMPLES overrides; never fewer than the training forward's chunk).
 // The policy schedule's prefix pass over the text columns up to the batch's last valid one (the columns behind it are
 // padding in every sample: no row reads them, and their keys and values are stored as zeros). The linears stay
 // declared at the whole layout's rows per sample (Blas::UnitScope): the pinned algorithm of a linear is picked at its
@@ -53,7 +52,8 @@ inline const int64_t kMlpChunkSamples = [] {
 // without dynamic text does.
 inline const bool kPolicyValidTextRows = [] {
   const char* env = std::getenv("FRT_TRAIN_POLICY_TEXT_ROWS");
-  if (!env || std::string(env) == "valid") return true;
+  if (!env) return bundle::kPolicyValidTextRows;
+  if (std::string(env) == "valid") return true;
   if (std::string(env) == "all") return false;
   throw std::runtime_error("FRT_TRAIN_POLICY_TEXT_ROWS must be valid or all");
 }();
@@ -61,15 +61,17 @@ inline const bool kPolicyValidTextRows = [] {
 // The rows of that pass are rounded up to a multiple of this (a few padding columns kept): the products' row count.
 inline const int64_t kPolicyRowMultiple = [] {
   const char* env = std::getenv("FRT_TRAIN_POLICY_ROW_MULTIPLE");
-  if (!env) return int64_t{1};
+  if (!env) return bundle::kPolicyRowMultiple;
   const long value = std::strtol(env, nullptr, 10);
   if (value < 1) throw std::runtime_error("FRT_TRAIN_POLICY_ROW_MULTIPLE must be a positive integer");
   return static_cast<int64_t>(value);
 }();
 
+// The policy schedule's prefix runs the same MLP over this many samples at a time under invariant GEMM algorithms
+// (FRT_TRAIN_POLICY_MLP_CHUNK_SAMPLES overrides; never fewer than the training forward's chunk).
 inline const int64_t kPolicyMlpChunkSamples = [] {
   const char* env = std::getenv("FRT_TRAIN_POLICY_MLP_CHUNK_SAMPLES");
-  return env ? std::max<int64_t>(1, std::atoll(env)) : int64_t{32};
+  return env ? std::max<int64_t>(1, std::atoll(env)) : bundle::kPolicyMlpChunkSamples;
 }();
 
 // The VLM MLP's gate and up projections as one GEMM over their adjacent weights (one [2F, D] matrix in the parameter
@@ -78,7 +80,8 @@ inline const int64_t kPolicyMlpChunkSamples = [] {
 inline bool fused_gate_up_setting() {
   static const bool fused = [] {
     const char* env = std::getenv("FRT_TRAIN_MLP_GATE_UP");
-    if (!env || std::strcmp(env, "fused") == 0) return true;
+    if (!env) return bundle::kFusedGateUp;
+    if (std::strcmp(env, "fused") == 0) return true;
     if (std::strcmp(env, "split") == 0) return false;
     throw std::runtime_error("FRT_TRAIN_MLP_GATE_UP must be fused or split");
   }();
@@ -90,7 +93,8 @@ inline bool fused_gate_up_setting() {
 // Read when a step is built, so one process can hold a step of each form (tools/pi05/policy_fused_check.py).
 inline bool policy_fused_setting() {
   const char* env = std::getenv("FRT_TRAIN_POLICY_FUSED");
-  if (!env || std::strcmp(env, "1") == 0) return true;
+  if (!env) return bundle::kPolicyFused;
+  if (std::strcmp(env, "1") == 0) return true;
   if (std::strcmp(env, "0") == 0) return false;
   throw std::runtime_error("FRT_TRAIN_POLICY_FUSED must be 0 or 1");
 }
@@ -100,7 +104,8 @@ inline bool policy_fused_setting() {
 inline bool fused_temporal_attention_setting() {
   static const bool fused = [] {
     const char* env = std::getenv("FRT_TRAIN_TEMPORAL_ATTENTION");
-    if (!env || std::strcmp(env, "fused") == 0) return true;
+    if (!env) return bundle::kFusedTemporalAttention;
+    if (std::strcmp(env, "fused") == 0) return true;
     if (std::strcmp(env, "split") == 0) return false;
     throw std::runtime_error("FRT_TRAIN_TEMPORAL_ATTENTION must be fused or split");
   }();
@@ -112,7 +117,8 @@ inline bool fused_temporal_attention_setting() {
 inline bool fused_vision_attention_setting() {
   static const bool fused = [] {
     const char* env = std::getenv("FRT_TRAIN_VISION_ATTENTION");
-    if (!env || std::strcmp(env, "fused") == 0) return true;
+    if (!env) return bundle::kFusedVisionAttention;
+    if (std::strcmp(env, "fused") == 0) return true;
     if (std::strcmp(env, "split") == 0) return false;
     throw std::runtime_error("FRT_TRAIN_VISION_ATTENTION must be fused or split");
   }();
@@ -125,7 +131,8 @@ inline bool fused_vision_attention_setting() {
 inline bool padded_key_extent_setting() {
   static const bool padded = [] {
     const char* env = std::getenv("FRT_TRAIN_KEY_EXTENT");
-    if (!env || std::strcmp(env, "padded") == 0) return true;
+    if (!env) return bundle::kPaddedKeyExtent;
+    if (std::strcmp(env, "padded") == 0) return true;
     if (std::strcmp(env, "exact") == 0) return false;
     throw std::runtime_error("FRT_TRAIN_KEY_EXTENT must be padded or exact");
   }();
@@ -142,7 +149,8 @@ inline DTensor view(const DTensor& t, int64_t offset, std::vector<int64_t> shape
 inline bool aligned_key_pitch_setting() {
   static const bool aligned = [] {
     const char* env = std::getenv("FRT_TRAIN_KEY_PITCH");
-    if (!env || std::strcmp(env, "aligned") == 0) return true;
+    if (!env) return bundle::kAlignedKeyPitch;
+    if (std::strcmp(env, "aligned") == 0) return true;
     if (std::strcmp(env, "packed") == 0) return false;
     throw std::runtime_error("FRT_TRAIN_KEY_PITCH must be packed or aligned");
   }();
@@ -153,7 +161,8 @@ inline bool aligned_key_pitch_setting() {
 inline bool fp32_attention_logits_setting() {
   static const bool on = [] {
     const char* env = std::getenv("FRT_TRAIN_ATTENTION_LOGITS");
-    if (!env || std::strcmp(env, "bf16") == 0) return false;
+    if (!env) return bundle::kFp32AttentionLogits;
+    if (std::strcmp(env, "bf16") == 0) return false;
     if (std::strcmp(env, "fp32") == 0) return true;
     throw std::runtime_error("FRT_TRAIN_ATTENTION_LOGITS must be bf16 or fp32");
   }();

@@ -210,6 +210,9 @@ attention outputs too); in host memory they are copied at the computation's pace
 
 The arithmetic above is the contract; a hardware class changes the following,
 and a new one is brought up by running the checks above on it before any timing.
+What `cuda_sm80` decides is one file,
+`native/models/qwen3_5/targets/cuda_sm80/bundle.h`; a new class states its own
+beside it ([LAYOUT.md](LAYOUT.md), Targets).
 
 - **The pinned algorithms are the device's.** cuBLASLt ranks algorithms per
   device, so within a device a row's bits do not depend on its call, and across

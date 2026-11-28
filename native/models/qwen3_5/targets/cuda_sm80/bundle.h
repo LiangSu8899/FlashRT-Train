@@ -1,0 +1,66 @@
+// The language-model policy on cuda_sm80 (A100 / A800): what this card class decides for the model.
+//
+// Every value is the default of a setting; the environment variable named beside it overrides it. The settings are
+// read where they are used (rollout, update, optimizer); this file is the one place their values for a target are
+// stated. The arithmetic ones (the reference rows of the pinned GEMM algorithms, the attention's chunk) are what a
+// rollout's bits follow, and what replays a rollout must share. The others are forms of the same computation, the
+// candidates timed on this class: each is described where it is read, some hold the same bits by construction and say
+// so there, and one with a sum order of its own (the wide gradients) is assessed at the sigma level. Another target
+// times them again and states its own.
+#pragma once
+
+#include <cstdint>
+
+namespace flashrt_train::qwen3_5::bundle {
+
+// ---- arithmetic ----
+inline constexpr int64_t kReferenceRows = 64;            // the row count whose GEMM algorithms every call runs; what replays a rollout uses the same (FRT_TRAIN_LM_REFERENCE_ROWS)
+inline constexpr int64_t kAttentionChunk = 1024;         // keys per partial result of the attention
+
+// ---- the same sums, held by a check at a plan's first call (Blas::set_same_sums) ----
+inline constexpr int64_t kSameSumsFrom = 128;            // calls of so many rows and more by an algorithm with the reference's sums, 0: off (FRT_TRAIN_LM_SAME_SUMS_FROM)
+
+// ---- the rollout's forms (rollout.h) ----
+inline constexpr bool kStreamLinear = false;             // the rows' linears by the stream kernel instead of the pinned GEMM (FRT_TRAIN_LM_LINEAR=stream)
+inline constexpr bool kStreamSums = false;               // only the products kept as fp32 sums by the stream kernel (FRT_TRAIN_LM_LINEAR=stream_sums)
+inline constexpr bool kDraftStream = true;               // the draft head's products by the stream kernel: guesses, their bits are free (FRT_TRAIN_LM_DRAFT_LINEAR=stream|blas)
+inline constexpr int64_t kDraftWindow = 0;               // the draft head's context window in rows, 0: the whole context (FRT_TRAIN_LM_DRAFT_WINDOW)
+inline constexpr bool kStepGraphs = true;                // a step's calls replayed from device graphs (FRT_TRAIN_LM_GRAPH=0: eager)
+inline constexpr bool kDirectExchange = true;            // two shares exchange through each other's memory where the devices are peers (FRT_TRAIN_LM_EXCHANGE=events: events and copies)
+inline constexpr bool kPushMarks = true;                 // the sequence marks written into the peer's memory (FRT_TRAIN_LM_MARKS=own: each device's own)
+inline constexpr bool kNormInOne = true;                 // a residual join and its norm in one launch where the kernel takes the rows (FRT_TRAIN_LM_NORM=apart)
+inline constexpr bool kSpanAsync = true;                 // a span's calls queued without the host waiting for the devices (FRT_TRAIN_LM_SPAN_ASYNC=0)
+inline constexpr bool kWidePieces = true;                // over a long context a call's pieces take 128 rows of the attention block (FRT_TRAIN_LM_WIDE_PIECES=0: 64)
+
+// ---- the update's forms (update.h) ----
+inline constexpr bool kPlainDelta = false;               // the Gated DeltaNet's backward in the plain form, the reference (FRT_TRAIN_LM_DELTA_BACKWARD=plain|columns)
+inline constexpr bool kFusedSoftmax = true;              // the attention's softmaxes and their casts in one pass each (FRT_TRAIN_LM_ATTENTION_SOFTMAX=fused|split)
+inline constexpr bool kFusedAttention = true;            // the attention half in the fused kernels (FRT_TRAIN_LM_ATTENTION_FUSED=0: products and softmaxes)
+inline constexpr int64_t kAttentionBytes = 0;            // the attention backward's budget for a call's probabilities, 0: the default (FRT_TRAIN_LM_ATTENTION_BYTES)
+inline constexpr bool kKeepRows = true;                  // a Gated DeltaNet half's rows kept from the pass over the calls when they fit (FRT_TRAIN_LM_DELTA_KEEP_ROWS)
+inline constexpr bool kDeltaOverlap = true;              // the Gated DeltaNet backward's history phase of a call beside the rule phase of the next (FRT_TRAIN_LM_DELTA_OVERLAP)
+inline constexpr bool kDeltaStaged = true;               // the column form's staged history and rule (FRT_TRAIN_LM_DELTA_STAGED)
+inline constexpr int kHistoryEvery = 0;                  // the column form's history every so many rows, 0: the form's (FRT_TRAIN_LM_DELTA_EVERY)
+inline constexpr bool kRuleAhead = false;                // the column form's rule reading a row ahead (FRT_TRAIN_LM_DELTA_AHEAD)
+inline constexpr bool kConvWindow = true;                // the convolution's weight gradient over a window (FRT_TRAIN_LM_CONV_WINDOW)
+inline constexpr bool kWideGrads = true;                 // the projections' gradients over groups of calls, a sum order of its own (FRT_TRAIN_LM_WIDE_GRADS)
+inline constexpr int64_t kWideChunk = 2048;              // the rows of a call in the halves whose rows are independent, and the wide gradients' groups (FRT_TRAIN_LM_WIDE_CHUNK)
+inline constexpr int64_t kForwardRows = -1;              // the forward's rows a call, -1: 1024 or the chunk by where the boundaries go, 0: the chunk (FRT_TRAIN_LM_FORWARD_ROWS)
+inline constexpr bool kForwardMeasure = true;            // the larger calls' arenas by the first call's (FRT_TRAIN_LM_FORWARD_MEASURE)
+inline constexpr bool kBoundaryPrefetch = true;          // the next span's input read while a span is computed (FRT_TRAIN_LM_BOUNDARY_PREFETCH)
+inline constexpr int kBoundaryWriters = 1;               // threads writing the kept boundaries to the file (FRT_TRAIN_LM_WRITERS)
+inline constexpr bool kInputAsync = false;               // a span's input copied to the device beside its calls (FRT_TRAIN_LM_SPAN_INPUT_ASYNC)
+inline constexpr bool kMixerLast = true;                 // a span's last layer computed again through its mixer half only (FRT_TRAIN_LM_SPAN_MIXER_LAST)
+inline constexpr bool kSpanTake = true;                  // a span's Gated DeltaNet layers' states and rows taken for their backward (FRT_TRAIN_LM_SPAN_TAKE)
+inline constexpr bool kKeepMix = true;                   // the spans' last attention layers' mixer outputs kept by the forward (FRT_TRAIN_LM_SPAN_ATTENTION_MIX)
+inline constexpr bool kFromMix = false;                  // an attention layer's output computed again from its input and kept mixer output (FRT_TRAIN_LM_SPAN_FROM_MIX)
+inline constexpr bool kHandoverSide = true;              // the gradients' copies to the host on a stream of their own (FRT_TRAIN_LM_HANDOVER_SIDE)
+
+// ---- the optimizer's forms (optimizer.h) ----
+inline constexpr int64_t kRingBytes = int64_t{2} << 30;  // the ring the gradients come through (FRT_TRAIN_LM_RING_MB)
+inline constexpr bool kSpillSpread = true;               // the file's part of the state spread over the step (FRT_TRAIN_LM_SPILL_SPREAD)
+inline constexpr bool kParallelIo = true;                // a slice's three arrays read and written back at once (FRT_TRAIN_LM_OPTIMIZER_PARALLEL_IO)
+inline constexpr bool kKeepBuffers = true;               // the write-back's arrays kept from slice to slice (FRT_TRAIN_LM_OPTIMIZER_KEEP_BUFFERS)
+inline constexpr bool kFileThread = true;                // the file's pieces added on a thread of their own (FRT_TRAIN_LM_FILE_THREAD)
+
+}  // namespace flashrt_train::qwen3_5::bundle

@@ -10,6 +10,7 @@
 
 #include "core/cuda_buffer.h"
 #include "core/tensor.h"
+#include "targets/target.h"
 
 struct cublasLtContext;
 
@@ -108,7 +109,7 @@ class Blas {
   enum class SameSums { kChecked, kAnySums, kUnchecked };
   void set_same_sums(int64_t from_rows, SameSums control = SameSums::kChecked);
   int64_t same_sums_from() const { return same_sums_from_; }
-  static constexpr int64_t kReferenceRows = 2048, kReferenceBatch = 8;
+  static constexpr int64_t kReferenceRows = target::kGemmReferenceRows, kReferenceBatch = target::kGemmReferenceBatch;
   // The reference rows of the strided-batch products (the matmuls with pitches: the language model's and the action
   // expert's attention). Their operators (Q K^T, P V and their gradients) run at very different row counts
   // under one algorithm: a training batch's joint rows, a rollout's prefix rows, and the action tokens' few rows of
@@ -116,9 +117,9 @@ class Blas {
   // those at about the speed of their own choice and costs the long shapes some; the one picked for thousands of
   // rows does the opposite (benchmarks/native/bench_policy_attention times both by shape).
   // FRT_TRAIN_GEMM_PRODUCT_REFERENCE_ROWS sets it at construction.
-  static constexpr int64_t kProductReferenceRows = 256;
-  static constexpr int64_t kReferenceWidth = 8;    // samples
-  static constexpr int64_t kMinReferenceRows = 32;  // under a reference width: algorithms picked for fewer rows are
+  static constexpr int64_t kProductReferenceRows = target::kGemmProductReferenceRows;
+  static constexpr int64_t kReferenceWidth = target::kGemmReferenceWidth;  // samples
+  static constexpr int64_t kMinReferenceRows = target::kGemmMinReferenceRows;  // under a reference width: algorithms picked for fewer rows are
                                                    // special cases that do not run other row counts
   // The reference as a width in samples. With a reference width W and the sample count of the running step known
   // (set_samples), a linear over r rows per sample is pinned at r * W rows: the time conditioning (one row per

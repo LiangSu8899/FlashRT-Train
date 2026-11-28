@@ -69,7 +69,11 @@ directory holds, what it does not, and which test accepts it. In short:
   profiles and objectives, `runtime/` the execution without a framework that
   `apps/train_<model>/` is built from.
 - A target is `<vendor>_<arch>` (`cuda_sm80`, `cuda_sm90`). The build is for
-  one target (`-DCMAKE_CUDA_ARCHITECTURES=`).
+  one target (`-DFRT_TRAIN_TARGET=`, by default the class of
+  `CMAKE_CUDA_ARCHITECTURES`). What the class decides is stated in
+  `native/targets/<target>/target.h` and, per model, in
+  `native/models/<model>/targets/<target>/bundle.h`: a new setting takes its
+  default from there and says whether the bits follow it.
 - The Python side is `flashrt_train/`: the bindings, a native pipeline per
   model (`rl/`, `lm/rl/`), and one host adapter per host under
   `hosts/<host>/`, with the production-form probe.

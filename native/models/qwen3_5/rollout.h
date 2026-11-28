@@ -16,6 +16,7 @@
 #include "core/call_buffers.h"
 #include "core/cuda_buffer.h"
 #include "core/tensor.h"
+#include "models/qwen3_5/bundle.h"
 #include "models/qwen3_5/config.h"
 
 // The decoder as a function of rows. A session is a context that only grows; a call appends rows (token ids with
@@ -99,8 +100,8 @@ struct DraftRow {
 
 class Rollout {
  public:
-  static constexpr int64_t kReferenceRows = 64;  // the row count whose GEMM algorithms every call runs
-  static constexpr int64_t kAttentionChunk = 1024;  // keys per partial result of the attention: part of its arithmetic
+  static constexpr int64_t kReferenceRows = bundle::kReferenceRows;  // the row count whose GEMM algorithms every call runs
+  static constexpr int64_t kAttentionChunk = bundle::kAttentionChunk;  // keys per partial result of the attention: part of its arithmetic
   // dir: config.json and model*.safetensors in the family's layout (model.language_model.*, lm_head.weight).
   // layers > 0 keeps the first `layers` decoder layers (a reference dump of a truncated model).
   // devices: one share of the model per entry (empty: FRT_TRAIN_LM_DEVICES when set, else the whole model on the
@@ -228,14 +229,14 @@ class Rollout {
   // used it is over), the shares' partial results alternate between two buffers of their own across the calls, and
   // the calls queue one behind the other. The same launches with the same arguments: the same bits. Whoever queued
   // the span's calls synchronizes the devices and then calls span_done() (it checks the shares' waits).
-  bool span_async = true;
+  bool span_async = bundle::kSpanAsync;
   void span_done();
   // asynchronous span calls: the host's time on a call's arrays before its uploads, and waiting for a set of them
   // to be free (cumulative, seconds; a span bound by its devices waits, one bound by the host does not)
   double span_prep_seconds = 0.0, span_wait_seconds = 0.0;
   // Over a long context a call's pieces take 128 rows of the attention block (half the cache reads; a row's bits do
   // not depend on its piece). false: 64 rows everywhere.
-  bool wide_pieces = true;
+  bool wide_pieces = bundle::kWidePieces;
 
   Blas& blas() { return *parts_[0]->blas; }
   // Tests: the shares as they are (their parameters by name: Part::params).
@@ -491,10 +492,10 @@ class Rollout {
   int64_t draft_list_count_ = 0;
   std::vector<int64_t> draft_list_host_;            // the list's ids: its rows of lm_head again after lm_head changes
   std::string model_dir_;                           // the checkpoint the parameters were read from
-  int64_t draft_window_ = 0;
-  bool stream_linear_ = false;  // FRT_TRAIN_LM_LINEAR=stream
-  bool draft_stream_ = true;    // the draft head's products by the stream kernel (guesses: their bits are free); FRT_TRAIN_LM_DRAFT_LINEAR=blas for the pinned GEMM
-  bool stream_sums_ = false;    // FRT_TRAIN_LM_LINEAR=stream_sums: only the products kept as fp32 sums (output projections, the head)
+  int64_t draft_window_ = bundle::kDraftWindow;
+  bool stream_linear_ = bundle::kStreamLinear;  // FRT_TRAIN_LM_LINEAR=stream
+  bool draft_stream_ = bundle::kDraftStream;    // the draft head's products by the stream kernel (guesses: their bits are free); FRT_TRAIN_LM_DRAFT_LINEAR=blas for the pinned GEMM
+  bool stream_sums_ = bundle::kStreamSums;    // FRT_TRAIN_LM_LINEAR=stream_sums: only the products kept as fp32 sums (output projections, the head)
   std::vector<Pos> last_pos_;
 
   // the call in progress

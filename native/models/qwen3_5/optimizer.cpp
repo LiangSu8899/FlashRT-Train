@@ -29,7 +29,7 @@ namespace {
 constexpr int64_t kGrain = int64_t{1} << 22;  // elements of a host thread's piece of work
 constexpr int64_t kAlign = 4096;              // the files' offsets and the sizes of their reads and writes
 constexpr int64_t kStage = int64_t{1} << 26;  // elements of a gradient brought from a device at a time
-constexpr int64_t kRingBytes = int64_t{2} << 30;  // the ring the gradients come through (FRT_TRAIN_LM_RING_MB)
+constexpr int64_t kRingBytes = bundle::kRingBytes;  // the ring the gradients come through (FRT_TRAIN_LM_RING_MB)
 
 int64_t aligned(int64_t bytes) { return (bytes + kAlign - 1) / kAlign * kAlign; }
 

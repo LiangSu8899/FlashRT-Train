@@ -36,7 +36,8 @@ C ABI               native/api/                              create · step · p
 semantic contract   native/models/<model>/                   operation sequence, values, aliasing,
                                                              saved-tensor plan, objective interface
 precision profiles  native/models/<model>/profiles.h         dtype per parameter, cast points, optimizer
-target bundle       in the model's sources today             physical bindings: kernels, formats, fusion
+target bundle       native/models/<model>/targets/<target>/  what a card class decides for the model
+target              native/targets/<target>/                 what the shared machinery takes from the class
 core                native/core/                             arena, streams, graph capture, BLAS,
                                                              collectives, optimizer, safetensors
 kernels             native/kernels/                          forward, backward, optimizer, collectives
@@ -66,12 +67,17 @@ dtype each parameter was loaded in.
 
 ### Target bundles
 
-One per `(model, training hardware)`. A bundle binds every operation of the
-contract to kernels, formats and fusion decisions for that hardware. Bundles
-are free to differ: a Hygon bundle may store a weight transposed to avoid a
-platform defect; an sm80 bundle and an sm90 bundle may pick different GEMM
-algorithms. What a bundle may not do is change the contract's numerics beyond
-accumulation order, and every bundle passes the same gate.
+One per `(model, training hardware)`. A bundle states what that hardware
+decides for the model: which fused form of a computation runs, the shapes its
+products are called at, the reference its pinned GEMM algorithms are picked
+at. Bundles are free to differ: an sm80 bundle and an sm90 bundle may pick
+different forms and different GEMM algorithms. What a bundle may not do is
+change the contract's numerics beyond accumulation order, and every bundle
+passes the same checks. Today a bundle is a header of defaults
+(`native/models/<model>/targets/<target>/bundle.h`), each marked as
+arithmetic or as speed only, read by the model's sources; binding operations
+to target-specialized kernels joins it with the first kernel written for one
+class.
 
 ### Core
 
@@ -81,13 +87,14 @@ collectives for the gradient path, the optimizer kernels, safetensors I/O.
 
 ### Targets
 
-A target is a training hardware class. Its directory holds the toolchain and
-the device conventions the whole engine relies on: how the platform's own
-framework reduces (block width, shuffle pattern, grid clamps), how it rounds
-(contraction, `rsqrt`, bf16 rounding, NaN encoding), its vote count when its
-kernels are known to return occasional wrong results, and the detection of
-those faults. Bundles and target-specialized kernels build on it; shared code
-never branches on it.
+A target is a training hardware class. Its directory holds what the
+model-agnostic machinery takes from the class: today the reference shapes of
+the pinned GEMM algorithms, and the list of kernels whose launch reads the
+device (their block shapes follow its multiprocessor count and shared
+memory). The conventions a platform's own framework imposes (how it reduces,
+how it rounds, a vote count where its kernels are known to return occasional
+wrong results) belong here as well when a target needs them. Bundles build on
+it; shared code reads its values and never branches on its name.
 
 ### Same-source kernels with FlashRT
 

@@ -10,9 +10,11 @@ Tier 1 change: digests unchanged, or it does not merge.
 native/                  the engine (C++ / CUDA), reached through the C ABI alone
   api/                   the C ABI: flashrt_train.h (π0.5), flashrt_lm.h (the language-model policy)
   core/                  model-agnostic machinery: tensors, arena, BLAS handles, collectives, optimizer, safetensors
+  targets/cuda_sm80/     what the model-agnostic machinery takes from the card class (A100 / A800); target.h selects the built one
   kernels/               every kernel, a file per family (elementwise, norm, softmax, attention, backward, optimizer, ...); kernels.h lists them
-  models/pi05/           the π0.5 step and its policy schedule: contract, profiles, objectives and the sm80 binding together
+  models/pi05/           the π0.5 step and its policy schedule: the operation sequence, profiles, objectives
   models/qwen3_5/        the language-model policy: rollout, update, optimizer, vision tower
+  models/<model>/targets/cuda_sm80/   the model's bundle: what the card class decides for it; bundle.h selects the built one
   rl/                    the critic head of an on-policy update
   runtime/               framework-free execution over the C ABI: batch sets, a run's state, the schedule
 apps/train_pi05/         an executable built from native/runtime: supervised π0.5 training, no Python
@@ -57,7 +59,9 @@ What each directory holds, what it does not, and what accepts a change to it.
 | `native/api/` | the C ABI, a header and its implementation per model family: `flashrt_train.h` (π0.5), `flashrt_lm.h` (the language-model policy); `frt_abi_version()` | model names, hardware names | `tests/native/pi05/test_c_abi` bitwise against the engine; the pipelines' checks, which reach the engine through it |
 | `native/core/` | model-agnostic machinery: tensors, arena, streams, graph capture, BLAS handles, collectives, optimizer, safetensors | model dimensions, model control flow, `if arch ==` | kernel-level and reference tests of every model |
 | `native/kernels/` | every kernel, named by operation and format: forward, backward (`<op>_backward_<format>`), optimizer, the collectives' segments, the on-policy update's (`policy_update.cu`) | model names, model control flow | `tests/native/kernels/`: each against a host evaluation of the stated arithmetic, with a control |
-| `native/models/<model>/` | one model's step and its schedules: the operation sequence, `Config`, the precision profiles (`profiles.h`), the objectives, the saved-tensor plan, and today the sm80 choices of kernels, fusion and GEMM policy | another model's code, host-private objectives | `tests/native/<model>/`; the step's digest |
+| `native/models/<model>/` | one model's step and its schedules: the operation sequence, `Config`, the precision profiles (`profiles.h`), the objectives, the saved-tensor plan; the settings read where they are used, their defaults from the bundle | another model's code, host-private objectives, a target's name | `tests/native/<model>/`; the step's digest |
+| `native/models/<model>/targets/<target>/` | `bundle.h`: the defaults of the model's settings on that card class, each marked arithmetic or speed | code | the model's checks on that target; a speed value by the same bits either way, an arithmetic one by the sigma-level reading |
+| `native/targets/<target>/` | `target.h`: the class's name, the pinned GEMM algorithms' reference shapes, the list of kernels whose launch reads the device | kernels, model code | every model's checks on that target |
 | `native/rl/` | what an on-policy update needs that is not a model's: the critic head (its layers, its loss, its optimizer state). Its kernels are `native/kernels/policy_update.cu` | model dimensions, a tensor framework's types | `tests/native/kernels/test_policy_update` against a host evaluation of the stated arithmetic, with controls |
 | `native/runtime/` | framework-free execution over the C ABI: the reader of pre-processed batch sets, the run's state in the layout `flashrt_train.train_state` shares, weights written back, the schedule, the files' JSON | a data pipeline, a trainer framework, engine headers other than `native/api/` | `tools/pi05/train_app_check.py`: `apps/train_<model>` bitwise against the Python binding on the same batches, a resume, the state both ways |
 | `apps/train_<model>/` | one native executable per model built from the runtime; it links the shared library alone | Python, engine internals | the same |
@@ -87,11 +91,35 @@ What each directory holds, what it does not, and what accepts a change to it.
 ## Targets
 
 A target is a training hardware class named `<vendor>_<arch>`: `cuda_sm80`
-(A100 / A800), `cuda_sm90` (H100 / H800). The engine is built for one
-(`-DCMAKE_CUDA_ARCHITECTURES=80`). What a card class decides (tile sizes, the
-GEMM reference, fusion defaults, thresholds) sits today in the models' and
-kernels' sources as defaults with an environment switch each; gathering them
-into one bundle per model and target is the next change to this page.
+(A100 / A800), `cuda_sm90` (H100 / H800). The name appears in three places:
+`native/targets/<target>/target.h` (what the model-agnostic machinery takes
+from the class), a model's bundle `native/models/<model>/targets/<target>/bundle.h`
+(what the class decides for the model), and the build's `-DFRT_TRAIN_TARGET=`.
+It does not appear as a branch inside shared code: the sources read
+`target::` and `bundle::` values through the selecting headers
+(`native/targets/target.h`, `native/models/<model>/bundle.h`).
+
+The build is for one target, by default the class of
+`CMAKE_CUDA_ARCHITECTURES` (80: `cuda_sm80`). A target without a directory is
+an error, never another target's choices taken silently; a card of another
+class runs an existing target's choices when the target is named
+(`-DFRT_TRAIN_TARGET=cuda_sm80` with the card's own architecture).
+
+A value in a target or a bundle is the default of a setting, and the
+environment variable named beside it overrides it for an experiment. Each is
+one of two kinds. **Arithmetic**: the bits, or the order of a sum, follow it
+(the pinned GEMM algorithms' reference shapes, the fused gate and up
+projections, the attention's key pitch and rounding point); another target
+does not take another value silently. **Speed**: the same bits whatever the
+value (fused or split forms of one computation, block shapes, rows a call);
+another target times the alternatives and states its own. The kernels whose
+launch reads the device (block shapes by its multiprocessor count and shared
+memory) are listed in the target's header.
+
+Adding a target: its directory under `native/targets/`, a bundle for each
+model it runs, a line in the two selecting headers and the build's default
+for its architecture; then every check of the model's page on that card
+before any timing ([PI05.md](PI05.md), [LM.md](LM.md)).
 
 ## Not in the tree
 

@@ -71,18 +71,18 @@ Update::Update(Rollout& rollout, int64_t chunk, int64_t stride) : rollout_(rollo
   if (const char* how = std::getenv("FRT_TRAIN_LM_SPAN_TAKE")) span_take_ = std::string(how) != "0";
   {  // (the rollout's, set by every update made: an A/B's arms each set it)
     const char* how = std::getenv("FRT_TRAIN_LM_SPAN_ASYNC");
-    rollout_.span_async = how == nullptr || std::string(how) != "0";
+    rollout_.span_async = how == nullptr ? bundle::kSpanAsync : std::string(how) != "0";
   }
   if (const char* how = std::getenv("FRT_TRAIN_LM_HANDOVER_SIDE")) handover_side_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_WIDE_GRADS")) wide_grads_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_WIDE_PIECES")) rollout_.wide_pieces = std::string(how) != "0";  // (the rollout's, from here on)
   // the rollout's pinned products: calls of so many rows and more by an algorithm with the reference's sums, checked
-  // against the reference's at its first call (Blas::set_same_sums; FRT_TRAIN_LM_SAME_SUMS_FROM, 128 by default, 0
+  // against the reference's at its first call (Blas::set_same_sums; FRT_TRAIN_LM_SAME_SUMS_FROM, the bundle's rows by default, 0
   // off). On sm_80 the update's calls of 1024 rows: the forward 15% faster at 36k rows, the backward's products of the
   // forward too, the same bits
   {
     const char* rows = std::getenv("FRT_TRAIN_LM_SAME_SUMS_FROM");
-    const int64_t from = rows != nullptr ? std::max<int64_t>(0, std::atoll(rows)) : 128;
+    const int64_t from = rows != nullptr ? std::max<int64_t>(0, std::atoll(rows)) : bundle::kSameSumsFrom;
     for (auto& owned : rollout_.parts_) owned->blas->set_same_sums(from);
   }
   if (const char* rows = std::getenv("FRT_TRAIN_LM_WIDE_CHUNK")) wide_chunk = std::max<int64_t>(chunk_, std::atoll(rows));  // (the MLP's and the head's rows a call, the wide gradients' groups)
@@ -195,7 +195,7 @@ void Update::file_write(int64_t offset, int64_t first_row, const void* device, i
       st.event = event_create();  // on the lead device, the one the forward's boundaries are on
     }
     const char* how = std::getenv("FRT_TRAIN_LM_WRITERS");
-    const int count = how != nullptr ? std::max(1, std::min(static_cast<int>(kWriteStages), std::atoi(how))) : 1;
+    const int count = how != nullptr ? std::max(1, std::min(static_cast<int>(kWriteStages), std::atoi(how))) : bundle::kBoundaryWriters;
     for (int i = 0; i < count; ++i)
       writers_.emplace_back([this] {
         for (;;) {

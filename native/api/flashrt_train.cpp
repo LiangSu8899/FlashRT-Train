@@ -23,6 +23,7 @@
 #include "core/profile.h"
 #include "core/weights.h"
 #include "kernels/kernels.h"
+#include "models/pi05/bundle.h"
 #include "models/pi05/config.h"
 #include "models/pi05/objectives.h"
 #include "models/pi05/step.h"
@@ -140,7 +141,7 @@ struct frt_trainer {
       *this = SamplerGraph{};
     }
   };
-  bool policy_graph = false;
+  bool policy_graph = pi05::bundle::kPolicyGraph;
   SamplerGraph sampler;
   cudaStream_t sampler_stream = nullptr;  // the capture stream when the host gave none (the default stream cannot capture)
 

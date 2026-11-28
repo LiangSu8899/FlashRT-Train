@@ -310,7 +310,8 @@ device and in a group.
 
 ```
 native/        the engine (C++ / CUDA) behind the C ABI: api/ (the ABI), core/, kernels/, models/<model>/ (the step and
-               the policy schedule of each model), rl/ (the critic head), runtime/ (execution without a framework)
+               the policy schedule of each model), rl/ (the critic head), runtime/ (execution without a framework);
+               targets/<target>/ and models/<model>/targets/<target>/ = what a card class decides, in one place
 apps/          train_pi05: an executable over native/runtime, supervised training from pre-processed batches, no Python
 flashrt_train/ the Python side, over the C ABI: native.py = the binding; rl/ = π0.5's on-policy pipeline (numpy and the
                engine); lm/ = the language-model policy's binding and pipeline; data/ = frame cache, GPU augmentation,

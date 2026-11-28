@@ -27,6 +27,26 @@ Build products: `build/libflashrt_train.so` (the C ABI,
 [native/api/flashrt_train.h](../native/api/flashrt_train.h)) and the binaries
 under `build/tests/`. `-DFRT_TRAIN_BUILD_TESTS=OFF` builds the library alone.
 
+The build is for one target, a card class ([LAYOUT.md](LAYOUT.md), Targets):
+`cuda_sm80` for architecture 80, printed at configuration. What the class
+decides is in `native/targets/cuda_sm80/target.h` and the models' bundles
+(`native/models/<model>/targets/cuda_sm80/bundle.h`): the defaults of the
+engine's settings, each with the environment variable that overrides it and
+whether the bits follow it. A card of another class runs those choices with
+`-DFRT_TRAIN_TARGET=cuda_sm80` and its own `-DCMAKE_CUDA_ARCHITECTURES`.
+
+Beside the settings, the engine reads switches that only print or dump
+(`FRT_TRAIN_SYNC_PROFILE`: its own ranges and operations, synchronized;
+`FRT_TRAIN_GEMM_ALGO_LOG`: the algorithm picked for every shape;
+`FRT_TRAIN_POLICY_GRAPH_LOG`, `FRT_TRAIN_POLICY_ROWS_LOG`: why a sampler's
+graph was dropped, the prefix's rows; for the language-model policy
+`FRT_TRAIN_LM_UPDATE_REPORT`, `FRT_TRAIN_LM_GRAPH_REPORT`,
+`FRT_TRAIN_LM_FORWARD_PHASES`, `FRT_TRAIN_LM_HANDOVER_TIMES`,
+`FRT_TRAIN_LM_DELTA_TIMING`, and the dumps and injections of a diagnosis,
+`FRT_TRAIN_LM_DUMP_STREAM`, `FRT_TRAIN_LM_DUMP_ADJOINT`,
+`FRT_TRAIN_LM_DUMP_GRADS`, `FRT_TRAIN_LM_FORWARD_INJECT`,
+`FRT_TRAIN_LM_INJECT_ADJOINT`). None changes what is computed.
+
 ## 2. Hosts
 
 The engine is tested against two public hosts of the same model, both from

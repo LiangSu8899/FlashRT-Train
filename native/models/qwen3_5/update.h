@@ -115,7 +115,7 @@ class Update {
   bool keep = true;
   // The rows of a call in the halves whose rows are independent of each other (the head, the MLP): many at a time,
   // so that a weight's gradient takes the sums of many rows at once (the token mixers' halves keep `chunk`).
-  int64_t wide_chunk = 2048;
+  int64_t wide_chunk = bundle::kWideChunk;
   std::function<void(int64_t share, const std::string& name, const float* gradient, int64_t count)> taken;
   // When set, the token embeddings' gradient goes here instead: only the rows of the trajectory's tokens are not
   // zero, those rows (ascending), `width` elements each, gathered one after the other at `gradient` (on the device).
@@ -232,7 +232,7 @@ class Update {
   std::vector<std::vector<void*>> copied_events_;    // per share: events for reuse
   // FRT_TRAIN_LM_HANDOVER_SIDE (with keep off and taken): the gradients' copies to the host on a stream of their own
   // beside the compute stream, a layer's MLP half's settled after the MLP (the copies beside the mixer)
-  bool handover_side_ = true;
+  bool handover_side_ = bundle::kHandoverSide;
   std::vector<void*> handover_streams_, handover_ready_;  // per share
   int64_t handover_waits_ = 0;  // (with the report: this backward's buffers taken from the pool before their copies were over)
   // the sums of squares: every parameter of a share has its tasks (slices of kSlice elements) at a place of its own
@@ -250,29 +250,29 @@ class Update {
   std::vector<Settled> settled_;  // this backward's, in the order settled
   // the trajectory
   int64_t stride_;
-  bool plain_delta_ = false;  // the Gated DeltaNet's backward in the plain form (the reference)
-  bool fused_softmax_ = true;   // the attention's softmaxes and their bf16 casts in one pass each (the same bits; split: two)
-  bool keep_rows_ = true;        // a Gated DeltaNet half's rows kept from the pass over the calls when they fit
-  bool prefetch_on_ = true;      // with the boundaries in a file: the next span's input read while a span is computed
-  bool mixer_last_ = true;       // a span's last layer computed again through its mixer half only (its output is kept)
-  bool delta_overlap_ = true;    // the Gated DeltaNet backward's history phase of a call beside the rule phase of the next
-  bool input_async_ = false;     // with the boundaries in a file: a span's input copied to the device beside its calls (FRT_TRAIN_LM_SPAN_INPUT_ASYNC=1; by default at once, no slower on the target)
-  bool wide_grads_ = true;       // the attention's and Gated DeltaNet halves' projections' gradients over groups of calls
+  bool plain_delta_ = bundle::kPlainDelta;  // the Gated DeltaNet's backward in the plain form (the reference)
+  bool fused_softmax_ = bundle::kFusedSoftmax;   // the attention's softmaxes and their bf16 casts in one pass each (the same bits; split: two)
+  bool keep_rows_ = bundle::kKeepRows;        // a Gated DeltaNet half's rows kept from the pass over the calls when they fit
+  bool prefetch_on_ = bundle::kBoundaryPrefetch;      // with the boundaries in a file: the next span's input read while a span is computed
+  bool mixer_last_ = bundle::kMixerLast;       // a span's last layer computed again through its mixer half only (its output is kept)
+  bool delta_overlap_ = bundle::kDeltaOverlap;    // the Gated DeltaNet backward's history phase of a call beside the rule phase of the next
+  bool input_async_ = bundle::kInputAsync;     // with the boundaries in a file: a span's input copied to the device beside its calls (FRT_TRAIN_LM_SPAN_INPUT_ASYNC=1; by default at once, no slower on the target)
+  bool wide_grads_ = bundle::kWideGrads;       // the attention's and Gated DeltaNet halves' projections' gradients over groups of calls
                                  // (wide_chunk rows a product: a sum order of its own, as the MLP's and the head's)
-  bool span_take_ = true;        // a span's Gated DeltaNet layers' states and rows taken for their backward (when they fit)
-  int64_t forward_rows_ = -1;     // the forward's rows a call (-1: 1024, or the chunk with the boundaries in a file and no room; 0: the chunk)
+  bool span_take_ = bundle::kSpanTake;        // a span's Gated DeltaNet layers' states and rows taken for their backward (when they fit)
+  int64_t forward_rows_ = bundle::kForwardRows;     // the forward's rows a call (-1: 1024, or the chunk with the boundaries in a file and no room; 0: the chunk)
   int64_t forward_call_rows_ = 0;  // the last forward's
-  bool forward_measure_ = true;   // with the boundaries in a file: the larger calls' arenas by the first call's (FRT_TRAIN_LM_FORWARD_MEASURE=0: by the bound)
+  bool forward_measure_ = bundle::kForwardMeasure;   // with the boundaries in a file: the larger calls' arenas by the first call's (FRT_TRAIN_LM_FORWARD_MEASURE=0: by the bound)
   size_t forward_row_bytes_ = 0;  // the last forward's, a row of the first share's (0: by the bound)
   static constexpr size_t kForwardRoom = size_t(4) << 30;  // free device memory the forward's larger calls leave
-  bool keep_mix_ = true;         // the spans' last attention layers' mixer outputs kept by the forward
-  bool from_mix_ = false;        // stride 1, a file: an attention layer's output not kept, computed again from its input and kept mixer output (FRT_TRAIN_LM_SPAN_FROM_MIX=1)
-  bool fused_attention_ = true;  // the attention half's attention in the fused kernels (causal_attention.cu); 0: products and softmaxes
-  int history_every_ = 0;        // the column form's history every so many rows (0: the form's, 4 staged, else 1)
-  bool rule_ahead_ = false;      // the column form's rule reading a row ahead
-  bool delta_staged_ = true;     // the column form's staged history and rule (FRT_TRAIN_LM_DELTA_STAGED=0: the kernels before)
-  bool conv_window_ = true;      // the convolution's weight gradient over a window (FRT_TRAIN_LM_CONV_WINDOW=0: as before)
-  int64_t attention_bytes_ = 0;  // the attention backward's budget for a call's probabilities (0: the default)
+  bool keep_mix_ = bundle::kKeepMix;         // the spans' last attention layers' mixer outputs kept by the forward
+  bool from_mix_ = bundle::kFromMix;        // stride 1, a file: an attention layer's output not kept, computed again from its input and kept mixer output (FRT_TRAIN_LM_SPAN_FROM_MIX=1)
+  bool fused_attention_ = bundle::kFusedAttention;  // the attention half's attention in the fused kernels (causal_attention.cu); 0: products and softmaxes
+  int history_every_ = bundle::kHistoryEvery;        // the column form's history every so many rows (0: the form's, 4 staged, else 1)
+  bool rule_ahead_ = bundle::kRuleAhead;      // the column form's rule reading a row ahead
+  bool delta_staged_ = bundle::kDeltaStaged;     // the column form's staged history and rule (FRT_TRAIN_LM_DELTA_STAGED=0: the kernels before)
+  bool conv_window_ = bundle::kConvWindow;      // the convolution's weight gradient over a window (FRT_TRAIN_LM_CONV_WINDOW=0: as before)
+  int64_t attention_bytes_ = bundle::kAttentionBytes;  // the attention backward's budget for a call's probabilities (0: the default)
   bool report_ = false;                         // FRT_TRAIN_LM_UPDATE_REPORT for this backward
   std::map<std::string, double> report_parts_;  // seconds by part of the halves that time their parts
   // this backward's spans: their Gated DeltaNet layers, those taken, the least budget a span had and a layer's need

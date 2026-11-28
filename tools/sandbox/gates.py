@@ -14,7 +14,7 @@ Four tiers, each run only where what it needs is at hand:
             tests on the small models, and with `--reference-lib` the update's bits under seven configurations
             against that library's
 
-A gate passes when its command exits 0 (and, where a line is compared, the lines agree). The last line printed is a
+The first line names the build's target and architecture (from its CMakeCache.txt). A gate passes when its command exits 0 (and, where a line is compared, the lines agree). The last line printed is a
 receipt: `sandbox gates: passed=<n> failed=<n> skipped=<n>`, and the exit code is the number of failures.
 
     PYTHONPATH=<repo> python tools/sandbox/gates.py --build build [--checkpoint model.safetensors] [--lm-models DIR]
@@ -172,6 +172,10 @@ def main():
     ap.add_argument("--only", default=None, help="comma-separated tiers: cpu, kernels, pi05, lm")
     args = ap.parse_args()
     gates = Gates(args)
+    cache = gates.build / "CMakeCache.txt" if gates.build else None
+    if cache is not None and cache.exists():  # what the build is for: the card class whose choices it holds, the kernels' architecture
+        built = dict(re.findall(r"^(FRT_TRAIN_TARGET|CMAKE_CUDA_ARCHITECTURES):[A-Z]+=(.*)$", cache.read_text(), re.M))
+        print(f"build: target {built.get('FRT_TRAIN_TARGET', '?')}, CUDA architecture {built.get('CMAKE_CUDA_ARCHITECTURES', '?')}", flush=True)
     for tier in ("cpu", "kernels", "pi05", "lm"):
         if gates.wanted(tier):
             getattr(gates, tier)()

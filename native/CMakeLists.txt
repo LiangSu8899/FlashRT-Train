@@ -14,6 +14,27 @@ endif()
 
 find_package(CUDAToolkit REQUIRED)
 
+# The target: a card class, one directory of targets/ and one bundle per model (models/<model>/targets/<target>/). By
+# default the class of the architecture the kernels are compiled for. A card of another class runs an existing target's
+# choices when the target is named: -DFRT_TRAIN_TARGET=cuda_sm80 with the card's own CMAKE_CUDA_ARCHITECTURES.
+if(NOT FRT_TRAIN_TARGET)
+  if(CMAKE_CUDA_ARCHITECTURES STREQUAL "80")
+    set(FRT_TRAIN_TARGET cuda_sm80)
+  elseif(CMAKE_CUDA_ARCHITECTURES STREQUAL "90")
+    set(FRT_TRAIN_TARGET cuda_sm90)
+  else()
+    message(FATAL_ERROR "No target for CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES}: name one with -DFRT_TRAIN_TARGET=<a directory of native/targets/>.")
+  endif()
+endif()
+set(FRT_TRAIN_TARGET ${FRT_TRAIN_TARGET} CACHE STRING "The card class the engine's choices are for: a directory of native/targets/")
+if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/targets/${FRT_TRAIN_TARGET}/target.h)
+  file(GLOB FRT_TRAIN_TARGETS_BUILT RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}/targets ${CMAKE_CURRENT_SOURCE_DIR}/targets/*/target.h)
+  list(TRANSFORM FRT_TRAIN_TARGETS_BUILT REPLACE "/target.h" "")
+  message(FATAL_ERROR "Target ${FRT_TRAIN_TARGET} is not built (native/targets/ holds: ${FRT_TRAIN_TARGETS_BUILT}). To run one of those targets' choices on this card, name it: -DFRT_TRAIN_TARGET=<target>.")
+endif()
+string(TOUPPER ${FRT_TRAIN_TARGET} FRT_TRAIN_TARGET_UPPER)
+message(STATUS "Target: ${FRT_TRAIN_TARGET} (CUDA architecture ${CMAKE_CUDA_ARCHITECTURES})")
+
 # cuBLAS / cuBLASLt may come from a Python wheel when the system toolkit lacks them: point FRT_TRAIN_CUBLAS_ROOT at a
 # directory holding include/cublasLt.h and lib/libcublasLt.so.12.
 set(FRT_TRAIN_CUBLAS_ROOT "" CACHE PATH "Directory with include/cublasLt.h and lib/libcublasLt.so.12")
@@ -89,6 +110,7 @@ add_library(flashrt_train_native STATIC
 )
 target_include_directories(flashrt_train_native PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${FRT_TRAIN_CUBLAS_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 target_link_libraries(flashrt_train_native PUBLIC CUDA::cudart ${FRT_TRAIN_CUBLASLT_LIB} ${FRT_TRAIN_CUBLAS_LIB})
+target_compile_definitions(flashrt_train_native PUBLIC FRT_TRAIN_TARGET_${FRT_TRAIN_TARGET_UPPER}=1)
 target_compile_options(flashrt_train_native PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
 if(FRT_TRAIN_NCCL_INCLUDE AND FRT_TRAIN_NCCL_LIB)
   message(STATUS "NCCL: ${FRT_TRAIN_NCCL_LIB}")

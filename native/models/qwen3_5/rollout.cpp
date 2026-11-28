@@ -109,14 +109,14 @@ Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, 
   }
   {
     const char* graphs = std::getenv("FRT_TRAIN_LM_GRAPH");
-    step_graphs_on_ = !(graphs != nullptr && std::string(graphs) == "0");
+    step_graphs_on_ = graphs != nullptr ? std::string(graphs) != "0" : bundle::kStepGraphs;
   }
   if (P == 2 && where[0] != where[1]) {
     const bool peers = enable_peer_access(where[0], where[1]);  // without it the driver stages the copies
     const char* how = std::getenv("FRT_TRAIN_LM_EXCHANGE");
-    direct_ = peers && !(how != nullptr && std::string(how) == "events");
+    direct_ = peers && (how != nullptr ? std::string(how) != "events" : bundle::kDirectExchange);
     const char* marks = std::getenv("FRT_TRAIN_LM_MARKS");
-    push_marks_ = direct_ && !(marks != nullptr && std::string(marks) == "own");
+    push_marks_ = direct_ && (marks != nullptr ? std::string(marks) != "own" : bundle::kPushMarks);
     for (auto& part : parts_) {
       DeviceScope scope(part->device);
       part->marks = DeviceBuffer(64);
@@ -257,7 +257,7 @@ const Param& Rollout::Part::param(const std::string& name) const {
 static bool norm_in_one() {
   static const bool one = [] {
     const char* how = std::getenv("FRT_TRAIN_LM_NORM");
-    return !(how != nullptr && std::string(how) == "apart");
+    return how != nullptr ? std::string(how) != "apart" : bundle::kNormInOne;
   }();
   return one;
 }

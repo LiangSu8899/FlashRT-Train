@@ -202,17 +202,17 @@ class Optimizer {
   std::vector<int64_t> grad_device_bytes_, grad_device_used_;  // by share: the budget of device memory, the step's bytes there
   int64_t last_device_used_ = 0;                                 // the last step's
   // the spread of the file's part: the step's placed and spilled bytes (as host arrays: whole pages), all the states'
-  bool spill_spread_ = true;  // FRT_TRAIN_LM_SPILL_SPREAD
+  bool spill_spread_ = bundle::kSpillSpread;  // FRT_TRAIN_LM_SPILL_SPREAD
   int64_t grad_placed_ = 0, grad_spilled_ = 0, grad_total_ = 0;
   std::pair<int64_t, int64_t> last_placement_{0, 0};  // the last step's
   HostArray spill_;  // a stage of a gradient in the file, read and written back (kStage floats)
   bool direct_ = false;          // the files are opened for direct I/O
   // a slice's three arrays read (and written back) at once, a thread each: the disk takes more at once than one
   // stream of requests gives it (FRT_TRAIN_LM_OPTIMIZER_PARALLEL_IO=0: one after another)
-  bool parallel_io_ = true;
+  bool parallel_io_ = bundle::kParallelIo;
   // write_back's arrays kept from slice to slice (FRT_TRAIN_LM_OPTIMIZER_KEEP_BUFFERS=0: made for each slice, their
   // pages faulted in and zeroed every time)
-  bool keep_buffers_ = true;
+  bool keep_buffers_ = bundle::kKeepBuffers;
   std::unique_ptr<uint16_t[]> back_halves_;
   std::unique_ptr<float[]> back_values_;
   bool report_ = false;  // FRT_TRAIN_LM_UPDATE_REPORT: the step's stages timed, printed at its end
@@ -254,7 +254,7 @@ class Optimizer {
   std::vector<void*> all_events_;                          // with their devices (all_devices_), destroyed at the end
   std::vector<int> all_devices_;
   std::deque<Arrival> arrivals_, file_arrivals_;
-  bool file_thread_ = true;
+  bool file_thread_ = bundle::kFileThread;
   size_t pending_ = 0;  // pieces queued or being added
   bool stop_ = false;
   std::exception_ptr adder_error_;
