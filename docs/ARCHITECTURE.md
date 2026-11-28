@@ -44,7 +44,11 @@ kernels             native/kernels/{shared,backward,optimizer,collective}/ and <
 ```
 
 The directory contract, with what each directory may and may not hold and
-which test accepts it, is [LAYOUT.md](LAYOUT.md).
+which test accepts it, is [LAYOUT.md](LAYOUT.md). The layers are the design;
+the tree is flatter today (a model's contract, profiles and its sm80 binding
+share `native/models/<model>/`, the kernels share `native/kernels/`, a host
+calls `flashrt_train/native.py`), and the same page opens with the tree as it
+is.
 
 ### Semantic contract
 

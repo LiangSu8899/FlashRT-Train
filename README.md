@@ -309,17 +309,23 @@ device and in a group.
 ## Layout
 
 ```
-native/        C++/CUDA engine: shared semantic contract, per-target bundles, C ABI
-flashrt_train/ Python package: frontends (torch, jax); data/ = frame cache, GPU augmentation, prefetch;
-               rl/ = on-policy improvement (numpy and the engine, no tensor framework); device = arrays on the
-               trainer's device through the C ABI; train_state = a run's state saved and restored
-apps/          train_pi05: supervised training from pre-processed batches, no framework and no Python
-examples/      loops over the packages (on-policy fine-tuning and evaluation on LIBERO)
+native/        the engine (C++ / CUDA) behind the C ABI: api/ (the ABI), core/, kernels/, models/<model>/ (the step and
+               the policy schedule of each model), rl/ (the critic head), runtime/ (execution without a framework)
+apps/          train_pi05: an executable over native/runtime, supervised training from pre-processed batches, no Python
+flashrt_train/ the Python side, over the C ABI: native.py = the binding; rl/ = π0.5's on-policy pipeline (numpy and the
+               engine); lm/ = the language-model policy's binding and pipeline; data/ = frame cache, GPU augmentation,
+               prefetch; hosts/ = what a host's own loop needs; device, batches, train_state = arrays on the device,
+               batch sets, a run's state
+examples/      entry scripts of the loops (on-policy fine-tuning and evaluation on LIBERO, RECAP's stages)
 tests/         kernel-level and step-level tests against the host reference; formula tests of rl/
-tools/         host reference dumps, the sigma-level assessment, the policy schedule's gates
-benchmarks/    same-window A/B receipts (data) and the figure script
+tools/         checks that take a checkpoint, host reference dumps and timing, the sigma-level assessment;
+               sandbox/ = every check that needs no simulator and no dataset, in one command
+benchmarks/    measured data by machine and the figure script
 docs/          architecture, equivalence, pipelines and hosts, a page per model, the policy schedule, on-policy improvement, roadmap
 ```
+
+The tree as it is, where each task starts, and the directory contract it is
+being moved to: [docs/LAYOUT.md](docs/LAYOUT.md).
 
 ## License
 

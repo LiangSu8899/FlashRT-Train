@@ -4,6 +4,49 @@ Every directory has one job, one owner of its acceptance, and one list of
 things that do not belong in it. Moving a file between directories is a
 Tier 1 change: digests unchanged, or it does not merge.
 
+## The tree today
+
+```
+native/                  the engine (C++ / CUDA), reached through the C ABI alone
+  api/                   the C ABI: flashrt_train.h (π0.5), flashrt_lm.h (the language-model policy)
+  core/                  model-agnostic machinery: tensors, arena, BLAS handles, collectives, optimizer, safetensors
+  kernels/               every kernel in one directory: forward, backward, optimizer, collective
+  models/pi05/           the π0.5 step and its policy schedule: contract, profiles, objectives and the sm80 binding together
+  models/qwen3_5/        the language-model policy: rollout, update, optimizer, vision tower
+  rl/                    the critic head of an on-policy update
+  runtime/               framework-free execution over the C ABI: batch sets, a run's state, the schedule
+apps/train_pi05/         an executable built from native/runtime: supervised π0.5 training, no Python
+flashrt_train/           the Python side, all of it over the C ABI
+  native.py              the ctypes binding of flashrt_train.h
+  device.py  batches.py  train_state.py     arrays on the trainer's device, batch sets, a run's state
+  data/                  the frame cache and the device feed
+  rl/                    π0.5's native pipeline: on-policy improvement, numpy and the engine
+  lm/                    the binding of flashrt_lm.h and the language-model policy's native pipeline (lm/rl/)
+  hosts/<host>/          what a host's own loop needs: openpi, transformers, verl, vllm
+examples/                the entry scripts of π0.5's loops: LIBERO fine-tuning and evaluation, RECAP's stages
+tests/native/            kernel tests, reference tests m0 to m3, policy and language-model tests; the bench_* and probe_* programs
+tests/rl/  tests/hosts/  formula tests on the CPU
+tools/                   checks that take a checkpoint, the hosts' reference dumps and timing, data tools
+tools/sandbox/           every check that needs no simulator and no dataset, in one command
+benchmarks/              measured data by machine and the figure script
+docs/                    this document set
+```
+
+Where a task starts:
+
+| to | start at |
+|---|---|
+| train π0.5 on a dataset without Python | `apps/train_pi05` over batches written by `flashrt_train/batches.py` ([USAGE.md](USAGE.md) § 8) |
+| hand a host's supervised step to the engine | `flashrt_train/native.py` (`Trainer.step`); for openpi's trainer, `flashrt_train/hosts/openpi/` ([HOSTS.md](HOSTS.md)) |
+| improve π0.5 on its own rollouts | `examples/ppo_libero.py` over `flashrt_train/rl/` ([RL.md](RL.md)) |
+| the language-model policy's loop | `flashrt_train/lm/rl/` ([LM.md](LM.md)) |
+| check a build on a new card | `tools/sandbox/gates.py` ([USAGE.md](USAGE.md) § 9) |
+
+The tree is flatter than the contract below. The contract is what the tree
+is being moved to (M1.5 in [ROADMAP.md](ROADMAP.md)); a directory in the
+tables that is not in the tree above is not built, and the last section
+lists the moves with what is done.
+
 ## Targets
 
 A target is a training hardware class named `<vendor>_<arch>`:
@@ -54,8 +97,9 @@ toolchain under `native/targets/<target>/`, a model's bundle under
 
 ## Receipt lines
 
-Benchmarks and tools print one machine-readable line each, so that a
-verifier can derive a verdict from the receipts rather than from a summary:
+Benchmarks and tools are to print one machine-readable line each, so that a
+verifier can derive a verdict from the receipts rather than from a summary
+(part of the same milestone; no tool prints them yet):
 
 ```text
 verifier experiment: target=<bundle> engine=<commit> path=<name> fallback_ops=<N> device_other_processes=<N> interleaved=<true|false>
@@ -70,9 +114,9 @@ The flat `native/models/pi05/` is the `cuda_sm80` bundle plus the contract in
 one directory, and `native/kernels/` is the union of the four kernel
 directories. They are split in this order, each step with digests unchanged:
 
-1. top-level `CMakeLists.txt`, `benchmarks/`, tests split by level;
-2. `native/targets/cuda_sm80/` and `native/models/pi05/targets/cuda_sm80/bundle` taking over the fusion defaults and GEMM policy the step now holds as booleans;
-3. `native/models/pi05/{contract,profiles,objectives}/`;
-4. kernel directories, `MANIFEST.json`, `tools/kernel_provenance.py`;
-5. `flashrt_train/frontends/torch/pi05.py` and `flashrt_train/hosts/`;
-6. `native/runtime/` and `apps/train_pi05`.
+1. top-level `CMakeLists.txt`, the benchmark programs under `benchmarks/`, tests split by level: not done (`benchmarks/` holds the measured data);
+2. `native/targets/cuda_sm80/` and `native/models/pi05/targets/cuda_sm80/bundle` taking over the fusion defaults and GEMM policy the step now holds as booleans: not done;
+3. `native/models/pi05/{contract,profiles,objectives}/`: not done;
+4. kernel directories, `MANIFEST.json`, `tools/kernel_provenance.py`: not done;
+5. `flashrt_train/frontends/torch/pi05.py` and `flashrt_train/hosts/`: the hosts are there, the frontends are not (a host calls `flashrt_train/native.py`);
+6. `native/runtime/` and `apps/train_pi05`: done.
