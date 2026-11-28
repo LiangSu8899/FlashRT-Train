@@ -64,6 +64,7 @@ def main():
     ap.add_argument("--images", default="u8", choices=("u8", "bf16"))
     ap.add_argument("--profile", default="openpi_bf16")
     ap.add_argument("--adamw", default="foreach")
+    ap.add_argument("--schedule", default="factor", choices=("factor", "openpi"), help="the learning-rate schedule's form")
     ap.add_argument("--text-tokens", type=int, default=48)
     ap.add_argument("--horizon", type=int, default=50)
     ap.add_argument("--device", type=int, default=0)
@@ -87,7 +88,8 @@ def main():
     def run(steps_, *extra):
         cmd = [app, "--checkpoint", args.checkpoint, "--batches", data, "--steps", str(steps_), "--profile", args.profile, "--adamw", args.adamw,
                "--lr", repr(schedule["lr"]), "--warmup-steps", str(schedule["warmup_steps"]), "--decay-steps", str(schedule["decay_steps"]),
-               "--decay-lr", repr(schedule["decay_lr"]), "--device", str(args.device), "--arena-gib", str(args.arena_gib), *extra]
+               "--decay-lr", repr(schedule["decay_lr"]), "--schedule", args.schedule, "--device", str(args.device), "--arena-gib", str(args.arena_gib),
+               *extra]
         done = subprocess.run(cmd, capture_output=True, text=True)
         if done.returncode != 0:
             raise SystemExit(f"{' '.join(cmd)}\nexited {done.returncode}:\n{done.stdout}\n{done.stderr}")
@@ -118,14 +120,14 @@ def main():
             else:
                 images[c].set(b["images"][c])
         return trainer.step(images, tokens.set(b["tokens"]), b["masks"], actions.set(b["actions"]), noise.set(b["noise"]),
-                            lr=batches.lr_at(i, **schedule), actions_dtype="f32", time=b["time"])
+                            lr=batches.lr_at(i, form=args.schedule, **schedule), actions_dtype="f32", time=b["time"])
 
     same_loss = same_norm = same_lr = True
     for i in range(steps):
         r = step(i)
         same_loss &= r.loss_mean == rows[i]["loss"]
         same_norm &= np.float32(r.grad_total_norm) == np.float32(rows[i]["grad_norm"])
-        same_lr &= batches.lr_at(i, **schedule) == rows[i]["lr"]
+        same_lr &= batches.lr_at(i, form=args.schedule, **schedule) == rows[i]["lr"]
         if i + 1 == half:
             half_crc = parameters_crc(trainer)
     binding_crc, binding_state = parameters_crc(trainer), state_crc(trainer)

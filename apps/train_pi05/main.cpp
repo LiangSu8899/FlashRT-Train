@@ -8,7 +8,7 @@
 // (tools/train_app_check.py).
 //
 //   train_pi05 --checkpoint model.safetensors --batches DIR --steps N [--profile openpi_bf16] [--adamw foreach]
-//              [--lr 2.5e-5 --warmup-steps 1000 --decay-steps 30000 --decay-lr 2.5e-6] [--beta1 --beta2 --eps
+//              [--lr 2.5e-5 --warmup-steps 1000 --decay-steps 30000 --decay-lr 2.5e-6 --schedule factor|openpi] [--beta1 --beta2 --eps
 //              --weight-decay --max-grad-norm] [--frozen a,b] [--device 0] [--arena-gib 0] [--gemm-algo heuristic]
 //              [--state DIR --state-every K] [--resume] [--weights-out FILE] [--log FILE]
 #include <chrono>
@@ -106,6 +106,9 @@ int run(int argc, char** argv) {
   schedule.warmup_steps = args.integer("--warmup-steps", schedule.warmup_steps);
   schedule.decay_steps = args.integer("--decay-steps", schedule.decay_steps);
   schedule.decay_lr = args.number("--decay-lr", schedule.decay_lr);
+  const std::string schedule_form = args.str("--schedule", "factor");
+  if (schedule_form != "factor" && schedule_form != "openpi") throw std::runtime_error("--schedule is factor or openpi");
+  schedule.openpi = schedule_form == "openpi";
 
   frt_trainer* trainer = nullptr;
   check(frt_trainer_create(&config, &trainer), "creating the trainer");

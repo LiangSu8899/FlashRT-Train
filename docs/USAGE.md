@@ -418,6 +418,10 @@ build/train_pi05 --checkpoint $CKPT --batches $DATA/set --steps 30000 \
 build/train_pi05 ... --state $RUN/state --resume          # goes on from the saved step
 ```
 
+- **Schedule.** Linear warmup into a cosine decay, in one of two hosts'
+  forms: `--schedule factor` (a LambdaLR factor times the peak, the default)
+  or `--schedule openpi` (openpi's PyTorch launcher's own, whose cosine runs
+  over the steps after the warmup).
 - **Batches.** A directory of flat files, the batches back to back: the
   images as `uint8` pixels (the engine maps them) or as the bf16 images the
   step takes (a host that augments on its side), the tokens and their masks,

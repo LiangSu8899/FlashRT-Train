@@ -66,12 +66,30 @@ step 1 and verifies the result against the launcher's configuration at
 start. Where a host function has to be mirrored, the mirror carries a
 fingerprint of the source and fails when the upstream changes.
 
-What exists here today: the profiles, the dump tools, the tests and the
-assessment for the openpi hosts, PyTorch and JAX ([USAGE.md](USAGE.md) §§ 2
-to 4; LeRobot's step is timed in its training forms, a reference dump from it
-is not written); the binding (`flashrt_train/native.py`). The probe and a
-packaged openpi adapter are not built; a host is wired by hand as
-[USAGE.md](USAGE.md) § 7 shows.
+What exists here today, for openpi's PyTorch trainer:
+
+- the profiles, the dump tools, the tests and the assessment, for its PyTorch
+  and JAX steps ([USAGE.md](USAGE.md) §§ 2 to 4; LeRobot's step is timed in
+  its training forms, a reference dump from it is not written);
+- the probe, `flashrt_train/hosts/openpi/form.py`: `read(config, world_size)`
+  takes the launcher's `TrainConfig` and returns the form (the profile, the
+  optimizer as the launcher builds it, its clipping, the batch per device, the
+  sequence lengths, the launcher's own learning-rate schedule), or refuses a
+  form the engine has no profile for (float32 precision; eight ranks or more,
+  where the launcher turns TF32 on; another model variant). `Form.verify`
+  holds a trainer's arguments to it. The host functions it mirrors carry
+  fingerprints of the host's source and fail when the upstream changes;
+- the adapter, `flashrt_train/hosts/openpi/adapter.py`: `Step` replaces the
+  launcher's forward, backward, clip and optimizer lines. The preprocessing
+  with its augmentation and the draws of the noise and the time stay the
+  host's code on the host's tensors, in the host's order; `Step.export`
+  writes the trained parameters back into the host's model;
+- its check, `tools/hosts/openpi/adapter_check.py`: what the adapter hands
+  the engine against what the host's model receives in its own forward, bit
+  for bit, with a control; the weights out of the trainer and into a host
+  model, tensor for tensor.
+
+A host without an adapter is wired by hand as [USAGE.md](USAGE.md) § 7 shows.
 
 ## When the engine changes
 

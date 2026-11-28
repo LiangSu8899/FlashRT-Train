@@ -12,7 +12,8 @@ and the times of its objective) and writes them once with `BatchWriter`; the run
     time.bin         [batch] fp32
     image_masks.bin  (optional) [batch, cameras] uint8, 1 = the camera is present
 
-`lr_at` is the runtime's learning-rate schedule (linear warmup into a cosine decay), in double as it computes it.
+`lr_at` is the runtime's learning-rate schedule (linear warmup into a cosine decay, in a host's form), in double as it
+computes it.
 """
 
 from __future__ import annotations
@@ -27,8 +28,19 @@ FORMAT = "flashrt_train.batches/1"
 FILES = ("images", "tokens", "masks", "actions", "noise", "time")
 
 
-def lr_at(step: int, *, lr: float = 2.5e-5, warmup_steps: int = 1000, decay_steps: int = 30000, decay_lr: float = 2.5e-6) -> float:
-    """The learning rate of a 0-based step."""
+def lr_at(step: int, *, lr: float = 2.5e-5, warmup_steps: int = 1000, decay_steps: int = 30000, decay_lr: float = 2.5e-6,
+          form: str = "factor") -> float:
+    """The learning rate of a 0-based step in one of the runtime's two forms (`native/runtime/schedule.h`): "factor", a
+    LambdaLR factor times the peak with the cosine over the step itself, or "openpi", openpi's PyTorch launcher's own
+    schedule with the cosine over the steps after the warmup (`flashrt_train.hosts.openpi.form.Form.lr` is the same)."""
+    if form == "openpi":
+        if step < warmup_steps:
+            init_lr = lr / (warmup_steps + 1)
+            return init_lr + (lr - init_lr) * step / warmup_steps
+        progress = min(1.0, (step - warmup_steps) / max(1, decay_steps - warmup_steps))
+        return decay_lr + (lr - decay_lr) * (0.5 * (1.0 + math.cos(math.pi * progress)))
+    if form != "factor":
+        raise ValueError("form is factor or openpi")
     if step < warmup_steps:
         if step <= 0:
             factor = 1.0 / float(warmup_steps + 1)
