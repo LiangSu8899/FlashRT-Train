@@ -51,7 +51,13 @@ add_library(flashrt_train_native STATIC
   core/optimizer.cpp
   core/step_graph.cpp
   core/comm.cpp
-  kernels/kernels.cu
+  kernels/elementwise.cu
+  kernels/norm.cu
+  kernels/softmax.cu
+  kernels/inputs_objective.cu
+  kernels/backward.cu
+  kernels/optimizer.cu
+  kernels/policy_fused.cu
   kernels/attention.cu
   kernels/paged_attention.cu
   kernels/gated_delta.cu

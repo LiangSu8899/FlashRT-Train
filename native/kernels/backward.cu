@@ -1,0 +1,321 @@
+// Backward kernels of the elementwise and attention operators: activations, GeGLU, strided rows, rotary embedding.
+#include "kernels/common.cuh"
+
+namespace flashrt_train::kernels {
+
+namespace {
+
+// ---- backward --------------------------------------------------------------------------------------
+constexpr float kGeluBeta = 0.7978845608028654f;  // sqrt(2 / pi)
+
+constexpr float kGeluKappa = 0.044715f;
+
+__device__ __forceinline__ float gelu_tanh_bwd_elem(float v, float grad_out) {
+  const float x_sq = v * v;
+  const float t = std::tanh(kGeluBeta * (v + kGeluKappa * x_sq * v));
+  const float left_derivative = 0.5f * (1.0f + t);
+  const float right_derivative = 0.5f * v * (1.0f - t * t) * kGeluBeta * (1.0f + 3.0f * kGeluKappa * x_sq);
+  return grad_out * (left_derivative + right_derivative);
+}
+
+__global__ void k_gelu_tanh_bwd(const uint16_t* x, const uint16_t* grad_out, uint16_t* grad_in, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  grad_in[i] = bf16_store(gelu_tanh_bwd_elem(bf16_load(x[i]), bf16_load(grad_out[i])));
+}
+
+// The same by 16-byte vectors (n % 8 == 0, aligned bases); grad_in may alias grad_out.
+__global__ void k_gelu_tanh_bwd_vec(const uint16_t* x, const uint16_t* grad_out, uint16_t* grad_in, int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  float v[8], d[8];
+  Vec16<uint16_t>::load(x + j * 8, v);
+  Vec16<uint16_t>::load(grad_out + j * 8, d);
+  for (int i = 0; i < 8; ++i) v[i] = gelu_tanh_bwd_elem(v[i], d[i]);
+  Vec16<uint16_t>::store(grad_in + j * 8, v);
+}
+
+// GeGLU product gelu_tanh(gate) * up and its backward in one pass each, with exactly the per-element arithmetic and
+// bf16 rounding points of gelu_tanh_bf16 -> mul_bf16 (forward) and mul_bf16, mul_bf16 -> gelu_tanh_backward_bf16
+// (backward), so no gelu output tensor is kept.
+__device__ __forceinline__ float geglu_elem(float x, float u) {
+  const float inner = 0.7978845608028654f * (x + 0.044715f * (x * x * x));
+  const uint16_t act = bf16_store(0.5f * x * (1.0f + std::tanh(inner)));
+  return bf16_load(act) * u;
+}
+
+__global__ void k_geglu(const uint16_t* gate, const uint16_t* up, uint16_t* out, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  out[i] = bf16_store(geglu_elem(bf16_load(gate[i]), bf16_load(up[i])));
+}
+
+__global__ void k_geglu_vec(const uint16_t* gate, const uint16_t* up, uint16_t* out, int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  float x[8], u[8];
+  Vec16<uint16_t>::load(gate + j * 8, x);
+  Vec16<uint16_t>::load(up + j * 8, u);
+  for (int i = 0; i < 8; ++i) x[i] = bf16_load(bf16_store(geglu_elem(x[i], u[i])));
+  Vec16<uint16_t>::store(out + j * 8, x);
+}
+
+// grad_up = d * gelu(x) and grad_gate = gelu'(x) * (d * u), with the forward's rounding points.
+__device__ __forceinline__ void geglu_bwd_elem(float x, float u, float d, float& g_up, float& g_gate) {
+  const float inner = 0.7978845608028654f * (x + 0.044715f * (x * x * x));
+  const uint16_t act = bf16_store(0.5f * x * (1.0f + std::tanh(inner)));
+  g_up = d * bf16_load(act);
+  const uint16_t d_act = bf16_store(d * u);
+  const float x_sq = x * x;
+  const float t = std::tanh(kGeluBeta * (x + kGeluKappa * x_sq * x));
+  const float left_derivative = 0.5f * (1.0f + t);
+  const float right_derivative = 0.5f * x * (1.0f - t * t) * kGeluBeta * (1.0f + 3.0f * kGeluKappa * x_sq);
+  g_gate = bf16_load(d_act) * (left_derivative + right_derivative);
+}
+
+__global__ void k_geglu_bwd(const uint16_t* gate, const uint16_t* up, const uint16_t* grad_out, uint16_t* grad_up, uint16_t* grad_gate,
+                            int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  // All inputs are read before any output is written, so grad_up may alias up and grad_gate may alias gate or grad_out.
+  float g_up, g_gate;
+  geglu_bwd_elem(bf16_load(gate[i]), bf16_load(up[i]), bf16_load(grad_out[i]), g_up, g_gate);
+  grad_up[i] = bf16_store(g_up);
+  grad_gate[i] = bf16_store(g_gate);
+}
+
+__global__ void k_geglu_bwd_vec(const uint16_t* gate, const uint16_t* up, const uint16_t* grad_out, uint16_t* grad_up, uint16_t* grad_gate,
+                                int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  float x[8], u[8], d[8], g_up[8], g_gate[8];
+  Vec16<uint16_t>::load(gate + j * 8, x);
+  Vec16<uint16_t>::load(up + j * 8, u);
+  Vec16<uint16_t>::load(grad_out + j * 8, d);
+  for (int i = 0; i < 8; ++i) geglu_bwd_elem(x[i], u[i], d[i], g_up[i], g_gate[i]);
+  Vec16<uint16_t>::store(grad_up + j * 8, g_up);
+  Vec16<uint16_t>::store(grad_gate + j * 8, g_gate);
+}
+
+// Strided-row forms: rows of `width` (elements or 16-byte vectors) with their own strides.
+__global__ void k_geglu_rows(const uint16_t* gate, const uint16_t* up, int64_t in_stride, uint16_t* out, int64_t out_stride, int64_t width, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t r = i / width, c = i % width, at = r * in_stride + c;
+  out[r * out_stride + c] = bf16_store(geglu_elem(bf16_load(gate[at]), bf16_load(up[at])));
+}
+
+__global__ void k_geglu_rows_vec(const uint16_t* gate, const uint16_t* up, int64_t in_stride, uint16_t* out, int64_t out_stride, int64_t vec_width,
+                                 int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  const int64_t r = j / vec_width, c = (j % vec_width) * 8, at = r * in_stride + c;
+  float x[8], u[8];
+  Vec16<uint16_t>::load(gate + at, x);
+  Vec16<uint16_t>::load(up + at, u);
+  for (int i = 0; i < 8; ++i) x[i] = bf16_load(bf16_store(geglu_elem(x[i], u[i])));
+  Vec16<uint16_t>::store(out + r * out_stride + c, x);
+}
+
+__global__ void k_geglu_bwd_rows(const uint16_t* gate, const uint16_t* up, int64_t in_stride, const uint16_t* grad_out, int64_t grad_out_stride,
+                                 uint16_t* grad_up, uint16_t* grad_gate, int64_t grad_stride, int64_t width, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t r = i / width, c = i % width, at = r * in_stride + c;
+  float g_up, g_gate;
+  geglu_bwd_elem(bf16_load(gate[at]), bf16_load(up[at]), bf16_load(grad_out[r * grad_out_stride + c]), g_up, g_gate);
+  grad_up[r * grad_stride + c] = bf16_store(g_up);
+  grad_gate[r * grad_stride + c] = bf16_store(g_gate);
+}
+
+__global__ void k_geglu_bwd_rows_vec(const uint16_t* gate, const uint16_t* up, int64_t in_stride, const uint16_t* grad_out, int64_t grad_out_stride,
+                                     uint16_t* grad_up, uint16_t* grad_gate, int64_t grad_stride, int64_t vec_width, int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  const int64_t r = j / vec_width, c = (j % vec_width) * 8, at = r * in_stride + c;
+  float x[8], u[8], d[8], g_up[8], g_gate[8];
+  Vec16<uint16_t>::load(gate + at, x);
+  Vec16<uint16_t>::load(up + at, u);
+  Vec16<uint16_t>::load(grad_out + r * grad_out_stride + c, d);
+  for (int i = 0; i < 8; ++i) geglu_bwd_elem(x[i], u[i], d[i], g_up[i], g_gate[i]);
+  Vec16<uint16_t>::store(grad_up + r * grad_stride + c, g_up);
+  Vec16<uint16_t>::store(grad_gate + r * grad_stride + c, g_gate);
+}
+
+template <typename T>
+__global__ void k_silu_bwd(const T* x, const T* grad_out, T* grad_in, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const float v = load_f32(x[i]);
+  const float sigmoid = 1.0f / (1.0f + std::exp(-v));
+  grad_in[i] = store_as<T>(load_f32(grad_out[i]) * sigmoid * (1.0f + v * (1.0f - sigmoid)));
+}
+
+// dx_d = dy_d cos_d + (d < half ? dy_{d+half} sin_{d+half} : -dy_{d-half} sin_{d-half})
+__global__ void k_rope_bwd(const uint16_t* grad_out, const uint16_t* cos, const uint16_t* sin, uint16_t* grad_in, int64_t len,
+                           int64_t heads, int64_t head_dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t d = i % head_dim;
+  const int64_t l = (i / (head_dim * heads)) % len;
+  const int64_t b = i / (head_dim * heads * len);
+  const int64_t half = head_dim / 2;
+  const int64_t t = (b * len + l) * head_dim;
+  const float direct = bf16_load(grad_out[i]) * bf16_load(cos[t + d]);
+  const float rotated = d < half ? bf16_load(grad_out[i + half]) * bf16_load(sin[t + d + half])
+                                 : -bf16_load(grad_out[i - half]) * bf16_load(sin[t + d - half]);
+  grad_in[i] = bf16_store(direct + rotated);
+}
+
+__global__ void k_rope_bwd_vec(const uint16_t* grad_out, const uint16_t* cos, const uint16_t* sin, uint16_t* grad_in, int64_t len,
+                               int64_t heads, int64_t head_dim, int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  const int64_t i = j * 8;
+  const int64_t d = i % head_dim;
+  const int64_t l = (i / (head_dim * heads)) % len;
+  const int64_t b = i / (head_dim * heads * len);
+  const int64_t half = head_dim / 2;
+  const int64_t t = (b * len + l) * head_dim;
+  const bool low = d < half;
+  float g[8], gr[8], c[8], s[8];
+  Vec16<uint16_t>::load(grad_out + i, g);
+  Vec16<uint16_t>::load(grad_out + (low ? i + half : i - half), gr);
+  Vec16<uint16_t>::load(cos + t + d, c);
+  Vec16<uint16_t>::load(sin + t + (low ? d + half : d - half), s);
+  for (int k = 0; k < 8; ++k) {
+    const float direct = g[k] * c[k];
+    const float rotated = low ? gr[k] * s[k] : -gr[k] * s[k];
+    g[k] = direct + rotated;
+  }
+  Vec16<uint16_t>::store(grad_in + i, g);
+}
+
+// k_rope_bwd_vec over tokens [first, first + count) of every sample (the same loads, products and sum per element)
+__global__ void k_rope_bwd_tokens_vec(const uint16_t* grad_out, const uint16_t* cos, const uint16_t* sin, uint16_t* grad_in, int64_t len,
+                                      int64_t heads, int64_t head_dim, int64_t first, int64_t count, int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  const int64_t per_token = heads * head_dim, per_sample = count * per_token;
+  const int64_t b = (j * 8) / per_sample, within = (j * 8) % per_sample;
+  const int64_t l = first + within / per_token;
+  const int64_t i = (b * len + l) * per_token + within % per_token;
+  const int64_t d = i % head_dim;
+  const int64_t half = head_dim / 2;
+  const int64_t t = (b * len + l) * head_dim;
+  const bool low = d < half;
+  float g[8], gr[8], c[8], s[8];
+  Vec16<uint16_t>::load(grad_out + i, g);
+  Vec16<uint16_t>::load(grad_out + (low ? i + half : i - half), gr);
+  Vec16<uint16_t>::load(cos + t + d, c);
+  Vec16<uint16_t>::load(sin + t + (low ? d + half : d - half), s);
+  for (int k = 0; k < 8; ++k) {
+    const float direct = g[k] * c[k];
+    const float rotated = low ? gr[k] * s[k] : -gr[k] * s[k];
+    g[k] = direct + rotated;
+  }
+  Vec16<uint16_t>::store(grad_in + i, g);
+}
+
+// d gate = sum over the sequence of (grad_out * y): the host forms the bf16 product tensor and reduces it, so each
+// product rounds to bf16 before the sum (the sum accumulates in fp32 there; in double here, below bf16 resolution).
+__global__ void k_gated_residual_bwd_gate(const uint16_t* grad_out, const uint16_t* y, uint16_t* grad_gate, int64_t len,
+                                          int64_t dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t b = i / dim, d = i % dim;
+  double acc = 0.0;
+  for (int64_t l = 0; l < len; ++l) {
+    const int64_t e = (b * len + l) * dim + d;
+    acc += bf16_load(bf16_store(bf16_load(grad_out[e]) * bf16_load(y[e])));
+  }
+  grad_gate[i] = bf16_store(static_cast<float>(acc));
+}
+
+__global__ void k_gated_residual_bwd_y(const uint16_t* grad_out, const uint16_t* gate, uint16_t* grad_y, int64_t len, int64_t dim,
+                                       int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t b = i / (len * dim), d = i % dim;
+  grad_y[i] = bf16_store(bf16_load(grad_out[i]) * bf16_load(gate[b * dim + d]));
+}
+
+}  // namespace
+
+void gelu_tanh_backward_bf16(const uint16_t* x, const uint16_t* grad_out, uint16_t* grad_in, int64_t n) {
+  if (n % 8 == 0 && aligned_to(x, 16) && aligned_to(grad_out, 16) && aligned_to(grad_in, 16)) {
+    FRT_LAUNCH(k_gelu_tanh_bwd_vec, n / 8, x, grad_out, grad_in);
+    return;
+  }
+  FRT_LAUNCH(k_gelu_tanh_bwd, n, x, grad_out, grad_in);
+}
+
+void geglu_bf16(const uint16_t* gate, const uint16_t* up, uint16_t* out, int64_t n) {
+  if (vectorizable<uint16_t>(n, gate, up, out)) {
+    FRT_LAUNCH(k_geglu_vec, n / 8, gate, up, out);
+  } else {
+    FRT_LAUNCH(k_geglu, n, gate, up, out);
+  }
+}
+
+void geglu_rows_bf16(const uint16_t* gate, const uint16_t* up, int64_t in_stride, uint16_t* out, int64_t out_stride, int64_t rows, int64_t width) {
+  if (width % 8 == 0 && in_stride % 8 == 0 && out_stride % 8 == 0 && aligned_to(gate, 16) && aligned_to(up, 16) && aligned_to(out, 16)) {
+    FRT_LAUNCH(k_geglu_rows_vec, rows * (width / 8), gate, up, in_stride, out, out_stride, width / 8);
+  } else {
+    FRT_LAUNCH(k_geglu_rows, rows * width, gate, up, in_stride, out, out_stride, width);
+  }
+}
+
+void geglu_backward_rows_bf16(const uint16_t* gate, const uint16_t* up, int64_t in_stride, const uint16_t* grad_out, int64_t grad_out_stride,
+                              uint16_t* grad_up, uint16_t* grad_gate, int64_t grad_stride, int64_t rows, int64_t width) {
+  if (width % 8 == 0 && in_stride % 8 == 0 && grad_out_stride % 8 == 0 && grad_stride % 8 == 0 && aligned_to(gate, 16) && aligned_to(up, 16) &&
+      aligned_to(grad_out, 16) && aligned_to(grad_up, 16) && aligned_to(grad_gate, 16)) {
+    FRT_LAUNCH(k_geglu_bwd_rows_vec, rows * (width / 8), gate, up, in_stride, grad_out, grad_out_stride, grad_up, grad_gate, grad_stride, width / 8);
+  } else {
+    FRT_LAUNCH(k_geglu_bwd_rows, rows * width, gate, up, in_stride, grad_out, grad_out_stride, grad_up, grad_gate, grad_stride, width);
+  }
+}
+
+void geglu_backward_bf16(const uint16_t* gate, const uint16_t* up, const uint16_t* grad_out, uint16_t* grad_up, uint16_t* grad_gate,
+                         int64_t n) {
+  if (vectorizable<uint16_t>(n, gate, up, grad_out, grad_up, grad_gate)) {
+    FRT_LAUNCH(k_geglu_bwd_vec, n / 8, gate, up, grad_out, grad_up, grad_gate);
+  } else {
+    FRT_LAUNCH(k_geglu_bwd, n, gate, up, grad_out, grad_up, grad_gate);
+  }
+}
+
+void silu_backward_bf16(const uint16_t* x, const uint16_t* grad_out, uint16_t* grad_in, int64_t n) {
+  FRT_LAUNCH(k_silu_bwd<uint16_t>, n, x, grad_out, grad_in);
+}
+
+void silu_backward_f32(const float* x, const float* grad_out, float* grad_in, int64_t n) {
+  FRT_LAUNCH(k_silu_bwd<float>, n, x, grad_out, grad_in);
+}
+
+void rope_backward_bf16(const uint16_t* grad_out, const uint16_t* cos, const uint16_t* sin, uint16_t* grad_in, int64_t batch,
+                        int64_t len, int64_t heads, int64_t head_dim) {
+  if (head_dim % 16 == 0 && aligned_to(grad_out, 16) && aligned_to(cos, 16) && aligned_to(sin, 16) && aligned_to(grad_in, 16)) {
+    FRT_LAUNCH(k_rope_bwd_vec, batch * len * heads * head_dim / 8, grad_out, cos, sin, grad_in, len, heads, head_dim);
+    return;
+  }
+  FRT_LAUNCH(k_rope_bwd, batch * len * heads * head_dim, grad_out, cos, sin, grad_in, len, heads, head_dim);
+}
+
+void rope_backward_tokens_bf16(const uint16_t* grad_out, const uint16_t* cos, const uint16_t* sin, uint16_t* grad_in, int64_t batch, int64_t len,
+                               int64_t heads, int64_t head_dim, int64_t first, int64_t count) {
+  if (first < 0 || count < 0 || first + count > len) throw std::runtime_error("rope_backward_tokens_bf16: tokens outside the sequence");
+  if (head_dim % 16 == 0 && aligned_to(grad_out, 16) && aligned_to(cos, 16) && aligned_to(sin, 16) && aligned_to(grad_in, 16)) {
+    FRT_LAUNCH(k_rope_bwd_tokens_vec, batch * count * heads * head_dim / 8, grad_out, cos, sin, grad_in, len, heads, head_dim, first, count);
+    return;
+  }
+  rope_backward_bf16(grad_out, cos, sin, grad_in, batch, len, heads, head_dim);  // every token: the ones asked for among them
+}
+
+void gated_residual_backward_bf16(const uint16_t* grad_out, const uint16_t* y, const uint16_t* gate, uint16_t* grad_y,
+                                  uint16_t* grad_gate, int64_t batch, int64_t len, int64_t dim) {
+  // gate first: grad_y may alias grad_out
+  FRT_LAUNCH(k_gated_residual_bwd_gate, batch * dim, grad_out, y, grad_gate, len, dim);
+  FRT_LAUNCH(k_gated_residual_bwd_y, batch * len * dim, grad_out, gate, grad_y, len, dim);
+}
+}  // namespace flashrt_train::kernels

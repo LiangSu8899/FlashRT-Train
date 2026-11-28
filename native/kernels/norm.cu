@@ -1,0 +1,769 @@
+// Normalization, forward and backward: RMSNorm, AdaRMS, LayerNorm, their row statistics and column reductions.
+#include "kernels/common.cuh"
+
+namespace flashrt_train::kernels {
+
+namespace {
+
+// ---- normalization -------------------------------------------------------------------------------
+// Row statistics accumulate in fp32, as PyTorch's float reductions do (x.float().pow(2).mean(-1), fp32 LayerNorm).
+// Reductions run one thread per (row, chunk of kReduceChunk elements), then a short per-row pass sums the chunk
+// results in order: a thread per row looping over the whole row caps parallelism at the row count (256 for SigLIP).
+inline __host__ __device__ int64_t reduce_chunks(int64_t dim) { return (dim + kReduceChunk - 1) / kReduceChunk; }
+
+struct ChunkSpan {
+  int64_t row, begin, end;  // element range [begin, end) within the row
+};
+
+inline __host__ __device__ ChunkSpan chunk_span(int64_t i, int64_t dim) {
+  const int64_t chunks = reduce_chunks(dim);
+  const int64_t begin = (i % chunks) * kReduceChunk;
+  return {i / chunks, begin, begin + kReduceChunk < dim ? begin + kReduceChunk : dim};
+}
+
+// Element range of chunk c of a row of `dim` elements.
+inline __host__ __device__ ChunkSpan chunk_of(int64_t row, int64_t c, int64_t dim) {
+  const int64_t begin = c * kReduceChunk;
+  return {row, begin, begin + kReduceChunk < dim ? begin + kReduceChunk : dim};
+}
+
+inline __host__ __device__ bool aligned16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0; }
+
+template <typename T>
+__device__ __forceinline__ void load_run8(const T* p, int n, bool vec, float* out) {
+  if (vec && n == kRowRun) {
+    if constexpr (std::is_same<T, uint16_t>::value) {
+      Vec16<uint16_t>::load(p, out);
+    } else {
+      Vec16<float>::load(p, out);
+      Vec16<float>::load(p + 4, out + 4);
+    }
+    return;
+  }
+#pragma unroll
+  for (int i = 0; i < kRowRun; ++i) out[i] = i < n ? load_f32(p[i]) : 0.0f;
+}
+
+// Row statistics over `dim` elements (one row per block).
+template <typename X>
+struct RowInvRms {  // inv = 1 / sqrt(mean(x^2) + eps)
+  static constexpr int kOut = 1, kIn = 1;
+  static constexpr bool kCoop = true;
+  int64_t chunks, dim;
+  const X* x;
+  float* inv;
+  float eps;
+  __host__ __device__ bool aligned() const { return aligned16(x); }
+  __device__ void run(int64_t r, int64_t k0, int n, bool vec, float (&in)[kIn][kRowRun]) const { load_run8(x + r * dim + k0, n, vec, in[0]); }
+  __device__ void step(int64_t, int64_t, const float (&in)[kIn][kRowRun], int i, float* acc) const { acc[0] = std::fma(in[0][i], in[0][i], acc[0]); }
+  __device__ void chunk(int64_t r, int64_t c, float* out) const {
+    const ChunkSpan s = chunk_of(r, c, dim);
+    float acc = 0.0f;
+    for (int64_t d = s.begin; d < s.end; ++d) {
+      const float v = load_f32(x[r * dim + d]);
+      acc = std::fma(v, v, acc);
+    }
+    out[0] = acc;
+  }
+  __device__ void finish(int64_t r, const float* parts) const { inv[r] = 1.0f / std::sqrt(ordered_sum(*this, parts, 0) / static_cast<float>(dim) + eps); }
+};
+
+template <typename X>
+struct RowMean {
+  static constexpr int kOut = 1, kIn = 1;
+  static constexpr bool kCoop = true;
+  int64_t chunks, dim;
+  const X* x;
+  float* mean;
+  __host__ __device__ bool aligned() const { return aligned16(x); }
+  __device__ void run(int64_t r, int64_t k0, int n, bool vec, float (&in)[kIn][kRowRun]) const { load_run8(x + r * dim + k0, n, vec, in[0]); }
+  __device__ void step(int64_t, int64_t, const float (&in)[kIn][kRowRun], int i, float* acc) const { acc[0] += in[0][i]; }
+  __device__ void chunk(int64_t r, int64_t c, float* out) const {
+    const ChunkSpan s = chunk_of(r, c, dim);
+    float acc = 0.0f;
+    for (int64_t d = s.begin; d < s.end; ++d) acc += load_f32(x[r * dim + d]);
+    out[0] = acc;
+  }
+  __device__ void finish(int64_t r, const float* parts) const { mean[r] = ordered_sum(*this, parts, 0) / static_cast<float>(dim); }
+};
+
+template <typename X>
+struct RowCenteredInvStd {  // inv = 1 / sqrt(mean((x - mean)^2) + eps)
+  static constexpr int kOut = 1, kIn = 1;
+  static constexpr bool kCoop = true;
+  int64_t chunks, dim;
+  const X* x;
+  const float* mean;
+  float* inv;
+  float eps;
+  __host__ __device__ bool aligned() const { return aligned16(x); }
+  __device__ void run(int64_t r, int64_t k0, int n, bool vec, float (&in)[kIn][kRowRun]) const { load_run8(x + r * dim + k0, n, vec, in[0]); }
+  __device__ void step(int64_t r, int64_t, const float (&in)[kIn][kRowRun], int i, float* acc) const {
+    const float v = in[0][i] - mean[r];
+    acc[0] = std::fma(v, v, acc[0]);
+  }
+  __device__ void chunk(int64_t r, int64_t c, float* out) const {
+    const ChunkSpan s = chunk_of(r, c, dim);
+    float acc = 0.0f;
+    for (int64_t d = s.begin; d < s.end; ++d) {
+      const float v = load_f32(x[r * dim + d]) - mean[r];
+      acc = std::fma(v, v, acc);
+    }
+    out[0] = acc;
+  }
+  __device__ void finish(int64_t r, const float* parts) const { inv[r] = 1.0f / std::sqrt(ordered_sum(*this, parts, 0) / static_cast<float>(dim) + eps); }
+};
+
+// ---- a row's norm in one launch ----
+// The row's statistics by the lanes exactly as k_row_reduce_coop computes them (the functors' run, step and finish:
+// the same operations in the same order), every lane keeping the run of elements it loaded, then each lane writes the
+// outputs of its own elements: the elementwise kernels' expressions on values already in registers, without a second
+// pass over the row. One trip: all of a row's chunks fit the block (row_norm_fits).
+struct LaneRun {
+  int64_t r, c, k0;
+  int n, lane, sub;
+};
+
+template <typename Fn>
+__device__ __forceinline__ LaneRun lane_run(const Fn& fn) {
+  LaneRun l;
+  l.r = blockIdx.x;
+  l.lane = threadIdx.x & 31;
+  l.sub = threadIdx.x & (kRowLanes - 1);
+  l.c = threadIdx.x / kRowLanes;
+  l.k0 = l.c * kReduceChunk + l.sub * kRowRun;
+  const int64_t left = l.c < fn.chunks ? fn.dim - l.k0 : 0;
+  l.n = left <= 0 ? 0 : (left < kRowRun ? static_cast<int>(left) : kRowRun);
+  return l;
+}
+
+// One statistic over the runs the lanes hold, into parts[chunk] (k_row_reduce_coop's inner loop for one trip).
+template <typename Fn>
+__device__ __forceinline__ void lane_reduce(const Fn& fn, const LaneRun& l, const float (&in)[1][kRowRun], float* parts) {
+  float acc[1] = {0.0f};
+#pragma unroll
+  for (int k = 0; k < kRowLanes; ++k) {
+    if (k > 0) acc[0] = __shfl_sync(0xffffffffu, acc[0], (l.lane & ~(kRowLanes - 1)) + k - 1);
+    if (l.sub == k)
+      for (int i = 0; i < l.n; ++i) fn.step(l.r, l.k0 + i, in, i, acc);
+  }
+  if (l.sub == kRowLanes - 1 && l.c < fn.chunks) parts[l.c] = acc[0];
+}
+
+__device__ __forceinline__ void store_run8(uint16_t* p, int n, bool vec, const float* v) {
+  if (vec && n == kRowRun) {
+    Vec16<uint16_t>::store(p, v);
+    return;
+  }
+  for (int i = 0; i < n; ++i) p[i] = bf16_store(v[i]);
+}
+
+// out = x * inv * (1 + weight), inv = 1 / sqrt(mean(x^2) + eps): row_inv_rms and k_rms_norm_from_inv in one launch.
+template <typename W>
+__global__ void k_rms_norm_rows(RowInvRms<uint16_t> fn, const W* weight, uint16_t* out, bool vec) {
+  extern __shared__ float parts[];
+  const LaneRun l = lane_run(fn);
+  float in[1][kRowRun];
+  fn.run(l.r, l.k0, l.n, vec, in);
+  lane_reduce(fn, l, in, parts);
+  __syncthreads();
+  if (threadIdx.x == 0) fn.finish(l.r, parts);
+  __syncthreads();
+  if (l.n == 0) return;
+  const float scale = fn.inv[l.r];
+  float o[kRowRun];
+#pragma unroll
+  for (int i = 0; i < kRowRun; ++i) o[i] = i < l.n ? in[0][i] * scale * (1.0f + load_f32(weight[l.k0 + i])) : 0.0f;
+  store_run8(out + l.r * fn.dim + l.k0, l.n, vec, o);
+}
+
+// out = (x - mean) * inv * weight + bias with the row's mean and inv = 1 / sqrt(mean((x - mean)^2) + eps):
+// row_mean_inv_std's two reductions and k_layer_norm_from_stats in one launch.
+template <typename W>
+__global__ void k_layer_norm_rows(RowMean<uint16_t> mean_fn, RowCenteredInvStd<uint16_t> std_fn, const W* weight, const W* bias, uint16_t* out,
+                                  bool vec) {
+  extern __shared__ float parts[];
+  const LaneRun l = lane_run(mean_fn);
+  float in[1][kRowRun];
+  mean_fn.run(l.r, l.k0, l.n, vec, in);
+  lane_reduce(mean_fn, l, in, parts);
+  __syncthreads();
+  if (threadIdx.x == 0) mean_fn.finish(l.r, parts);
+  __syncthreads();
+  lane_reduce(std_fn, l, in, parts);
+  __syncthreads();
+  if (threadIdx.x == 0) std_fn.finish(l.r, parts);
+  __syncthreads();
+  if (l.n == 0) return;
+  const float mean = mean_fn.mean[l.r], inv = std_fn.inv[l.r];
+  float o[kRowRun];
+#pragma unroll
+  for (int i = 0; i < kRowRun; ++i) o[i] = i < l.n ? (in[0][i] - mean) * inv * load_f32(weight[l.k0 + i]) + load_f32(bias[l.k0 + i]) : 0.0f;
+  store_run8(out + l.r * mean_fn.dim + l.k0, l.n, vec, o);
+}
+
+// sum over d of g * x with g = dy * (1 + s): s = weight[d] (RMSNorm, len = 0) or the row's AdaRMS scale (len > 0).
+template <typename S, typename X = uint16_t, typename GO = uint16_t>
+struct RowRmsGx {
+  static constexpr int kOut = 1, kIn = 3;  // grad_out, scale, x
+  static constexpr bool kCoop = true;
+  int64_t chunks, dim, len;
+  const X* x;
+  const S* scale;
+  const GO* grad_out;
+  float* sum_gx;
+  __host__ __device__ bool aligned() const { return aligned16(x) && aligned16(scale) && aligned16(grad_out); }
+  __device__ void run(int64_t r, int64_t k0, int n, bool vec, float (&in)[kIn][kRowRun]) const {
+    const S* sc = len > 0 ? scale + (r / len) * 3 * dim : scale;
+    load_run8(grad_out + r * dim + k0, n, vec, in[0]);
+    load_run8(sc + k0, n, vec, in[1]);
+    load_run8(x + r * dim + k0, n, vec, in[2]);
+  }
+  __device__ void step(int64_t, int64_t, const float (&in)[kIn][kRowRun], int i, float* acc) const {
+    const float g = in[0][i] * (1.0f + in[1][i]);
+    acc[0] = std::fma(g, in[2][i], acc[0]);
+  }
+  __device__ void chunk(int64_t r, int64_t c, float* out) const {
+    const ChunkSpan s = chunk_of(r, c, dim);
+    const S* sc = len > 0 ? scale + (r / len) * 3 * dim : scale;
+    float acc = 0.0f;
+    for (int64_t d = s.begin; d < s.end; ++d) {
+      const float g = load_f32(grad_out[r * dim + d]) * (1.0f + load_f32(sc[d]));
+      acc = std::fma(g, load_f32(x[r * dim + d]), acc);
+    }
+    out[0] = acc;
+  }
+  __device__ void finish(int64_t r, const float* parts) const { sum_gx[r] = ordered_sum(*this, parts, 0); }
+};
+
+// LayerNorm backward sums of g and g * x_hat, g = dy * w.
+template <typename X = uint16_t, typename W = uint16_t, typename GO = uint16_t>
+struct RowLnSums {
+  static constexpr int kOut = 2, kIn = 3;  // grad_out, weight, x
+  static constexpr bool kCoop = true;
+  int64_t chunks, dim;
+  const X* x;
+  const float* mean;
+  const float* inv;
+  const W* weight;
+  const GO* grad_out;
+  float* sum_g;
+  float* sum_gx;
+  __host__ __device__ bool aligned() const { return aligned16(x) && aligned16(weight) && aligned16(grad_out); }
+  __device__ void run(int64_t r, int64_t k0, int n, bool vec, float (&in)[kIn][kRowRun]) const {
+    load_run8(grad_out + r * dim + k0, n, vec, in[0]);
+    load_run8(weight + k0, n, vec, in[1]);
+    load_run8(x + r * dim + k0, n, vec, in[2]);
+  }
+  __device__ void step(int64_t r, int64_t, const float (&in)[kIn][kRowRun], int i, float* acc) const {
+    const float g = in[0][i] * in[1][i];
+    const float x_hat = (in[2][i] - mean[r]) * inv[r];
+    acc[0] += g;
+    acc[1] = std::fma(g, x_hat, acc[1]);
+  }
+  __device__ void chunk(int64_t r, int64_t c, float* out) const {
+    const ChunkSpan s = chunk_of(r, c, dim);
+    float sg = 0.0f, sgx = 0.0f;
+    for (int64_t d = s.begin; d < s.end; ++d) {
+      const float g = load_f32(grad_out[r * dim + d]) * load_f32(weight[d]);
+      const float x_hat = (load_f32(x[r * dim + d]) - mean[r]) * inv[r];
+      sg += g;
+      sgx = std::fma(g, x_hat, sgx);
+    }
+    out[0] = sg;
+    out[1] = sgx;
+  }
+  __device__ void finish(int64_t r, const float* parts) const {
+    sum_g[r] = ordered_sum(*this, parts, 0);
+    sum_gx[r] = ordered_sum(*this, parts, 1);
+  }
+};
+
+// Column reductions over `rows` rows, in two launches: k_col_partials computes every (column, chunk of rows) partial with
+// 32 adjacent columns per warp (a row read is coalesced) and a 2-D grid over column groups and chunk groups, into a
+// [kOut, chunks, cols] buffer (adjacent lanes write adjacent columns); k_col_combine then adds each column's partials
+// in chunk order (the arithmetic of ordered_sum; adjacent threads read adjacent columns) and finishes.
+// Fn::chunk(d, c, out) as above; Fn::finish(d, totals).
+constexpr int kColLanes = 32, kColGroups = 8, kColBatch = 32;
+
+template <typename Fn>
+__global__ void k_col_partials(Fn fn, int64_t cols, float* parts) {
+  const int lane = threadIdx.x & 31, g = threadIdx.x >> 5;
+  const int64_t d = static_cast<int64_t>(blockIdx.x) * kColLanes + lane;
+  const int64_t c = static_cast<int64_t>(blockIdx.y) * kColGroups + g;
+  if (d >= cols || c >= fn.chunks) return;
+  float out[Fn::kOut];
+  fn.chunk(d, c, out);
+  for (int o = 0; o < Fn::kOut; ++o) parts[(o * fn.chunks + c) * cols + d] = out[o];
+}
+
+template <typename Fn>
+__global__ void k_col_combine(Fn fn, const float* parts, int64_t cols) {
+  const int64_t d = FRT_INDEX();
+  if (d >= cols) return;
+  float totals[Fn::kOut];
+  for (int o = 0; o < Fn::kOut; ++o) {
+    float acc = 0.0f;
+    const float* p = parts + o * fn.chunks * cols + d;
+    for (int64_t c0 = 0; c0 < fn.chunks; c0 += kColBatch) {  // kColBatch independent loads in flight, then the adds in order
+      float v[kColBatch];
+#pragma unroll
+      for (int i = 0; i < kColBatch; ++i) v[i] = c0 + i < fn.chunks ? p[(c0 + i) * cols] : 0.0f;
+#pragma unroll
+      for (int i = 0; i < kColBatch; ++i)
+        if (c0 + i < fn.chunks) acc += v[i];
+    }
+    totals[o] = acc;
+  }
+  fn.finish(d, totals);
+}
+
+template <typename T>
+struct ColSumAccumulate {  // accum[d] += sum over rows of grad[r, d]
+  static constexpr int kOut = 1;
+  int64_t chunks, rows, cols;
+  const T* grad;
+  T* accum;
+  bool accumulate;
+  __device__ void chunk(int64_t d, int64_t c, float* out) const {
+    const ChunkSpan s = chunk_of(d, c, rows);
+    float acc = 0.0f;
+    for (int64_t r = s.begin; r < s.end; ++r) acc += load_f32(grad[r * cols + d]);
+    out[0] = acc;
+  }
+  __device__ void finish(int64_t d, const float* totals) const {
+    accum[d] = accumulate ? store_as<T>(load_f32(accum[d]) + totals[0]) : store_as<T>(totals[0]);
+  }
+};
+
+// dw[d] += sum over rows of dy * x * inv (Gemma RMSNorm weight gradient, accumulated in the weight's dtype).
+template <typename G, typename X = uint16_t, typename GO = uint16_t>
+struct RmsDwAccumulate {
+  static constexpr int kOut = 1;
+  int64_t chunks, rows, dim;
+  const X* x;
+  const float* inv;
+  const GO* grad_out;
+  G* grad_weight;
+  bool accumulate;
+  __device__ void chunk(int64_t d, int64_t c, float* out) const {
+    const ChunkSpan s = chunk_of(d, c, rows);
+    float acc = 0.0f;
+    for (int64_t r = s.begin; r < s.end; ++r) acc = std::fma(load_f32(grad_out[r * dim + d]), load_f32(x[r * dim + d]) * inv[r], acc);
+    out[0] = acc;
+  }
+  __device__ void finish(int64_t d, const float* totals) const {
+    grad_weight[d] = accumulate ? store_as<G>(load_f32(grad_weight[d]) + totals[0]) : store_as<G>(totals[0]);
+  }
+};
+
+// LayerNorm weight and bias gradients: dw[d] += sum dy * x_hat, db[d] += sum dy.
+template <typename X = uint16_t, typename GO = uint16_t, typename G = uint16_t>
+struct LnWbAccumulate {
+  static constexpr int kOut = 2;
+  int64_t chunks, rows, dim;
+  const X* x;
+  const float* mean;
+  const float* inv;
+  const GO* grad_out;
+  G* grad_weight;
+  G* grad_bias;
+  bool accumulate;
+  __device__ void chunk(int64_t d, int64_t c, float* out) const {
+    const ChunkSpan s = chunk_of(d, c, rows);
+    float dw = 0.0f, db = 0.0f;
+    for (int64_t r = s.begin; r < s.end; ++r) {
+      const float dy = load_f32(grad_out[r * dim + d]);
+      dw = std::fma(dy, (load_f32(x[r * dim + d]) - mean[r]) * inv[r], dw);
+      db += dy;
+    }
+    out[0] = dw;
+    out[1] = db;
+  }
+  __device__ void finish(int64_t d, const float* totals) const {
+    grad_weight[d] = accumulate ? store_as<G>(load_f32(grad_weight[d]) + totals[0]) : store_as<G>(totals[0]);
+    grad_bias[d] = accumulate ? store_as<G>(load_f32(grad_bias[d]) + totals[1]) : store_as<G>(totals[1]);
+  }
+};
+
+// Elementwise outputs from precomputed per-row statistics (identical arithmetic to the row kernels above).
+template <typename W, typename X = uint16_t>
+__global__ void k_rms_norm_from_inv(const X* x, const float* inv, const W* weight, uint16_t* out, int64_t dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  out[i] = bf16_store(load_f32(x[i]) * inv[i / dim] * (1.0f + load_f32(weight[i % dim])));
+}
+
+// bf16 x and weight by 16-byte vectors (dim % 8 == 0).
+__global__ void k_rms_norm_from_inv_vec(const uint16_t* x, const float* inv, const uint16_t* weight, uint16_t* out, int64_t dim, int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  const int64_t i = j * 8;
+  const float scale = inv[i / dim];
+  float v[8], w[8];
+  Vec16<uint16_t>::load(x + i, v);
+  Vec16<uint16_t>::load(weight + i % dim, w);
+  for (int k = 0; k < 8; ++k) v[k] = v[k] * scale * (1.0f + w[k]);
+  Vec16<uint16_t>::store(out + i, v);
+}
+
+template <typename M>
+__global__ void k_ada_rms_norm_from_inv(const uint16_t* x, const float* inv, const M* modulation, uint16_t* out, int64_t len,
+                                        int64_t dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t r = i / dim, d = i % dim;
+  const M* mod = modulation + (r / len) * 3 * dim;
+  const float normed = bf16_load(x[i]) * inv[r];
+  out[i] = bf16_store(normed * (1.0f + load_f32(mod[d])) + load_f32(mod[dim + d]));
+}
+
+template <typename X = uint16_t, typename W = uint16_t>
+__global__ void k_layer_norm_from_stats(const X* x, const float* mean, const float* inv, const W* weight, const W* bias, uint16_t* out,
+                                        int64_t dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t r = i / dim, d = i % dim;
+  out[i] = bf16_store((load_f32(x[i]) - mean[r]) * inv[r] * load_f32(weight[d]) + load_f32(bias[d]));
+}
+
+// The gate in the activation dtype (bf16); a bf16 modulation's gate is copied, an f32 one rounded.
+template <typename M>
+__global__ void k_ada_gate(const M* modulation, uint16_t* gate_out, int64_t dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i < n) {
+    const int64_t b = i / dim;
+    gate_out[i] = bf16_store(load_f32(modulation[b * 3 * dim + 2 * dim + i % dim]));
+  }
+}
+
+// dx = r * g - (r^3 / D) * x * sum(g * x), g = dy * (1 + s); s = weight[d] (len = 0) or the row's AdaRMS scale.
+// sum_gx comes from the RowRmsGx reduction. grad_x may alias grad_out.
+template <typename S, typename X = uint16_t, typename GO = uint16_t, typename GX = uint16_t>
+__global__ void k_rms_bwd_dx(const X* x, const float* inv, const S* scale, const GO* grad_out, const float* sum_gx,
+                             GX* grad_x, int64_t len, int64_t dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t r = i / dim, d = i % dim;
+  const S* sc = len > 0 ? scale + (r / len) * 3 * dim : scale;
+  const float rr = inv[r];
+  const float g = load_f32(grad_out[i]) * (1.0f + load_f32(sc[d]));
+  const float coef = rr * rr * rr / static_cast<float>(dim) * sum_gx[r];
+  grad_x[i] = store_as<GX>(std::fma(rr, g, -(coef * load_f32(x[i]))));  // the contraction written out
+}
+
+// d scale = sum_l dy * x_hat, d shift = sum_l dy, d gate = grad_gate
+template <typename M>
+__global__ void k_ada_bwd_mod(const uint16_t* x, const float* inv, const uint16_t* grad_out, const uint16_t* grad_gate,
+                              M* grad_modulation, int64_t len, int64_t dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t b = i / dim, d = i % dim;
+  float d_scale = 0.0f, d_shift = 0.0f;
+  for (int64_t l = 0; l < len; ++l) {
+    const int64_t r = b * len + l;
+    const float dy = bf16_load(grad_out[r * dim + d]);
+    d_scale += dy * (bf16_load(x[r * dim + d]) * inv[r]);
+    d_shift += dy;
+  }
+  grad_modulation[b * 3 * dim + d] = store_as<M>(d_scale);
+  grad_modulation[b * 3 * dim + dim + d] = store_as<M>(d_shift);
+  grad_modulation[b * 3 * dim + 2 * dim + d] = store_as<M>(bf16_load(grad_gate[b * dim + d]));
+}
+
+// dx = inv * (g - mean(g) - x_hat * mean(g * x_hat)), g = dy * w; sums from the RowLnSums reduction.
+// grad_x may alias grad_out.
+template <typename X = uint16_t, typename W = uint16_t, typename GO = uint16_t, typename GX = uint16_t>
+__global__ void k_ln_bwd_dx(const X* x, const float* mean, const float* inv, const W* weight, const GO* grad_out,
+                            const float* sum_g, const float* sum_gx, GX* grad_x, int64_t dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t r = i / dim, d = i % dim;
+  const float g = load_f32(grad_out[i]) * load_f32(weight[d]);
+  const float x_hat = (load_f32(x[i]) - mean[r]) * inv[r];
+  const float mean_g = sum_g[r] / static_cast<float>(dim), mean_gx = sum_gx[r] / static_cast<float>(dim);
+  grad_x[i] = store_as<GX>(inv[r] * std::fma(-x_hat, mean_gx, g - mean_g));  // the contraction written out
+}
+
+// Column reduction over `cols` columns: partials into scratch, combined in chunk order.
+template <typename Fn>
+void col_reduce(const char* name, int64_t cols, const Fn& fn) {
+  if (cols <= 0 || fn.chunks <= 0) return;
+  float* parts = scratch(kColParts, static_cast<int64_t>(Fn::kOut) * cols * fn.chunks);
+  {
+    const ::flashrt_train::profile::Scope scope("op:", name, cols * fn.chunks);
+    const dim3 grid(static_cast<unsigned>((cols + kColLanes - 1) / kColLanes), static_cast<unsigned>((fn.chunks + kColGroups - 1) / kColGroups));
+    k_col_partials<Fn><<<grid, kColLanes * kColGroups, 0, static_cast<cudaStream_t>(::flashrt_train::compute_stream())>>>(fn, cols, parts);
+    check_launch(name);
+  }
+  FRT_LAUNCH((k_col_combine<Fn>), cols, fn, parts);
+}
+
+}  // namespace
+
+void row_inv_rms(const uint16_t* x, float* inv, float eps, int64_t rows, int64_t dim) {
+  row_reduce("row_inv_rms", rows, RowInvRms<uint16_t>{reduce_chunks(dim), dim, x, inv, eps});
+}
+
+void row_inv_rms_f32(const float* x, float* inv, float eps, int64_t rows, int64_t dim) {
+  row_reduce("row_inv_rms", rows, RowInvRms<float>{reduce_chunks(dim), dim, x, inv, eps});
+}
+
+namespace {
+
+template <typename W, typename G, typename X, typename GO, typename GX>
+void rms_norm_backward_impl(const X* x, const float* inv, const W* weight, const GO* grad_out, GX* grad_x, G* grad_weight,
+                            int64_t rows, int64_t dim, bool accumulate) {
+  col_reduce("rms_norm.dw", dim, RmsDwAccumulate<G, X, GO>{reduce_chunks(rows), rows, dim, x, inv, grad_out, grad_weight, accumulate});
+  float* sum_gx = scratch(kRowA, rows);
+  row_reduce("rms_norm.gx", rows, RowRmsGx<W, X, GO>{reduce_chunks(dim), dim, 0, x, weight, grad_out, sum_gx});
+  FRT_LAUNCH((k_rms_bwd_dx<W, X, GO, GX>), rows * dim, x, inv, weight, grad_out, sum_gx, grad_x, int64_t{0}, dim);
+}
+
+template <typename X, typename W, typename GO, typename GX, typename G>
+void layer_norm_backward_impl(const X* x, const float* mean, const float* inv, const W* weight, const GO* grad_out, GX* grad_x, G* grad_weight,
+                              G* grad_bias, int64_t rows, int64_t dim, bool accumulate) {
+  col_reduce("layer_norm.dw_db", dim, LnWbAccumulate<X, GO, G>{reduce_chunks(rows), rows, dim, x, mean, inv, grad_out, grad_weight, grad_bias, accumulate});
+  float* sum_g = scratch(kRowA, rows);
+  float* sum_gx = scratch(kRowB, rows);
+  row_reduce("layer_norm.sums", rows, RowLnSums<X, W, GO>{reduce_chunks(dim), dim, x, mean, inv, weight, grad_out, sum_g, sum_gx});
+  FRT_LAUNCH((k_ln_bwd_dx<X, W, GO, GX>), rows * dim, x, mean, inv, weight, grad_out, sum_g, sum_gx, grad_x, dim);
+}
+
+template <typename M>
+void ada_rms_norm_backward_impl(const uint16_t* x, const float* inv, const M* modulation, const uint16_t* grad_out, const uint16_t* grad_gate,
+                                uint16_t* grad_x, M* grad_modulation, int64_t batch, int64_t len, int64_t dim) {
+  FRT_LAUNCH(k_ada_bwd_mod<M>, batch * dim, x, inv, grad_out, grad_gate, grad_modulation, len, dim);
+  const int64_t rows = batch * len;
+  float* sum_gx = scratch(kRowA, rows);
+  row_reduce("ada_rms_norm.gx", rows, RowRmsGx<M>{reduce_chunks(dim), dim, len, x, modulation, grad_out, sum_gx});
+  FRT_LAUNCH(k_rms_bwd_dx<M>, rows * dim, x, inv, modulation, grad_out, sum_gx, grad_x, len, dim);
+}
+
+}  // namespace
+
+void rms_norm_backward_bf16(const uint16_t* x, const float* inv, const uint16_t* weight, const uint16_t* grad_out,
+                            uint16_t* grad_x, uint16_t* grad_weight, int64_t rows, int64_t dim, bool accumulate) {
+  rms_norm_backward_impl(x, inv, weight, grad_out, grad_x, grad_weight, rows, dim, accumulate);
+}
+
+void rms_norm_backward_bf16(const uint16_t* x, const float* inv, const DTensor& weight, const uint16_t* grad_out, uint16_t* grad_x,
+                            const DTensor& grad_weight, int64_t rows, int64_t dim, bool accumulate) {
+  require_param_dtype(weight, "rms_norm weight");
+  if (grad_weight.dtype != weight.dtype) throw std::runtime_error("rms_norm_backward: grad_weight dtype must match the weight");
+  if (weight.dtype == DType::F32) {
+    rms_norm_backward_impl(x, inv, weight.as<float>(), grad_out, grad_x, grad_weight.as<float>(), rows, dim, accumulate);
+  } else {
+    rms_norm_backward_impl(x, inv, weight.as<uint16_t>(), grad_out, grad_x, grad_weight.as<uint16_t>(), rows, dim, accumulate);
+  }
+}
+
+void ada_rms_norm_backward_bf16(const uint16_t* x, const float* inv, const uint16_t* modulation, const uint16_t* grad_out,
+                                const uint16_t* grad_gate, uint16_t* grad_x, uint16_t* grad_modulation, int64_t batch,
+                                int64_t len, int64_t dim) {
+  ada_rms_norm_backward_impl(x, inv, modulation, grad_out, grad_gate, grad_x, grad_modulation, batch, len, dim);
+}
+
+void ada_rms_norm_backward_bf16(const uint16_t* x, const float* inv, const DTensor& modulation, const uint16_t* grad_out,
+                                const uint16_t* grad_gate, uint16_t* grad_x, const DTensor& grad_modulation, int64_t batch, int64_t len,
+                                int64_t dim) {
+  require_param_dtype(modulation, "ada_rms_norm modulation");
+  if (grad_modulation.dtype != modulation.dtype) throw std::runtime_error("ada_rms_norm_backward: grad_modulation dtype must match");
+  if (modulation.dtype == DType::F32) {
+    ada_rms_norm_backward_impl(x, inv, modulation.as<float>(), grad_out, grad_gate, grad_x, grad_modulation.as<float>(), batch, len, dim);
+  } else {
+    ada_rms_norm_backward_impl(x, inv, modulation.as<uint16_t>(), grad_out, grad_gate, grad_x, grad_modulation.as<uint16_t>(), batch, len,
+                               dim);
+  }
+}
+
+void row_mean_inv_std(const uint16_t* x, float* mean, float* inv, float eps, int64_t rows, int64_t dim) {
+  const int64_t chunks = reduce_chunks(dim);
+  row_reduce("row_mean", rows, RowMean<uint16_t>{chunks, dim, x, mean});
+  row_reduce("row_centered_inv_std", rows, RowCenteredInvStd<uint16_t>{chunks, dim, x, mean, inv, eps});
+}
+
+void row_mean_inv_std_f32(const float* x, float* mean, float* inv, float eps, int64_t rows, int64_t dim) {
+  const int64_t chunks = reduce_chunks(dim);
+  row_reduce("row_mean", rows, RowMean<float>{chunks, dim, x, mean});
+  row_reduce("row_centered_inv_std", rows, RowCenteredInvStd<float>{chunks, dim, x, mean, inv, eps});
+}
+
+void layer_norm_backward_bf16(const uint16_t* x, const float* mean, const float* inv, const uint16_t* weight,
+                              const uint16_t* grad_out, uint16_t* grad_x, uint16_t* grad_weight, uint16_t* grad_bias,
+                              int64_t rows, int64_t dim, bool accumulate) {
+  layer_norm_backward_impl(x, mean, inv, weight, grad_out, grad_x, grad_weight, grad_bias, rows, dim, accumulate);
+}
+
+void layer_norm_backward_f32(const float* x, const float* mean, const float* inv, const float* weight, const float* grad_out, float* grad_x,
+                             float* grad_weight, float* grad_bias, int64_t rows, int64_t dim, bool accumulate) {
+  layer_norm_backward_impl(x, mean, inv, weight, grad_out, grad_x, grad_weight, grad_bias, rows, dim, accumulate);
+}
+
+void rms_norm_backward_f32(const float* x, const float* inv, const float* weight, const float* grad_out, float* grad_x, float* grad_weight,
+                           int64_t rows, int64_t dim, bool accumulate) {
+  rms_norm_backward_impl(x, inv, weight, grad_out, grad_x, grad_weight, rows, dim, accumulate);
+}
+
+namespace {
+
+template <typename T>
+void sum_rows_accumulate_impl(const T* grad, T* accum, int64_t rows, int64_t cols, bool accumulate) {
+  col_reduce("sum_rows_accumulate", cols, ColSumAccumulate<T>{reduce_chunks(rows), rows, cols, grad, accum, accumulate});
+}
+
+}  // namespace
+
+void sum_rows_accumulate_bf16(const uint16_t* grad, uint16_t* accum, int64_t rows, int64_t cols, bool accumulate) {
+  sum_rows_accumulate_impl(grad, accum, rows, cols, accumulate);
+}
+
+void sum_rows_accumulate(const DTensor& grad, const DTensor& accum, int64_t rows, int64_t cols, bool accumulate) {
+  require_param_dtype(grad, "sum_rows_accumulate grad");
+  if (accum.dtype != grad.dtype) throw std::runtime_error("sum_rows_accumulate: accum dtype must match grad");
+  if (grad.dtype == DType::F32) {
+    sum_rows_accumulate_impl(grad.as<float>(), accum.as<float>(), rows, cols, accumulate);
+  } else {
+    sum_rows_accumulate_impl(grad.as<uint16_t>(), accum.as<uint16_t>(), rows, cols, accumulate);
+  }
+}
+
+void rms_norm_bf16(const uint16_t* x, const uint16_t* weight, uint16_t* out, float eps, int64_t rows, int64_t dim) {
+  float* inv = scratch(kStatsA, rows);
+  row_inv_rms(x, inv, eps, rows, dim);
+  rms_norm_from_inv_bf16(x, inv, weight, out, rows, dim);
+}
+
+void rms_norm_bf16(const uint16_t* x, const DTensor& weight, uint16_t* out, float eps, int64_t rows, int64_t dim) {
+  float* inv = scratch(kStatsA, rows);
+  row_inv_rms(x, inv, eps, rows, dim);
+  rms_norm_from_inv_bf16(x, inv, weight, out, rows, dim);
+}
+
+void ada_rms_norm_bf16(const uint16_t* x, const uint16_t* modulation, uint16_t* out, uint16_t* gate_out, float eps,
+                       int64_t batch, int64_t len, int64_t dim) {
+  float* inv = scratch(kStatsA, batch * len);
+  row_inv_rms(x, inv, eps, batch * len, dim);
+  ada_rms_norm_from_inv_bf16(x, inv, modulation, out, gate_out, batch, len, dim);
+}
+
+void ada_rms_norm_bf16(const uint16_t* x, const DTensor& modulation, uint16_t* out, uint16_t* gate_out, float eps, int64_t batch, int64_t len,
+                       int64_t dim) {
+  float* inv = scratch(kStatsA, batch * len);
+  row_inv_rms(x, inv, eps, batch * len, dim);
+  ada_rms_norm_from_inv_bf16(x, inv, modulation, out, gate_out, batch, len, dim);
+}
+
+void layer_norm_bf16(const uint16_t* x, const uint16_t* weight, const uint16_t* bias, uint16_t* out, float eps,
+                     int64_t rows, int64_t dim) {
+  float* mean = scratch(kStatsA, rows);
+  float* inv = scratch(kStatsB, rows);
+  row_mean_inv_std(x, mean, inv, eps, rows, dim);
+  layer_norm_from_stats_bf16(x, mean, inv, weight, bias, out, rows, dim);
+}
+
+void rms_norm_from_inv_bf16(const uint16_t* x, const float* inv, const uint16_t* weight, uint16_t* out, int64_t rows, int64_t dim) {
+  if (dim % 8 == 0 && aligned_to(x, 16) && aligned_to(weight, 16) && aligned_to(out, 16)) {
+    FRT_LAUNCH(k_rms_norm_from_inv_vec, rows * dim / 8, x, inv, weight, out, dim);
+    return;
+  }
+  FRT_LAUNCH(k_rms_norm_from_inv<uint16_t>, rows * dim, x, inv, weight, out, dim);
+}
+
+void rms_norm_from_inv_f32_to_bf16(const float* x, const float* inv, const float* weight, uint16_t* out, int64_t rows, int64_t dim) {
+  FRT_LAUNCH((k_rms_norm_from_inv<float, float>), rows * dim, x, inv, weight, out, dim);
+}
+
+void rms_norm_from_inv_bf16(const uint16_t* x, const float* inv, const DTensor& weight, uint16_t* out, int64_t rows, int64_t dim) {
+  require_param_dtype(weight, "rms_norm weight");
+  if (weight.dtype == DType::F32) {
+    FRT_LAUNCH(k_rms_norm_from_inv<float>, rows * dim, x, inv, weight.as<float>(), out, dim);
+  } else {
+    rms_norm_from_inv_bf16(x, inv, weight.as<const uint16_t>(), out, rows, dim);  // the vector path when the shapes allow
+  }
+}
+
+void ada_rms_norm_from_inv_bf16(const uint16_t* x, const float* inv, const uint16_t* modulation, uint16_t* out, uint16_t* gate_out,
+                                int64_t batch, int64_t len, int64_t dim) {
+  FRT_LAUNCH(k_ada_rms_norm_from_inv<uint16_t>, batch * len * dim, x, inv, modulation, out, len, dim);
+  FRT_LAUNCH(k_ada_gate<uint16_t>, batch * dim, modulation, gate_out, dim);
+}
+
+void ada_rms_norm_from_inv_bf16(const uint16_t* x, const float* inv, const DTensor& modulation, uint16_t* out, uint16_t* gate_out, int64_t batch,
+                                int64_t len, int64_t dim) {
+  require_param_dtype(modulation, "ada_rms_norm modulation");
+  if (modulation.dtype == DType::F32) {
+    FRT_LAUNCH(k_ada_rms_norm_from_inv<float>, batch * len * dim, x, inv, modulation.as<float>(), out, len, dim);
+    FRT_LAUNCH(k_ada_gate<float>, batch * dim, modulation.as<float>(), gate_out, dim);
+  } else {
+    FRT_LAUNCH(k_ada_rms_norm_from_inv<uint16_t>, batch * len * dim, x, inv, modulation.as<uint16_t>(), out, len, dim);
+    FRT_LAUNCH(k_ada_gate<uint16_t>, batch * dim, modulation.as<uint16_t>(), gate_out, dim);
+  }
+}
+
+void layer_norm_from_stats_bf16(const uint16_t* x, const float* mean, const float* inv, const uint16_t* weight, const uint16_t* bias,
+                                uint16_t* out, int64_t rows, int64_t dim) {
+  FRT_LAUNCH((k_layer_norm_from_stats<uint16_t, uint16_t>), rows * dim, x, mean, inv, weight, bias, out, dim);
+}
+
+bool row_norm_fits(int64_t dim) { return reduce_chunks(dim) * kRowLanes <= 1024; }
+
+namespace {
+
+// A block per row, a lane per run of kRowRun elements; shared memory: a partial per chunk.
+template <typename Kernel, typename... Args>
+void launch_row_norm(const char* name, Kernel kernel, int64_t rows, int64_t dim, Args... args) {
+  const int64_t chunks = reduce_chunks(dim);
+  const unsigned threads = static_cast<unsigned>((chunks * kRowLanes + 31) / 32 * 32);
+  const size_t shared = static_cast<size_t>(chunks) * sizeof(float);
+  const ::flashrt_train::profile::Scope scope("op:", name, rows * chunks);
+  kernel<<<static_cast<unsigned>(rows), threads, shared, static_cast<cudaStream_t>(::flashrt_train::compute_stream())>>>(args...);
+  check_launch(name);
+}
+
+}  // namespace
+
+void rms_norm_rows_bf16(const uint16_t* x, const DTensor& weight, uint16_t* out, float* inv, float eps, int64_t rows, int64_t dim) {
+  require_param_dtype(weight, "rms_norm weight");
+  if (rows <= 0) return;
+  if (!row_norm_fits(dim)) {  // the two launches
+    row_inv_rms(x, inv, eps, rows, dim);
+    rms_norm_from_inv_bf16(x, inv, weight, out, rows, dim);
+    return;
+  }
+  const RowInvRms<uint16_t> fn{reduce_chunks(dim), dim, x, inv, eps};
+  const bool vec = dim % kRowRun == 0 && aligned_to(x, 16) && aligned_to(out, 16);
+  if (weight.dtype == DType::F32) {
+    launch_row_norm("rms_norm_rows", k_rms_norm_rows<float>, rows, dim, fn, weight.as<const float>(), out, vec);
+  } else {
+    launch_row_norm("rms_norm_rows", k_rms_norm_rows<uint16_t>, rows, dim, fn, weight.as<const uint16_t>(), out, vec);
+  }
+}
+
+void layer_norm_rows_bf16(const uint16_t* x, const uint16_t* weight, const uint16_t* bias, uint16_t* out, float* mean, float* inv, float eps,
+                          int64_t rows, int64_t dim) {
+  if (rows <= 0) return;
+  if (!row_norm_fits(dim)) {  // the three launches
+    row_mean_inv_std(x, mean, inv, eps, rows, dim);
+    layer_norm_from_stats_bf16(x, mean, inv, weight, bias, out, rows, dim);
+    return;
+  }
+  const int64_t chunks = reduce_chunks(dim);
+  const RowMean<uint16_t> mean_fn{chunks, dim, x, mean};
+  const RowCenteredInvStd<uint16_t> std_fn{chunks, dim, x, mean, inv, eps};
+  const bool vec = dim % kRowRun == 0 && aligned_to(x, 16) && aligned_to(out, 16);
+  launch_row_norm("layer_norm_rows", k_layer_norm_rows<uint16_t>, rows, dim, mean_fn, std_fn, weight, bias, out, vec);
+}
+
+void layer_norm_from_stats_f32_to_bf16(const float* x, const float* mean, const float* inv, const float* weight, const float* bias, uint16_t* out,
+                                       int64_t rows, int64_t dim) {
+  FRT_LAUNCH((k_layer_norm_from_stats<float, float>), rows * dim, x, mean, inv, weight, bias, out, dim);
+}
+
+void layer_norm_f32_to_bf16(const float* x, const float* weight, const float* bias, uint16_t* out, float eps, int64_t rows, int64_t dim) {
+  float* mean = scratch(kStatsA, rows);
+  float* inv = scratch(kStatsB, rows);
+  row_mean_inv_std_f32(x, mean, inv, eps, rows, dim);
+  layer_norm_from_stats_f32_to_bf16(x, mean, inv, weight, bias, out, rows, dim);
+}
+}  // namespace flashrt_train::kernels

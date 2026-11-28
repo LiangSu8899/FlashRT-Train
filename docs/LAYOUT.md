@@ -10,7 +10,7 @@ Tier 1 change: digests unchanged, or it does not merge.
 native/                  the engine (C++ / CUDA), reached through the C ABI alone
   api/                   the C ABI: flashrt_train.h (π0.5), flashrt_lm.h (the language-model policy)
   core/                  model-agnostic machinery: tensors, arena, BLAS handles, collectives, optimizer, safetensors
-  kernels/               every kernel in one directory: forward, backward, optimizer, collective
+  kernels/               every kernel, a file per family (elementwise, norm, softmax, attention, backward, optimizer, ...); kernels.h lists them
   models/pi05/           the π0.5 step and its policy schedule: contract, profiles, objectives and the sm80 binding together
   models/qwen3_5/        the language-model policy: rollout, update, optimizer, vision tower
   rl/                    the critic head of an on-policy update
