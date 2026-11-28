@@ -1,0 +1,297 @@
+// What step.cpp (the training step) and policy.cpp (the policy schedule) share and nothing else includes: the
+// parameter names, the settings read once per process, small tensor helpers, the layer caches' definitions.
+#pragma once
+
+#include <cmath>
+#include <stdexcept>
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <numeric>
+#include <string>
+#include <utility>
+
+#include "core/profile.h"
+#include "kernels/kernels.h"
+#include "models/pi05/step.h"
+
+namespace flashrt_train {
+namespace pi05 {
+namespace internal {
+
+using namespace arch;
+
+inline const std::string kVision = "model.paligemma_with_expert.paligemma.model.vision_tower.vision_model.";
+inline const std::string kProjector = "model.paligemma_with_expert.paligemma.model.multi_modal_projector.linear";
+inline const std::string kEmbed = "model.paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight";
+inline const std::string kSoftPrompt = "model.soft_prompt_embeddings";  // [candidates, tokens, 2048], rows selected by dataset id
+inline const std::string kVlm = "model.paligemma_with_expert.paligemma.model.language_model.layers.";
+inline const std::string kExpert = "model.paligemma_with_expert.gemma_expert.model.layers.";
+inline const std::string kExpertNorm = "model.paligemma_with_expert.gemma_expert.model.norm.dense";
+
+inline std::string layer_name(const std::string& base, int64_t layer, const std::string& leaf) {
+  return base + std::to_string(layer) + "." + leaf;
+}
+
+// The VLM MLP runs over this many samples at a time, in the forward and in the backward's recompute alike (identical
+// GEMM shapes, so the recompute is bit-identical); bounds its activation memory independently of the batch.
+// FRT_TRAIN_MLP_CHUNK_SAMPLES overrides the default of 8 (read once per process). Measured on a 32 GB GPU with the optimizer:
+// B=8 4 → 8 samples 1218 → 1199 ms; B=16 4 / 8 / 16 samples 2370 / 2327 / 2370 ms (at 16 the recompute no longer has
+// room to keep the attention probabilities).
+inline const int64_t kMlpChunkSamples = [] {
+  const char* env = std::getenv("FRT_TRAIN_MLP_CHUNK_SAMPLES");
+  return env ? std::max<int64_t>(1, std::atoll(env)) : int64_t{8};
+}();
+
+// The policy schedule's prefix runs the same MLP over this many samples at a time under invariant GEMM algorithms
+// (FRT_TRAIN_POLICY_MLP_CHUNK_SAMPLES overrides; never fewer than the training forward's chunk).
+// The policy schedule's prefix pass over the text columns up to the batch's last valid one (the columns behind it are
+// padding in every sample: no row reads them, and their keys and values are stored as zeros). The linears stay
+// declared at the whole layout's rows per sample (Blas::UnitScope): the pinned algorithm of a linear is picked at its
+// rows per sample, and a batch's row count must not choose it. "all" computes every column, as the training forward
+// without dynamic text does.
+inline const bool kPolicyValidTextRows = [] {
+  const char* env = std::getenv("FRT_TRAIN_POLICY_TEXT_ROWS");
+  if (!env || std::string(env) == "valid") return true;
+  if (std::string(env) == "all") return false;
+  throw std::runtime_error("FRT_TRAIN_POLICY_TEXT_ROWS must be valid or all");
+}();
+
+// The rows of that pass are rounded up to a multiple of this (a few padding columns kept): the products' row count.
+inline const int64_t kPolicyRowMultiple = [] {
+  const char* env = std::getenv("FRT_TRAIN_POLICY_ROW_MULTIPLE");
+  if (!env) return int64_t{1};
+  const long value = std::strtol(env, nullptr, 10);
+  if (value < 1) throw std::runtime_error("FRT_TRAIN_POLICY_ROW_MULTIPLE must be a positive integer");
+  return static_cast<int64_t>(value);
+}();
+
+inline const int64_t kPolicyMlpChunkSamples = [] {
+  const char* env = std::getenv("FRT_TRAIN_POLICY_MLP_CHUNK_SAMPLES");
+  return env ? std::max<int64_t>(1, std::atoll(env)) : int64_t{32};
+}();
+
+// The VLM MLP's gate and up projections as one GEMM over their adjacent weights (one [2F, D] matrix in the parameter
+// layout, one [2F, D] gradient): the same forward products; the input gradient is one fp32 accumulation over both
+// instead of two accumulated through bf16 (FRT_TRAIN_MLP_GATE_UP=split restores the two GEMMs).
+inline bool fused_gate_up_setting() {
+  static const bool fused = [] {
+    const char* env = std::getenv("FRT_TRAIN_MLP_GATE_UP");
+    if (!env || std::strcmp(env, "fused") == 0) return true;
+    if (std::strcmp(env, "split") == 0) return false;
+    throw std::runtime_error("FRT_TRAIN_MLP_GATE_UP must be fused or split");
+  }();
+  return fused;
+}
+
+// A rollout's velocity evaluations through the fused boundaries and the schedule's conditioning computed once
+// (Step::policy_conditions), or call by call as the taped evaluation runs them (FRT_TRAIN_POLICY_FUSED=0). The same bits.
+// Read when a step is built, so one process can hold a step of each form (tools/pi05/policy_fused_check.py).
+inline bool policy_fused_setting() {
+  const char* env = std::getenv("FRT_TRAIN_POLICY_FUSED");
+  if (!env || std::strcmp(env, "1") == 0) return true;
+  if (std::strcmp(env, "0") == 0) return false;
+  throw std::runtime_error("FRT_TRAIN_POLICY_FUSED must be 0 or 1");
+}
+
+// Image history: the causal attention over frames as one fused kernel on the frame-major rows (temporal.cu), or as
+// the time-major permutes + batched GEMM + masked softmax + GEMM path it replaces (FRT_TRAIN_TEMPORAL_ATTENTION=split).
+inline bool fused_temporal_attention_setting() {
+  static const bool fused = [] {
+    const char* env = std::getenv("FRT_TRAIN_TEMPORAL_ATTENTION");
+    if (!env || std::strcmp(env, "fused") == 0) return true;
+    if (std::strcmp(env, "split") == 0) return false;
+    throw std::runtime_error("FRT_TRAIN_TEMPORAL_ATTENTION must be fused or split");
+  }();
+  return fused;
+}
+
+// SigLIP attention as fused kernels on the token-major projection rows (vision_attention.cu), or as the head permutes +
+// batched GEMM + masked softmax + GEMM path it replaces (FRT_TRAIN_VISION_ATTENTION=split).
+inline bool fused_vision_attention_setting() {
+  static const bool fused = [] {
+    const char* env = std::getenv("FRT_TRAIN_VISION_ATTENTION");
+    if (!env || std::strcmp(env, "fused") == 0) return true;
+    if (std::strcmp(env, "split") == 0) return false;
+    throw std::runtime_error("FRT_TRAIN_VISION_ATTENTION must be fused or split");
+  }();
+  return fused;
+}
+
+// The joint attention GEMMs over the padded key pitch instead of the exact key count (FRT_TRAIN_KEY_EXTENT=exact keeps
+// the exact extent): a key extent that is a multiple of 8 runs cuBLASLt's aligned kernels (2-3x faster P V, dS K,
+// Q K^T and dO V^T); the padding keys multiply exact zeros.
+inline bool padded_key_extent_setting() {
+  static const bool padded = [] {
+    const char* env = std::getenv("FRT_TRAIN_KEY_EXTENT");
+    if (!env || std::strcmp(env, "padded") == 0) return true;
+    if (std::strcmp(env, "exact") == 0) return false;
+    throw std::runtime_error("FRT_TRAIN_KEY_EXTENT must be padded or exact");
+  }();
+  return padded;
+}
+
+inline uint16_t* u16(const DTensor& t) { return t.as<uint16_t>(); }
+inline float* f32(const DTensor& t) { return t.as<float>(); }
+
+// Element `offset` of t, and a view of t starting there.
+inline void* at(const DTensor& t, int64_t offset) { return static_cast<char*>(t.data) + offset * static_cast<int64_t>(dtype_size(t.dtype)); }
+inline DTensor view(const DTensor& t, int64_t offset, std::vector<int64_t> shape) { return {at(t, offset), std::move(shape), t.dtype}; }
+
+inline bool aligned_key_pitch_setting() {
+  static const bool aligned = [] {
+    const char* env = std::getenv("FRT_TRAIN_KEY_PITCH");
+    if (!env || std::strcmp(env, "aligned") == 0) return true;
+    if (std::strcmp(env, "packed") == 0) return false;
+    throw std::runtime_error("FRT_TRAIN_KEY_PITCH must be packed or aligned");
+  }();
+  return aligned;
+}
+
+// Joint attention scores kept in fp32 up to the softmax (FRT_TRAIN_ATTENTION_LOGITS=fp32; see Step::set_fp32_attention_logits).
+inline bool fp32_attention_logits_setting() {
+  static const bool on = [] {
+    const char* env = std::getenv("FRT_TRAIN_ATTENTION_LOGITS");
+    if (!env || std::strcmp(env, "bf16") == 0) return false;
+    if (std::strcmp(env, "fp32") == 0) return true;
+    throw std::runtime_error("FRT_TRAIN_ATTENTION_LOGITS must be bf16 or fp32");
+  }();
+  return on;
+}
+
+// Row pitch of the kept fp32 attention probabilities: the bf16 logits and probabilities keep the packed key pitch the
+// GEMMs read, the fp32 copy (read by the softmax backward alone) a multiple of 8 so its rows take 16-byte stores.
+inline int64_t probs_pitch(int64_t key_pitch) { return (key_pitch + 7) / 8 * 8; }
+
+// The joint attention's masked softmax over logits of either dtype (bf16 scores rounded and scaled in bf16, fp32 scores
+// scaled in fp32); writes bf16 probabilities and, when p32 is allocated, their fp32 copy for the backward.
+inline void joint_softmax(const DTensor& logits, const uint8_t* mask, const DTensor& probs, const DTensor& p32, float scale, int64_t B, int64_t q_len,
+                   int64_t H, int64_t k_len, int64_t k_pitch, int64_t p32_pitch) {
+  if (logits.dtype == DType::F32) {
+    if (p32.data) {
+      kernels::masked_softmax_with_probs_f32_logits(f32(logits), mask, u16(probs), f32(p32), scale, B, q_len, H, k_len, k_pitch, p32_pitch);
+    } else {
+      kernels::masked_softmax_f32_logits(f32(logits), mask, u16(probs), scale, B, q_len, H, k_len, k_pitch);
+    }
+  } else if (p32.data) {
+    kernels::masked_softmax_with_probs_bf16(u16(logits), mask, u16(probs), f32(p32), scale, B, q_len, H, k_len, k_pitch, p32_pitch);
+  } else {
+    kernels::masked_softmax_bf16(u16(logits), mask, u16(probs), scale, B, q_len, H, k_len, k_pitch);
+  }
+}
+
+// Its backward recomputing the probabilities from the logits (grad in place of d_probs).
+inline void joint_softmax_backward(const DTensor& logits, const uint8_t* mask, const DTensor& d_probs, float scale, int64_t B, int64_t q_len, int64_t H,
+                            int64_t k_len, int64_t k_pitch) {
+  if (logits.dtype == DType::F32) {
+    kernels::masked_softmax_backward_f32_logits(f32(logits), mask, u16(d_probs), u16(d_probs), scale, B, q_len, H, k_len, k_pitch);
+  } else {
+    kernels::masked_softmax_backward_bf16(u16(logits), mask, u16(d_probs), u16(d_probs), scale, B, q_len, H, k_len, k_pitch);
+  }
+}
+
+
+// dst[b, dst_pos .. dst_pos + count) = src[b, src_pos .. src_pos + count), `width` elements per token.
+// One strided copy kernel: the samples are the rows, a sample's token range the row width.
+inline void copy_tokens(const DTensor& dst, int64_t dst_len, int64_t dst_pos, const DTensor& src, int64_t src_len, int64_t src_pos,
+                 int64_t count, int64_t width, int64_t batch) {
+  const int64_t eb = static_cast<int64_t>(dtype_size(dst.dtype));
+  kernels::copy_rows(static_cast<char*>(dst.data) + dst_pos * width * eb, dst_len * width * eb, static_cast<const char*>(src.data) + src_pos * width * eb,
+                     src_len * width * eb, count * width * eb, batch);
+}
+
+// Sinusoidal time embedding (min period 4e-3, max period 4), computed in float64 like the reference and rounded to fp32,
+// the dtype an f32 time MLP sees; a bf16 time MLP sees it rounded once more.
+inline std::vector<float> sinusoid_f32(const std::vector<float>& times) {
+  const int64_t batch = static_cast<int64_t>(times.size()), half = kExpertDim / 2;
+  std::vector<float> out(batch * kExpertDim);
+  for (int64_t j = 0; j < half; ++j) {
+    const double fraction = static_cast<double>(j) / static_cast<double>(half - 1);
+    const double period = 4e-3 * std::pow(4.0 / 4e-3, fraction);
+    const double scaling = 1.0 / period * 2.0 * M_PI;
+    for (int64_t b = 0; b < batch; ++b) {
+      const double arg = scaling * static_cast<double>(times[b]);
+      out[b * kExpertDim + j] = static_cast<float>(std::sin(arg));
+      out[b * kExpertDim + half + j] = static_cast<float>(std::cos(arg));
+    }
+  }
+  return out;
+}
+
+inline std::vector<uint16_t> sinusoid_bf16(const std::vector<float>& times) {
+  const std::vector<float> values = sinusoid_f32(times);
+  std::vector<uint16_t> out(values.size());
+  for (size_t i = 0; i < values.size(); ++i) out[i] = f32_to_bf16(values[i]);
+  return out;
+}
+
+// SiLU and its backward in the tensor's dtype (bf16 activations, or the f32 time path).
+inline void silu(const DTensor& x, const DTensor& out) {
+  if (x.dtype == DType::F32) {
+    kernels::silu_f32(f32(x), f32(out), x.numel());
+  } else {
+    kernels::silu_bf16(u16(x), u16(out), x.numel());
+  }
+}
+
+inline void silu_backward(const DTensor& x, const DTensor& grad_out, const DTensor& grad_in) {
+  if (x.dtype == DType::F32) {
+    kernels::silu_backward_f32(f32(x), f32(grad_out), f32(grad_in), x.numel());
+  } else {
+    kernels::silu_backward_bf16(u16(x), u16(grad_out), u16(grad_in), x.numel());
+  }
+}
+
+// Rotary tables (bf16 [B, rows, HD], cos and sin) of `rows` tokens per sample starting at token `row0` of the [B, J]
+// position ids: the frequencies rounded to bf16 as the host holds them, the angle in fp32, its cos and sin rounded.
+inline void fill_rope_tables(const std::vector<int64_t>& positions, int64_t B, int64_t J, int64_t row0, int64_t rows, uint16_t* cos_host, uint16_t* sin_host) {
+  const int64_t HD = kHeadDim;
+  for (int64_t j = 0; j < HD / 2; ++j) {
+    const float inv_freq = 1.0f / static_cast<float>(std::pow(10000.0, static_cast<double>(2 * j) / static_cast<double>(HD)));
+    const float inv_freq_bf16 = bf16_to_f32(f32_to_bf16(inv_freq));
+    for (int64_t b = 0; b < B; ++b)
+      for (int64_t t = 0; t < rows; ++t) {
+        const float freq = inv_freq_bf16 * static_cast<float>(positions[b * J + row0 + t]);
+        const uint16_t cv = f32_to_bf16(static_cast<float>(std::cos(freq)));
+        const uint16_t sv = f32_to_bf16(static_cast<float>(std::sin(freq)));
+        cos_host[(b * rows + t) * HD + j] = cos_host[(b * rows + t) * HD + j + HD / 2] = cv;
+        sin_host[(b * rows + t) * HD + j] = sin_host[(b * rows + t) * HD + j + HD / 2] = sv;
+      }
+  }
+}
+
+}  // namespace internal
+
+// ---- caches (layer internals needed by the backward) -----------------------------------------------------
+struct Step::SiglipCache {
+  DTensor ln1_mean, ln1_inv, ln1, qh, kh, vh, logits, probs, attn, h_mid, ln2_mean, ln2_inv, ln2, fc1_pre, fc1_act;
+  DTensor att_m, att_l;  // fused attention: the softmax rows' max and sum (fp32 [B * heads * T]), in place of the logits
+  // image history, temporal layers only: the causal attention over frames before the spatial attention (t_out = its
+  // output, the spatial sub-layer's input)
+  DTensor t_ln1_mean, t_ln1_inv, t_ln1, t_qh, t_kh, t_vh, t_logits, t_probs, t_attn, t_out;
+};
+
+struct Step::ExpertBlockCache {
+  DTensor x_in, inv_in, mod_in, hn, gate_in, att_s, o, r1, mod2, inv2, hn2, gate_post, g_pre, up, prod, down;
+};
+
+struct Step::JointCache {
+  DTensor inv_p, hn_p;
+  std::vector<ExpertBlockCache> blocks;  // [block]
+  DTensor q_rot, k_rot, v_all;  // [B, J, heads, hd] in joint token order, after RoPE (v without)
+  DTensor att;                  // [B, J, 2048]
+  DTensor att_p, r1_p, inv2_p, hn2_p;
+  DTensor p32_a, p32_b;         // fp32 attention probabilities, kept by the recompute when the arena has room (else empty)
+  DTensor logits_a, logits_b;   // attention logits [B, rows, K_A] (bf16, or fp32 with fp32 scores), kept by a saving forward (else empty)
+  DTensor g_pre_p, up_p;        // VLM MLP gate/up outputs [B, P, 16384], kept by a saving forward (else empty)
+  DTensor gu_p;                 // the same as one [B, P, 2 * 16384] tensor (gate | up) when the fused GEMM runs
+};
+
+struct Step::SavedActivations {
+  std::vector<SiglipCache> siglip;  // [layer] (the three cameras batched)
+  std::vector<JointCache> joint;    // [layer]
+};
+
+}  // namespace pi05
+}  // namespace flashrt_train

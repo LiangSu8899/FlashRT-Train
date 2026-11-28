@@ -72,6 +72,7 @@ add_library(flashrt_train_native STATIC
   models/pi05/objectives.cpp
   models/pi05/policy_objective.cpp
   models/pi05/step.cpp
+  models/pi05/policy.cpp
   models/qwen3_5/config.cpp
   models/qwen3_5/rollout.cpp
   models/qwen3_5/decode.cpp
