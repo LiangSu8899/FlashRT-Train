@@ -50,6 +50,21 @@ host (off) ≈ 340 + 91·B ms, engine ≈ 62 + 70·B ms. The engine's advantage 
 larger at small batch (fixed costs: optimizer, clipping, launch overheads) and
 settles to the per-sample ratio at large batch.
 
+Read again on 2026-11-28 at `2cf615b` (receipt S236: the same commands and
+order, two rounds, each arm started once the machine's load had settled; the
+engine's medians over 6 timed steps):
+
+| batch | host, checkpointing on | host, checkpointing off | engine | engine vs host (on / off) |
+|---|---|---|---|---|
+| 1 | 613.7 / 587.4 | 459.4 / 445.0 | 132.9 / 133.0 | 4.4–4.6× / 3.3–3.5× |
+| 4 | 854.4 / 847.1 | 660.7 / 665.6 | 354.1 / 351.1 | 2.4× / 1.9× |
+| 8 | 1363.1 / 1363.6 | 1084.6 / 1085.1 | 635.2 / 635.4 | 2.15× / 1.7× |
+
+Both sides read up to 3% above S29's times at batch 4 and 8 in this window
+and the ratios are S29's: the changes since (the policy schedule, the
+on-policy update) left the supervised step as it was. The JAX and LeRobot
+hosts of sections 4 and 5 were not read again.
+
 ![step time](assets/openpi_torch_step_light.svg)
 
 ## 3. Where the time goes
@@ -554,6 +569,7 @@ Reading:
 - Rollouts and on-policy updates (the policy schedule: the same forward on
   the inference schedule, its width-invariance gates, and the loop next to
   the same loop over the host's model) are read in [POLICY.md](POLICY.md);
-  logs `s51`–`s58`, data `benchmarks/a800/policy.json`.
+  logs `s235`, `s236` (2026-11-28; the first readings `s51`–`s68`), data
+  `benchmarks/a800/policy.json`.
 - Two-GPU data-parallel timings of the public form are not in this document
   yet; the production host's two-GPU receipts are private.

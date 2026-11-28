@@ -1,6 +1,6 @@
 {
   "title": "π0.5 policy schedule on the A800: rollout, replay and on-policy update, FlashRT-Train vs the same loop over openpi's PyTorch model",
-  "receipt": "S51-S68, 2026-11-09/10; engine at branch policy-loop (openpi_bf16, objective policy, gemm_algo invariant, reference width 8 samples); openpi 215abfb, torch 2.7.1+cu126, TF32 as the host constructor leaves it; synthetic observations, ten steps, sigma 0.1; the action expert training (frozen paligemma.) unless stated",
+  "receipt": "S235, S236, 2026-11-28; engine at 2cf615b (openpi_bf16, objective policy, gemm_algo invariant, reference width 8 samples); openpi 215abfb, torch 2.7.1+cu126, TF32 as the host constructor leaves it; synthetic observations, ten steps, sigma 0.1; the action expert training (frozen paligemma.) unless stated. host_rollout_mismatch_width_8 and gates: S51-S68, 2026-11-09/10, engine at branch policy-loop (arithmetic, not timing; the gates run in every build's checks)",
   "host_rollout_mismatch_width_8": {
     "note": "host rollout vs its own recomputation: fraction of velocity elements differing, relative rms, chain log-probability shift rms at sigma 0.2/0.1/0.05/0.02/0.01",
     "repeat": [
@@ -104,53 +104,85 @@
       32,
       64
     ],
-    "reference": "width 8 samples (rows floor 32); batched products 2048 rows, batch 8",
+    "reference": "width 8 samples (rows floor 32); strided-batch products at 256 rows; the fixed reference 2048 rows, batch 8",
+    "note": "widths 8 to 64: the median of three passes; 1 and 2: the second of two (the first pass: width 1 at 98.02 ms per sample, prefix 44.0 ms)",
     "prefix_ms": [
-      36.4,
-      59.7,
-      185.2,
-      730.1,
-      1463.4
+      35.8,
+      58.8,
+      180.8,
+      706.5,
+      1424.9
     ],
     "velocity_ms_per_step": [
-      6.01,
-      6.13,
-      7.24,
-      14.03,
-      25.21
+      5.33,
+      5.47,
+      7.09,
+      14.4,
+      25.94
     ],
     "rollout_ms_per_sample": [
-      96.48,
-      60.47,
-      32.19,
-      27.2,
-      26.8
+      89.08,
+      56.73,
+      31.49,
+      26.58,
+      26.32
     ],
+    "passes_rollout_ms_per_sample": {
+      "1": [
+        98.02,
+        89.08
+      ],
+      "2": [
+        56.88,
+        56.73
+      ],
+      "8": [
+        31.46,
+        31.63,
+        31.49
+      ],
+      "32": [
+        26.58,
+        26.58,
+        26.61
+      ],
+      "64": [
+        26.66,
+        26.32,
+        26.11
+      ]
+    },
     "heuristic_rollout_ms_per_sample": [
-      68.31,
-      47.29,
-      32.19,
-      27.37,
-      26.87
+      63.21,
+      46.77,
+      32.36,
+      27.6,
+      26.98
     ],
     "fixed_reference_rollout_ms_per_sample": [
-      129.56,
-      75.46,
-      36.97,
-      28.28,
-      27.12
+      121.51,
+      72.44,
+      36.43,
+      27.73,
+      26.85
     ],
     "kept_prefix_update_ms_per_transition": {
-      "4": 10.01,
-      "8": 5.53,
-      "32": 2.13,
-      "64": 1.63
+      "4": 4.44,
+      "8": 2.71,
+      "32": 1.46,
+      "64": 1.28
+    },
+    "lora_rollout_ms_per_sample": {
+      "8": 32.78,
+      "32": 27.18,
+      "64": 26.61
     },
     "lora_kept_prefix_update_ms_per_transition": {
-      "8": 6.66,
-      "32": 2.32,
-      "64": 1.7
-    }
+      "8": 3.76,
+      "32": 1.65,
+      "64": 1.34
+    },
+    "ten_training_forwards_over_rollout_width_8": 7.8
   },
   "gates": {
     "width_training_forward_cells_differing": [
@@ -193,8 +225,8 @@
       "minibatch": 4,
       "engine": {
         "rollout_ms_per_sample": [
-          32.08,
-          32.23
+          29.84,
+          29.76
         ],
         "replay_differing": [
           0,
@@ -209,29 +241,47 @@
           1.0,
           1.0
         ],
-        "update_kept_ms": 48.0,
-        "update_recomputed_ms": 146.4
+        "update_kept_ms": 24.7,
+        "update_recomputed_ms": 126.0
       },
       "host": {
         "rollout_ms_per_sample": [
-          56.36,
-          56.76
+          57.11,
+          56.3
         ],
         "replay_differing": [
           115198,
-          115198
+          115200
         ],
         "elements": 115200,
         "log_ratio_rms": [
           0.09736,
-          0.1064
+          0.09645
         ],
         "ratio_range": [
-          0.8026,
-          1.2813
+          0.7881,
+          1.2867
         ],
-        "update_kept_ms": 87.0,
-        "update_recomputed_ms": 223.4
+        "update_kept_ms": 90.3,
+        "update_recomputed_ms": 229.8
+      },
+      "first_reading": {
+        "engine": {
+          "rollout_ms_per_sample": [
+            29.73,
+            29.76
+          ],
+          "update_kept_ms": 24.9,
+          "update_recomputed_ms": 130.0
+        },
+        "host": {
+          "rollout_ms_per_sample": [
+            61.51,
+            60.57
+          ],
+          "update_kept_ms": 92.2,
+          "update_recomputed_ms": 239.3
+        }
       }
     },
     {
@@ -239,8 +289,8 @@
       "minibatch": 8,
       "engine": {
         "rollout_ms_per_sample": [
-          27.46,
-          27.08
+          25.99,
+          26.04
         ],
         "replay_differing": [
           0,
@@ -255,29 +305,47 @@
           1.0,
           1.0
         ],
-        "update_kept_ms": 52.3,
-        "update_recomputed_ms": 237.2
+        "update_kept_ms": 29.1,
+        "update_recomputed_ms": 218.0
       },
       "host": {
         "rollout_ms_per_sample": [
-          41.58,
-          41.35
+          42.07,
+          42.05
         ],
         "replay_differing": [
           268265,
-          270868
+          257991
         ],
         "elements": 460800,
         "log_ratio_rms": [
           0.02946,
-          0.02012
+          0.01942
         ],
         "ratio_range": [
-          0.8583,
+          0.8889,
           1.2754
         ],
-        "update_kept_ms": 94.1,
-        "update_recomputed_ms": 348.3
+        "update_kept_ms": 96.3,
+        "update_recomputed_ms": 351.2
+      },
+      "first_reading": {
+        "engine": {
+          "rollout_ms_per_sample": [
+            25.98,
+            25.97
+          ],
+          "update_kept_ms": 29.1,
+          "update_recomputed_ms": 218.6
+        },
+        "host": {
+          "rollout_ms_per_sample": [
+            42.05,
+            42.01
+          ],
+          "update_kept_ms": 94.2,
+          "update_recomputed_ms": 379.4
+        }
       }
     },
     {
@@ -285,8 +353,8 @@
       "minibatch": 32,
       "engine": {
         "rollout_ms_per_sample": [
-          27.08,
-          27.09
+          26.05,
+          26.03
         ],
         "replay_differing": [
           0,
@@ -301,13 +369,13 @@
           1.0,
           1.0
         ],
-        "update_kept_ms": 80.3,
-        "update_recomputed_ms": 831.2
+        "update_kept_ms": 57.2,
+        "update_recomputed_ms": 828.6
       },
       "host": {
         "rollout_ms_per_sample": [
-          41.48,
-          42.22
+          42.18,
+          42.1
         ],
         "replay_differing": [
           0,
@@ -322,8 +390,8 @@
           1.0,
           1.0
         ],
-        "update_kept_ms": 133.3,
-        "update_recomputed_ms": 1057.1
+        "update_kept_ms": 133.4,
+        "update_recomputed_ms": 1068.8
       }
     },
     {
@@ -331,8 +399,8 @@
       "minibatch": 64,
       "engine": {
         "rollout_ms_per_sample": [
-          26.79,
-          26.85
+          25.89,
+          25.94
         ],
         "replay_differing": [
           0,
@@ -347,13 +415,13 @@
           1.0,
           1.0
         ],
-        "update_kept_ms": 121.1,
-        "update_recomputed_ms": 2170.4
+        "update_kept_ms": 97.9,
+        "update_recomputed_ms": 2078.2
       },
       "host": {
         "rollout_ms_per_sample": [
-          40.26,
-          40.28
+          40.77,
+          40.78
         ],
         "replay_differing": [
           0,
@@ -369,53 +437,78 @@
           1.0
         ],
         "update_kept_ms": 227.3,
-        "update_recomputed_ms": 2053.1
+        "update_recomputed_ms": 2073.6
       },
-      "note": "re-read in its own window (S65): the S64 window's engine arm was disturbed (kept update 155.8 ms, rollout 27.7 ms per sample)"
+      "second_reading": {
+        "engine": {
+          "rollout_ms_per_sample": [
+            25.96,
+            25.94
+          ],
+          "update_kept_ms": 96.8,
+          "update_recomputed_ms": 2090.6
+        },
+        "host": {
+          "rollout_ms_per_sample": [
+            40.78,
+            40.74
+          ],
+          "update_kept_ms": 227.6,
+          "update_recomputed_ms": 2086.1
+        }
+      }
     },
     {
       "width": 32,
       "minibatch": 32,
-      "form": "lora",
       "engine": {
         "rollout_ms_per_sample": [
-          27.81,
-          27.81
+          26.72,
+          26.87
         ],
         "replay_differing": [
           0,
           0
         ],
         "elements": 460800,
-        "update_kept_ms": 80.4,
-        "update_recomputed_ms": 872.1
-      }
+        "log_ratio_rms": [
+          0.0,
+          0.0
+        ],
+        "ratio_range": [
+          1.0,
+          1.0
+        ],
+        "update_kept_ms": 57.3,
+        "update_recomputed_ms": 839.0
+      },
+      "form": "lora"
     }
   ],
   "gradient_cosine_engine_vs_host_autograd": {
     "action_out_proj.weight": [
-      0.999986,
-      0.999988
+      0.999987,
+      0.999989
     ],
     "time_mlp_out.weight": [
-      0.997956,
-      0.999532
+      0.997987,
+      0.999448
     ],
     "self_attn.q_proj": [
-      0.99975,
-      0.999898
+      0.999793,
+      0.999874
     ],
     "mlp.down_proj": [
-      0.999794,
-      0.999803
+      0.999779,
+      0.999821
     ],
     "mlp.gate_proj": [
-      0.9999,
-      0.999938
+      0.999911,
+      0.99994
     ]
   },
   "sampler_graph": {
-    "note": "ten velocity steps with the trace, eager vs captured (S66/S67); replayed rollouts are the eager ones bit for bit",
+    "note": "ten velocity steps with the trace, eager vs captured, the action expert training; replayed rollouts are the eager ones bit for bit (the LoRA form too; its times were not read again)",
     "width": [
       1,
       2,
@@ -423,31 +516,51 @@
       32
     ],
     "expert_eager_ms": [
-      61.1,
-      62.1,
-      72.0,
-      138.7
+      39.2,
+      40.7,
+      54.4,
+      127.3
     ],
     "expert_graph_ms": [
-      53.9,
-      54.8,
-      64.9,
-      131.2
-    ],
-    "lora_width": [
-      1,
-      8,
-      32
-    ],
-    "lora_eager_ms": [
-      87.8,
-      82.0,
-      156.8
-    ],
-    "lora_graph_ms": [
-      79.3,
-      72.5,
-      146.9
+      35.3,
+      36.7,
+      49.9,
+      119.3
     ]
+  },
+  "loop_pieces": {
+    "note": "tools/pi05/policy_bench.py: the on-policy loop's pieces as the LIBERO example runs them (two camera slots, 40 text tokens, five sampler steps with one stochastic step and the trace, a fine-tuned checkpoint, micro-batches of 64 transitions); each piece synchronized, the median of three runs, ms",
+    "width": [
+      8,
+      32,
+      64
+    ],
+    "prefix_ms": [
+      114.3,
+      414.6,
+      824.8
+    ],
+    "sampler_ms": [
+      15.67,
+      27.5,
+      42.32
+    ],
+    "decision_ms": [
+      130.28,
+      443.22,
+      868.13
+    ],
+    "micro_batch_64": {
+      "rows_ms": 1.07,
+      "forward_ms": 9.71,
+      "loss_ms": 0.08,
+      "backward_ms": 19.77,
+      "total_ms": [
+        null,
+        30.62,
+        30.69
+      ],
+      "clip_and_adamw_ms": 8.79
+    }
   }
 }

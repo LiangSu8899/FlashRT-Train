@@ -224,9 +224,9 @@ rollout and update share the parameters, nothing is copied or reloaded.
 ## 5. Readings
 
 A800, one GPU, π0.5 base checkpoint, synthetic observations, ten steps;
-engine with invariant GEMMs at the default reference width of 8 samples;
-medians; the data is in `benchmarks/a800/policy.json`, the commands in
-[USAGE.md](USAGE.md) § 6.
+engine at `2cf615b` with invariant GEMMs at the default reference width of 8
+samples; medians, read on 2026-11-28; the data is in
+`benchmarks/a800/policy.json`, the commands in [USAGE.md](USAGE.md) § 6.
 
 Rollout by width (`test_policy_rollout`; the heuristic column is the same
 schedule without width invariance, the fixed-reference column pins every
@@ -234,93 +234,113 @@ operator at 2048 rows, `gemm_reference_width = 0`):
 
 | width | prefix | velocity, per step | rollout per sample | samples/s | per sample with the heuristic | cost of invariance | per sample at the fixed reference | kept-prefix update, per transition |
 |---|---|---|---|---|---|---|---|---|
-| 1 | 36.4 ms | 6.01 ms | 96.5 ms | 10.4 | 68.3 ms | 1.41× | 129.6 ms |  |
-| 2 | 59.7 ms | 6.13 ms | 60.5 ms | 16.5 | 47.3 ms | 1.28× | 75.5 ms |  |
-| 8 | 185.2 ms | 7.24 ms | 32.2 ms | 31.1 | 32.2 ms | 1.00× | 37.0 ms | 5.53 ms |
-| 32 | 730.1 ms | 14.03 ms | 27.2 ms | 36.8 | 27.4 ms | 0.99× | 28.3 ms | 2.13 ms |
-| 64 | 1463.4 ms | 25.21 ms | 26.8 ms | 37.3 | 26.9 ms | 1.00× | 27.1 ms | 1.63 ms |
+| 1 | 35.8 ms | 5.33 ms | 89.1 ms | 11.2 | 63.2 ms | 1.41× | 121.5 ms |  |
+| 2 | 58.8 ms | 5.47 ms | 56.7 ms | 17.6 | 46.8 ms | 1.21× | 72.4 ms |  |
+| 8 | 180.8 ms | 7.09 ms | 31.5 ms | 31.8 | 32.4 ms | 0.97× | 36.4 ms | 2.71 ms |
+| 32 | 706.5 ms | 14.40 ms | 26.6 ms | 37.6 | 27.6 ms | 0.96× | 27.7 ms | 1.46 ms |
+| 64 | 1424.9 ms | 25.94 ms | 26.3 ms | 38.0 | 27.0 ms | 0.98× | 26.9 ms | 1.28 ms |
 
-The update column is a taped evaluation and its backward for as many
-transitions as the width, the action expert training
-(`FRT_TRAIN_FROZEN=paligemma.`; 10.0 ms per transition at width 4). With a
-LoRA adapter over the action expert the rollout is 33.5 / 27.9 / 27.4 ms
-per sample at widths 8 / 32 / 64 and the kept-prefix update 6.66 / 2.32 / 1.70 ms
-per transition. Ten training forwards, the rollout without the schedule,
-take 7.5× the rollout at width 8.
+Widths 8 to 64 are the median of three passes, 1 and 2 the second of two (the
+first pass read width 1 at 98.0 ms per sample, its prefix at 44.0 ms). The
+update column is a taped evaluation and its backward for as many transitions
+as the width, the action expert training (`FRT_TRAIN_FROZEN=paligemma.`;
+4.44 ms per transition at width 4). With a LoRA adapter over the action
+expert the rollout is 32.8 / 27.2 / 26.6 ms per sample at widths 8 / 32 / 64
+and the kept-prefix update 3.76 / 1.65 / 1.34 ms per transition. Ten training
+forwards, the rollout without the schedule, take 7.8× the rollout at width 8.
 
 The sampler as a device graph (`set_policy_graph`, `tools/pi05/policy_sampler_graph.py`;
 ten velocity steps with the trace, without the prefix):
 
 | width | eager | as a graph | |
 |---|---|---|---|
-| 1 | 61.1 ms | 53.9 ms | 1.13× |
-| 2 | 62.1 ms | 54.8 ms | 1.13× |
-| 8 | 72.0 ms | 64.9 ms | 1.11× |
-| 32 | 138.7 ms | 131.2 ms | 1.06× |
+| 1 | 39.2 ms | 35.3 ms | 1.11× |
+| 2 | 40.7 ms | 36.7 ms | 1.11× |
+| 8 | 54.4 ms | 49.9 ms | 1.09× |
+| 32 | 127.3 ms | 119.3 ms | 1.07× |
 
 A replayed rollout is the eager one bit for bit (actions and trace, the ODE
 and the stochastic sampler, the first replay and later ones, on a new
 observation of the same batch, after an optimizer step; the action expert
 and the LoRA form). The gain is small because the launches were not the
-cost: a velocity step at width 1 is about 480 kernels in a dependent chain
-and takes 5.4 ms on the device with no host between them, some 11 µs each.
-What a single sample pays for is the number of kernels and the 50-row GEMMs,
-not their dispatch.
+cost: as a graph, with no host between its kernels, a velocity step at width
+1 still takes 3.5 ms. What a single sample pays for is the
+number of kernels in a dependent chain and the 50-row GEMMs, not their
+dispatch.
 
 The loop, same process and window, the action expert training
 (`tools/pi05/policy_loop.py --host`; sigma 0.1; the loop around the host's model
-is the tool's, openpi ships no on-policy trainer; a side's rollout is the
-lower of its two arms' medians):
+is the tool's, openpi ships no on-policy trainer; every time is the median
+the tool prints, 3 rollouts and 8 updates):
 
 | rollout width / minibatch | | rollout per sample | replay: elements that differ | log-ratio of a transition before any update, rms (ratio range) | update, prefix kept | update, prefix recomputed |
 |---|---|---|---|---|---|---|
-| 8 / 4 | engine | 32.1 ms | 0 of 115 200 | 0 (1, 1) | 48.0 ms | 146.4 ms |
-| | host | 56.4 ms | 115 198 | 0.097–0.106 (0.80, 1.28) | 87.0 ms | 223.4 ms |
-| | engine vs host | 1.76× | | | 1.81× | 1.53× |
-| 32 / 8 | engine | 27.1 ms | 0 of 460 800 | 0 (1, 1) | 52.3 ms | 237.2 ms |
-| | host | 41.4 ms | 268 265–270 868 | 0.020–0.029 (0.86, 1.28) | 94.1 ms | 348.3 ms |
-| | engine vs host | 1.53× | | | 1.80× | 1.47× |
-| 32 / 32 | engine | 27.1 ms | 0 of 460 800 | 0 (1, 1) | 80.3 ms | 831.2 ms |
-| | host | 41.5 ms | 0 | 0 (1, 1) | 133.3 ms | 1057.1 ms |
-| | engine vs host | 1.53× | | | 1.66× | 1.27× |
-| 64 / 64 | engine | 26.8 ms | 0 of 921 600 | 0 (1, 1) | 121.1 ms | 2170.4 ms |
-| | host | 40.3 ms | 0 | 0 (1, 1) | 227.3 ms | 2053.1 ms |
-| | engine vs host | 1.50× | | | 1.88× | 0.95× |
+| 8 / 4 | engine | 29.8 ms | 0 of 115 200 | 0 (1, 1) | 24.7 ms | 126.0 ms |
+| | host | 57.1 ms | 115 198 | 0.096–0.097 (0.79, 1.29) | 90.3 ms | 229.8 ms |
+| | engine vs host | 1.91× | | | 3.65× | 1.82× |
+| 32 / 8 | engine | 26.0 ms | 0 of 460 800 | 0 (1, 1) | 29.1 ms | 218.0 ms |
+| | host | 42.1 ms | 257 991–268 265 | 0.019–0.029 (0.89, 1.28) | 96.3 ms | 351.2 ms |
+| | engine vs host | 1.62× | | | 3.31× | 1.61× |
+| 32 / 32 | engine | 26.1 ms | 0 of 460 800 | 0 (1, 1) | 57.2 ms | 828.6 ms |
+| | host | 42.2 ms | 0 | 0 (1, 1) | 133.4 ms | 1068.8 ms |
+| | engine vs host | 1.62× | | | 2.33× | 1.29× |
+| 64 / 64 | engine | 25.9 ms | 0 of 921 600 | 0 (1, 1) | 97.9 ms | 2078.2 ms |
+| | host | 40.8 ms | 0 | 0 (1, 1) | 227.3 ms | 2073.6 ms |
+| | engine vs host | 1.57× | | | 2.32× | 1.00× |
 
-The 64 / 64 row was read again in a window of its own; the first window's
-engine arm was disturbed (kept-prefix update 155.8 ms).
+The first two rows were read twice and the second reading is given (each
+run started once the machine's load had settled); the first read the engine
+within 3% and the host within about 8% of it (the host at 8 / 4: rollout
+61.5 ms, updates 92.2 and 239.3 ms; at 32 / 8: updates 94.2 and 379.4 ms). The 64 / 64 row was
+read twice as well: 96.8 against 227.6 ms with the prefix kept, 2090.6
+against 2086.1 ms recomputed.
 
-With a LoRA adapter over the action expert (engine, 32 / 32): rollout 27.8 ms
-per sample, replay 0 of 460 800, update 80.4 ms with the prefix kept and
-872.1 ms recomputed.
+With a LoRA adapter over the action expert (engine, 32 / 32): rollout 26.7 ms
+per sample, replay 0 of 460 800, update 57.3 ms with the prefix kept and
+839.0 ms recomputed.
+
+The on-policy loop's pieces in the form the LIBERO example runs
+(`tools/pi05/policy_bench.py`: two camera slots, 40 text tokens, five sampler steps
+with one stochastic step and the trace, a fine-tuned checkpoint, micro-batches
+of 64 transitions; each piece synchronized, the median of three runs):
+
+| width | prefix | sampler | a decision | per environment | a micro-batch: rows, forward, loss, backward | per transition | clip and AdamW |
+|---|---|---|---|---|---|---|---|
+| 8 | 114.3 ms | 15.7 ms | 130.3 ms | 16.3 ms | | | |
+| 32 | 414.6 ms | 27.5 ms | 443.2 ms | 13.9 ms | 30.6 ms = 1.07 + 9.71 + 0.08 + 19.77 | 0.48 ms | 8.8 ms |
+| 64 | 824.8 ms | 42.3 ms | 868.1 ms | 13.6 ms | 30.7 ms | 0.48 ms | 8.8 ms |
+
+A decision is the prefix, the sampler and the records' export; the prefix
+pass runs the rows that hold tokens (section 3), here at most 24 of the 40
+text columns. A micro-batch's records come straight from the store's rows.
 
 Reading:
 
 - **Replay.** The engine's log-ratio is exactly zero at every size. The
   host's is zero when the minibatch is the rollout's width, and nonzero
   otherwise (rms 0.10 per transition from width 8 to minibatches of 4, 0.02
-  to 0.03 from 32 to 8, ratios out to 0.80 and 1.28), with its own key/value
+  to 0.03 from 32 to 8, ratios out to 0.79 and 1.29), with its own key/value
   cache or without it.
-- **Rollout.** 1.5× the host at widths 32 and 64 and more at 8. A rollout
-  is 85% prefix at width 32, and the prefix is the training forward's
+- **Rollout.** 1.6× the host at widths 32 and 64 and 1.9× at 8. A rollout
+  is 83% prefix at width 32, and the prefix is the training forward's
   language-model half: its MLP GEMMs run at 82% of the device's bf16 peak,
   the same library in both engines, so what the engine gains is the rest
   (fused attention in the tower, fused norms and activations, no framework
-  between kernels, the ten velocity steps).
+  between kernels, the rows without a token left out, the ten velocity
+  steps).
 - **The cost of invariance.** None from the reference width up: at 8, 32
   and 64 samples the pinned algorithms are the heuristic's own or as fast.
   Below it the action expert's 50-row GEMMs and the attention products run
-  an algorithm chosen for a wider call: 1.3× at two samples, 1.4× at one.
+  an algorithm chosen for a wider call: 1.2× at two samples, 1.4× at one.
   With one fixed row count for every operator, the first form of this
-  schedule, the cost was 1.15× at width 8 and 1.9× for a single sample; in
-  a synchronized profile its largest line was the time conditioning, one
-  row per sample on an algorithm picked for 2048.
+  schedule, the cost is 1.13× at width 8 and 1.9× for a single sample.
 - **Update.** With the prefix kept an update is the action expert alone:
-  1.63 ms per transition at 64, 1.7–1.9× the host given the same structure,
-  and 3× (minibatches of 4) to 18× (64) less than recomputing the prefix.
-  Recomputing it, the engine is 1.5× the host at small minibatches, 1.3× at
-  32 and level with it at 64: that update is the joint training forward,
-  whose cost at this size is the same GEMMs in both.
+  1.28 ms per transition at 64 as a taped evaluation and its backward, 0.48 ms
+  in the loop's micro-batches over their shorter prefix (two cameras, 40 text
+  columns); 2.3× to 3.7× the host given the same structure, and 5× (minibatches of 4) to 21× (64) less than recomputing the
+  prefix. Recomputing it, the engine is 1.8× the host at minibatches of 4,
+  1.6× at 8, 1.3× at 32 and level with it at 64: that update is the joint
+  training forward, whose cost at this size is the same GEMMs in both.
 - **Against the host (sigma-level).** At a host rollout's (x, t) the engine's
   velocity is 3.0e-03 from the host's in relative rms, where the host is
   2.9e-03 from itself with every sample alone and 1.9e-03 on its training

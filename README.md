@@ -177,6 +177,20 @@ choice by choice. Around the algorithm:
   to a framework's evaluation of the same expressions; the buffers live on the
   device through the C ABI; the rest is numpy.
 
+Next to the same loop over openpi's PyTorch model, in one process and
+window on one A800 (synthetic observations, ten sampler steps, the action
+expert training; [docs/POLICY.md](docs/POLICY.md) § 5):
+
+| rollout width / minibatch | rollout, per sample | update on the kept prefix | elements of a fresh rollout the update's forward does not reproduce |
+|---|---|---|---|
+| 8 / 4 | 29.8 ms, **1.9×** | 24.7 ms, **3.7×** | engine 0 of 115 200; host 115 198 |
+| 32 / 8 | 26.0 ms, **1.6×** | 29.1 ms, **3.3×** | engine 0 of 460 800; host 268 265 |
+| 32 / 32 | 26.1 ms, **1.6×** | 57.2 ms, **2.3×** | engine 0; host 0 |
+| 64 / 64 | 25.9 ms, **1.6×** | 97.9 ms, **2.3×** | engine 0; host 0 |
+
+× = the host's time ÷ the engine's. The host reproduces its rollout only
+when the minibatch is the rollout's width; the engine at any width and order.
+
 [examples/ppo_libero.py](examples/ppo_libero.py) is the loop on LIBERO;
 `tests/rl` holds the formula tests (CPU). Usage in
 [docs/USAGE.md](docs/USAGE.md) § 6.
