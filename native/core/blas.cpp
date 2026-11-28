@@ -87,7 +87,18 @@ cublasLtMatrixLayoutOpaque_t* make_layout(DType dtype, int64_t rows, int64_t col
 
 }  // namespace
 
-Blas::Blas(size_t workspace_bytes) : workspace_(workspace_bytes) {
+namespace {
+constexpr size_t kMaxWorkspaceBytes = size_t{1} << 30;  // past this a pinned algorithm's workspace is refused
+}  // namespace
+
+void Blas::grow_workspace(size_t bytes) {
+  const size_t rounded = (bytes + (size_t{16} << 20) - 1) / (size_t{16} << 20) * (size_t{16} << 20);
+  DeviceBuffer larger(rounded);
+  retired_workspaces_.push_back(std::move(workspace_));
+  workspace_ = std::move(larger);
+}
+
+Blas::Blas(size_t workspace_bytes) : selection_workspace_bytes_(workspace_bytes), workspace_(workspace_bytes) {
   check_cublas(cublasLtCreate(&handle_), "cublasLtCreate");
   if (const char* mode = std::getenv("FRT_TRAIN_GEMM_ALGO")) {
     if (std::strcmp(mode, "autotune") == 0) {
@@ -258,7 +269,7 @@ void Blas::pin_reference(Plan& p, const PlanKey& key, int64_t unit) {
     cublasLtMatrixLayoutOpaque_t* out = make_layout(out_dtype, out_rows, ref_rows, out_ld, out_ld * ref_rows, ref_batch);
     cublasLtMatmulPreferenceOpaque_t* preference = nullptr;
     check_cublas(cublasLtMatmulPreferenceCreate(&preference), "cublasLtMatmulPreferenceCreate");
-    const size_t workspace_bytes = workspace_.nbytes();
+    const size_t workspace_bytes = selection_workspace_bytes_;
     check_cublas(cublasLtMatmulPreferenceSetAttribute(preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace_bytes, sizeof(workspace_bytes)),
                  "set max workspace");
     std::vector<cublasLtMatmulHeuristicResult_t> heuristics(algo_rank_ + 1);
@@ -277,12 +288,14 @@ void Blas::pin_reference(Plan& p, const PlanKey& key, int64_t unit) {
   }
   cublasLtMatmulHeuristicResult_t check{};
   const cublasStatus_t status = cublasLtMatmulAlgoCheck(handle_, p.desc, p.first, p.second, p.out, p.out, &it->second->algo, &check);
-  if (status != CUBLAS_STATUS_SUCCESS || check.workspaceSize > workspace_.nbytes()) {
+  if (status != CUBLAS_STATUS_SUCCESS || check.workspaceSize > kMaxWorkspaceBytes) {
     throw std::runtime_error("invariant GEMM: the reference algorithm cannot run a call of " + std::to_string(out_cols) + " rows, batch " +
                              std::to_string(batch) + " (" + std::to_string(out_rows) + " outputs per row, cublas status " +
-                             std::to_string(static_cast<int>(status)) + ", workspace " + std::to_string(check.workspaceSize) + " of " +
-                             std::to_string(workspace_.nbytes()) + " bytes); no fallback");
+                             std::to_string(static_cast<int>(status)) + ", workspace " + std::to_string(check.workspaceSize) + " of at most " +
+                             std::to_string(kMaxWorkspaceBytes) + " bytes); no fallback");
   }
+  // the pinned algorithm is the call's whatever it needs: a long call's workspace can exceed the one it was chosen under
+  if (check.workspaceSize > workspace_.nbytes()) grow_workspace(check.workspaceSize);
   p.algo = it->second->algo;
   p.candidates.clear();
   p.tuned = true;
@@ -291,7 +304,7 @@ void Blas::pin_reference(Plan& p, const PlanKey& key, int64_t unit) {
     constexpr int kCandidates = 16;
     cublasLtMatmulPreferenceOpaque_t* preference = nullptr;
     check_cublas(cublasLtMatmulPreferenceCreate(&preference), "cublasLtMatmulPreferenceCreate");
-    const size_t workspace_bytes = workspace_.nbytes();
+    const size_t workspace_bytes = selection_workspace_bytes_;
     check_cublas(cublasLtMatmulPreferenceSetAttribute(preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace_bytes, sizeof(workspace_bytes)),
                  "set max workspace");
     std::vector<cublasLtMatmulHeuristicResult_t> ranked(kCandidates);
@@ -300,7 +313,7 @@ void Blas::pin_reference(Plan& p, const PlanKey& key, int64_t unit) {
     cublasLtMatmulPreferenceDestroy(preference);
     for (int i = 0; ranked_status == CUBLAS_STATUS_SUCCESS && i < found; ++i) {
       const cublasLtMatmulHeuristicResult_t& r = ranked[static_cast<size_t>(i)];
-      if (r.state != CUBLAS_STATUS_SUCCESS || r.workspaceSize > workspace_.nbytes()) continue;
+      if (r.state != CUBLAS_STATUS_SUCCESS || r.workspaceSize > selection_workspace_bytes_) continue;
       if (same_sums_control_ == SameSums::kChecked && !same_sums(r.algo, it->second->algo)) continue;
       if (describe_algo(r.algo) != describe_algo(it->second->algo)) {  // (the same configuration: nothing to change)
         p.reference = it->second->algo;
@@ -398,7 +411,7 @@ Blas::Plan& Blas::plan(const PlanKey& key) {
 
   cublasLtMatmulPreferenceOpaque_t* preference = nullptr;
   check_cublas(cublasLtMatmulPreferenceCreate(&preference), "cublasLtMatmulPreferenceCreate");
-  const size_t workspace_bytes = workspace_.nbytes();
+  const size_t workspace_bytes = selection_workspace_bytes_;
   check_cublas(cublasLtMatmulPreferenceSetAttribute(preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace_bytes,
                                                     sizeof(workspace_bytes)),
                "set max workspace");

@@ -7,6 +7,7 @@
 #include <string>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 #include "core/cuda_buffer.h"
 #include "core/tensor.h"
@@ -202,7 +203,13 @@ class Blas {
   SameSums same_sums_control_ = SameSums::kChecked;
   struct Family;
   std::map<PlanKey, std::unique_ptr<Family>> families_;
+  // The library's workspace. An algorithm is chosen under the size the engine was made with (so a choice does not
+  // follow the buffer); a call whose pinned algorithm needs more gets a larger buffer, and the buffers it replaces
+  // stay allocated for the calls already queued or captured with them.
+  void grow_workspace(size_t bytes);
+  size_t selection_workspace_bytes_ = 0;
   DeviceBuffer workspace_;
+  std::vector<DeviceBuffer> retired_workspaces_;
   DeviceBuffer tune_out_;  // autotune: scratch output when the call accumulates into its output
   std::map<std::pair<PlanKey, int64_t>, std::unique_ptr<Plan>> plans_;  // by call shape and rows per sample
 };
