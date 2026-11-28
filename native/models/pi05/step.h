@@ -306,8 +306,9 @@ class Step {
                        const CaptureFn& capture, const ForwardHooks& hooks);
   // The policy schedule's layer halves: the language model's half over the prefix rows (keys and values into
   // `policy`), and the action expert's half over the action rows against them.
+  // `valid` ([batch, rows] bytes): the rows that hold a token; the others' keys and values are stored as zeros
   void policy_vlm_layer(const DTensor& prefix_in, DTensor& prefix_out, int64_t layer, const DTensor& mask_p, const DTensor& cos_p,
-                        const DTensor& sin_p, PolicyState& policy);
+                        const DTensor& sin_p, PolicyState& policy, const DTensor* valid = nullptr);
   void policy_expert_layer(const DTensor& suffix_in, DTensor& suffix_out, int64_t layer, const DTensor& dense_condition, PolicyState& policy,
                            JointCache* keep = nullptr);
   void policy_allocate(int64_t batch, PolicyState& policy, bool zero_keys = true);  // the state's tensors (keys and values zeroed)

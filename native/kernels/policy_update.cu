@@ -75,6 +75,15 @@ __global__ void gather_row_spans_kernel(Word* dst, int64_t dst_pitch, const Word
 }
 
 template <typename Word>
+__global__ void copy_tokens_where_kernel(Word* dst, int64_t dst_len, const Word* src, int64_t src_len, const uint8_t* valid, int64_t tokens, int64_t width,
+                                         int64_t count) {
+  const int64_t i = index_of();
+  if (i >= count) return;
+  const int64_t row = i / width, at = i - row * width, b = row / tokens, t = row - b * tokens;
+  dst[(b * dst_len + t) * width + at] = valid[row] ? src[(b * src_len + t) * width + at] : Word{};
+}
+
+template <typename Word>
 __global__ void scatter_rows_kernel(Word* dst, const Word* src, const int64_t* rows, int64_t width, int64_t count) {
   const int64_t i = index_of();
   if (i >= count) return;
@@ -256,6 +265,19 @@ void gather_row_spans(void* dst, int64_t dst_pitch, const void* src, int64_t src
     break;
   }
   check_launch("gather_row_spans");
+}
+
+void copy_tokens_where(void* dst, int64_t dst_len, const void* src, int64_t src_len, const uint8_t* valid, int64_t count, int64_t width, int64_t batch) {
+  if (batch == 0 || count == 0 || width == 0) return;
+  if (aligned(dst, width, 16) && aligned(src, width, 16)) {
+    copy_tokens_where_kernel<Word16><<<grid_for(batch * count * (width / 16)), kThreads, 0, stream()>>>(
+        static_cast<Word16*>(dst), dst_len, static_cast<const Word16*>(src), src_len, valid, count, width / 16, batch * count * (width / 16));
+  } else {
+    copy_tokens_where_kernel<uint8_t><<<grid_for(batch * count * width), kThreads, 0, stream()>>>(static_cast<uint8_t*>(dst), dst_len,
+                                                                                               static_cast<const uint8_t*>(src), src_len, valid, count, width,
+                                                                                               batch * count * width);
+  }
+  check_launch("copy_tokens_where");
 }
 
 void scatter_rows(void* dst, const void* src, const int64_t* rows, int64_t n, int64_t width) {

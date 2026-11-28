@@ -46,6 +46,25 @@ const int64_t kMlpChunkSamples = [] {
 
 // The policy schedule's prefix runs the same MLP over this many samples at a time under invariant GEMM algorithms
 // (FRT_TRAIN_POLICY_MLP_CHUNK_SAMPLES overrides; never fewer than the training forward's chunk).
+// The policy schedule's prefix pass over the text columns up to the batch's last valid one (the columns behind it are
+// padding in every sample: no row reads them, and their keys and values are stored as zeros). "all" computes every
+// column, as the training forward without dynamic text does.
+const bool kPolicyValidTextRows = [] {
+  const char* env = std::getenv("FRT_TRAIN_POLICY_TEXT_ROWS");
+  if (!env || std::string(env) == "valid") return true;
+  if (std::string(env) == "all") return false;
+  throw std::runtime_error("FRT_TRAIN_POLICY_TEXT_ROWS must be valid or all");
+}();
+
+// The rows of that pass are rounded up to a multiple of this (a few padding columns kept): the products' row count.
+const int64_t kPolicyRowMultiple = [] {
+  const char* env = std::getenv("FRT_TRAIN_POLICY_ROW_MULTIPLE");
+  if (!env) return int64_t{1};
+  const long value = std::strtol(env, nullptr, 10);
+  if (value < 1) throw std::runtime_error("FRT_TRAIN_POLICY_ROW_MULTIPLE must be a positive integer");
+  return static_cast<int64_t>(value);
+}();
+
 const int64_t kPolicyMlpChunkSamples = [] {
   const char* env = std::getenv("FRT_TRAIN_POLICY_MLP_CHUNK_SAMPLES");
   return env ? std::max<int64_t>(1, std::atoll(env)) : int64_t{32};
@@ -2224,47 +2243,54 @@ void Step::backward(const StepInputs& in, const StepState& st, DeviceBuffer& gra
 // rows, logits and probabilities on the same key pitch), so with width-invariant GEMM algorithms the results are the
 // training forward's bits.
 void Step::policy_vlm_layer(const DTensor& prefix_in, DTensor& prefix_out, int64_t layer, const DTensor& mask_p, const DTensor& cos_p,
-                            const DTensor& sin_p, PolicyState& ps) {
-  const int64_t B = prefix_in.shape[0], P = prefix_len(), S = config_.suffix_len, H = kHeads, HD = kHeadDim, DV = kVlmDim, K_A = P + S;
-  const int64_t K_P = key_pitch(), K_P32 = probs_pitch(K_P);
-  DTensor inv_p = alloc(DType::F32, {B * P}), hn_p = alloc(DType::BF16, {B, P, DV});
-  kernels::rms_norm_rows_bf16(u16(prefix_in), param_tensor(layer_name(kVlm, layer, "input_layernorm.weight")), u16(hn_p), f32(inv_p), kEps, B * P, DV);
+                            const DTensor& sin_p, PolicyState& ps, const DTensor* valid_p) {
+  // R rows of every sample are computed (the prefix's, or its rows up to the batch's last valid text column); the keys
+  // and values keep the whole prefix's layout, the rows that hold no token as zeros.
+  const int64_t B = prefix_in.shape[0], R = prefix_in.shape[1], P = prefix_len(), S = config_.suffix_len, H = kHeads, HD = kHeadDim, DV = kVlmDim;
+  const int64_t K_A = P + S, K_P = key_pitch(), K_P32 = probs_pitch(K_P);
+  DTensor inv_p = alloc(DType::F32, {B * R}), hn_p = alloc(DType::BF16, {B, R, DV});
+  kernels::rms_norm_rows_bf16(u16(prefix_in), param_tensor(layer_name(kVlm, layer, "input_layernorm.weight")), u16(hn_p), f32(inv_p), kEps, B * R, DV);
   {  // keys (rotated) and values of the prefix rows, kept for every evaluation
     const size_t mark = arena_.mark();
     DTensor k_p = linear(hn_p, layer_name(kVlm, layer, "self_attn.k_proj"), false, HD);
     DTensor v_p = linear(hn_p, layer_name(kVlm, layer, "self_attn.v_proj"), false, HD);
-    DTensor k_rot = alloc(DType::BF16, {B, P, 1, HD});
-    kernels::rope_bf16(u16(k_p), u16(cos_p), u16(sin_p), u16(k_rot), B, P, 1, HD);
-    copy_tokens(ps.k[layer], K_A, 0, k_rot, P, 0, P, HD, B);
-    copy_tokens(ps.v[layer], K_A, 0, v_p, P, 0, P, HD, B);
+    DTensor k_rot = alloc(DType::BF16, {B, R, 1, HD});
+    kernels::rope_bf16(u16(k_p), u16(cos_p), u16(sin_p), u16(k_rot), B, R, 1, HD);
+    if (valid_p) {
+      kernels::copy_tokens_where(ps.k[layer].data, K_A, k_rot.data, R, valid_p->as<uint8_t>(), R, HD * 2, B);
+      kernels::copy_tokens_where(ps.v[layer].data, K_A, v_p.data, R, valid_p->as<uint8_t>(), R, HD * 2, B);
+    } else {
+      copy_tokens(ps.k[layer], K_A, 0, k_rot, R, 0, R, HD, B);
+      copy_tokens(ps.v[layer], K_A, 0, v_p, R, 0, R, HD, B);
+    }
     arena_.release(mark);
   }
   if (layer == kLayers - 1) return;  // the last layer's prefix output has no reader: only its keys and values are needed
 
-  DTensor att_p = alloc(DType::BF16, {B, P, DV});
+  DTensor att_p = alloc(DType::BF16, {B, R, DV});
   {
     const size_t mark = arena_.mark();
     DTensor q_p = linear(hn_p, layer_name(kVlm, layer, "self_attn.q_proj"), false, H * HD);
-    DTensor q_rot = alloc(DType::BF16, {B, P, H, HD});
-    kernels::rope_bf16(u16(q_p), u16(cos_p), u16(sin_p), u16(q_rot), B, P, H, HD);
+    DTensor q_rot = alloc(DType::BF16, {B, R, H, HD});
+    kernels::rope_bf16(u16(q_p), u16(cos_p), u16(sin_p), u16(q_rot), B, R, H, HD);
     const DType logits_dtype = fp32_attention_logits_ ? DType::F32 : DType::BF16;
     const float att_scale = 1.0f / std::sqrt(static_cast<float>(HD));
-    DTensor logits = alloc(logits_dtype, {B, P * H, K_P}), probs = alloc(DType::BF16, {B, P * H, K_P});
-    blas_.matmul(DType::BF16, logits_dtype, false, q_rot.data, P * H, HD, HD, P * H * HD, true, ps.k[layer].data, K_A, HD, HD, K_A * HD, logits.data,
-                 K_P, P * H * K_P, B);
-    joint_softmax(logits, mask_p.as<uint8_t>(), probs, DTensor{}, att_scale, B, P, H, K_A, K_P, K_P32);
-    blas_.matmul(DType::BF16, false, probs.data, P * H, K_A, K_P, P * H * K_P, false, ps.v[layer].data, K_A, HD, HD, K_A * HD, att_p.data, HD,
-                 P * H * HD, B);
+    DTensor logits = alloc(logits_dtype, {B, R * H, K_P}), probs = alloc(DType::BF16, {B, R * H, K_P});
+    blas_.matmul(DType::BF16, logits_dtype, false, q_rot.data, R * H, HD, HD, R * H * HD, true, ps.k[layer].data, K_A, HD, HD, K_A * HD, logits.data,
+                 K_P, R * H * K_P, B);
+    joint_softmax(logits, mask_p.as<uint8_t>(), probs, DTensor{}, att_scale, B, R, H, K_A, K_P, K_P32);
+    blas_.matmul(DType::BF16, false, probs.data, R * H, K_A, K_P, R * H * K_P, false, ps.v[layer].data, K_A, HD, HD, K_A * HD, att_p.data, HD,
+                 R * H * HD, B);
     arena_.release(mark);
   }
-  DTensor r1 = alloc(DType::BF16, {B, P, DV}), inv2 = alloc(DType::F32, {B * P}), hn2 = alloc(DType::BF16, {B, P, DV});
+  DTensor r1 = alloc(DType::BF16, {B, R, DV}), inv2 = alloc(DType::F32, {B * R}), hn2 = alloc(DType::BF16, {B, R, DV});
   {
     const size_t mark = arena_.mark();
     DTensor o = linear(att_p, layer_name(kVlm, layer, "self_attn.o_proj"), false, DV);
     kernels::add_bf16(u16(prefix_in), u16(o), u16(r1), r1.numel());
     arena_.release(mark);
   }
-  kernels::rms_norm_rows_bf16(u16(r1), param_tensor(layer_name(kVlm, layer, "post_attention_layernorm.weight")), u16(hn2), f32(inv2), kEps, B * P, DV);
+  kernels::rms_norm_rows_bf16(u16(r1), param_tensor(layer_name(kVlm, layer, "post_attention_layernorm.weight")), u16(hn2), f32(inv2), kEps, B * R, DV);
   const ParamView& gate_w = weights_.get(layer_name(kVlm, layer, "mlp.gate_proj.weight"));
   const ParamView& up_w = weights_.get(layer_name(kVlm, layer, "mlp.up_proj.weight"));
   const bool fused = fused_gate_up(gate_w, up_w);
@@ -2276,22 +2302,22 @@ void Step::policy_vlm_layer(const DTensor& prefix_in, DTensor& prefix_out, int64
     const int64_t n = std::min(chunk, B - s0);
     const Blas::SampleScope chunk_samples(blas_, n);
     const size_t mark = arena_.mark();
-    const DTensor x = view(hn2, s0 * P * DV, {n, P, DV});
+    const DTensor x = view(hn2, s0 * R * DV, {n, R, DV});
     DTensor prod;
     if (fused) {
-      DTensor gu = alloc(DType::BF16, {n, P, 2 * kVlmMlp});
-      blas_.linear_bf16(x.data, operand_ptr(gate_w.name), nullptr, gu.data, n * P, DV, 2 * kVlmMlp);
-      prod = alloc(DType::BF16, {n, P, kVlmMlp});
-      kernels::geglu_rows_bf16(u16(gu), u16(gu) + kVlmMlp, 2 * kVlmMlp, u16(prod), kVlmMlp, n * P, kVlmMlp);
+      DTensor gu = alloc(DType::BF16, {n, R, 2 * kVlmMlp});
+      blas_.linear_bf16(x.data, operand_ptr(gate_w.name), nullptr, gu.data, n * R, DV, 2 * kVlmMlp);
+      prod = alloc(DType::BF16, {n, R, kVlmMlp});
+      kernels::geglu_rows_bf16(u16(gu), u16(gu) + kVlmMlp, 2 * kVlmMlp, u16(prod), kVlmMlp, n * R, kVlmMlp);
     } else {
-      DTensor g_pre = alloc(DType::BF16, {n, P, kVlmMlp}), up = alloc(DType::BF16, {n, P, kVlmMlp});
-      blas_.linear_bf16(x.data, operand_ptr(gate_w.name), nullptr, g_pre.data, n * P, DV, kVlmMlp);
-      blas_.linear_bf16(x.data, operand_ptr(up_w.name), nullptr, up.data, n * P, DV, kVlmMlp);
+      DTensor g_pre = alloc(DType::BF16, {n, R, kVlmMlp}), up = alloc(DType::BF16, {n, R, kVlmMlp});
+      blas_.linear_bf16(x.data, operand_ptr(gate_w.name), nullptr, g_pre.data, n * R, DV, kVlmMlp);
+      blas_.linear_bf16(x.data, operand_ptr(up_w.name), nullptr, up.data, n * R, DV, kVlmMlp);
       prod = g_pre;
       kernels::geglu_bf16(u16(g_pre), u16(up), u16(prod), prod.numel());
     }
     DTensor down = linear(prod, layer_name(kVlm, layer, "mlp.down_proj"), false, DV);
-    kernels::add_bf16(u16(view(r1, s0 * P * DV, {n, P, DV})), u16(down), u16(view(prefix_out, s0 * P * DV, {n, P, DV})), n * P * DV);
+    kernels::add_bf16(u16(view(r1, s0 * R * DV, {n, R, DV})), u16(down), u16(view(prefix_out, s0 * R * DV, {n, R, DV})), n * R * DV);
     arena_.release(mark);
   }
 }
@@ -2470,24 +2496,53 @@ void Step::policy_prefix(const StepInputs& in, PolicyState& ps) {
   policy_allocate(B, ps);
   const size_t mark = arena_.mark();
 
+  // The rows computed: every text column, or the columns up to the batch's last valid one (a sample's rows do not
+  // depend on the batch's other rows under the invariant algorithms, and the columns behind hold padding in all).
+  int64_t text_rows = config_.text_tokens;
+  if (kPolicyValidTextRows && blas_.invariant()) {
+    text_rows = 1;
+    for (int64_t b = 0; b < B; ++b) {
+      for (int64_t t = config_.text_tokens - 1; t >= text_rows; --t) {
+        if (in.lang_masks[static_cast<size_t>(b * config_.text_tokens + t)]) {
+          text_rows = t + 1;
+          break;
+        }
+      }
+    }
+  }
+  if (text_rows < config_.text_tokens) {
+    const int64_t rows = P - config_.text_tokens + text_rows;
+    text_rows = std::min(config_.text_tokens, text_rows + (rows + kPolicyRowMultiple - 1) / kPolicyRowMultiple * kPolicyRowMultiple - rows);
+  }
+  const bool cut = text_rows < config_.text_tokens;
+  const int64_t R = P - config_.text_tokens + text_rows;
+  if (std::getenv("FRT_TRAIN_POLICY_ROWS_LOG")) std::fprintf(stderr, "frt policy prefix: %lld of %lld rows\n", static_cast<long long>(R), static_cast<long long>(P));
   // The tower and the embeddings are queued first; the masks and rotary tables (the training step's, one suffix block,
   // split into the prefix rows and the action rows) are built on the host while the device runs them.
-  DTensor mask_p = alloc(DType::U8, {B, P, K_P}), cos_p = alloc(DType::BF16, {B, P, HD}), sin_p = alloc(DType::BF16, {B, P, HD});
-  DTensor valid_p = alloc(DType::U8, {B, P});  // the real prefix tokens (present cameras, valid text): the feature's mean runs over them
+  DTensor mask_p = alloc(DType::U8, {B, R, K_P}), cos_p = alloc(DType::BF16, {B, R, HD}), sin_p = alloc(DType::BF16, {B, R, HD});
+  DTensor valid_p = alloc(DType::U8, {B, R});  // the real prefix tokens (present cameras, valid text): the feature's mean runs over them
   StepState st;
   st.batch = B;
-  st.text_len = text_len_;
-  st.text_ids = {in.lang_tokens.data, {B * text_len_}, DType::I64};  // every text column is kept: the host's ids as they are
+  st.text_len = text_rows;
+  if (cut) {  // the kept columns of the host's ids
+    DTensor ids = alloc(DType::I64, {B * text_rows});
+    kernels::copy_rows(ids.data, text_rows * 8, in.lang_tokens.data, config_.text_tokens * 8, text_rows * 8, B);
+    st.text_ids = ids;
+  } else {
+    st.text_ids = {in.lang_tokens.data, {B * text_len_}, DType::I64};  // every text column is kept: the host's ids as they are
+  }
+  text_len_ = text_rows;  // the embedding's layout: the rows computed
   DTensor prefix = embed_prefix(in, st, nullptr, nullptr, false, {}, {});
+  text_len_ = config_.text_tokens;
   {
     const auto allowed = build_attention_allowed(in.lang_masks, B, config_, text_len_, 1, 0, in.image_masks);  // [B, K_A, K_A]
     const auto positions = build_position_ids(in.lang_masks, B, config_, text_len_, 1, 0, in.image_masks);     // [B, K_A]
-    std::vector<uint8_t> host_p(static_cast<size_t>(B * P * K_P), 0), host_s(static_cast<size_t>(B * S * K_P), 0);
-    std::vector<uint8_t> host_valid(static_cast<size_t>(B * P), 0);
+    std::vector<uint8_t> host_p(static_cast<size_t>(B * R * K_P), 0), host_s(static_cast<size_t>(B * S * K_P), 0);
+    std::vector<uint8_t> host_valid(static_cast<size_t>(B * R), 0);
     for (int64_t b = 0; b < B; ++b) {
       const uint8_t* rows = allowed.data() + b * K_A * K_A;
-      for (int64_t q = 0; q < P; ++q) host_valid[static_cast<size_t>(b * P + q)] = rows[q * K_A + q];  // a real token attends itself
-      for (int64_t q = 0; q < P; ++q) std::copy_n(rows + q * K_A, K_A, host_p.data() + (b * P + q) * K_P);
+      for (int64_t q = 0; q < R; ++q) host_valid[static_cast<size_t>(b * R + q)] = rows[q * K_A + q];  // a real token attends itself
+      for (int64_t q = 0; q < R; ++q) std::copy_n(rows + q * K_A, K_A, host_p.data() + (b * R + q) * K_P);
       for (int64_t q = 0; q < S; ++q) std::copy_n(rows + (P + q) * K_A, K_A, host_s.data() + (b * S + q) * K_P);
     }
     // a token's table row depends on its position alone: one row per position, computed once, gathered per sample
@@ -2513,20 +2568,22 @@ void Step::policy_prefix(const StepInputs& in, PolicyState& ps) {
     copy_host_to_device(ps.rope_cos.data, cos_host.data(), cos_host.size() * 2);
     copy_host_to_device(ps.rope_sin.data, sin_host.data(), sin_host.size() * 2);
     // the prefix rows and the action rows of the tables, each contiguous for its half's kernels
-    copy_tokens(cos_p, P, 0, ps.rope_cos, K_A, 0, P, HD, B);
-    copy_tokens(sin_p, P, 0, ps.rope_sin, K_A, 0, P, HD, B);
+    copy_tokens(cos_p, R, 0, ps.rope_cos, K_A, 0, R, HD, B);
+    copy_tokens(sin_p, R, 0, ps.rope_sin, K_A, 0, R, HD, B);
     copy_tokens(ps.rope_cos_s, S, 0, ps.rope_cos, K_A, P, S, HD, B);
     copy_tokens(ps.rope_sin_s, S, 0, ps.rope_sin, K_A, P, S, HD, B);
   }
-  DTensor other = alloc(DType::BF16, {B, P, DV});
+  DTensor other = alloc(DType::BF16, {B, R, DV});
   for (int64_t layer = 0; layer < kLayers; ++layer) {
     NvtxRange layer_range("policy.vlm." + std::to_string(layer));
     const size_t layer_mark = arena_.mark();
     if (layer == kLayers - 1) {  // the last hidden state of the prefix: its mean over the real tokens, for a value function
-      kernels::masked_mean_tokens_bf16(u16(prefix), valid_p.as<uint8_t>(), f32(ps.feature), B, P, DV);
+      kernels::masked_mean_tokens_bf16(u16(prefix), valid_p.as<uint8_t>(), f32(ps.feature), B, R, DV);
       ps.has_feature = true;
     }
-    policy_vlm_layer(prefix, other, layer, mask_p, cos_p, sin_p, ps);
+    // with columns cut, the rows without a token (a sample's padding before the batch's last column, an absent camera)
+    // leave zeros in the keys and values, so that a record is its sample's alone
+    policy_vlm_layer(prefix, other, layer, mask_p, cos_p, sin_p, ps, cut ? &valid_p : nullptr);
     arena_.release(layer_mark);
     std::swap(prefix, other);
   }

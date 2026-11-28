@@ -136,6 +136,21 @@ path, neither changing a bit:
 call-by-call evaluation; the replay gate of the loop compares the fused
 rollout with the taped forward in every iteration.
 
+**The prefix pass runs the rows that hold tokens.** A batch's text columns
+behind its last valid one are padding in every sample: no row attends them
+and nothing reads their output. Under the invariant algorithms a row does not
+depend on its call's other rows, so `policy_prefix` computes the language
+model over the rows up to that column and the valid rows are the bits the
+whole layout gives (the schedule, width, replay and update gates above run
+with text of several lengths in one batch). The keys and values keep the whole
+layout; the rows without a token (the columns cut, a sample's own padding
+before them, an absent camera) are stored as zeros, so a record is its
+sample's alone. `FRT_TRAIN_POLICY_TEXT_ROWS=all` computes every column, and
+then stores what the padding rows computed. In the update the rotary backward
+runs over the action rows (the rows written and read with a frozen prefix),
+and `policy_import(store, rows=idx)` takes the records of a micro-batch out
+of a device store in one copy.
+
 **The reference width is a choice of speed.** Width invariance pins every
 operator to the algorithm cuBLASLt picks for it at a reference width (8
 samples unless `gemm_reference_width` says otherwise), and any reference keeps

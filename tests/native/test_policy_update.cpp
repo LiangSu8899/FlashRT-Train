@@ -150,6 +150,35 @@ void test_row_spans(int64_t width, int64_t dst_pitch, int64_t src_pitch, int64_t
          download<uint8_t>(d_out, ref.size()), ref, &control);
 }
 
+// Token rows into another layout where a mask says so, zeros where it does not; the tokens behind `count` untouched.
+void test_tokens_where(int64_t width) {
+  const int64_t batch = 3, src_len = 13, dst_len = 17, count = 11;
+  std::vector<uint8_t> src(static_cast<size_t>(batch * src_len * width)), before(static_cast<size_t>(batch * dst_len * width), 0xa5);
+  for (auto& v : src) v = static_cast<uint8_t>(1 + (rng() % 255));  // never zero: a cleared row shows
+  std::vector<uint8_t> valid(static_cast<size_t>(batch * count));
+  for (auto& v : valid) v = rng() % 3 != 0;
+  valid[0] = 1, valid[1] = 0;
+  std::vector<uint8_t> ref = before;
+  for (int64_t b = 0; b < batch; ++b) {
+    for (int64_t t = 0; t < count; ++t) {
+      uint8_t* row = &ref[(b * dst_len + t) * width];
+      if (valid[b * count + t]) {
+        std::memcpy(row, &src[(b * src_len + t) * width], static_cast<size_t>(width));
+      } else {
+        std::memset(row, 0, static_cast<size_t>(width));
+      }
+    }
+  }
+  Dev d_src = upload(src), d_valid = upload(valid), d_out = upload(before);
+  kernels::copy_tokens_where(d_out.as<void>(), dst_len, d_src.as<void>(), src_len, d_valid.as<uint8_t>(), count, width, batch);
+  std::vector<uint8_t> flipped = valid;
+  flipped[1] = 1;
+  Dev d_flipped = upload(flipped), d_other = upload(before);
+  kernels::copy_tokens_where(d_other.as<void>(), dst_len, d_src.as<void>(), src_len, d_flipped.as<uint8_t>(), count, width, batch);
+  const auto control = download<uint8_t>(d_other, ref.size());
+  expect("token rows copied where valid, zeros elsewhere, " + std::to_string(width) + " bytes a row", download<uint8_t>(d_out, ref.size()), ref, &control);
+}
+
 struct Store {
   int64_t rows, horizon, dims;
   std::vector<float> x, v, x_next, coef;
@@ -480,6 +509,7 @@ int main() {
   test_row_spans(644, 644, 1604, 320);      // 4-byte words
   test_row_spans(6400, 6400, 16000, 3202);  // a source that is not aligned: bytes
   test_row_spans(7, 9, 31, 5);
+  for (int64_t width : {512, 6}) test_tokens_where(width);
   test_log_prob(10, 7);
   test_log_prob(10, 32);
   test_log_prob(1, 1);
