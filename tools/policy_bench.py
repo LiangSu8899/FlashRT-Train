@@ -7,7 +7,9 @@ it):
   prefix      the observation's prefix (vision tower and language model), and its feature
   sampler     the scheduled sampler with one stochastic step and the trace
   export      the prefix records into a store
-  import      a micro-batch's records back as the kept prefix
+  fetch       a micro-batch's records gathered out of the store
+  import      gathered records back as the kept prefix
+  rows        the same kept prefix straight from the store's rows (what the update does: instead of fetch + import)
   forward     the action expert's forward at the recorded points, kept for the backward
   loss        the surrogate and its gradient at the velocity
   backward    the action expert's backward
@@ -157,7 +159,7 @@ def main():
     norms = []
 
     def backward_and_all():  # a backward needs its own forward: the pieces before it run untimed inside
-        trainer.policy_import(staged)
+        trainer.policy_import(records, rows=rows_dev)
         forward()
         loss()
         trainer.synchronize()
@@ -168,6 +170,9 @@ def main():
 
     timed("fetch", fetch)
     timed("import", lambda: trainer.policy_import(staged))
+    forward()
+    digests["update velocity, gathered records"] = digest(v.numpy())
+    timed("rows", lambda: trainer.policy_import(records, rows=rows_dev))
     timed("forward", forward)
     timed("loss", loss)
     digests["update velocity"], digests["cotangent"] = digest(v.numpy()), digest(cot.numpy())
@@ -195,11 +200,11 @@ def main():
     digests["parameters"] = parameters.hexdigest()[:12]
     print(f"width {W}, micro-batch {m}, {args.cameras} camera slots, {args.steps} sampler steps, GEMM algorithms {args.gemm_algo}"
           f"{', sampler graph' if args.graph else ''}; median of {args.repeats} (min .. max), ms", flush=True)
-    for name in ("prefix", "sampler", "export", "fetch", "import", "forward", "loss", "backward", "step"):
+    for name in ("prefix", "sampler", "export", "fetch", "import", "rows", "forward", "loss", "backward", "step"):
         s = times[name]
         print(f"  {name:9s} {statistics.median(s):9.3f}  ({min(s):.3f} .. {max(s):.3f})", flush=True)
     decision = sum(statistics.median(times[name]) for name in ("prefix", "sampler", "export"))
-    micro = sum(statistics.median(times[name]) for name in ("fetch", "import", "forward", "loss", "backward"))
+    micro = sum(statistics.median(times[name]) for name in ("rows", "forward", "loss", "backward"))
     print(f"  a decision {decision:.2f} ms = {decision / W:.3f} ms per environment; a micro-batch {micro:.2f} ms = {micro / m:.3f} ms per transition", flush=True)
     print("  digests: " + "; ".join(f"{name} {value}" for name, value in digests.items()), flush=True)
     return 0

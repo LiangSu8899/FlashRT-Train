@@ -314,8 +314,8 @@ policy.set_policy_graph(True)                                          # optiona
 policy.policy_prefix(images, lang_tokens, lang_masks)                  # bf16 images, as for a step
 policy.policy_sample(noise, actions, steps=10, sigma=sigma, step_noise=eps, trace_x=xs, trace_v=vs)
 policy.policy_export(records)                                          # uint8 [W, policy.policy_record_bytes()]: the replay buffer's share
-# update: the records of a minibatch's transitions, any size and order
-policy.policy_import(records[idx].contiguous())
+# update: the records of a minibatch's transitions, any size and order (idx: device int64 rows of the store)
+policy.policy_import(records, rows=idx)
 policy.policy_forward_kept(x, t, v)                                    # v == the rollout's velocity of these transitions, bit for bit
 loss = host_loss(v_leaf := v.clone().requires_grad_(), ...); loss.backward()
 policy.policy_backward(v_leaf.grad.contiguous()); policy.optimizer_step(lr)

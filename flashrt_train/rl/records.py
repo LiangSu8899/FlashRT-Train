@@ -147,6 +147,14 @@ class Records:
         self._units(out, n, self.bytes).put(self._map(n), self._units(stored, n, self.stored))
         return out
 
+    def to_policy(self, idx, scratch=None) -> None:
+        """Makes the records of rows `idx` the trainer's kept prefix: straight from the store's rows when they are whole
+        records on the device, else through `scratch` (an array [n, record bytes], made here when None)."""
+        if self.in_place:
+            self.trainer.policy_import(self.data, rows=idx)
+        else:
+            self.trainer.policy_import(self.get(idx, scratch))
+
     def _from_host(self, rows: np.ndarray, dst):
         """Rows of a host store into a device array: gathered into page-locked staging, then one copy."""
         n = len(rows)

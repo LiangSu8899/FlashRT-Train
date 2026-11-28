@@ -129,6 +129,27 @@ void test_rows(int64_t width) {
   expect("rows scattered back, " + std::to_string(width) + " bytes a row", download<uint8_t>(d_back, src.size()), src, &cleared);
 }
 
+// A part of each picked record into rows of another pitch (what a record import does per tensor).
+void test_row_spans(int64_t width, int64_t dst_pitch, int64_t src_pitch, int64_t offset) {
+  const int64_t store = 23, n = 9;
+  std::vector<uint8_t> src(static_cast<size_t>(store * src_pitch)), before(static_cast<size_t>(n * dst_pitch), 0xa5);
+  for (auto& v : src) v = static_cast<uint8_t>(rng() & 255);
+  std::vector<int64_t> rows(static_cast<size_t>(n));
+  for (int64_t r = 0; r < n; ++r) rows[r] = (r * 5 + 2) % store;  // distinct
+  std::vector<uint8_t> ref = before;
+  for (int64_t r = 0; r < n; ++r) std::memcpy(&ref[r * dst_pitch], &src[rows[r] * src_pitch + offset], static_cast<size_t>(width));
+  Dev d_src = upload(src), d_rows = upload(rows), d_out = upload(before);
+  kernels::gather_row_spans(d_out.as<void>(), dst_pitch, d_src.as<uint8_t>() + offset, src_pitch, d_rows.as<int64_t>(), n, width);
+  std::vector<int64_t> shifted = rows;
+  shifted[n - 1] = (rows[n - 1] + 1) % store;
+  Dev d_shifted = upload(shifted), d_other = upload(before);
+  kernels::gather_row_spans(d_other.as<void>(), dst_pitch, d_src.as<uint8_t>() + offset, src_pitch, d_shifted.as<int64_t>(), n, width);
+  const auto control = download<uint8_t>(d_other, ref.size());
+  expect("spans of picked rows, " + std::to_string(width) + " of " + std::to_string(src_pitch) + " bytes at " + std::to_string(offset) + " into rows of " +
+             std::to_string(dst_pitch),
+         download<uint8_t>(d_out, ref.size()), ref, &control);
+}
+
 struct Store {
   int64_t rows, horizon, dims;
   std::vector<float> x, v, x_next, coef;
@@ -454,6 +475,11 @@ int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   test_images();
   for (int64_t width : {1, 4, 6, 16, 6400, 6404}) test_rows(width);
+  test_row_spans(6400, 6400, 16000, 3200);  // 16-byte words
+  test_row_spans(6400, 6416, 16000, 3200);
+  test_row_spans(644, 644, 1604, 320);      // 4-byte words
+  test_row_spans(6400, 6400, 16000, 3202);  // a source that is not aligned: bytes
+  test_row_spans(7, 9, 31, 5);
   test_log_prob(10, 7);
   test_log_prob(10, 32);
   test_log_prob(1, 1);

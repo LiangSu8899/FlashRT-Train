@@ -237,7 +237,8 @@ class Step {
   // records: device [B, policy_record_bytes()]. export copies the kept prefix out; import builds `policy` from records
   // of any batch and order (its tensors allocated first, like policy_prefix).
   void policy_export(const PolicyState& policy, void* records) const;
-  void policy_import(int64_t batch, const void* records, PolicyState& policy);
+  // `rows` (device int64 [batch]): records is then a store and the batch its records rows[0 .. batch - 1], one copy
+  void policy_import(int64_t batch, const void* records, PolicyState& policy, const int64_t* rows = nullptr);
 
   // In-graph parameters the last backward found no producer for: their gradient was zeroed (a tied head stored as its
   // own tensor, for instance). Empty for the pi05 checkpoints the engine is validated on.
@@ -309,7 +310,7 @@ class Step {
                         const DTensor& sin_p, PolicyState& policy);
   void policy_expert_layer(const DTensor& suffix_in, DTensor& suffix_out, int64_t layer, const DTensor& dense_condition, PolicyState& policy,
                            JointCache* keep = nullptr);
-  void policy_allocate(int64_t batch, PolicyState& policy);  // the state's tensors (keys and values zeroed)
+  void policy_allocate(int64_t batch, PolicyState& policy, bool zero_keys = true);  // the state's tensors (keys and values zeroed)
   bool policy_fused_ = default_policy_fused();  // rollouts through the fused boundaries (FRT_TRAIN_POLICY_FUSED=0: the unfused calls)
   std::vector<uint16_t> policy_rope_cos_, policy_rope_sin_;  // host: the rotary table row of every position [positions, 256]
   void* param(const std::string& name) const;

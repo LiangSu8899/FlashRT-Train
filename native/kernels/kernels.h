@@ -524,6 +524,10 @@ void layer_norm_backward_f32(const float* x, const float* mean, const float* inv
 // RoPE backward; grad_in must not alias grad_out.
 void rope_backward_bf16(const uint16_t* grad_out, const uint16_t* cos, const uint16_t* sin, uint16_t* grad_in, int64_t batch,
                         int64_t len, int64_t heads, int64_t head_dim);
+// The same over tokens [first, first + count) of every sample of the [batch, len] layout: those tokens' bits, the
+// others of grad_in left as they were (written too when the operands are not 16-byte aligned).
+void rope_backward_tokens_bf16(const uint16_t* grad_out, const uint16_t* cos, const uint16_t* sin, uint16_t* grad_in, int64_t batch, int64_t len,
+                               int64_t heads, int64_t head_dim, int64_t first, int64_t count);
 // Softmax backward with the fp32 probabilities recomputed from logits exactly as in the forward;
 // grad_logits = scale * p * (dp - sum(p * dp)). grad_logits may alias grad_probs.
 void masked_softmax_backward_bf16(const uint16_t* logits, const uint8_t* allowed, const uint16_t* grad_probs,
@@ -792,6 +796,8 @@ void causal_conv_silu_backward_bf16(const CausalConvBackward& p);
 void images_u8_to_bf16(const uint8_t* src, uint16_t* dst, int64_t batch, int64_t height, int64_t width);
 // Rows of `width` bytes by device indices: dst[r] = src[rows[r]] and dst[rows[r]] = src[r], r < n.
 void gather_rows(void* dst, const void* src, const int64_t* rows, int64_t n, int64_t width);
+// dst row i ([n] rows dst_pitch bytes apart) = the first `width` bytes of src row rows[i] (rows src_pitch bytes apart)
+void gather_row_spans(void* dst, int64_t dst_pitch, const void* src, int64_t src_pitch, const int64_t* rows, int64_t n, int64_t width);
 void scatter_rows(void* dst, const void* src, const int64_t* rows, int64_t n, int64_t width);
 // The Gaussian log-probability of a transition x' ~ N(a x + b v, s^2), element by element over the first `horizon`
 // actions and `dims` dimensions of [all_horizon, all_dims]: out [n, horizon, dims] =

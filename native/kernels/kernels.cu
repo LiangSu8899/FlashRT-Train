@@ -1809,6 +1809,32 @@ __global__ void k_rope_bwd_vec(const uint16_t* grad_out, const uint16_t* cos, co
   Vec16<uint16_t>::store(grad_in + i, g);
 }
 
+// k_rope_bwd_vec over tokens [first, first + count) of every sample (the same loads, products and sum per element)
+__global__ void k_rope_bwd_tokens_vec(const uint16_t* grad_out, const uint16_t* cos, const uint16_t* sin, uint16_t* grad_in, int64_t len,
+                                      int64_t heads, int64_t head_dim, int64_t first, int64_t count, int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  const int64_t per_token = heads * head_dim, per_sample = count * per_token;
+  const int64_t b = (j * 8) / per_sample, within = (j * 8) % per_sample;
+  const int64_t l = first + within / per_token;
+  const int64_t i = (b * len + l) * per_token + within % per_token;
+  const int64_t d = i % head_dim;
+  const int64_t half = head_dim / 2;
+  const int64_t t = (b * len + l) * head_dim;
+  const bool low = d < half;
+  float g[8], gr[8], c[8], s[8];
+  Vec16<uint16_t>::load(grad_out + i, g);
+  Vec16<uint16_t>::load(grad_out + (low ? i + half : i - half), gr);
+  Vec16<uint16_t>::load(cos + t + d, c);
+  Vec16<uint16_t>::load(sin + t + (low ? d + half : d - half), s);
+  for (int k = 0; k < 8; ++k) {
+    const float direct = g[k] * c[k];
+    const float rotated = low ? gr[k] * s[k] : -gr[k] * s[k];
+    g[k] = direct + rotated;
+  }
+  Vec16<uint16_t>::store(grad_in + i, g);
+}
+
 // d gate = sum over the sequence of (grad_out * y): the host forms the bf16 product tensor and reduces it, so each
 // product rounds to bf16 before the sum (the sum accumulates in fp32 there; in double here, below bf16 resolution).
 __global__ void k_gated_residual_bwd_gate(const uint16_t* grad_out, const uint16_t* y, uint16_t* grad_gate, int64_t len,
@@ -2498,6 +2524,16 @@ void rope_backward_bf16(const uint16_t* grad_out, const uint16_t* cos, const uin
     return;
   }
   FRT_LAUNCH(k_rope_bwd, batch * len * heads * head_dim, grad_out, cos, sin, grad_in, len, heads, head_dim);
+}
+
+void rope_backward_tokens_bf16(const uint16_t* grad_out, const uint16_t* cos, const uint16_t* sin, uint16_t* grad_in, int64_t batch, int64_t len,
+                               int64_t heads, int64_t head_dim, int64_t first, int64_t count) {
+  if (first < 0 || count < 0 || first + count > len) throw std::runtime_error("rope_backward_tokens_bf16: tokens outside the sequence");
+  if (head_dim % 16 == 0 && aligned_to(grad_out, 16) && aligned_to(cos, 16) && aligned_to(sin, 16) && aligned_to(grad_in, 16)) {
+    FRT_LAUNCH(k_rope_bwd_tokens_vec, batch * count * heads * head_dim / 8, grad_out, cos, sin, grad_in, len, heads, head_dim, first, count);
+    return;
+  }
+  rope_backward_bf16(grad_out, cos, sin, grad_in, batch, len, heads, head_dim);  // every token: the ones asked for among them
 }
 
 void masked_softmax_backward_bf16(const uint16_t* logits, const uint8_t* allowed, const uint16_t* grad_probs,

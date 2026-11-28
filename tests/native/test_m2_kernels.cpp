@@ -274,6 +274,23 @@ void test_attention() {
           ref[i] = S(direct + rotated);
         }
   check_codes("rope_backward", dgx.download(), ref, 0);
+  {  // a token range of every sample: those tokens' codes, the other tokens of the output left as they were
+    const int64_t first = 19, count = len - first;
+    const std::vector<uint16_t> before(dy.size(), 0x7e00);
+    std::vector<uint16_t> part = before;
+    for (int64_t b = 0; b < batch; ++b) {
+      std::copy_n(ref.begin() + (b * len + first) * heads * hd, count * heads * hd, part.begin() + (b * len + first) * heads * hd);
+    }
+    Dev<uint16_t> dpart(before);
+    kernels::rope_backward_tokens_bf16(ddy.ptr(), dcs.ptr(), dsn.ptr(), dpart.ptr(), batch, len, heads, hd, first, count);
+    const auto got = dpart.download();
+    check_codes("rope_backward over a token range", got, part, 0);
+    Dev<uint16_t> dother(before);  // the control: the range one token earlier is another output
+    kernels::rope_backward_tokens_bf16(ddy.ptr(), dcs.ptr(), dsn.ptr(), dother.ptr(), batch, len, heads, hd, first - 1, count);
+    const bool moved = dother.download() != part;
+    std::printf("[%s] rope_backward over a token range: the control (another range) differs\n", moved ? "PASS" : "FAIL");
+    if (!moved) ++failures;
+  }
 
   const int64_t q_len = 9, k_len = 1202;
   const float scale = 1.0f / 16.0f;

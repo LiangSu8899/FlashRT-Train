@@ -1401,14 +1401,14 @@ int frt_policy_export_prefix(frt_trainer* trainer, void* records) {
   }
 }
 
-int frt_policy_import_prefix(frt_trainer* trainer, int64_t batch, const void* records) {
-  if (!trainer || !records) return fail("trainer and records are required");
+namespace {
+int policy_import(frt_trainer* trainer, int64_t batch, const void* records, const int64_t* rows) {
   try {
     trainer->make_current();
     trainer->policy_release();
     trainer->policy_mark = trainer->arena->mark();
     try {
-      trainer->step->policy_import(batch, records, trainer->policy);
+      trainer->step->policy_import(batch, records, trainer->policy, rows);
     } catch (...) {
       trainer->policy = PolicyState{};
       trainer->arena->release(trainer->policy_mark);
@@ -1420,6 +1420,17 @@ int frt_policy_import_prefix(frt_trainer* trainer, int64_t batch, const void* re
   } catch (const std::exception& e) {
     return fail(e.what());
   }
+}
+}  // namespace
+
+int frt_policy_import_prefix(frt_trainer* trainer, int64_t batch, const void* records) {
+  if (!trainer || !records) return fail("trainer and records are required");
+  return policy_import(trainer, batch, records, nullptr);
+}
+
+int frt_policy_import_rows(frt_trainer* trainer, int64_t batch, const void* records, const int64_t* rows) {
+  if (!trainer || !records || !rows) return fail("trainer, records and rows are required");
+  return policy_import(trainer, batch, records, rows);
 }
 
 int frt_policy_forward_kept(frt_trainer* trainer, const float* x, const float* time, float* v) {

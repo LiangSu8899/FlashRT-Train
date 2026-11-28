@@ -1,7 +1,8 @@
 """The likelihood-ratio update on the rollout's own arithmetic: PPO over the scored flow-SDE transition.
 
-The rollout's prefix records come back through `Trainer.policy_import` and the action expert alone runs forward and
-backward (`policy_forward_kept` / `policy_backward`). The loss between them is the engine's own arithmetic too
+The rollout's prefix records come back through `Trainer.policy_import` (straight from the store's rows when it is on
+the device) and the action expert alone runs forward and backward (`policy_forward_kept` / `policy_backward`). The
+loss between them is the engine's own arithmetic too
 (`Trainer.flow_ppo_backward`: the transition's log-probability, the clipped surrogate, its gradient at the velocity),
 stated operation by operation; `surrogate` below is the same formula on the host, for the tests and for a reader. With
 the engine's invariant GEMM algorithms the forward returns the rollout's velocity bit for bit, so before a parameter
@@ -85,8 +86,9 @@ class Transitions:
         """A micro-batch's device arrays, kept and reused: x, the velocity, the gradient at it, the records."""
         if self._held is None or self._held["m"] < m:
             t, chunk = self.trainer, (m, *self.buffer.x.shape[1:])
-            self._held = {"m": m, "x": device.Array(t, chunk), "v": device.Array(t, chunk), "cotangent": device.Array(t, chunk),
-                          "records": device.Array(t, (m, self.records.bytes), np.uint8)}
+            # the records' scratch only where a store's rows are not whole records on the device
+            scratch = None if self.records.in_place else device.Array(t, (m, self.records.bytes), np.uint8)
+            self._held = {"m": m, "x": device.Array(t, chunk), "v": device.Array(t, chunk), "cotangent": device.Array(t, chunk), "records": scratch}
         return self._held
 
     def forward(self, rows, rows_host):
@@ -95,9 +97,7 @@ class Transitions:
         phases, m = self.phases, len(rows)
         held = self._arrays(m)
         phases.start()
-        keep = self.records.get(rows, held["records"][:m])
-        phases.lap("record fetch")
-        self.trainer.policy_import(keep)
+        self.records.to_policy(rows, None if held["records"] is None else held["records"][:m])
         phases.lap("record import")
         x = self.buffer.x.take(rows, out=held["x"][:m])
         v = held["v"][:m]

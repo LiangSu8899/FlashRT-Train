@@ -180,6 +180,7 @@ C ABI 20 (`native/api/flashrt_train.h`), wrapped by `flashrt_train.native.Traine
 | `policy_prefix_features(out)` | per observation, the mean over its real prefix tokens of the last hidden state the schedule computes: a value function's input (no gradient with the prefix frozen) |
 | `set_policy_graph(on)` | `policy_sample`'s steps as one device graph, captured on the second rollout at a layout and replayed after that: the same bits |
 | `policy_export(records)` / `policy_import(records)` | the kept prefix out as records; records of any batch and order in |
+| `policy_import(store, rows=idx)` | the same from a store on the device: its records `idx` in that order, one copy instead of a gather and an import |
 | `policy_forward_kept(x, t, v)` | the update's forward against the kept prefix (objective "policy", frozen prefix forms) |
 | `policy_forward(images, lang_tokens, lang_masks, x, t, v)` | the update's forward from the observation (any form) |
 | `policy_backward(d_v)` then `optimizer_step(lr)` | the backward from the host's d loss / d v; the loss is the host's (PPO surrogate, weighted regression, anything of v) |

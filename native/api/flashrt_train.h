@@ -278,6 +278,9 @@ int frt_policy_release(frt_trainer* trainer);
 int64_t frt_policy_record_bytes(const frt_trainer* trainer);
 int frt_policy_export_prefix(frt_trainer* trainer, void* records);
 int frt_policy_import_prefix(frt_trainer* trainer, int64_t batch, const void* records);
+/* The same from a store: `records` is device memory of records frt_policy_record_bytes() apart and the kept prefix
+   becomes its records rows[0 .. batch - 1] (device int64), in that order, without a gathered copy in between. */
+int frt_policy_import_rows(frt_trainer* trainer, int64_t batch, const void* records, const int64_t* rows);
 
 /* The on-policy update (a trainer created with objective "policy"): the training forward at the host's x
    (frt_step_inputs::actions, in actions_dtype) and times, its velocity into v (device f32 [B, suffix_len, A]); the host

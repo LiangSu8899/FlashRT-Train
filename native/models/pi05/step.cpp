@@ -1437,8 +1437,13 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
     arena_.release(mark);
   }
   DTensor d_q_all = alloc(DType::BF16, {B, J, H, HD}), d_k_all = alloc(DType::BF16, {B, J, 1, HD});
-  kernels::rope_backward_bf16(u16(d_q_rot), u16(st.rope_cos), u16(st.rope_sin), u16(d_q_all), B, J, H, HD);
-  kernels::rope_backward_bf16(u16(d_k_rot), u16(st.rope_cos), u16(st.rope_sin), u16(d_k_all), B, J, 1, HD);
+  if (vlm) {
+    kernels::rope_backward_bf16(u16(d_q_rot), u16(st.rope_cos), u16(st.rope_sin), u16(d_q_all), B, J, H, HD);
+    kernels::rope_backward_bf16(u16(d_k_rot), u16(st.rope_cos), u16(st.rope_sin), u16(d_k_all), B, J, 1, HD);
+  } else {  // the action tokens' rows alone were written above and are read below
+    kernels::rope_backward_tokens_bf16(u16(d_q_rot), u16(st.rope_cos), u16(st.rope_sin), u16(d_q_all), B, J, H, HD, P, J - P);
+    kernels::rope_backward_tokens_bf16(u16(d_k_rot), u16(st.rope_cos), u16(st.rope_sin), u16(d_k_all), B, J, 1, HD, P, J - P);
+  }
 
   // ---- VLM input branch ----
   if (vlm) {
@@ -1968,7 +1973,10 @@ void Step::backward(const StepInputs& in, const StepState& st, DeviceBuffer& gra
   objective_.loss_backward(in, st.pi, d_pi, st.loss_mask, st.loss_count);
   const DType sd = f32_stream_ ? DType::F32 : DType::BF16;  // the VLM's residual streams
   DTensor d_suffix = zeros(DType::BF16, {B, blocks_ * S, DE});
-  DTensor d_prefix = zeros(sd, {B, P, DV});
+  // the prefix rows' gradient: read by the layers that walk the language model and by what lies below the prefix
+  bool prefix_read = capture || prefix_grad_ || soft_len() > 0;
+  for (int64_t layer = 0; layer < kLayers; ++layer) prefix_read = prefix_read || vlm_backward_[layer];
+  DTensor d_prefix = prefix_read ? zeros(sd, {B, P, DV}) : alloc(sd, {B, P, DV});
   std::vector<DTensor> d_cond(blocks_);
   for (int blk = 0; blk < blocks_; ++blk) d_cond[blk] = zeros(st.conditions[blk].dtype, {B, DE});
   for (int blk = 0; blk < blocks_; ++blk) {
@@ -2368,7 +2376,7 @@ bool Step::policy_tape_ready() const {
   return true;
 }
 
-void Step::policy_allocate(int64_t B, PolicyState& ps) {
+void Step::policy_allocate(int64_t B, PolicyState& ps, bool zero_keys) {
   text_len_ = config_.text_tokens;
   const int64_t P = prefix_len(), S = config_.suffix_len, HD = kHeadDim, K_A = P + S, K_P = key_pitch();
   ps = PolicyState{};
@@ -2377,8 +2385,8 @@ void Step::policy_allocate(int64_t B, PolicyState& ps) {
   ps.k.resize(kLayers);
   ps.v.resize(kLayers);
   for (int64_t layer = 0; layer < kLayers; ++layer) {  // the action rows read as zeros until an evaluation writes them (never attended by the prefix)
-    ps.k[layer] = zeros(DType::BF16, {B, K_A, HD});
-    ps.v[layer] = zeros(DType::BF16, {B, K_A, HD});
+    ps.k[layer] = zero_keys ? zeros(DType::BF16, {B, K_A, HD}) : alloc(DType::BF16, {B, K_A, HD});
+    ps.v[layer] = zero_keys ? zeros(DType::BF16, {B, K_A, HD}) : alloc(DType::BF16, {B, K_A, HD});
   }
   ps.mask_s = alloc(DType::U8, {B, S, K_P});
   ps.rope_cos = alloc(DType::BF16, {B, K_A, HD});
@@ -2417,22 +2425,30 @@ void Step::policy_export(const PolicyState& ps, void* records) const {
   kernels::copy_rows(out + at_byte + kv, pitch, ps.rope_sin.data, kv, kv, B);
 }
 
-void Step::policy_import(int64_t B, const void* records, PolicyState& ps) {
+void Step::policy_import(int64_t B, const void* records, PolicyState& ps, const int64_t* rows) {
   if (B <= 0) throw std::runtime_error("policy schedule: batch must be positive");
-  policy_allocate(B, ps);
+  policy_allocate(B, ps, false);  // every key and value row is a record's
   const int64_t P = prefix_len(), S = config_.suffix_len, HD = kHeadDim, K_A = P + S, K_P = key_pitch();
   const int64_t pitch = policy_record_bytes(), kv = K_A * HD * 2;
   const char* in = static_cast<const char*>(records);
+  // a part of every record: of records 0 .. B - 1, or of the store's records rows[0 .. B - 1]
+  const auto part = [&](const DTensor& dst, int64_t at_byte, int64_t nbytes) {
+    if (rows) {
+      kernels::gather_row_spans(dst.data, nbytes, in + at_byte, pitch, rows, B, nbytes);
+    } else {
+      kernels::copy_rows(dst.data, nbytes, in + at_byte, pitch, nbytes, B);
+    }
+  };
   int64_t at_byte = 0;
   for (int64_t layer = 0; layer < kLayers; ++layer) {
-    kernels::copy_rows(ps.k[layer].data, kv, in + at_byte, pitch, kv, B);
-    kernels::copy_rows(ps.v[layer].data, kv, in + at_byte + kv, pitch, kv, B);
+    part(ps.k[layer], at_byte, kv);
+    part(ps.v[layer], at_byte + kv, kv);
     at_byte += 2 * kv;
   }
-  kernels::copy_rows(ps.mask_s.data, S * K_P, in + at_byte, pitch, S * K_P, B);
+  part(ps.mask_s, at_byte, S * K_P);
   at_byte += S * K_P;
-  kernels::copy_rows(ps.rope_cos.data, kv, in + at_byte, pitch, kv, B);
-  kernels::copy_rows(ps.rope_sin.data, kv, in + at_byte + kv, pitch, kv, B);
+  part(ps.rope_cos, at_byte, kv);
+  part(ps.rope_sin, at_byte + kv, kv);
   copy_tokens(ps.rope_cos_s, S, 0, ps.rope_cos, K_A, P, S, HD, B);
   copy_tokens(ps.rope_sin_s, S, 0, ps.rope_sin, K_A, P, S, HD, B);
 }

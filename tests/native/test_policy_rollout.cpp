@@ -237,9 +237,11 @@ int main(int argc, char** argv) {
     std::mt19937 crng(5);
     std::normal_distribution<float> normal(0.0f, 1e-3f);
     for (auto& c : cot) c = normal(crng);
-    DeviceBuffer grads_a(weights.grad_total_bytes()), grads_b(weights.grad_total_bytes()), cot_dev(cot.size() * sizeof(float));
+    DeviceBuffer grads_a(weights.grad_total_bytes()), grads_b(weights.grad_total_bytes()), grads_c(weights.grad_total_bytes());
+    DeviceBuffer cot_dev(cot.size() * sizeof(float));
     kernels::zero_bytes(grads_a.data(), static_cast<int64_t>(grads_a.nbytes()));
     kernels::zero_bytes(grads_b.data(), static_cast<int64_t>(grads_b.nbytes()));
+    kernels::zero_bytes(grads_c.data(), static_cast<int64_t>(grads_c.nbytes()));
     copy_host_to_device(cot_dev.data(), cot.data(), cot_dev.nbytes());
     Batch obs = make_observation(samples, ids, T);
     obs.in.actions = {obs.upload(x.data(), x.size() * sizeof(float)), {B, S, A}, DType::F32};
@@ -263,17 +265,31 @@ int main(int argc, char** argv) {
       step.policy_prefix(wide_obs.in, ps);
       step.policy_export(ps, records.data());
       arena.release(mark);
+      std::vector<int64_t> store_rows(ids.size());
       for (size_t row = 0; row < ids.size(); ++row) {  // the records of the update's samples, in its order
         const size_t at_row = std::find(wide.begin(), wide.end(), ids[row]) - wide.begin();
+        store_rows[row] = static_cast<int64_t>(at_row);
         copy_device_to_device(static_cast<char*>(picked.data()) + row * record, static_cast<const char*>(records.data()) + at_row * record, record);
       }
       DeviceBuffer v_dev(x.size() * sizeof(float));
-      PolicyState kept;
-      step.policy_import(B, picked.data(), kept);
-      StepState tape;
-      step.policy_velocity(kept, obs.in.actions, times, {v_dev.data(), {B, S, A}, DType::F32}, &tape);
-      step.backward(obs.in, tape, grads_b);
-      arena.release(mark);
+      {
+        PolicyState kept;
+        step.policy_import(B, picked.data(), kept);
+        StepState tape;
+        step.policy_velocity(kept, obs.in.actions, times, {v_dev.data(), {B, S, A}, DType::F32}, &tape);
+        step.backward(obs.in, tape, grads_b);
+        arena.release(mark);
+      }
+      {  // the same records picked out of the store by their rows
+        DeviceBuffer rows_dev(store_rows.size() * sizeof(int64_t));
+        copy_host_to_device(rows_dev.data(), store_rows.data(), rows_dev.nbytes());
+        PolicyState kept;
+        step.policy_import(B, records.data(), kept, static_cast<const int64_t*>(rows_dev.data()));
+        StepState tape;
+        step.policy_velocity(kept, obs.in.actions, times, {v_dev.data(), {B, S, A}, DType::F32}, &tape);
+        step.backward(obs.in, tape, grads_c);
+        arena.release(mark);
+      }
     }
     std::vector<uint8_t> a(grads_a.nbytes()), b(grads_b.nbytes());
     copy_device_to_host(a.data(), grads_a.data(), a.size());
@@ -281,6 +297,10 @@ int main(int argc, char** argv) {
     size_t d = 0;
     for (size_t i = 0; i + 1 < a.size(); i += 2) d += a[i] != b[i] || a[i + 1] != b[i + 1];
     gate("update: gradients on the kept prefix vs the training step's", d, a.size() / 2);
+    copy_device_to_host(a.data(), grads_c.data(), a.size());
+    d = 0;
+    for (size_t i = 0; i + 1 < a.size(); i += 2) d += a[i] != b[i] || a[i + 1] != b[i + 1];
+    gate("update: the prefix kept from a store's rows vs from gathered records", d, a.size() / 2);
   } else if (!time_only) {
     std::printf("[SKIP] update on the kept prefix: the form trains prefix parameters (FRT_TRAIN_FROZEN=paligemma. or an adapter over the expert)\n");
   }

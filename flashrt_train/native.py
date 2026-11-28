@@ -180,6 +180,7 @@ def _load():
     lib.frt_policy_record_bytes.restype = ctypes.c_int64
     lib.frt_policy_export_prefix.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.frt_policy_import_prefix.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p]
+    lib.frt_policy_import_rows.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p, ctypes.c_void_p]
     lib.frt_policy_forward_kept.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
     lib.frt_policy_forward.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Inputs), ctypes.c_void_p]
     lib.frt_policy_backward.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(_Result)]
@@ -633,8 +634,14 @@ class Trainer:
         self._check(self._lib.frt_policy_export_prefix(self._h, ctypes.c_void_p(_device_ptr(records))))
         return records
 
-    def policy_import(self, records: Any) -> int:
-        """Makes records (device bytes [batch, policy_record_bytes()], any batch and order) the kept prefix."""
+    def policy_import(self, records: Any, rows: Any = None) -> int:
+        """Makes records (device bytes [batch, policy_record_bytes()], any batch and order) the kept prefix. With
+        `rows` (device int64 [batch]) `records` is a store and the batch is its records `rows`, in that order."""
+        if rows is not None:
+            batch = int(rows.shape[0])
+            self._check(self._lib.frt_policy_import_rows(self._h, batch, ctypes.c_void_p(_device_ptr(records)), ctypes.c_void_p(_device_ptr(rows))))
+            self._policy_batch = batch
+            return batch
         batch = int(records.shape[0])
         self._check(self._lib.frt_policy_import_prefix(self._h, batch, ctypes.c_void_p(_device_ptr(records))))
         self._policy_batch = batch
