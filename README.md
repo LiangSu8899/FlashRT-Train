@@ -317,8 +317,8 @@ flashrt_train/ the Python side, over the C ABI: native.py = the binding; rl/ = Ï
                prefetch; hosts/ = what a host's own loop needs; device, batches, train_state = arrays on the device,
                batch sets, a run's state
 examples/      entry scripts of the loops (on-policy fine-tuning and evaluation on LIBERO, RECAP's stages)
-tests/         native/kernels, native/pi05, native/lm = kernel-level and model-level tests against the host
-               reference; rl/, hosts/ = formula tests on the CPU
+tests/         tests/native/{kernels,pi05,lm} = kernel-level and model-level tests against the host reference;
+               rl/, hosts/ = formula tests on the CPU
 tools/         pi05/, lm/ = each pipeline's checks that take a checkpoint; hosts/<host>/ = a host's reference dumps and
                timing; data/ = the frame cache and the data path; sandbox/ = every check that needs no simulator and no
                dataset, in one command; sigma_assess.py = the sigma-level assessment

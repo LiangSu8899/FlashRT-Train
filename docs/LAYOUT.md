@@ -4,7 +4,7 @@ Every directory has one job, one owner of its acceptance, and one list of
 things that do not belong in it. Moving a file between directories is a
 Tier 1 change: digests unchanged, or it does not merge.
 
-## The tree today
+## The tree
 
 ```
 native/                  the engine (C++ / CUDA), reached through the C ABI alone
@@ -48,81 +48,57 @@ Where a task starts:
 | the language-model policy's loop | `flashrt_train/lm/rl/` ([LM.md](LM.md)) |
 | check a build on a new card | `tools/sandbox/gates.py` ([USAGE.md](USAGE.md) § 9) |
 
-The tree is flatter than the contract below. The contract is what the tree
-is being moved to (M1.5 in [ROADMAP.md](ROADMAP.md)); a directory in the
-tables that is not in the tree above is not built, and the last section
-lists the moves with what is done.
-
-## Targets
-
-A target is a training hardware class named `<vendor>_<arch>`:
-`cuda_sm80` (A100/A800), `cuda_sm90` (H100/H800), `rocm_gfx936` (Hygon
-BW1000), `ascend_910b`. The name appears in exactly three places: the
-toolchain under `native/targets/<target>/`, a model's bundle under
-`native/models/<model>/targets/<target>/`, and the CMake list
-`-DFRT_TRAIN_TARGETS=`. It never appears as a branch inside shared code.
-
 ## Directories
+
+What each directory holds, what it does not, and what accepts a change to it.
 
 | Directory | Holds | Does not hold | Accepted by |
 |---|---|---|---|
-| `native/api/` | the C ABI header and its implementation; `frt_abi_version()` | model names, hardware names | `tests/native/reference/test_c_abi` bitwise against the engine |
+| `native/api/` | the C ABI, a header and its implementation per model family: `flashrt_train.h` (π0.5), `flashrt_lm.h` (the language-model policy); `frt_abi_version()` | model names, hardware names | `tests/native/pi05/test_c_abi` bitwise against the engine; the pipelines' checks, which reach the engine through it |
 | `native/core/` | model-agnostic machinery: tensors, arena, streams, graph capture, BLAS handles, collectives, optimizer, safetensors | model dimensions, model control flow, `if arch ==` | kernel-level and reference tests of every model |
-| `native/targets/<target>/` | `toolchain.cmake` (compiler, arch flags, BLAS/collective libraries), `device.h` (reduction-tree replication, rounding conventions, vote count, known platform faults and their detection) | kernels, model code | `tests/native/targets/<target>/` |
-| `native/kernels/shared/` | forward kernels with the same source as FlashRT's, listed in `native/kernels/MANIFEST.json` with source repository, commit, path and sha256 | any kernel whose arithmetic differs from the FlashRT source | `tools/kernel_provenance.py --check` |
-| `native/kernels/backward/` | training-only backward kernels, `<op>_backward_<format>` | forward kernels | kernel tests against the reference math with a negative control |
-| `native/kernels/optimizer/` | optimizer implementations, clipping, parameter casts and shadows | model-specific layouts | `test_adamw_torch` and friends, bit for bit against the host optimizer |
-| `native/kernels/collective/` | reduction segments, sharding helpers | NCCL/RCCL handles (those are `core/comm`) | same-batch bitwise against the single-device step |
-| `native/kernels/<family>/<target>/` | target-specialized instances of one op, `<op>_<format>_<target>` | generic kernels | the target's kernel tests, digest or sigma assessment against the generic path |
-| `native/models/<model>/contract/` | the semantic contract: operation sequence, `Config`, `Objective` interface, saved-tensor plan, the reference arithmetic the tests compare against | kernel choices, fusion decisions, hardware names | reference tests m0 to m3 on every target |
-| `native/models/<model>/profiles/` | precision profiles as data: dtype per parameter, cast points, optimizer semantics; deployment profiles for the cross-device gate | code | profile audit in the reference tests |
-| `native/models/<model>/objectives/` | public training objectives | host-private objectives | reference tests under each objective |
-| `native/models/<model>/targets/<target>/` | `bundle.h/.cpp`: op to kernel binding, formats, fusion defaults, GEMM algorithm policy, pitch policy | arithmetic that changes the contract beyond accumulation order | the full gate on that target; bundles differ, numerics do not |
+| `native/kernels/` | every kernel, named by operation and format: forward, backward (`<op>_backward_<format>`), optimizer, the collectives' segments, the on-policy update's (`policy_update.cu`) | model names, model control flow | `tests/native/kernels/`: each against a host evaluation of the stated arithmetic, with a control |
+| `native/models/<model>/` | one model's step and its schedules: the operation sequence, `Config`, the precision profiles (`profiles.h`), the objectives, the saved-tensor plan, and today the sm80 choices of kernels, fusion and GEMM policy | another model's code, host-private objectives | `tests/native/<model>/`; the step's digest |
+| `native/rl/` | what an on-policy update needs that is not a model's: the critic head (its layers, its loss, its optimizer state). Its kernels are `native/kernels/policy_update.cu` | model dimensions, a tensor framework's types | `tests/native/kernels/test_policy_update` against a host evaluation of the stated arithmetic, with controls |
 | `native/runtime/` | framework-free execution over the C ABI: the reader of pre-processed batch sets, the run's state in the layout `flashrt_train.train_state` shares, weights written back, the schedule, the files' JSON | a data pipeline, a trainer framework, engine headers other than `native/api/` | `tools/pi05/train_app_check.py`: `apps/train_<model>` bitwise against the Python binding on the same batches, a resume, the state both ways |
 | `apps/train_<model>/` | one native executable per model built from the runtime; it links the shared library alone | Python, engine internals | the same |
-| `flashrt_train/batches.py` | the batch set's writer and reader on the host, and the runtime's schedule in double | a dataset, a transform | the same |
-| `native/rl/` | what an on-policy update needs that is not a model's: the critic head (its layers, its loss, its optimizer state). Its kernels are `native/kernels/policy_update.cu` | model dimensions, a tensor framework's types | `tests/native/kernels/test_policy_update` against a host evaluation of the stated arithmetic, with controls |
-| `flashrt_train/native.py` | the ctypes binding of the C ABI | framework imports | `test_c_abi` |
+| `flashrt_train/native.py` | the ctypes binding of `flashrt_train.h` | framework imports | `test_c_abi`; every loop and tool that uses it |
 | `flashrt_train/device.py` | arrays on a trainer's device for a host without a tensor framework: memory, copies, rows by index, all through the C ABI | arithmetic | the loops that use it |
-| `flashrt_train/frontends/<framework>/<model>.py` | `loss = step(batch)`; weights in and out of the host checkpoint; class `<Model><Framework>Frontend` | host patches, hardware names | frontend equivalence tests |
-| `flashrt_train/hosts/<host>/` | host adapters and the production-form probe (`form.py`: backend, precision profile, optimizer implementation, clipping, batch, devices, sequence length, features, and a `verify()` against the launcher's real configuration) | private checkpoints, private data | the probe's own tests; the verifier's host-form gate |
-| `flashrt_train/ops/` | T1 autograd operators and T2 region bindings | the T3 step | per-op and per-region gates |
+| `flashrt_train/batches.py` | the batch set's writer and reader on the host, and the runtime's schedule in double | a dataset, a transform | the same |
+| `flashrt_train/train_state.py` | a run's state saved and restored: trained parameters, the optimizer's state of each, the step count, in the layout the runtime shares | a host's checkpoint format | `tests/test_train_state.py`, `tools/pi05/resume_check.py` |
+| `flashrt_train/data/` | the frame cache over a LeRobot dataset, the augmentation on the device, the prefetch | a dataset's own reader | `tools/data/check_frame_cache.py` bit for bit against `LeRobotDataset` |
 | `flashrt_train/rl/` | the host side of on-policy improvement ([RL.md](RL.md)): schedule and log-probability, collection, kept-prefix records, returns, the critic's start, updates, the checks an iteration runs on itself | engine internals (it uses `flashrt_train.native` only), a tensor framework, simulator imports | `tests/rl` closed forms; the replay reading every iteration prints (zero, or a defect); `tools/pi05/policy_iteration.py` |
 | `flashrt_train/rl/envs/<env>/` | one environment's processes and a model's observation and action conventions for it | algorithm code | an evaluation of a public checkpoint next to its published success rate |
-| `tests/native/kernels/` | kernel-level tests, each with a negative control | checkpoints | GPU, no checkpoint |
-| `tests/native/reference/` | m0 load, m1 forward, m2 backward, m3 step, reduction order, activation policy, C ABI | timing | public checkpoint and reference dump |
-| `tests/native/targets/<target>/` | platform voting, target-specialized kernel comparisons | shared tests | the target's hardware |
-| `tests/python/` | frontend, host adapter and probe tests | GPU-heavy runs | CPU or small GPU |
-| `tests/rl/` | closed-form tests of `flashrt_train/rl` | checkpoints, simulators | CPU |
+| `flashrt_train/lm/` | the binding of `flashrt_lm.h`, serving, the vision tower's host side; `lm/rl/` the language-model policy's loop ([LM.md](LM.md)) | engine internals, a tensor framework under the loop | `tools/lm/`; `tools/sandbox/gates.py`, tier lm |
+| `flashrt_train/hosts/<host>/` | host adapters and the production-form probe (`form.py`: backend, precision profile, optimizer implementation, clipping, batch, devices, sequence length, features, and a `verify()` against the launcher's real configuration) | private checkpoints, private data | the probe's own tests (`tests/hosts/`); `tools/hosts/openpi/adapter_check.py` |
 | `examples/` | arguments and wiring of a loop over the packages | algorithm code, measured numbers | a same-seed run equal, field for field, to the run before the change |
-| `benchmarks/` | step, GEMM, optimizer, softmax benchmarks and the interleaved A/B driver; every run prints the receipt lines below | correctness tests | same-window interleaved A/B only |
-| `tools/hosts/<host>/dump_reference.py` | the host's reference dump with the doubled-batch arm and one-code draws | private hosts | prints the determinism receipt line |
-| `tools/` | `sigma_assess.py`, `kernel_provenance.py`, `cross_device_gate.py`, `privacy_scan.sh` | experiment logs, measured numbers | CI |
-| `tools/sandbox/` | every check that needs no simulator and no dataset in one command (`gates.py`), and the small models the language-model checks run on, made from nothing (`make_lm_models.py`) | model weights, references, data | its own receipt line |
-| `docs/` | ARCHITECTURE, EQUIVALENCE, LAYOUT, ROADMAP, TARGETS; PIPELINES and HOSTS (the two kinds of caller); one page per model, opening with its card | measured numbers from private hosts | the PR that changes the code |
+| `tests/native/kernels/` | kernel-level tests, each with a negative control | checkpoints | GPU, no checkpoint |
+| `tests/native/pi05/` | m0 load, m1 forward, m2 backward, m3 step, activation policy, partial forms, the step's digest, the C ABI, width invariance, the policy schedule's gates | timing | a public π0.5 checkpoint; m1 to m3 a reference dump |
+| `tests/native/lm/` | the language-model policy's rollout, update, optimizer, vision tower, shares; a trajectory written and replayed | timing | the small models of `tools/sandbox/make_lm_models.py`, or a checkpoint |
+| `tests/rl/`, `tests/hosts/` | closed-form tests of `flashrt_train/rl`, the form probe's tests | checkpoints, simulators | CPU |
+| `benchmarks/native/` | the `bench_*` and `probe_*` programs: step, GEMM, optimizer, softmax, what the libraries choose | correctness tests | same-window interleaved A/B only |
+| `benchmarks/<machine>/` | the measured data behind [BENCHMARKS.md](BENCHMARKS.md) and [POLICY.md](POLICY.md), one directory per machine; `benchmarks/plot.py` draws the figures | numbers from private hosts | the receipt each file names |
+| `tools/pi05/`, `tools/lm/` | a pipeline's checks that take a checkpoint: the schedule's gates between switches, the loop, the update's arithmetic, stop and resume, the device group, the executable against the binding | experiment logs, measured numbers | each prints its own PASS or FAIL line |
+| `tools/hosts/<host>/` | a host's reference dump (with the doubled-batch arm and one-code draws), its step's timing and profile, what a comparison with it needs | private hosts | the dump's own determinism reading |
+| `tools/data/` | building and checking the frame cache, the data path's timing, public demonstrations as experience sets | datasets | the cache check |
+| `tools/sandbox/` | every check that needs no simulator and no dataset in one command (`gates.py`), the small models the language-model checks run on, made from nothing (`make_lm_models.py`), and the check that every path the documents name exists (`doc_paths.py`) | model weights, references, data | its own receipt line |
+| `tools/sigma_assess.py` | a step comparison read against the host's own noise ([EQUIVALENCE.md](EQUIVALENCE.md)) | a threshold | the reading it prints |
+| `docs/` | ARCHITECTURE, EQUIVALENCE, LAYOUT, ROADMAP; PIPELINES and HOSTS (the two kinds of caller); one page per model, opening with its card; USAGE, BENCHMARKS | measured numbers from private hosts | the PR that changes the code |
 
-## Receipt lines
+## Targets
 
-Benchmarks and tools are to print one machine-readable line each, so that a
-verifier can derive a verdict from the receipts rather than from a summary
-(part of the same milestone; no tool prints them yet):
+A target is a training hardware class named `<vendor>_<arch>`: `cuda_sm80`
+(A100 / A800), `cuda_sm90` (H100 / H800). The engine is built for one
+(`-DCMAKE_CUDA_ARCHITECTURES=80`). What a card class decides (tile sizes, the
+GEMM reference, fusion defaults, thresholds) sits today in the models' and
+kernels' sources as defaults with an environment switch each; gathering them
+into one bundle per model and target is the next change to this page.
 
-```text
-verifier experiment: target=<bundle> engine=<commit> path=<name> fallback_ops=<N> device_other_processes=<N> interleaved=<true|false>
-verifier determinism: batch=<id> runs=<N> bitwise=<true|false>
-verifier sigma: batches=<N> host_draws=<N> population_within_host=<true|false> recurring_leads=<N>
-verifier provenance: manifest=<path> kernels=<N> verified=<N>
-```
+## Not in the tree
 
-## Migration from the flat layout
-
-The flat `native/models/pi05/` is the `cuda_sm80` bundle plus the contract in
-one directory, and `native/kernels/` is the union of the four kernel
-directories. They are split in this order, each step with digests unchanged:
-
-1. top-level `CMakeLists.txt`, the benchmark programs under `benchmarks/`, tests split by level: not done (`benchmarks/` holds the measured data);
-2. `native/targets/cuda_sm80/` and `native/models/pi05/targets/cuda_sm80/bundle` taking over the fusion defaults and GEMM policy the step now holds as booleans: not done;
-3. `native/models/pi05/{contract,profiles,objectives}/`: not done;
-4. kernel directories, `MANIFEST.json`, `tools/kernel_provenance.py`: not done;
-5. `flashrt_train/frontends/torch/pi05.py` and `flashrt_train/hosts/`: the hosts are there, the frontends are not (a host calls `flashrt_train/native.py`);
-6. `native/runtime/` and `apps/train_pi05`: done.
+The design in [ARCHITECTURE.md](ARCHITECTURE.md) has more layers than the tree:
+a model's contract, profiles and objectives in directories of their own, kernel
+directories by kind with a provenance manifest against FlashRT's sources,
+framework frontends, region-level operators, receipt lines printed by every
+tool. None of them is built and none has a directory; they are rows of
+[ROADMAP.md](ROADMAP.md), and a directory is added to this page by the change
+that builds it.

@@ -28,27 +28,23 @@ what to recompute is an explicit plan.
 host framework      PyTorch · JAX · none                     model definition, data, loop, checkpoint
 ───────────────────────────────────────────────────────────────────────────────────────────────────
 hosts               flashrt_train/hosts/<host>/              adapters and the production-form probe
-frontends           flashrt_train/frontends/<framework>/     loss = step(batch); weights in / out
+native pipelines    flashrt_train/rl/ · flashrt_train/lm/rl/ the repository's own loops, over the bindings
 runtime · apps      native/runtime/ · apps/train_<model>/    framework-free execution of the same step
 ───────────────────────────────────────────────────────────────────────────────────────────────────
-C ABI               native/api/flashrt_train.h               create · step · parameters in / out
+C ABI               native/api/                              create · step · parameters in / out
 ───────────────────────────────────────────────────────────────────────────────────────────────────
-semantic contract   native/models/<model>/contract/          operation sequence, values, aliasing,
+semantic contract   native/models/<model>/                   operation sequence, values, aliasing,
                                                              saved-tensor plan, objective interface
-precision profiles  native/models/<model>/profiles/          dtype per parameter, cast points, optimizer
-target bundles      native/models/<model>/targets/<target>/  physical bindings: kernels, formats, fusion
-targets             native/targets/<target>/                 toolchain, reduction tree, rounding, voting
+precision profiles  native/models/<model>/profiles.h         dtype per parameter, cast points, optimizer
+target bundle       in the model's sources today             physical bindings: kernels, formats, fusion
 core                native/core/                             arena, streams, graph capture, BLAS,
                                                              collectives, optimizer, safetensors
-kernels             native/kernels/{shared,backward,optimizer,collective}/ and <family>/<target>/
+kernels             native/kernels/                          forward, backward, optimizer, collectives
 ```
 
-The directory contract, with what each directory may and may not hold and
-which test accepts it, is [LAYOUT.md](LAYOUT.md). The layers are the design;
-the tree is flatter today (a model's contract, profiles and its sm80 binding
-share `native/models/<model>/`, the kernels share `native/kernels/`, a host
-calls `flashrt_train/native.py`), and the same page opens with the tree as it
-is.
+The layers are roles. Where each sits in the tree, what a directory may and
+may not hold and which test accepts it, is [LAYOUT.md](LAYOUT.md); the layers
+that have no directory of their own yet are rows of [ROADMAP.md](ROADMAP.md).
 
 ### Semantic contract
 
@@ -95,14 +91,18 @@ never branches on it.
 
 ### Same-source kernels with FlashRT
 
-The forward kernels under `native/kernels/shared/` are the same source files
-as FlashRT's inference kernels, imported by commit and checked by hash. This
-is not code reuse for its own sake: it is what makes the training step's
-forward bitwise with the inference pipeline on the same target, so that a
-checkpoint trained here and deployed there has one arithmetic, and the
-cross-device gate in [EQUIVALENCE.md](EQUIVALENCE.md) measures only the
-declared precision difference between training and deployment profiles. The
-backward kernels, the optimizer and the collectives are training-only.
+The design has the forward kernels as the same source files as FlashRT's
+inference kernels, imported by commit and checked by hash. This is not code
+reuse for its own sake: it is what makes the training step's forward bitwise
+with the inference pipeline on the same target, so that a checkpoint trained
+here and deployed there has one arithmetic, and the cross-device gate in
+[EQUIVALENCE.md](EQUIVALENCE.md) measures only the declared precision
+difference between training and deployment profiles. The backward kernels,
+the optimizer and the collectives are training-only. It is not built: the
+kernels in `native/kernels/` are this repository's own, and the import with
+its manifest is a row of [ROADMAP.md](ROADMAP.md) (M2.5, M7). What holds today
+is the policy schedule: a rollout and its update on one arithmetic inside
+this engine ([POLICY.md](POLICY.md)).
 
 ### Training and inference on one architecture
 

@@ -63,24 +63,21 @@ Before opening a PR:
 [docs/LAYOUT.md](docs/LAYOUT.md) is the directory contract: what each
 directory holds, what it does not, and which test accepts it. In short:
 
-- A target is `<vendor>_<arch>` (`cuda_sm80`, `cuda_sm90`, `rocm_gfx936`,
-  `ascend_910b`). Its toolchain and device conventions live in
-  `native/targets/<target>/`; it is selected with `-DFRT_TRAIN_TARGETS=`.
-- One semantic contract per model: `native/models/<model>/contract/`,
-  target-independent, carrying the reference arithmetic. Precision profiles
-  are data under `native/models/<model>/profiles/`.
-- One bundle per `(model, target)`: `native/models/<model>/targets/<target>/`.
-  A bundle binds operations to kernels, formats, fusion defaults and GEMM
-  policy; it may not change the contract's numerics beyond accumulation order.
-- Kernels live in four directories: `native/kernels/shared/` (same source as
-  FlashRT, listed in `MANIFEST.json`), `backward/`, `optimizer/`,
-  `collective/`, plus `<family>/<target>/` for target-specialized instances.
-- One frontend per `(framework, model)`: `flashrt_train/frontends/<framework>/<model>.py`,
-  class `<Model><Framework>Frontend`. One host adapter per host:
-  `flashrt_train/hosts/<host>/`, with the production-form probe.
-- The framework-free path is `native/runtime/` and `apps/train_<model>/`.
-- Benchmarks live in `benchmarks/`, tests in `tests/native/{kernels,reference,targets}/`
-  and `tests/python/`.
+- The engine is `native/`, reached through the C ABI in `native/api/` and by
+  no other road: `core/` is model-agnostic, `kernels/` holds every kernel,
+  `models/<model>/` one model's step and schedules with its precision
+  profiles and objectives, `runtime/` the execution without a framework that
+  `apps/train_<model>/` is built from.
+- A target is `<vendor>_<arch>` (`cuda_sm80`, `cuda_sm90`). The build is for
+  one target (`-DCMAKE_CUDA_ARCHITECTURES=`).
+- The Python side is `flashrt_train/`: the bindings, a native pipeline per
+  model (`rl/`, `lm/rl/`), and one host adapter per host under
+  `hosts/<host>/`, with the production-form probe.
+- Tests are `tests/native/{kernels,pi05,lm}/` and the CPU formula tests in
+  `tests/rl/` and `tests/hosts/`; the benchmark programs are in
+  `benchmarks/native/`, the measured data in `benchmarks/<machine>/`; a
+  pipeline's checks are in `tools/<pipeline>/`, a host's reference dumps and
+  timing in `tools/hosts/<host>/`.
 - Shared code is model-agnostic. Model names, dimensions or control flow do
   not belong in `native/core/`, a target directory, or a kernel directory.
 - No runtime hardware forks (`if arch == ...`) inside a shared pipeline,
@@ -109,14 +106,7 @@ directory holds, what it does not, and which test accepts it. In short:
   reference math on real-distribution inputs, plus a negative control that
   must fail.
 - Kernels are named by operation and format, not by model.
-- Forward kernels under `native/kernels/shared/` have the same source as
-  FlashRT's: `native/kernels/MANIFEST.json` records the source repository,
-  commit, path and sha256 of every file, and `tools/kernel_provenance.py
-  --check` fails the build when a file drifts. A change to a shared kernel is
-  made in FlashRT first and re-imported; this is what makes the training
-  step's forward bitwise with the inference pipeline on the same target.
-- Backward kernels are `<op>_backward_<format>`; target-specialized instances
-  are `<op>_<format>_<target>` and live only under `<family>/<target>/`.
+- Backward kernels are `<op>_backward_<format>`.
 - Floating-point arithmetic in a kernel is written as it is meant to round:
   every multiply-add that may be contracted is spelled `std::fma` or kept apart
   on purpose, and reductions state their order (partials over fixed chunks,
@@ -139,18 +129,7 @@ directory holds, what it does not, and which test accepts it. In short:
 - Host-specific test data, checkpoints and private model variants never enter
   this repository. Public checkpoints only.
 
-### 7. Receipt lines
-
-Every benchmark and every reference tool prints one machine-readable line
-(the formats are in [docs/LAYOUT.md](docs/LAYOUT.md#receipt-lines)): the
-experiment line from a timing run (target, engine commit, active path,
-fallback count, other processes on the device, interleaved or not), the
-determinism line from a reference dump, the sigma line from the assessment,
-the provenance line from the manifest check. A PR that touches a benchmark or
-a tool keeps its line intact. These lines are evidence that an experiment
-stood, not a replacement for the log.
-
-### 8. Hygiene
+### 7. Hygiene
 
 - No absolute paths, hostnames, user names, credentials or internal URLs in
   code, docs, tests or commit messages.
@@ -166,14 +145,12 @@ stood, not a replacement for the log.
 git clone https://github.com/LiangSu8899/FlashRT-Train.git
 cd FlashRT-Train
 pip install -e ".[torch]"
-cmake -S . -B build -G Ninja -DFRT_TRAIN_TARGETS=cuda_sm80
+cmake -S native -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=80
 cmake --build build -j 2
 ```
 
-Use `-DFRT_TRAIN_TARGETS=<target>` for the training GPU you are on (while the
-layout migration is in progress the top-level `CMakeLists.txt` may still be
-`native/CMakeLists.txt` with `-DCMAKE_CUDA_ARCHITECTURES=<arch>`; the README
-states which).
+`-DCMAKE_CUDA_ARCHITECTURES=` is the training GPU's: 80 for the A100 / A800
+class, 90 for H100 / H800.
 Builds on shared machines use `-j 2`.
 
 ## Pull request checklist
@@ -186,6 +163,3 @@ Builds on shared machines use `-j 2`.
 - [ ] No private paths, data or model variants.
 - [ ] Docs updated with the code.
 - [ ] A moved file kept the digest anchors (Tier 1).
-- [ ] A shared kernel change was made in FlashRT first; `MANIFEST.json` and
-      the provenance check are updated.
-- [ ] Benchmarks and tools still print their receipt lines.

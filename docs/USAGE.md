@@ -449,7 +449,7 @@ PYTHONPATH=. FRT_TRAIN_LIB=build/libflashrt_train.so python tools/pi05/train_app
 
 `tools/sandbox/gates.py` runs what needs no simulator and no dataset, in four
 tiers, each only where what it needs is at hand: the packages' formula tests
-(CPU); the kernel-level tests (a device and a build); the π0.5 gates (a
+and the documents' paths against the tree (CPU); the kernel-level tests (a device and a build); the π0.5 gates (a
 checkpoint: the step's digest, the C ABI, width invariance, the policy
 schedule, the update's arithmetic, iterations of the on-policy loop on the
 synthetic environment with the records in either place, the framework-free

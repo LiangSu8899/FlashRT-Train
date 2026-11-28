@@ -2,7 +2,7 @@
 
 Four tiers, each run only where what it needs is at hand:
 
-  cpu       the formula tests of the packages (pytest)
+  cpu       the formula tests of the packages (pytest); every path the documents name exists (doc_paths.py)
   kernels   the kernel-level tests against host evaluations of the stated arithmetic, each with its control:
             a device and a build, no checkpoint
   pi05      with `--checkpoint` (a pi0.5 safetensors file): the training step's digest (against `--anchor` when
@@ -77,6 +77,7 @@ class Gates:
 
     # ---- tiers ----
     def cpu(self):
+        self.run("cpu", "the documents' paths exist", [sys.executable, "tools/sandbox/doc_paths.py"], expect=lambda o: "DOC_PATHS PASS" in o)
         if importlib.util.find_spec("pytest") is None:
             return self.skip("cpu", "formula tests", "pytest is not installed")
         self.run("cpu", "formula tests", [sys.executable, "-m", "pytest", "tests/rl", "tests/hosts", "tests/test_train_state.py", "-q", "-p", "no:cacheprovider"])
