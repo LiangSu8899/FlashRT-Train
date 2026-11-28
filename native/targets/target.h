@@ -4,6 +4,8 @@
 
 #if defined(FRT_TRAIN_TARGET_CUDA_SM80)
 #include "targets/cuda_sm80/target.h"
+#elif defined(FRT_TRAIN_TARGET_CUDA_SM90)
+#include "targets/cuda_sm90/target.h"
 #else
 #error "no target selected: configure through native/CMakeLists.txt with -DFRT_TRAIN_TARGET=<a directory of native/targets/>"
 #endif

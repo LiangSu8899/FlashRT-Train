@@ -1,0 +1,35 @@
+// π0.5 on cuda_sm90 (H100 / H800): what this card class decides for the model.
+//
+// Every value is the default of a setting; the environment variable named beside it (or the trainer's argument of the
+// same meaning) overrides it. The settings are read where they are used (models/pi05/step_internal.h, the C ABI); this
+// file is the one place their values for a target are stated. Two kinds:
+//
+//   arithmetic   the bits, or the order of a sum, follow the value. Another target may not take another value
+//                silently: it is a change of what the engine computes, read at the sigma level (docs/EQUIVALENCE.md).
+//   speed        the same bits whatever the value. Another target times the alternatives and states its own.
+//
+// The arithmetic values are cuda_sm80's, so a step here is the same computation as there (the bits differ with the
+// library's algorithms of this class). A speed value marked `sm80's` has not been timed on this class yet.
+#pragma once
+
+#include <cstdint>
+
+namespace flashrt_train::pi05::bundle {
+
+// ---- arithmetic ----
+inline constexpr bool kFusedGateUp = true;           // the language model's gate and up projections as one GEMM (FRT_TRAIN_MLP_GATE_UP=fused|split)
+inline constexpr bool kAlignedKeyPitch = true;       // the attention rows' key pitch a multiple of 8 keys (FRT_TRAIN_KEY_PITCH=aligned|packed)
+inline constexpr bool kPaddedKeyExtent = true;       // the joint attention's products over the padded pitch (FRT_TRAIN_KEY_EXTENT=padded|exact)
+inline constexpr bool kFp32AttentionLogits = false;  // the joint attention's scores rounded to bf16 before the softmax (FRT_TRAIN_ATTENTION_LOGITS=bf16|fp32)
+inline constexpr int64_t kMlpChunkSamples = 8;       // samples a call of the language model's MLP: its products' shapes (FRT_TRAIN_MLP_CHUNK_SAMPLES)
+
+// ---- speed ----
+inline constexpr bool kFusedVisionAttention = true;    // SigLIP's attention as fused kernels (FRT_TRAIN_VISION_ATTENTION=fused|split; sm80's)
+inline constexpr bool kFusedTemporalAttention = true;  // the image history's causal attention as one kernel (FRT_TRAIN_TEMPORAL_ATTENTION=fused|split; sm80's)
+inline constexpr bool kPolicyFused = true;             // a rollout's evaluations through the fused boundaries (FRT_TRAIN_POLICY_FUSED=1|0; sm80's)
+inline constexpr bool kPolicyGraph = false;            // the sampler's steps as a device graph (FRT_TRAIN_POLICY_GRAPH=0|1; set_policy_graph; sm80's)
+inline constexpr bool kPolicyValidTextRows = true;     // the prefix pass over the rows that hold tokens (FRT_TRAIN_POLICY_TEXT_ROWS=valid|all; sm80's)
+inline constexpr int64_t kPolicyRowMultiple = 1;       // those rows rounded up to a multiple of this (FRT_TRAIN_POLICY_ROW_MULTIPLE; sm80's)
+inline constexpr int64_t kPolicyMlpChunkSamples = 32;  // samples a call of the prefix's MLP under pinned algorithms (FRT_TRAIN_POLICY_MLP_CHUNK_SAMPLES; sm80's)
+
+}  // namespace flashrt_train::pi05::bundle

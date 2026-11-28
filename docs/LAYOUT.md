@@ -10,11 +10,11 @@ Tier 1 change: digests unchanged, or it does not merge.
 native/                  the engine (C++ / CUDA), reached through the C ABI alone
   api/                   the C ABI: flashrt_train.h (π0.5), flashrt_lm.h (the language-model policy)
   core/                  model-agnostic machinery: tensors, arena, BLAS handles, collectives, optimizer, safetensors
-  targets/cuda_sm80/     what the model-agnostic machinery takes from the card class (A100 / A800); target.h selects the built one
+  targets/<target>/      what the model-agnostic machinery takes from a card class: cuda_sm80 (A100 / A800), cuda_sm90 (H100 / H800); target.h selects the built one
   kernels/               every kernel, a file per family (elementwise, norm, softmax, attention, backward, optimizer, ...); kernels.h lists them
   models/pi05/           the π0.5 step and its policy schedule: the operation sequence, profiles, objectives
   models/qwen3_5/        the language-model policy: rollout, update, optimizer, vision tower
-  models/<model>/targets/cuda_sm80/   the model's bundle: what the card class decides for it; bundle.h selects the built one
+  models/<model>/targets/<target>/    the model's bundle: what the card class decides for it; bundle.h selects the built one
   rl/                    the critic head of an on-policy update
   runtime/               framework-free execution over the C ABI: batch sets, a run's state, the schedule
 apps/train_pi05/         an executable built from native/runtime: supervised π0.5 training, no Python
@@ -100,10 +100,19 @@ It does not appear as a branch inside shared code: the sources read
 (`native/targets/target.h`, `native/models/<model>/bundle.h`).
 
 The build is for one target, by default the class of
-`CMAKE_CUDA_ARCHITECTURES` (80: `cuda_sm80`). A target without a directory is
-an error, never another target's choices taken silently; a card of another
-class runs an existing target's choices when the target is named
-(`-DFRT_TRAIN_TARGET=cuda_sm80` with the card's own architecture).
+`CMAKE_CUDA_ARCHITECTURES` (80: `cuda_sm80`, 90: `cuda_sm90`). A target
+without a directory is an error, never another target's choices taken
+silently; a card of a class without one runs an existing target's choices
+when the target is named (`-DFRT_TRAIN_TARGET=cuda_sm80` with the card's own
+architecture).
+
+The two targets are two pipelines through the same sources: each has its own
+`target.h` and its own bundle per model, a build holds one of them, and a
+value of one is never read by the other. `cuda_sm90` starts from
+`cuda_sm80`'s arithmetic values (the same computation; the bits are the
+class's own, since the library's algorithms are) and states its own speed
+values as they are timed on the class; a value still marked `sm80's` there
+has not been.
 
 A value in a target or a bundle is the default of a setting, and the
 environment variable named beside it overrides it for an experiment. Each is

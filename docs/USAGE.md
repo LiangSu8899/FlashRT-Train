@@ -28,12 +28,13 @@ Build products: `build/libflashrt_train.so` (the C ABI,
 under `build/tests/`. `-DFRT_TRAIN_BUILD_TESTS=OFF` builds the library alone.
 
 The build is for one target, a card class ([LAYOUT.md](LAYOUT.md), Targets):
-`cuda_sm80` for architecture 80, printed at configuration. What the class
-decides is in `native/targets/cuda_sm80/target.h` and the models' bundles
-(`native/models/<model>/targets/cuda_sm80/bundle.h`): the defaults of the
-engine's settings, each with the environment variable that overrides it and
-whether the bits follow it. A card of another class runs those choices with
-`-DFRT_TRAIN_TARGET=cuda_sm80` and its own `-DCMAKE_CUDA_ARCHITECTURES`.
+`cuda_sm80` for architecture 80, `cuda_sm90` for 90, printed at configuration.
+What a class decides is in `native/targets/<target>/target.h` and the models'
+bundles (`native/models/<model>/targets/<target>/bundle.h`): the defaults of
+the engine's settings, each with the environment variable that overrides it
+and whether the bits follow it. A card of a class without a target runs an
+existing target's choices with `-DFRT_TRAIN_TARGET=<target>` and its own
+`-DCMAKE_CUDA_ARCHITECTURES`.
 
 Beside the settings, the engine reads switches that only print or dump
 (`FRT_TRAIN_SYNC_PROFILE`: its own ranges and operations, synchronized;

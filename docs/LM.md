@@ -22,7 +22,7 @@ from nothing by `tools/sandbox/make_lm_models.py`, and `tools/sandbox/gates.py` 
 | Roles in the C ABI (`native/api/flashrt_lm.h`) | version: `frt_lm_abi_version`. Load: `frt_lm_create`, `frt_lm_vision_create`. Sampling: `frt_lm_step`, `frt_lm_propose`, `frt_lm_fork`. Scoring again: `frt_lm_score`, `frt_lm_score_at`, `frt_lm_update_forward`. Update: `frt_lm_update_backward`, `frt_lm_vision_backward`, `frt_lm_optimizer_step`. State: `frt_lm_optimizer_save`. Weights to the next rollout: written back by the optimizer's step. Devices: a model cut in shares |
 | Stages | update step, rollout, loop: native. Simulators and the tasks' protocol: the environment family's. No data path: the trajectories are the loop's own |
 | The loop's imports | numpy and `tokenizers`; `safetensors` to read a draft list. torch and PIL only with `--vision host`, a comparison |
-| Targets | `cuda_sm80`: every check of this page. `cuda_sm90`: builds, not run |
+| Targets | `cuda_sm80`: every check of this page. `cuda_sm90`: builds and the kernels' tests pass on an H100; the pipeline's checks have not run there (its bundle holds `cuda_sm80`'s values) |
 | Not built | the last section |
 
 ```
