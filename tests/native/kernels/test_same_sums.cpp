@@ -2,9 +2,12 @@
 // For linears and fp32-output products of a language model's shapes, pinned at 64 rows (batch 8) as the rollout pins
 // them, calls of 1 .. 1024 rows: the outputs with same sums from 128 rows are the bits of the reference's algorithm,
 // call by call. Controls: taking the first ranked algorithm whatever its sums (Blas::SameSums::kAnySums) gives the same
-// bits too (its first call's check keeps the reference's where they differ), and without that check
-// (Blas::SameSums::kUnchecked) the bits differ for some shape: what the check is there for, and that this test would
-// see it. Also prints, for each shape, the calls whose algorithm is not the reference's.
+// bits too (its first call's check keeps the reference's where they differ); the same product with the operands' inner
+// dimension reversed (the same sums in another order) gives other bits, so this test sees a change of summation order
+// on any library; and without the check (Blas::SameSums::kUnchecked) the bits differ for some shape where the library
+// ranks an algorithm that sums otherwise: what the check is there for. A library whose ranked algorithms all sum as the
+// reference's (none to keep out) is reported, not failed. Also prints, for each shape, the calls whose algorithm is
+// not the reference's.
 // Usage: test_same_sums
 #include <cstdio>
 #include <cstring>
@@ -46,6 +49,18 @@ struct Shape {
   bool f32_out;
 };
 
+// The rows of a [rows, width] bf16 array with their elements in reverse order.
+DeviceBuffer reversed_rows(const DeviceBuffer& src, int64_t rows, int64_t width) {
+  std::vector<uint16_t> host(static_cast<size_t>(rows * width)), out(host.size());
+  copy_device_to_host(host.data(), src.data(), host.size() * 2);
+  for (int64_t r = 0; r < rows; ++r) {
+    for (int64_t k = 0; k < width; ++k) out[static_cast<size_t>(r * width + k)] = host[static_cast<size_t>(r * width + width - 1 - k)];
+  }
+  DeviceBuffer buffer(out.size() * 2);
+  copy_host_to_device(buffer.data(), out.data(), out.size() * 2);
+  return buffer;
+}
+
 }  // namespace
 
 int main() {
@@ -55,6 +70,26 @@ int main() {
     const std::vector<int64_t> counts = {1, 7, 64, 128, 300, 1024};
     const int64_t most = counts.back();
     size_t unchecked_differ = 0;
+    {  // control on any library: the first shape's product at 64 rows with the inner dimension of both operands reversed
+      const Shape& s = shapes.front();
+      const int64_t n = 64;
+      DeviceBuffer x = random_bf16(static_cast<size_t>(n * s.in), 2.0f, 1), w = random_bf16(static_cast<size_t>(s.in * s.out), 0.02f, 2);
+      DeviceBuffer xr = reversed_rows(x, n, s.in), wr = reversed_rows(w, s.out, s.in);
+      DeviceBuffer y(static_cast<size_t>(n * s.out) * 2), yr(static_cast<size_t>(n * s.out) * 2);
+      Blas blas;
+      blas.set_invariant(true, 64, Blas::kReferenceBatch);
+      blas.set_reference_width(0);
+      blas.linear_bf16(x.data(), w.data(), nullptr, y.data(), n, s.in, s.out);
+      blas.linear_bf16(xr.data(), wr.data(), nullptr, yr.data(), n, s.in, s.out);
+      cuda_synchronize();
+      std::vector<uint16_t> a(static_cast<size_t>(n * s.out)), b(a.size());
+      copy_device_to_host(a.data(), y.data(), a.size() * 2);
+      copy_device_to_host(b.data(), yr.data(), b.size() * 2);
+      size_t differ = 0;
+      for (size_t i = 0; i < a.size(); ++i) differ += a[i] != b[i];
+      expect(differ > 0, "control: the same sums in reverse order are other bits in " + std::to_string(differ) + " of " + std::to_string(a.size()) +
+                             " outputs (a change of summation order is seen)");
+    }
     for (const Shape& s : shapes) {
       const size_t elem = s.f32_out ? 4 : 2;
       DeviceBuffer x = random_bf16(static_cast<size_t>(most * s.in), 2.0f, 1), w = random_bf16(static_cast<size_t>(s.in * s.out), 0.02f, 2);
@@ -111,8 +146,12 @@ int main() {
       }
       std::printf("      reference: %s%s", ref_algo.c_str(), changed.empty() ? "      (every call by the reference's algorithm)\n" : changed.c_str());
     }
-    expect(unchecked_differ > 0, "control: without the check, the first ranked algorithms give other bits in " + std::to_string(unchecked_differ) +
-                                     " calls (the check is what keeps them out)");
+    if (unchecked_differ > 0) {
+      expect(true, "control: without the check, the first ranked algorithms give other bits in " + std::to_string(unchecked_differ) +
+                       " calls (the check is what keeps them out)");
+    } else {  // this library ranks no algorithm that sums otherwise for these shapes: nothing for the check to keep out
+      std::printf("note  without the check the first ranked algorithms give the reference's bits in every call on this library\n");
+    }
   } catch (const std::exception& e) {
     std::printf("FAIL  %s\n", e.what());
     ++failures;
