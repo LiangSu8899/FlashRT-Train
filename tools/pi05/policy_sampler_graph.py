@@ -120,6 +120,27 @@ def main():
             failures += 1
             print(f"[FAIL] width {W}: the optimizer step did not move the actions", flush=True)
 
+        # the prefix as a graph (with the sampler's): two observations of one layout taking turns, each prefix's
+        # records, feature and rollout against the eager ones. The first call at the layout is eager, the second
+        # captures, the later ones replay; the masks are the layout, the images and the ids are the call's.
+        def prefix_and_rollout(obs):
+            trainer.policy_prefix(*obs)
+            records = torch.empty(W, trainer.policy_record_bytes(), dtype=torch.uint8, device=device)
+            trainer.policy_export(records)
+            feature = torch.empty(W, trainer.policy_feature_dim(), device=device)
+            trainer.policy_prefix_features(feature)
+            return (records, feature, *rollout(noise, eps, True))
+
+        trainer.set_policy_graph(False)
+        want_prefix = {"a": prefix_and_rollout(obs_a), "b": prefix_and_rollout(obs_b)}
+        trainer.set_policy_graph(True)
+        for i, name in enumerate("ababa"):
+            got = prefix_and_rollout(obs_a if name == "a" else obs_b)
+            kind = "the eager call" if i == 0 else "the capture" if i == 1 else "a replay"
+            gate(f"width {W}: prefix call {i + 1} at a layout ({kind}), observation {name}: records, feature and rollout vs eager", got, want_prefix[name])
+        trainer.set_policy_graph(False)
+        trainer.policy_prefix(*obs_b)  # the observation the checks below continue from
+
         # the scheduled sampler: with a = 1, b = dt on policy_sample's own times it is policy_sample; with other
         # coefficients its deterministic steps are a * x + b * v as the host forms it in fp32
         trainer.set_policy_graph(False)

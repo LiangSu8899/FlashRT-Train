@@ -79,6 +79,14 @@ struct PolicyState {
   bool has_feature = false;
 };
 
+// What a prefix takes from its masks alone (what attends what, which rows hold a token, every token's rotary rows),
+// on the device for the calls that share the masks: policy_prefix copies it into its state instead of building it on
+// the host and uploading it, so such a call queues device work only (a captured prefix replays it).
+struct PolicyTables {
+  bool ready = false;
+  DeviceBuffer mask_p, valid_p, mask_s, rope_cos, rope_sin;
+};
+
 // What the times of a rollout's evaluations leave for the action expert: the modulation of every adaptive norm (a
 // layer's input norm, its post-attention norm; the final norm), for every (evaluation, sample) at once. It depends on
 // the times and the weights alone, so a sampler computes it once for its whole schedule. In the step's arena.
@@ -205,7 +213,9 @@ class Step {
   // head's output of the training forward at the same x and t, in a batch of any size and order.
   // Plain tower (one frame), no soft prompt, bf16 streams, the full text layout (dynamic text off).
   // policy_prefix allocates `policy`'s tensors first, so the caller's arena mark taken before it frees them.
-  void policy_prefix(const StepInputs& in, PolicyState& policy);
+  // `tables`: filled by the first call (from the host, as without them) and read by the later ones; the caller keeps
+  // one per set of masks.
+  void policy_prefix(const StepInputs& in, PolicyState& policy, PolicyTables* tables = nullptr);
   // v (f32 [B, S, A]) = the action head's output at x (f32 or bf16 [B, S, A]) and the per-sample times (host).
   // With `tape` the evaluation keeps what its backward needs, laid out as the training forward's state: backward(in,
   // *tape, grads) then gives the gradients of a loss on v (the policy objective's cotangent) without the prefix being

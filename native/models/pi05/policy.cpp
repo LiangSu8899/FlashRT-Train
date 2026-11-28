@@ -255,7 +255,7 @@ void Step::policy_import(int64_t B, const void* records, PolicyState& ps, const 
   copy_tokens(ps.rope_sin_s, S, 0, ps.rope_sin, K_A, P, S, HD, B);
 }
 
-void Step::policy_prefix(const StepInputs& in, PolicyState& ps) {
+void Step::policy_prefix(const StepInputs& in, PolicyState& ps, PolicyTables* tables) {
   if (f32_stream_) throw std::runtime_error("policy schedule: bf16 streams only");
   if (frames() != 1 || soft_len() != 0) throw std::runtime_error("policy schedule: the plain tower without a soft prompt");
   if (dynamic_text_) throw std::runtime_error("policy schedule: dynamic text changes a sample's layout with its batch; turn it off");
@@ -310,7 +310,7 @@ void Step::policy_prefix(const StepInputs& in, PolicyState& ps) {
   text_len_ = text_rows;  // the embedding's layout: the rows computed
   DTensor prefix = embed_prefix(in, st, nullptr, nullptr, false, {}, {});
   text_len_ = config_.text_tokens;
-  {
+  if (!tables || !tables->ready) {
     const auto allowed = build_attention_allowed(in.lang_masks, B, config_, text_len_, 1, 0, in.image_masks);  // [B, K_A, K_A]
     const auto positions = build_position_ids(in.lang_masks, B, config_, text_len_, 1, 0, in.image_masks);     // [B, K_A]
     std::vector<uint8_t> host_p(static_cast<size_t>(B * R * K_P), 0), host_s(static_cast<size_t>(B * S * K_P), 0);
@@ -338,11 +338,38 @@ void Step::policy_prefix(const StepInputs& in, PolicyState& ps) {
         std::copy_n(policy_rope_sin_.data() + pos * HD, HD, sin_host.data() + (b * K_A + t) * HD);
       }
     }
-    copy_host_to_device(mask_p.data, host_p.data(), host_p.size());
-    copy_host_to_device(valid_p.data, host_valid.data(), host_valid.size());
-    copy_host_to_device(ps.mask_s.data, host_s.data(), host_s.size());
-    copy_host_to_device(ps.rope_cos.data, cos_host.data(), cos_host.size() * 2);
-    copy_host_to_device(ps.rope_sin.data, sin_host.data(), sin_host.size() * 2);
+    if (tables) {  // kept on the device for the calls that share these masks
+      tables->mask_p = DeviceBuffer(host_p.size());
+      tables->valid_p = DeviceBuffer(host_valid.size());
+      tables->mask_s = DeviceBuffer(host_s.size());
+      tables->rope_cos = DeviceBuffer(cos_host.size() * 2);
+      tables->rope_sin = DeviceBuffer(sin_host.size() * 2);
+      copy_host_to_device(tables->mask_p.data(), host_p.data(), host_p.size());
+      copy_host_to_device(tables->valid_p.data(), host_valid.data(), host_valid.size());
+      copy_host_to_device(tables->mask_s.data(), host_s.data(), host_s.size());
+      copy_host_to_device(tables->rope_cos.data(), cos_host.data(), cos_host.size() * 2);
+      copy_host_to_device(tables->rope_sin.data(), sin_host.data(), sin_host.size() * 2);
+      tables->ready = true;
+    } else {
+      copy_host_to_device(mask_p.data, host_p.data(), host_p.size());
+      copy_host_to_device(valid_p.data, host_valid.data(), host_valid.size());
+      copy_host_to_device(ps.mask_s.data, host_s.data(), host_s.size());
+      copy_host_to_device(ps.rope_cos.data, cos_host.data(), cos_host.size() * 2);
+      copy_host_to_device(ps.rope_sin.data, sin_host.data(), sin_host.size() * 2);
+    }
+  }
+  {
+    if (tables) {  // the same bytes, from the device
+      const auto take = [](const DTensor& dst, const DeviceBuffer& src) {
+        if (static_cast<size_t>(dst.nbytes()) != src.nbytes()) throw std::runtime_error("policy schedule: the tables are another layout's");
+        kernels::copy_rows(dst.data, static_cast<int64_t>(src.nbytes()), src.data(), static_cast<int64_t>(src.nbytes()), static_cast<int64_t>(src.nbytes()), 1);
+      };
+      take(mask_p, tables->mask_p);
+      take(valid_p, tables->valid_p);
+      take(ps.mask_s, tables->mask_s);
+      take(ps.rope_cos, tables->rope_cos);
+      take(ps.rope_sin, tables->rope_sin);
+    }
     // the prefix rows and the action rows of the tables, each contiguous for its half's kernels
     copy_tokens(cos_p, R, 0, ps.rope_cos, K_A, 0, R, HD, B);
     copy_tokens(sin_p, R, 0, ps.rope_sin, K_A, 0, R, HD, B);

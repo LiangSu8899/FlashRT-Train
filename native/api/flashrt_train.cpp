@@ -145,6 +145,93 @@ struct frt_trainer {
   SamplerGraph sampler;
   cudaStream_t sampler_stream = nullptr;  // the capture stream when the host gave none (the default stream cannot capture)
 
+  // ---- the prefix as a device graph, with the sampler's (frt_policy_set_graph): an observation's prefix is several
+  // hundred launches and, at low width, as much launching as computing. The layout is the batch and the masks (which
+  // rows hold a token decides the rows computed, what attends what and the rotary rows); what follows from the masks
+  // alone stays on the device (PolicyTables). A call copies its images and token ids into the graph's buffers; the
+  // state the capture left (the kept keys and values, in the arena at the addresses of every call) is the call's. ----
+  struct PrefixGraph {
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    bool warmed = false;  // one eager prefix at this layout first: its GEMM plans and the tables exist before the capture
+    int64_t batch = 0;
+    size_t mark = 0, after = 0;  // the arena before the prefix and after it
+    cudaStream_t stream = nullptr;
+    std::vector<uint8_t> lang_masks, image_masks;
+    PolicyTables tables;
+    std::array<DeviceBuffer, 3> images;
+    DeviceBuffer tokens;
+    PolicyState state;
+    void reset() {
+      if (exec) cudaGraphExecDestroy(exec);
+      if (graph) cudaGraphDestroy(graph);
+      *this = PrefixGraph{};
+    }
+  };
+  bool prefix_graph = pi05::bundle::kPolicyPrefixGraph;
+  PrefixGraph prefix;
+
+  // An observation's prefix through the graph of its layout: the first call at a layout runs eagerly (and leaves the
+  // tables), the second captures, the later ones replay.
+  void prefix_through_graph(const StepInputs& in) {
+    const int64_t B = in.batch, T = model_config.text_tokens;
+    if (!stream && !sampler_stream) check_cuda(cudaStreamCreate(&sampler_stream), "cudaStreamCreate");
+    cudaStream_t s = stream ? static_cast<cudaStream_t>(stream) : sampler_stream;
+    PrefixGraph& g = prefix;
+    if (g.batch != B || g.mark != arena->mark() || g.stream != s || g.lang_masks != in.lang_masks || g.image_masks != in.image_masks) {
+      g.reset();
+      g.batch = B, g.mark = arena->mark(), g.stream = s, g.lang_masks = in.lang_masks, g.image_masks = in.image_masks;
+    }
+    if (!g.warmed) {
+      g.warmed = true;
+      step->policy_prefix(in, policy, &g.tables);
+      return;
+    }
+    void* const saved = compute_stream();
+    set_compute_stream(s);
+    try {
+      const int64_t image_bytes = in.images[0].nbytes(), token_bytes = B * T * static_cast<int64_t>(sizeof(int64_t));
+      if (!g.exec) {
+        StepInputs captured = in;
+        for (int cam = 0; cam < model_config.cameras; ++cam) {
+          g.images[static_cast<size_t>(cam)] = DeviceBuffer(static_cast<size_t>(image_bytes));
+          captured.images[cam].data = g.images[static_cast<size_t>(cam)].data();
+        }
+        g.tokens = DeviceBuffer(static_cast<size_t>(token_bytes));
+        captured.lang_tokens.data = g.tokens.data();
+        check_cuda(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+        check_cuda(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal), "cudaStreamBeginCapture");
+        try {
+          step->policy_prefix(captured, policy, &g.tables);
+        } catch (...) {
+          cudaGraph_t discarded = nullptr;
+          cudaStreamEndCapture(s, &discarded);
+          if (discarded) cudaGraphDestroy(discarded);
+          throw;
+        }
+        check_cuda(cudaStreamEndCapture(s, &g.graph), "cudaStreamEndCapture");
+        if (!g.graph) throw std::runtime_error("policy prefix: the capture was invalidated (an operation in the prefix cannot be captured)");
+        check_cuda(cudaGraphInstantiate(&g.exec, g.graph, 0), "cudaGraphInstantiate");
+        g.state = policy;
+        g.after = arena->mark();
+      }
+      // this call's images and ids in, then the captured prefix: all queued on the capture stream
+      for (int cam = 0; cam < model_config.cameras; ++cam) {
+        kernels::copy_rows(g.images[static_cast<size_t>(cam)].data(), image_bytes, in.images[cam].data, image_bytes, image_bytes, 1);
+      }
+      kernels::copy_rows(g.tokens.data(), token_bytes, in.lang_tokens.data, token_bytes, token_bytes, 1);
+      check_cuda(cudaGraphLaunch(g.exec, s), "cudaGraphLaunch");
+      policy = g.state;
+      arena->seek(g.after);
+      if (!stream) check_cuda(cudaStreamSynchronize(s), "cudaStreamSynchronize");  // our own stream: done before the call returns
+    } catch (...) {
+      set_compute_stream(saved);
+      g.reset();
+      throw;
+    }
+    set_compute_stream(saved);
+  }
+
   // The eager rollout: x advances in `actions`.
   // A schedule's evaluations. `te` holds the time embedding of every (evaluation, sample), [steps * B, expert dim] on
   // the device. schedule_conditions is the conditioning of all of them in one pass where the step shares it between
@@ -791,6 +878,7 @@ int frt_trainer_create(const frt_trainer_config* config, frt_trainer** out) {
     }
     if (config->gemm_reference_width >= 0) t->blas->set_reference_width(config->gemm_reference_width);
     if (const char* graph = std::getenv("FRT_TRAIN_POLICY_GRAPH")) t->policy_graph = std::atoi(graph) != 0;
+    if (const char* graph = std::getenv("FRT_TRAIN_POLICY_PREFIX_GRAPH")) t->prefix_graph = std::atoi(graph) != 0;
     size_t arena_bytes = config->arena_bytes;
     if (arena_bytes == 0) {
       const size_t margin = config->arena_margin_bytes ? config->arena_margin_bytes : (static_cast<size_t>(1) << 30);
@@ -1239,7 +1327,11 @@ int frt_policy_prefix(frt_trainer* trainer, const frt_policy_observation* obs) {
     trainer->policy_release();
     trainer->policy_mark = trainer->arena->mark();
     try {
-      trainer->step->policy_prefix(s, trainer->policy);
+      if (trainer->policy_graph && trainer->prefix_graph && !profile::enabled()) {
+        trainer->prefix_through_graph(s);
+      } else {
+        trainer->step->policy_prefix(s, trainer->policy);
+      }
     } catch (...) {
       trainer->policy = PolicyState{};
       trainer->arena->release(trainer->policy_mark);
@@ -1368,7 +1460,10 @@ int frt_policy_set_graph(frt_trainer* trainer, int on) {
     trainer->make_current();
     trainer->finish();
     trainer->policy_graph = on != 0;
-    if (!on) trainer->sampler.reset();
+    if (!on) {
+      trainer->sampler.reset();
+      trainer->prefix.reset();
+    }
     return 0;
   } catch (const std::exception& e) {
     return fail(e.what());
