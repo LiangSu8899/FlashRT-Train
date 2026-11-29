@@ -1,10 +1,11 @@
-// Kernels that write a layout's rows where they are read instead of through a copy, against the path they stand for,
-// bit for bit:
+// Kernels that write a layout's rows where they are read instead of through a copy, and launch forms of the same
+// arithmetic, against the path they stand for, bit for bit:
 //   rope_rows_bf16: each source's rows roped straight into the joint [batch, J] layout == the rows copied into it, then
 //     rope_bf16;
 //   rope_backward_rows_bf16: each segment's rows of the joint layout's gradient straight into its own tensor ==
-//     rope_backward_bf16 over the layout, then the rows copied out.
-// Each comparison has a control that must differ (a source read one token off).
+//     rope_backward_bf16 over the layout, then the rows copied out;
+//   the SigLIP attention's launch forms (FRT_TRAIN_VISION_ATTENTION_TILES=device: the forms this device takes; base).
+// Each comparison has a control that must differ (a source read one token off; an input element's sign turned).
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -122,6 +123,39 @@ void test_rope_rows(int64_t B, int64_t P, int64_t S, int64_t blocks, int64_t hea
   }
 }
 
+// The SigLIP attention, forward and backward, in the forms this device takes and in the base forms.
+void test_vision_attention_forms(int64_t B) {
+  const int64_t H = 16, T = 256, HD = 72, D = H * HD, R = B * T, N = B * H * T;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
+  auto q = random_bf16(R * D, 1.5f);
+  const auto k = random_bf16(R * D, 1.5f), v = random_bf16(R * D, 1.5f), dout = random_bf16(R * D, 0.05f);
+  struct Out {
+    std::vector<uint16_t> o, dq, dk, dv;
+  };
+  const auto run = [&](const char* form, const std::vector<uint16_t>& qh) {
+    setenv("FRT_TRAIN_VISION_ATTENTION_TILES", form, 1);
+    Dev dq = upload(qh), dk = upload(k), dv = upload(v), dd = upload(dout), o(R * D * 2), m(N * 4), l(N * 4), dot(N * 4), gq(R * D * 2), gk(R * D * 2),
+        gv(R * D * 2);
+    kernels::vision_attention_forward_bf16(dq.as<uint16_t>(), dk.as<uint16_t>(), dv.as<uint16_t>(), o.as<uint16_t>(), m.as<float>(), l.as<float>(), scale, B, T, H,
+                                           HD, D);
+    kernels::vision_attention_backward_bf16(dq.as<uint16_t>(), dk.as<uint16_t>(), dv.as<uint16_t>(), dd.as<uint16_t>(), m.as<float>(), l.as<float>(),
+                                            dot.as<float>(), gq.as<uint16_t>(), gk.as<uint16_t>(), gv.as<uint16_t>(), scale, B, T, H, HD, D);
+    unsetenv("FRT_TRAIN_VISION_ATTENTION_TILES");
+    return Out{download(o, R * D), download(gq, R * D), download(gk, R * D), download(gv, R * D)};
+  };
+  const Out base = run("base", q), dev = run("device", q);
+  q[5 * D + 3] ^= 0x8000u;
+  const Out moved = run("device", q);
+  char form[48];
+  std::snprintf(form, sizeof form, " (images %lld)", (long long)B);
+  compare(std::string("vision attention out, device forms vs base") + form, dev.o, base.o, false);
+  compare(std::string("vision attention d_q, device forms vs base") + form, dev.dq, base.dq, false);
+  compare(std::string("vision attention d_k, device forms vs base") + form, dev.dk, base.dk, false);
+  compare(std::string("vision attention d_v, device forms vs base") + form, dev.dv, base.dv, false);
+  compare(std::string("vision attention out, a q element moved") + form, moved.o, base.o, true);
+  compare(std::string("vision attention d_k, a q element moved") + form, moved.dk, base.dk, true);
+}
+
 }  // namespace
 
 int main() {
@@ -130,6 +164,8 @@ int main() {
   test_rope_rows(2, 968, 50, 1, 1);   // k
   test_rope_rows(3, 776, 50, 2, 8);   // two blocks
   test_rope_rows(1, 40, 10, 2, 1);
-  std::printf("direct rows %s (%d failures)\n", failures == 0 ? "OK" : "FAILED", failures);
+  test_vision_attention_forms(6);
+  test_vision_attention_forms(1);
+  std::printf("direct rows and launch forms %s (%d failures)\n", failures == 0 ? "OK" : "FAILED", failures);
   return failures == 0 ? 0 : 1;
 }

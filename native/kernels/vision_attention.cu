@@ -29,6 +29,7 @@
 #include <cuda_runtime_api.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -203,7 +204,10 @@ __device__ __forceinline__ void chunk_z(float (&s)[kTiles][4], float scale) {
     for (int i = 0; i < 4; ++i) s[n][i] = bf16_round(bf16_round(s[n][i]) * scale);
 }
 
-__global__ void __launch_bounds__(kThreads, 2) k_vision_attention_fwd(const uint16_t* __restrict__ q, const uint16_t* __restrict__ k,
+// kMinBlocks: the blocks per multiprocessor the registers are bounded for, 3 where the shared memory holds three
+// blocks (see vision_launch): more rows in flight; the instructions' arithmetic is the same either way.
+template <int kMinBlocks>
+__global__ void __launch_bounds__(kThreads, kMinBlocks) k_vision_attention_fwd(const uint16_t* __restrict__ q, const uint16_t* __restrict__ k,
                                                                        const uint16_t* __restrict__ v, uint16_t* __restrict__ out,
                                                                        float* __restrict__ row_m, float* __restrict__ row_l, float scale,
                                                                        int64_t heads, int64_t row_stride) {
@@ -382,9 +386,11 @@ __global__ void __launch_bounds__(kThreads, 2) k_vision_attention_bwd_q(const ui
   store_rows(o, d_q + head_off, q0 + warp * 16, row_stride, lane);
 }
 
+// kQBuffers 2: the query / d_out tiles double-buffered (tile qt + 1 loads while qt is computed), 1: loaded in turn.
+template <int kQBuffers>
 struct Bwd2Smem {
-  uint16_t q[kKvRows * kDimStride];
-  uint16_t dout[kKvRows * kDimStride];
+  uint16_t q[kQBuffers][kKvRows * kDimStride];
+  uint16_t dout[kQBuffers][kKvRows * kDimStride];
   uint16_t k[kKeyTile * kDimStride];
   uint16_t v[kKeyTile * kDimStride];
   uint16_t g[kKvRows * kKeyStride];   // [queries, keys] bf16
@@ -394,13 +400,14 @@ struct Bwd2Smem {
 // Pass 2: d_k and d_v for 64 keys, over four 64-query tiles. Phase 1 of a tile: warp w computes rows 16 (w & 3).. x
 // keys 32 (w >> 2).. of z, p, dp and g into the g / bf16(p) tiles; phase 2: warps 0-3 accumulate d_k rows 16 w..,
 // warps 4-7 d_v rows 16 (w - 4)...
+template <int kQBuffers>
 __global__ void __launch_bounds__(kThreads, 2) k_vision_attention_bwd_kv(const uint16_t* __restrict__ q, const uint16_t* __restrict__ k,
                                                                           const uint16_t* __restrict__ v, const uint16_t* __restrict__ d_out,
                                                                           const float* __restrict__ row_m, const float* __restrict__ row_l,
                                                                           const float* __restrict__ row_dot, uint16_t* __restrict__ d_k,
                                                                           uint16_t* __restrict__ d_v, float scale, int64_t heads, int64_t row_stride) {
   extern __shared__ __align__(128) uint8_t smem_raw[];
-  Bwd2Smem& sm = *reinterpret_cast<Bwd2Smem*>(smem_raw);
+  Bwd2Smem<kQBuffers>& sm = *reinterpret_cast<Bwd2Smem<kQBuffers>*>(smem_raw);
   const int64_t bh = blockIdx.y, b = bh / heads, h = bh % heads;
   const int key0 = blockIdx.x * kKeyTile;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
@@ -416,21 +423,39 @@ __global__ void __launch_bounds__(kThreads, 2) k_vision_attention_bwd_kv(const u
   const int krow0 = (warp & 3) * 16;    // phase 2: this warp's 16 keys within the tile
   const int prow0 = (warp & 3) * 16;    // phase 1: this warp's 16 query rows of the tile
   const int pkey0 = (warp >> 2) * 32;   // phase 1: this warp's 32 keys of the tile
-  for (int qt = 0; qt < kTokens / kKvRows; ++qt) {
-    const int q0 = qt * kKvRows;
-    __syncthreads();  // the previous tile's q / d_out / g / pb reads are done before they are overwritten
-    load_head_rows_async<kKvRows>(sm.q, q + head_off, q0, row_stride);
-    load_head_rows_async<kKvRows>(sm.dout, d_out + head_off, q0, row_stride);
+  if constexpr (kQBuffers == 2) {  // the first query tile joins the key tile's group
+    load_head_rows_async<kKvRows>(sm.q[0], q + head_off, 0, row_stride);
+    load_head_rows_async<kKvRows>(sm.dout[0], d_out + head_off, 0, row_stride);
     cp_async_commit();
-    cp_async_wait_all();
+  }
+  for (int qt = 0; qt < kTokens / kKvRows; ++qt) {
+    const int q0 = qt * kKvRows, buf = kQBuffers == 2 ? (qt & 1) : 0;
+    __syncthreads();  // the previous tile's q / d_out / g / pb reads are done before they are overwritten
+    if constexpr (kQBuffers == 2) {
+      if (qt + 1 < kTokens / kKvRows) {
+        load_head_rows_async<kKvRows>(sm.q[buf ^ 1], q + head_off, q0 + kKvRows, row_stride);
+        load_head_rows_async<kKvRows>(sm.dout[buf ^ 1], d_out + head_off, q0 + kKvRows, row_stride);
+        cp_async_commit();
+        cp_async_wait_one();
+      } else {
+        cp_async_wait_all();
+      }
+    } else {
+      load_head_rows_async<kKvRows>(sm.q[0], q + head_off, q0, row_stride);
+      load_head_rows_async<kKvRows>(sm.dout[0], d_out + head_off, q0, row_stride);
+      cp_async_commit();
+      cp_async_wait_all();
+    }
     __syncthreads();
+    const uint16_t* sq = sm.q[buf];
+    const uint16_t* sd = sm.dout[buf];
     {
       const int64_t r_lo = bh * kTokens + q0 + prow0 + g, r_hi = r_lo + 8;
       const float m_lo = row_m[r_lo], l_lo = row_l[r_lo], dot_lo = row_dot[r_lo];
       const float m_hi = row_m[r_hi], l_hi = row_l[r_hi], dot_hi = row_dot[r_hi];
       float s[kChunkTiles][4], d[kChunkTiles][4];
-      qk_chunk<kChunkTiles>(s, sm.q, prow0, sm.k, pkey0, lane);
-      qk_chunk<kChunkTiles>(d, sm.dout, prow0, sm.v, pkey0, lane);
+      qk_chunk<kChunkTiles>(s, sq, prow0, sm.k, pkey0, lane);
+      qk_chunk<kChunkTiles>(d, sd, prow0, sm.v, pkey0, lane);
 #pragma unroll
       for (int n = 0; n < kChunkTiles; ++n) {
         const int col = pkey0 + n * 8 + 2 * t;
@@ -455,7 +480,7 @@ __global__ void __launch_bounds__(kThreads, 2) k_vision_attention_bwd_kv(const u
     // d_k[keys, dims] += g^T [keys, queries] q [queries, dims]; d_v += bf16(p)^T d_out. A = the [queries, keys] tile
     // read transposed (k = queries), B = q / d_out [queries, dims] read transposed (k = queries, n = dims).
     const uint16_t* a_tile = dk_warp ? sm.g : sm.pb;
-    const uint16_t* b_tile = dk_warp ? sm.q : sm.dout;
+    const uint16_t* b_tile = dk_warp ? sq : sd;
 #pragma unroll
     for (int kk = 0; kk < kKvRows / 16; ++kk) {  // k-steps over the tile's queries
       uint32_t a[4];
@@ -485,13 +510,36 @@ void check_vision_launch(const char* name) {
   if (err != cudaSuccess) throw std::runtime_error(std::string(name) + ": " + cudaGetErrorString(err));
 }
 
+// The dynamic shared-memory attribute, once per kernel and device: `devices` is the call site's own record (kernels of
+// one signature share a template instantiation of this function, so the record cannot live here).
 template <typename K>
-void set_smem(K kernel, size_t bytes) {
-  static bool done = false;  // one attribute per kernel instantiation
-  if (done) return;
+void set_smem(K kernel, size_t bytes, unsigned& devices) {
+  int d = 0;
+  cudaGetDevice(&d);
+  if (d < 32 && (devices >> d & 1u)) return;
   if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)) != cudaSuccess)
     throw std::runtime_error("vision attention: shared memory attribute");
-  done = true;
+  if (d < 32) devices |= 1u << d;
+}
+
+// The launch shapes, read from the device (speed only, the same bits: the forms run the same arithmetic in the same
+// order): the forward's registers bounded for three blocks a multiprocessor and the d_k / d_v kernel's query tiles
+// double-buffered where the multiprocessor's shared memory holds those blocks (an H100's 228 KB; not an A100's 164 KB,
+// where the first would only take registers and the second a block). FRT_TRAIN_VISION_ATTENTION_TILES=base forces the
+// two-block forward and the single query buffer (tests, A/B).
+struct VisionLaunch {
+  bool fwd_three = false, kv_double = false;
+};
+VisionLaunch vision_launch() {
+  const char* how = std::getenv("FRT_TRAIN_VISION_ATTENTION_TILES");  // read per call: a test compares both forms in one process
+  if (how != nullptr && std::string(how) != "base" && std::string(how) != "device")
+    throw std::runtime_error("FRT_TRAIN_VISION_ATTENTION_TILES must be base or device");
+  if (how != nullptr && std::string(how) == "base") return {};
+  int d = 0, bytes = 0;
+  cudaGetDevice(&d);
+  if (cudaDeviceGetAttribute(&bytes, cudaDevAttrMaxSharedMemoryPerMultiprocessor, d) != cudaSuccess) return {};
+  const size_t sm_bytes = static_cast<size_t>(bytes), per_block = 1024;  // the runtime's reservation per resident block
+  return {sm_bytes >= 3 * (sizeof(FwdSmem) + per_block), sm_bytes >= 2 * (sizeof(Bwd2Smem<2>) + per_block)};
 }
 
 }  // namespace
@@ -501,10 +549,17 @@ void vision_attention_forward_bf16(const uint16_t* q, const uint16_t* k, const u
   check_shape(tokens, head_dim);
   if (batch <= 0) return;
   const ::flashrt_train::profile::Scope scope("op:", "vision_attention_fwd", batch * heads * tokens * tokens);
-  set_smem(k_vision_attention_fwd, sizeof(FwdSmem));
   const dim3 grid(kTokens / kQRows, static_cast<unsigned>(batch * heads));
-  k_vision_attention_fwd<<<grid, kThreads, sizeof(FwdSmem), static_cast<cudaStream_t>(::flashrt_train::compute_stream())>>>(q, k, v, out, row_m, row_l,
-                                                                                                                              scale, heads, row_stride);
+  const auto stream = static_cast<cudaStream_t>(::flashrt_train::compute_stream());
+  if (vision_launch().fwd_three) {
+    static unsigned fwd3 = 0;
+    set_smem(k_vision_attention_fwd<3>, sizeof(FwdSmem), fwd3);
+    k_vision_attention_fwd<3><<<grid, kThreads, sizeof(FwdSmem), stream>>>(q, k, v, out, row_m, row_l, scale, heads, row_stride);
+  } else {
+    static unsigned fwd2 = 0;
+    set_smem(k_vision_attention_fwd<2>, sizeof(FwdSmem), fwd2);
+    k_vision_attention_fwd<2><<<grid, kThreads, sizeof(FwdSmem), stream>>>(q, k, v, out, row_m, row_l, scale, heads, row_stride);
+  }
   check_vision_launch("k_vision_attention_fwd");
 }
 
@@ -514,14 +569,24 @@ void vision_attention_backward_bf16(const uint16_t* q, const uint16_t* k, const 
   check_shape(tokens, head_dim);
   if (batch <= 0) return;
   const ::flashrt_train::profile::Scope scope("op:", "vision_attention_bwd", batch * heads * tokens * tokens);
-  set_smem(k_vision_attention_bwd_q, sizeof(Bwd1Smem));
-  set_smem(k_vision_attention_bwd_kv, sizeof(Bwd2Smem));
+  static unsigned bwd_q = 0;
+  set_smem(k_vision_attention_bwd_q, sizeof(Bwd1Smem), bwd_q);
   const auto stream = static_cast<cudaStream_t>(::flashrt_train::compute_stream());
   const dim3 grid_q(kTokens / kQRows, static_cast<unsigned>(batch * heads));
   k_vision_attention_bwd_q<<<grid_q, kThreads, sizeof(Bwd1Smem), stream>>>(q, k, v, d_out, row_m, row_l, d_q, row_dot, scale, heads, row_stride);
   check_vision_launch("k_vision_attention_bwd_q");
   const dim3 grid_kv(kTokens / kKeyTile, static_cast<unsigned>(batch * heads));
-  k_vision_attention_bwd_kv<<<grid_kv, kThreads, sizeof(Bwd2Smem), stream>>>(q, k, v, d_out, row_m, row_l, row_dot, d_k, d_v, scale, heads, row_stride);
+  if (vision_launch().kv_double) {
+    static unsigned kv2 = 0;
+    set_smem(k_vision_attention_bwd_kv<2>, sizeof(Bwd2Smem<2>), kv2);
+    k_vision_attention_bwd_kv<2><<<grid_kv, kThreads, sizeof(Bwd2Smem<2>), stream>>>(q, k, v, d_out, row_m, row_l, row_dot, d_k, d_v, scale, heads,
+                                                                                    row_stride);
+  } else {
+    static unsigned kv1 = 0;
+    set_smem(k_vision_attention_bwd_kv<1>, sizeof(Bwd2Smem<1>), kv1);
+    k_vision_attention_bwd_kv<1><<<grid_kv, kThreads, sizeof(Bwd2Smem<1>), stream>>>(q, k, v, d_out, row_m, row_l, row_dot, d_k, d_v, scale, heads,
+                                                                                    row_stride);
+  }
   check_vision_launch("k_vision_attention_bwd_kv");
 }
 
