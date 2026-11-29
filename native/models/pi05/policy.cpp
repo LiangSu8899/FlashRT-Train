@@ -106,11 +106,10 @@ void Step::policy_vlm_layer(const DTensor& prefix_in, DTensor& prefix_out, int64
   }
 }
 
-void Step::policy_expert_layer(const DTensor& suffix_in, DTensor& suffix_out, int64_t layer, const DTensor& dense_condition, PolicyState& ps,
+void Step::policy_expert_layer(const DTensor& suffix_in, DTensor& suffix_out, int64_t layer, const DTensor& mod_in, const DTensor& mod2, PolicyState& ps,
                                JointCache* keep) {
   const int64_t B = suffix_in.shape[0], P = prefix_len(), S = config_.suffix_len, H = kHeads, HD = kHeadDim, DV = kVlmDim, DE = kExpertDim, K_A = P + S;
   const int64_t K_P = key_pitch(), K_P32 = probs_pitch(K_P);
-  DTensor mod_in = time_linear(dense_condition, layer_name(kExpert, layer, "input_layernorm.dense"), 3 * DE);
   DTensor inv_in = alloc(DType::F32, {B * S}), hn = alloc(DType::BF16, {B, S, DE}), gate_in = alloc(DType::BF16, {B, DE});
   ada_norm_rows(u16(suffix_in), f32(inv_in), mod_in, u16(hn), u16(gate_in), B, S, DE, layer == 0);
   DTensor att_s = alloc(DType::BF16, {B, S, DV});
@@ -147,7 +146,6 @@ void Step::policy_expert_layer(const DTensor& suffix_in, DTensor& suffix_out, in
   DTensor o = linear(att_s, layer_name(kExpert, layer, "self_attn.o_proj"), false, DE);
   DTensor r1 = alloc(DType::BF16, {B, S, DE});
   gated_residual(u16(suffix_in), u16(o), u16(gate_in), u16(r1), B, S, DE);
-  DTensor mod2 = time_linear(dense_condition, layer_name(kExpert, layer, "post_attention_layernorm.dense"), 3 * DE);
   DTensor inv2 = alloc(DType::F32, {B * S}), hn2 = alloc(DType::BF16, {B, S, DE}), gate_post = alloc(DType::BF16, {B, DE});
   ada_norm_rows(u16(r1), f32(inv2), mod2, u16(hn2), u16(gate_post), B, S, DE, false);
   DTensor g_pre = linear(hn2, layer_name(kExpert, layer, "mlp.gate_proj"), false, kExpertMlp);
@@ -462,10 +460,14 @@ void Step::policy_velocity(PolicyState& ps, const DTensor& x, const std::vector<
   if (!tape) arena_.release(mark);  // a taped evaluation is freed by the caller's mark
 }
 
-void Step::policy_velocity(PolicyState& ps, const DTensor& x, const DTensor& time_embedding, const DTensor& v, StepState* tape) {
+void Step::policy_velocity(PolicyState& ps, const DTensor& x, const DTensor& time_embedding, const DTensor& v, StepState* tape, const PolicyConditions* shared,
+                           int step) {
   const int64_t B = ps.batch, S = config_.suffix_len, DE = kExpertDim, DV = kVlmDim;
   if (B <= 0 || ps.k.size() != static_cast<size_t>(kLayers)) throw std::runtime_error("policy schedule: no prefix (policy_prefix first)");
-  if (time_embedding.dtype != policy_time_dtype() || time_embedding.numel() != B * DE) {
+  if (shared && (tape || shared->batch != B || step < 0 || step >= shared->steps || shared->modulation.size() != static_cast<size_t>(2 * kLayers + 1))) {
+    throw std::runtime_error("policy schedule: the shared conditions are not this rollout's (or a taped evaluation)");
+  }
+  if (!shared && (time_embedding.dtype != policy_time_dtype() || time_embedding.numel() != B * DE)) {
     throw std::runtime_error("policy schedule: the time embedding must be [batch, expert dim] in the time MLP's dtype");
   }
   if (x.shape.size() != 3 || x.shape[0] != B || x.shape[1] != S) throw std::runtime_error("policy schedule: x must be [batch, suffix_len, action_dim]");
@@ -482,11 +484,22 @@ void Step::policy_velocity(PolicyState& ps, const DTensor& x, const DTensor& tim
   // the time MLP and the action projection: the training forward's calls and cast points
   const DTensor x_in = action_operand(x);
   DTensor suffix = action_in(x_in);
-  DTensor h1 = time_linear(time_embedding, "model.time_mlp_in", DE);
-  silu(h1, h1);
-  DTensor condition = time_linear(h1, "model.time_mlp_out", DE);
-  silu(condition, condition);
-  const DTensor dense_condition = as_dtype(condition, compute_dtype(kExpertNorm));
+  // the adaptive norms' modulations: this evaluation's rows of the schedule's, or every dense layer here in one call
+  std::vector<DTensor> modulation;
+  DTensor condition, dense_condition;
+  if (shared) {
+    for (const DTensor& all : shared->modulation) {
+      modulation.push_back(DTensor{static_cast<char*>(all.data) + static_cast<size_t>(step) * static_cast<size_t>(B * 3 * DE) * dtype_size(all.dtype),
+                                   {B, 3 * DE}, all.dtype});
+    }
+  } else {
+    DTensor h1 = time_linear(time_embedding, "model.time_mlp_in", DE);
+    silu(h1, h1);
+    condition = time_linear(h1, "model.time_mlp_out", DE);
+    silu(condition, condition);
+    dense_condition = as_dtype(condition, compute_dtype(kExpertNorm));
+    modulation = time_linears(dense_condition, modulation_prefixes(), 3 * DE);
+  }
   std::shared_ptr<SavedActivations> saved;
   if (tape) {
     *tape = StepState{};
@@ -516,23 +529,23 @@ void Step::policy_velocity(PolicyState& ps, const DTensor& x, const DTensor& tim
       DTensor out = alloc(DType::BF16, {B, S, DE});
       tape->joint_prefix_inputs.push_back(DTensor{nullptr, {B, P, DV}, DType::BF16});  // shape and dtype only: a frozen prefix is not walked
       tape->joint_suffix_inputs.push_back(suffix);
-      policy_expert_layer(suffix, out, layer, dense_condition, ps, &saved->joint[layer]);
+      policy_expert_layer(suffix, out, layer, modulation[2 * layer], modulation[2 * layer + 1], ps, &saved->joint[layer]);
       suffix = out;
       continue;
     }
     const size_t layer_mark = arena_.mark();
-    policy_expert_layer(suffix, other, layer, dense_condition, ps);
+    policy_expert_layer(suffix, other, layer, modulation[2 * layer], modulation[2 * layer + 1], ps);
     arena_.release(layer_mark);
     std::swap(suffix, other);
   }
   // final adaptive norm and the action head (in its weights' dtype), the velocity out in fp32
-  DTensor modulation = time_linear(dense_condition, kExpertNorm, 3 * DE);
+  const DTensor final_modulation = modulation.back();
   DTensor normed = alloc(DType::BF16, {B, S, DE}), gate = alloc(DType::BF16, {B, DE});
   if (ada_norm_tree_) {
     DTensor inv = alloc(DType::F32, {B * S});
-    ada_norm_rows(u16(suffix), f32(inv), modulation, u16(normed), u16(gate), B, S, DE, false);
+    ada_norm_rows(u16(suffix), f32(inv), final_modulation, u16(normed), u16(gate), B, S, DE, false);
   } else {
-    kernels::ada_rms_norm_bf16(u16(suffix), modulation, u16(normed), u16(gate), kEps, B, S, DE);
+    kernels::ada_rms_norm_bf16(u16(suffix), final_modulation, u16(normed), u16(gate), kEps, B, S, DE);
   }
   const DType head_dtype = compute_dtype("model.action_out_proj");
   DTensor pi = alloc(head_dtype, {B, S, A});
@@ -544,7 +557,7 @@ void Step::policy_velocity(PolicyState& ps, const DTensor& x, const DTensor& tim
   }
   if (tape) {
     tape->suffix_final = suffix;
-    tape->final_modulation = {modulation};
+    tape->final_modulation = {final_modulation};
     tape->final_normed = {normed};
     tape->pi = {pi};
     return;  // the caller's mark frees the tape
@@ -559,6 +572,8 @@ bool Step::policy_fused() const {
 }
 
 bool Step::policy_hoists() const { return blas_.invariant(); }
+
+bool Step::policy_shares_conditions() const { return policy_hoists() || time_path_ordered_; }
 
 PolicyConditions Step::policy_conditions(const DTensor& time_embedding, int steps, int64_t batch) {
   const int64_t DE = kExpertDim, rows = static_cast<int64_t>(steps) * batch;
@@ -577,12 +592,7 @@ PolicyConditions Step::policy_conditions(const DTensor& time_embedding, int step
   PolicyConditions c;
   c.batch = batch;
   c.steps = steps;
-  c.modulation.reserve(2 * kLayers + 1);
-  for (int64_t layer = 0; layer < kLayers; ++layer) {
-    c.modulation.push_back(time_linear(dense_condition, layer_name(kExpert, layer, "input_layernorm.dense"), 3 * DE));
-    c.modulation.push_back(time_linear(dense_condition, layer_name(kExpert, layer, "post_attention_layernorm.dense"), 3 * DE));
-  }
-  c.modulation.push_back(time_linear(dense_condition, kExpertNorm, 3 * DE));
+  c.modulation = time_linears(dense_condition, modulation_prefixes(), 3 * DE);
   return c;
 }
 

@@ -244,13 +244,14 @@ struct frt_trainer {
     return te;
   }
   PolicyConditions schedule_conditions(const DTensor& te, int steps) {
-    return step->policy_fused() && step->policy_hoists() ? step->policy_conditions(te, steps, policy.batch) : PolicyConditions{};
+    const bool share = step->policy_fused() ? step->policy_hoists() : step->policy_shares_conditions();
+    return share ? step->policy_conditions(te, steps, policy.batch) : PolicyConditions{};
   }
   void schedule_velocity(const DTensor& te, const PolicyConditions& shared, int s, const DTensor& x, const DTensor& v) {
     const int64_t B = policy.batch, DE = arch::kExpertDim;
     const DTensor one{static_cast<char*>(te.data) + static_cast<size_t>(s) * static_cast<size_t>(B * DE) * dtype_size(te.dtype), {B, DE}, te.dtype};
     if (!step->policy_fused()) {
-      step->policy_velocity(policy, x, one, v);
+      step->policy_velocity(policy, x, one, v, nullptr, shared.steps > 0 ? &shared : nullptr, s);
     } else if (shared.steps > 0) {
       step->policy_velocity(policy, x, shared, s, v);
     } else {

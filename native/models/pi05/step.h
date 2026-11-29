@@ -250,7 +250,10 @@ class Step {
   // policy_time_embedding uploads it): it only queues device work, so a sampler can capture its steps as one graph.
   DType policy_time_dtype() const;
   void policy_time_embedding(const std::vector<float>& times, void* dst) const;
-  void policy_velocity(PolicyState& policy, const DTensor& x, const DTensor& time_embedding, const DTensor& v, StepState* tape = nullptr);
+  // `shared` (no tape): the conditioning of this evaluation from a schedule's policy_conditions (its row `step`) instead
+  // of computed here from time_embedding (which is then not read); the same bits where policy_shares_conditions.
+  void policy_velocity(PolicyState& policy, const DTensor& x, const DTensor& time_embedding, const DTensor& v, StepState* tape = nullptr,
+                       const PolicyConditions* shared = nullptr, int step = 0);
   // The rollout's form of the evaluation (policy_fused): the conditioning of the whole schedule computed once
   // (policy_conditions, from the time embeddings of every (evaluation, sample), [steps * B, expert dim]), then each
   // evaluation with the elementwise work between the action expert's products fused into one launch each. The
@@ -259,6 +262,9 @@ class Step {
   // one call would not be the per-evaluation call's bits: policy_hoists says whether a schedule may share one call.
   bool policy_fused() const;
   bool policy_hoists() const;
+  // Whether a schedule's conditions in one call are each evaluation's bits for the calls above too: the hoisting rule
+  // of policy_hoists, or the time path's ordered linears (a row's sums depend on that row alone).
+  bool policy_shares_conditions() const;
   PolicyConditions policy_conditions(const DTensor& time_embedding, int steps, int64_t batch);
   void policy_velocity(PolicyState& policy, const DTensor& x, const PolicyConditions& conditions, int step, const DTensor& v);
   // Whether nothing in the prefix trains (vision tower, projector, embeddings, every language-model layer): the forms
@@ -348,6 +354,10 @@ class Step {
   DTensor linear_ordered(const DTensor& x, const std::string& prefix, bool has_bias, int64_t out_features, int lanes);
   // A linear of the time path with its bias, and the action head over the final norm's bf16 rows, in the step's form.
   DTensor time_linear(const DTensor& x, const std::string& prefix, int64_t out_features);
+  // time_linear of several layers over the same x: the ordered ones in one launch where linear_ordered_list_fits.
+  std::vector<DTensor> time_linears(const DTensor& x, const std::vector<std::string>& prefixes, int64_t out_features);
+  // The adaptive norms' dense layers in the conditions' order: each layer's input and post-attention norm, then the final.
+  std::vector<std::string> modulation_prefixes() const;
   void action_head(const DTensor& normed, const DTensor& pi);
   // A bf16 linear with its bias: in the product's epilogue, or (bias_late) added to the product rounded to bf16.
   DTensor linear_bias(const DTensor& x, const std::string& prefix, int64_t out_features, bool bias_late);
@@ -404,7 +414,7 @@ class Step {
   // `valid` ([batch, rows] bytes): the rows that hold a token; the others' keys and values are stored as zeros
   void policy_vlm_layer(const DTensor& prefix_in, DTensor& prefix_out, int64_t layer, const DTensor& mask_p, const DTensor& cos_p,
                         const DTensor& sin_p, PolicyState& policy, const DTensor* valid = nullptr);
-  void policy_expert_layer(const DTensor& suffix_in, DTensor& suffix_out, int64_t layer, const DTensor& dense_condition, PolicyState& policy,
+  void policy_expert_layer(const DTensor& suffix_in, DTensor& suffix_out, int64_t layer, const DTensor& mod_in, const DTensor& mod2, PolicyState& policy,
                            JointCache* keep = nullptr);
   void policy_allocate(int64_t batch, PolicyState& policy, bool zero_keys = true);  // the state's tensors (keys and values zeroed)
   void policy_compact_keys(PolicyState& policy);  // with the stated attention: the compact keys from the action tokens' mask

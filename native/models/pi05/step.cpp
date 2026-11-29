@@ -259,6 +259,43 @@ DTensor Step::time_linear(const DTensor& x, const std::string& prefix, int64_t o
   return time_path_ordered_ ? linear_ordered(x, prefix, true, out_features, kOrderedLanes) : linear(x, prefix, true, out_features);
 }
 
+std::vector<DTensor> Step::time_linears(const DTensor& x, const std::vector<std::string>& prefixes, int64_t out_features) {
+  std::vector<DTensor> out;
+  const int64_t in_features = x.shape.back(), rows = x.numel() / in_features;
+  if (!time_path_ordered_ || !kernels::linear_ordered_list_fits(in_features, static_cast<int>(prefixes.size()))) {
+    for (const auto& p : prefixes) out.push_back(time_linear(x, p, out_features));
+    return out;
+  }
+  std::vector<const float*> w, b;
+  std::vector<float*> o;
+  for (const auto& p : prefixes) {
+    const auto& wt = weights_.get(p + ".weight");
+    if (compute_dtype(p) != DType::F32 || wt.shape[0] != out_features || wt.shape[1] != in_features || weights_.get(p + ".bias").dtype != DType::F32) {
+      throw std::runtime_error("the ordered linear computes in fp32 over fp32 parameters: " + p);
+    }
+    std::vector<int64_t> shape = x.shape;
+    shape.back() = out_features;
+    out.push_back(alloc(DType::F32, shape));
+    w.push_back(static_cast<const float*>(operand_ptr(p + ".weight")));
+    b.push_back(static_cast<const float*>(operand_ptr(p + ".bias")));
+    o.push_back(f32(out.back()));
+  }
+  kernels::linear_ordered_list_f32(x, w.data(), b.data(), o.data(), static_cast<int>(prefixes.size()), rows, in_features, out_features);
+  for (size_t i = 0; i < prefixes.size(); ++i)  // each layer's adapter joins its own output, as linear_ordered_into adds it
+    if (const Lora* l = lora(weights_.get(prefixes[i] + ".weight").name)) lora_forward(as_dtype(x, DType::F32), *l, out[i]);
+  return out;
+}
+
+std::vector<std::string> Step::modulation_prefixes() const {
+  std::vector<std::string> p;
+  for (int64_t layer = 0; layer < kLayers; ++layer) {
+    p.push_back(layer_name(kExpert, layer, "input_layernorm.dense"));
+    p.push_back(layer_name(kExpert, layer, "post_attention_layernorm.dense"));
+  }
+  p.push_back(kExpertNorm);
+  return p;
+}
+
 void Step::action_head(const DTensor& normed, const DTensor& pi) {
   const std::string prefix = "model.action_out_proj";
   if (action_tail_ordered_) {
