@@ -22,6 +22,7 @@ inline constexpr bool kAlignedKeyPitch = true;       // the attention rows' key 
 inline constexpr bool kPaddedKeyExtent = true;       // the joint attention's products over the padded pitch (FRT_TRAIN_KEY_EXTENT=padded|exact)
 inline constexpr bool kFp32AttentionLogits = false;  // the joint attention's scores rounded to bf16 before the softmax (FRT_TRAIN_ATTENTION_LOGITS=bf16|fp32)
 inline constexpr int64_t kMlpChunkSamples = 8;       // samples a call of the language model's MLP: its products' shapes (FRT_TRAIN_MLP_CHUNK_SAMPLES)
+inline constexpr bool kRopePhaseF64 = false;         // the rotary tables from a float64 phase, rounded once (FRT_TRAIN_ROPE_TABLES=bf16_freq|f64)
 
 // ---- speed ----
 inline constexpr bool kFusedVisionAttention = true;    // SigLIP's attention as fused kernels (FRT_TRAIN_VISION_ATTENTION=fused|split; sm80's)

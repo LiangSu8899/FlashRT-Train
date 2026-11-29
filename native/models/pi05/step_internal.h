@@ -169,6 +169,19 @@ inline bool fp32_attention_logits_setting() {
   return on;
 }
 
+// The rotary tables from a float64 phase (FRT_TRAIN_ROPE_TABLES=f64; see fill_rope_tables), or from the frequencies
+// rounded to bf16 as the host holds them (bf16_freq).
+inline bool rope_phase_f64_setting() {
+  static const bool on = [] {
+    const char* env = std::getenv("FRT_TRAIN_ROPE_TABLES");
+    if (!env) return bundle::kRopePhaseF64;
+    if (std::strcmp(env, "bf16_freq") == 0) return false;
+    if (std::strcmp(env, "f64") == 0) return true;
+    throw std::runtime_error("FRT_TRAIN_ROPE_TABLES must be bf16_freq or f64");
+  }();
+  return on;
+}
+
 // Row pitch of the kept fp32 attention probabilities: the bf16 logits and probabilities keep the packed key pitch the
 // GEMMs read, the fp32 copy (read by the softmax backward alone) a multiple of 8 so its rows take 16-byte stores.
 inline int64_t probs_pitch(int64_t key_pitch) { return (key_pitch + 7) / 8 * 8; }
@@ -253,17 +266,28 @@ inline void silu_backward(const DTensor& x, const DTensor& grad_out, const DTens
 }
 
 // Rotary tables (bf16 [B, rows, HD], cos and sin) of `rows` tokens per sample starting at token `row0` of the [B, J]
-// position ids: the frequencies rounded to bf16 as the host holds them, the angle in fp32, its cos and sin rounded.
-inline void fill_rope_tables(const std::vector<int64_t>& positions, int64_t B, int64_t J, int64_t row0, int64_t rows, uint16_t* cos_host, uint16_t* sin_host) {
+// position ids. Two forms of the angle: the frequencies rounded to bf16 as the host holds them, the angle in fp32, its
+// cos and sin rounded; or (phase_f64) the frequency and the angle in float64, cos and sin in float64 and rounded to
+// bf16 once, the table an inference pipeline builds on its host.
+inline void fill_rope_tables(const std::vector<int64_t>& positions, int64_t B, int64_t J, int64_t row0, int64_t rows, uint16_t* cos_host, uint16_t* sin_host,
+                             bool phase_f64) {
   const int64_t HD = kHeadDim;
   for (int64_t j = 0; j < HD / 2; ++j) {
+    const double inv_freq_f64 = 1.0 / std::pow(10000.0, static_cast<double>(2 * j) / static_cast<double>(HD));
     const float inv_freq = 1.0f / static_cast<float>(std::pow(10000.0, static_cast<double>(2 * j) / static_cast<double>(HD)));
     const float inv_freq_bf16 = bf16_to_f32(f32_to_bf16(inv_freq));
     for (int64_t b = 0; b < B; ++b)
       for (int64_t t = 0; t < rows; ++t) {
-        const float freq = inv_freq_bf16 * static_cast<float>(positions[b * J + row0 + t]);
-        const uint16_t cv = f32_to_bf16(static_cast<float>(std::cos(freq)));
-        const uint16_t sv = f32_to_bf16(static_cast<float>(std::sin(freq)));
+        uint16_t cv, sv;
+        if (phase_f64) {
+          const double phase = static_cast<double>(positions[b * J + row0 + t]) * inv_freq_f64;
+          cv = f64_to_bf16(std::cos(phase));
+          sv = f64_to_bf16(std::sin(phase));
+        } else {
+          const float freq = inv_freq_bf16 * static_cast<float>(positions[b * J + row0 + t]);
+          cv = f32_to_bf16(static_cast<float>(std::cos(freq)));
+          sv = f32_to_bf16(static_cast<float>(std::sin(freq)));
+        }
         cos_host[(b * rows + t) * HD + j] = cos_host[(b * rows + t) * HD + j + HD / 2] = cv;
         sin_host[(b * rows + t) * HD + j] = sin_host[(b * rows + t) * HD + j + HD / 2] = sv;
       }

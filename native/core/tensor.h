@@ -30,6 +30,8 @@ struct DTensor {
 
 // Host-side bfloat16 conversions (round-to-nearest-even on the dropped float32 mantissa bits).
 uint16_t f32_to_bf16(float value);
+// The bf16 code nearest to a double, ties to even: one rounding (through fp32 it would be two).
+uint16_t f64_to_bf16(double value);
 float bf16_to_f32(uint16_t value);
 
 }  // namespace flashrt_train

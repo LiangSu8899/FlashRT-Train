@@ -327,7 +327,7 @@ void Step::policy_prefix(const StepInputs& in, PolicyState& ps, PolicyTables* ta
       std::iota(every.begin(), every.end(), int64_t{0});
       policy_rope_cos_.assign(static_cast<size_t>(K_A * HD), 0);
       policy_rope_sin_.assign(static_cast<size_t>(K_A * HD), 0);
-      fill_rope_tables(every, 1, K_A, 0, K_A, policy_rope_cos_.data(), policy_rope_sin_.data());
+      fill_rope_tables(every, 1, K_A, 0, K_A, policy_rope_cos_.data(), policy_rope_sin_.data(), rope_phase_f64_);
     }
     std::vector<uint16_t> cos_host(static_cast<size_t>(B * K_A * HD)), sin_host(cos_host.size());  // [B, prefix + suffix, HD]
     for (int64_t b = 0; b < B; ++b) {

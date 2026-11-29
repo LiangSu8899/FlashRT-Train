@@ -150,6 +150,7 @@ bool Step::default_fp32_attention_logits() { return fp32_attention_logits_settin
 bool Step::default_fused_temporal_attention() { return fused_temporal_attention_setting(); }
 bool Step::default_fused_vision_attention() { return fused_vision_attention_setting(); }
 bool Step::default_padded_key_extent() { return padded_key_extent_setting(); }
+bool Step::default_rope_phase_f64() { return rope_phase_f64_setting(); }
 
 // Whether gate and up can run as one GEMM: both bf16 weights in the graph, adjacent and unpadded in the parameter and
 // the gradient layouts (one [2F, D] matrix each way).
@@ -1396,7 +1397,7 @@ void Step::upload_tables(const StepInputs& in, StepState& st) {
   if (allowed_s) copy_host_to_device_async(st.mask_s.data, allowed_s, st.mask_s.nbytes());
   auto* const cos_host = static_cast<uint16_t*>(staging(kStageCos, st.rope_cos.nbytes()));
   auto* const sin_host = static_cast<uint16_t*>(staging(kStageSin, st.rope_sin.nbytes()));
-  fill_rope_tables(positions, B, J, 0, J, cos_host, sin_host);
+  fill_rope_tables(positions, B, J, 0, J, cos_host, sin_host, rope_phase_f64_);
   copy_host_to_device_async(st.rope_cos.data, cos_host, st.rope_cos.nbytes());
   copy_host_to_device_async(st.rope_sin.data, sin_host, st.rope_sin.nbytes());
   st.tables_uploaded = true;

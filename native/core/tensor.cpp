@@ -1,5 +1,6 @@
 #include "core/tensor.h"
 
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 
@@ -62,6 +63,27 @@ std::string shape_str(const std::vector<int64_t>& shape) {
     out += std::to_string(shape[i]);
   }
   return out + "]";
+}
+
+uint16_t f64_to_bf16(double value) {
+  const uint16_t near = f32_to_bf16(static_cast<float>(value));
+  if (!std::isfinite(value) || (near & 0x7f80u) == 0x7f80u) return near;  // not finite, or beyond the largest bf16
+  // The fp32 rounding can sit on a bf16 tie the double is not on: the nearest code is `near` or one of its neighbours.
+  // A bf16 value and the midpoint of two adjacent ones are exact in double, and so is the distance to a neighbour.
+  const auto value_of = [](uint16_t code) { return static_cast<double>(bf16_to_f32(code)); };
+  uint16_t best = near;
+  double best_distance = std::fabs(value - value_of(near));
+  for (const int step : {-1, 1}) {
+    const int magnitude = (near & 0x7fff) + step;
+    if (magnitude < 0 || magnitude >= 0x7f80) continue;
+    const uint16_t code = static_cast<uint16_t>((near & 0x8000u) | static_cast<uint16_t>(magnitude));
+    const double distance = std::fabs(value - value_of(code));
+    if (distance < best_distance || (distance == best_distance && (code & 1u) == 0)) {
+      best = code;
+      best_distance = distance;
+    }
+  }
+  return best;
 }
 
 uint16_t f32_to_bf16(float value) {

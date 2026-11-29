@@ -295,6 +295,26 @@ Two things a profile does not include:
 - **Accumulation order** inside a GEMM or a reduction, which the sigma
   yardstick above accounts for.
 
+## The arithmetic of a native inference pipeline
+
+A native inference pipeline owns its arithmetic ([POLICY.md](POLICY.md) § 6):
+the same model, lowered with other rounding points and other formulas. For
+the trainer to compute a rollout that such a pipeline served, operation by
+operation and bit for bit, the step takes the pipeline's form of an operation
+as a setting. Each is an arithmetic setting of the target's bundle
+(`native/models/pi05/targets/<target>/bundle.h`), off by default: with every
+one off the step is the host's, and its digests are unchanged. With one on,
+the step is no longer bitwise against the host in that operation; the
+engine's own gates (width invariance, rollout against the training forward,
+the sampler graph) hold as before, and the kernels behind a setting are
+checked against a host evaluation of the stated arithmetic
+(`tests/native/kernels/test_inference_forms`).
+
+- **Rotary tables** (`FRT_TRAIN_ROPE_TABLES=f64`; `bf16_freq`, the default,
+  is the host's: frequencies rounded to bf16, the angle in fp32). The
+  frequency and the angle are float64, the cosine and the sine are taken in
+  float64 and rounded to bf16 once.
+
 ## Partial-parameter forms
 
 A host that freezes parameters (`requires_grad=False`) or trains a PEFT LoRA
