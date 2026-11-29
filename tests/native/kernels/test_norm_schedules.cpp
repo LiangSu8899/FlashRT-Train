@@ -621,6 +621,39 @@ void test_ordered_chain(int64_t rows, int64_t in, int64_t out_features, bool bf1
   expect("linear_ordered_f32 one chain" + shape, download<float>(dout, rows * out_features), ref, download<float>(dl, rows * out_features));
 }
 
+// ---- the tree-ordered row sums: a warp a row (many rows) against a block a row ----
+// Under FRT_TRAIN_TREE_ROWS=warp a LayerNorm call over at least 4096 rows takes the warp form and one over fewer the block
+// form (the RMS sums keep the block form: their check is the rows' independence):
+// the rows' sums and statistics of one call over 5000 rows against two calls over 2500. Control: the rows one on.
+void test_tree_forms(int64_t dim, int run) {
+  const int64_t rows = 5000, half = 2500;
+  const auto x = random_bf16(rows * dim, 2.0f);
+  Dev dx = upload(x), inv(rows * 4), sums(rows * 8), mean(rows * 4), inv_h(rows * 4), sums_h(rows * 8), mean_h(rows * 4);
+  const std::string shape = " dim=" + std::to_string(dim) + " run=" + std::to_string(run);
+  const auto shifted = [](std::vector<float> v) {
+    std::rotate(v.begin(), v.begin() + 1, v.end());
+    return v;
+  };
+  kernels::row_inv_rms_tree(dx.as<uint16_t>(), inv.as<float>(), 1e-6f, rows, dim, run, sums.as<float>());
+  for (int k = 0; k < 2; ++k)
+    kernels::row_inv_rms_tree(dx.as<uint16_t>() + k * half * dim, inv_h.as<float>() + k * half, 1e-6f, half, dim, run, sums_h.as<float>() + k * half);
+  const auto a = download<float>(sums, rows), b = download<float>(sums_h, rows);
+  expect("row_inv_rms_tree sums, 5000 rows = 2 x 2500" + shape, a, b, shifted(b));
+  const auto ia = download<float>(inv, rows), ib = download<float>(inv_h, rows);
+  expect("row_inv_rms_tree inv, 5000 rows = 2 x 2500" + shape, ia, ib, shifted(ib));
+  if (run != 2) return;
+  kernels::row_mean_inv_std_tree(dx.as<uint16_t>(), mean.as<float>(), inv.as<float>(), 1e-6f, rows, dim, sums.as<float>());
+  for (int k = 0; k < 2; ++k)
+    kernels::row_mean_inv_std_tree(dx.as<uint16_t>() + k * half * dim, mean_h.as<float>() + k * half, inv_h.as<float>() + k * half, 1e-6f, half, dim,
+                                   sums_h.as<float>() + 2 * k * half);
+  const auto sa = download<float>(sums, 2 * rows), sb = download<float>(sums_h, 2 * rows);
+  expect("row_mean_inv_std_tree sums, 5000 rows = 2 x 2500" + shape, sa, sb, shifted(sb));
+  const auto ma = download<float>(mean, rows), mb = download<float>(mean_h, rows);
+  expect("row_mean_inv_std_tree mean" + shape, ma, mb, shifted(mb));
+  const auto va = download<float>(inv, rows), vb = download<float>(inv_h, rows);
+  expect("row_mean_inv_std_tree inv" + shape, va, vb, shifted(vb));
+}
+
 }  // namespace
 
 int main() {
@@ -655,6 +688,9 @@ int main() {
   test_ordered_chain(1600, 32, 1024, false);    // the action projection: the tiled chain
   test_ordered_chain(77, 64, 100, true);
   test_ordered_chain(40, 100, 64, false);       // a row too long for the tile: shared_arith's chain
+  test_tree_forms(2048, 2);  // the language model's rows
+  test_tree_forms(1152, 2);  // the vision tower's LayerNorm
+  test_tree_forms(1030, 2);  // a dimension that is not whole passes of the lanes
   std::printf("%s\n", failures ? "FAILED" : "all passed");
   return failures ? 1 : 0;
 }
