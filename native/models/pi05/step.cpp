@@ -1082,7 +1082,32 @@ void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTens
   c.q_rot = alloc(DType::BF16, {B, J, H, HD});
   c.k_rot = alloc(DType::BF16, {B, J, 1, HD});
   c.v_all = alloc(DType::BF16, {B, J, 1, HD});
-  {
+  if (joint_rows_direct_setting()) {
+    // RoPE straight from each projection's rows into the joint layout (no [B, J] copy of q and k first); the same GEMM
+    // calls in the same order
+    const size_t mark = arena_.mark();
+    const auto rope_into = [&](const DTensor& x, int64_t len, const DTensor& out, int64_t first, int64_t heads) {
+      if (!kernels::rope_rows_bf16(u16(x), len, 0, u16(st.rope_cos), u16(st.rope_sin), u16(out), J, first, B, len, heads, HD)) {
+        throw std::logic_error("joint layer: RoPE rows need 16-byte aligned operands (arena tensors are)");
+      }
+    };
+    DTensor q_p = linear(c.hn_p, layer_name(kVlm, layer, "self_attn.q_proj"), false, H * HD);
+    DTensor k_p = linear(c.hn_p, layer_name(kVlm, layer, "self_attn.k_proj"), false, HD);
+    DTensor v_p = linear(c.hn_p, layer_name(kVlm, layer, "self_attn.v_proj"), false, HD);
+    rope_into(q_p, P, c.q_rot, 0, H);
+    rope_into(k_p, P, c.k_rot, 0, 1);
+    copy_tokens(c.v_all, J, 0, v_p, P, 0, P, HD, B);
+    for (int blk = 0; blk < blocks_; ++blk) {
+      const ExpertBlockCache& e = c.blocks[blk];
+      DTensor q = linear(e.hn, layer_name(kExpert, layer, "self_attn.q_proj"), false, H * HD);
+      DTensor k = linear(e.hn, layer_name(kExpert, layer, "self_attn.k_proj"), false, HD);
+      DTensor v = linear(e.hn, layer_name(kExpert, layer, "self_attn.v_proj"), false, HD);
+      rope_into(q, S, c.q_rot, P + blk * S, H);
+      rope_into(k, S, c.k_rot, P + blk * S, 1);
+      copy_tokens(c.v_all, J, P + blk * S, v, S, 0, S, HD, B);
+    }
+    arena_.release(mark);
+  } else {
     const size_t mark = arena_.mark();
     DTensor q_all = alloc(DType::BF16, {B, J, H, HD}), k_all = alloc(DType::BF16, {B, J, 1, HD});
     DTensor q_p = linear(c.hn_p, layer_name(kVlm, layer, "self_attn.q_proj"), false, H * HD);
@@ -1304,7 +1329,10 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
   // and values' gradients come from those rows only: the prefix never attends the suffix), and d_prefix is left alone.
   const bool vlm = vlm_backward_[layer];
 
-  DTensor d_att = vlm ? zeros(DType::BF16, {B, J, DV}) : alloc(DType::BF16, {B, J, DV});
+  // Zero where some rows stay unwritten: the prefix rows of the last layer (its prefix output is not read). Below it the
+  // VLM post-attention half writes the prefix rows and the expert blocks the rest; joint_rows_direct_setting skips
+  // the fill there.
+  DTensor d_att = vlm && (last || !joint_rows_direct_setting()) ? zeros(DType::BF16, {B, J, DV}) : alloc(DType::BF16, {B, J, DV});
   std::vector<DTensor> d_x_in(blocks_), d_gate_in(blocks_);
 
   // ---- expert post-attention, per block ----
@@ -1589,11 +1617,24 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
     }
     arena_.release(mark);
   }
-  DTensor d_q_all = alloc(DType::BF16, {B, J, H, HD}), d_k_all = alloc(DType::BF16, {B, J, 1, HD});
-  if (vlm) {
+  // RoPE's backward: into the [B, J] layout, then each segment's rows copied out; or (joint_rows_direct_setting) from
+  // the [B, J] layout straight into each segment's rows where they are read below
+  const bool direct = joint_rows_direct_setting();
+  const auto rope_back = [&](const DTensor& grad_rot, int64_t first, int64_t len, const DTensor& out, int64_t heads) {
+    if (!kernels::rope_backward_rows_bf16(u16(grad_rot), J, first, u16(st.rope_cos), u16(st.rope_sin), u16(out), len, 0, B, len, heads, HD)) {
+      throw std::logic_error("joint layer backward: RoPE rows need 16-byte aligned operands (arena tensors are)");
+    }
+  };
+  DTensor d_q_all, d_k_all;
+  if (direct) {
+  } else if (vlm) {
+    d_q_all = alloc(DType::BF16, {B, J, H, HD});
+    d_k_all = alloc(DType::BF16, {B, J, 1, HD});
     kernels::rope_backward_bf16(u16(d_q_rot), u16(st.rope_cos), u16(st.rope_sin), u16(d_q_all), B, J, H, HD);
     kernels::rope_backward_bf16(u16(d_k_rot), u16(st.rope_cos), u16(st.rope_sin), u16(d_k_all), B, J, 1, HD);
   } else {  // the action tokens' rows alone were written above and are read below
+    d_q_all = alloc(DType::BF16, {B, J, H, HD});
+    d_k_all = alloc(DType::BF16, {B, J, 1, HD});
     kernels::rope_backward_tokens_bf16(u16(d_q_rot), u16(st.rope_cos), u16(st.rope_sin), u16(d_q_all), B, J, H, HD, P, J - P);
     kernels::rope_backward_tokens_bf16(u16(d_k_rot), u16(st.rope_cos), u16(st.rope_sin), u16(d_k_all), B, J, 1, HD, P, J - P);
   }
@@ -1601,8 +1642,13 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
   // ---- VLM input branch ----
   if (vlm) {
     DTensor d_q = alloc(DType::BF16, {B, P, H * HD}), d_k = alloc(DType::BF16, {B, P, HD}), d_v = alloc(DType::BF16, {B, P, HD});
-    copy_tokens(d_q, P, 0, d_q_all, J, 0, P, H * HD, B);
-    copy_tokens(d_k, P, 0, d_k_all, J, 0, P, HD, B);
+    if (direct) {
+      rope_back(d_q_rot, 0, P, d_q, H);
+      rope_back(d_k_rot, 0, P, d_k, 1);
+    } else {
+      copy_tokens(d_q, P, 0, d_q_all, J, 0, P, H * HD, B);
+      copy_tokens(d_k, P, 0, d_k_all, J, 0, P, HD, B);
+    }
     copy_tokens(d_v, P, 0, d_v_all, J, 0, P, HD, B);
     DTensor d_hn = alloc(sd, {B, P, DV}), d_norm = alloc(sd, {B, P, DV});
     const std::string in_norm_w = layer_name(kVlm, layer, "input_layernorm.weight");
@@ -1628,8 +1674,13 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
   for (int blk = 0; blk < blocks_; ++blk) {
     const ExpertBlockCache& e = c.blocks[blk];
     DTensor d_q = alloc(DType::BF16, {B, S, H * HD}), d_k = alloc(DType::BF16, {B, S, HD}), d_v = alloc(DType::BF16, {B, S, HD});
-    copy_tokens(d_q, S, 0, d_q_all, J, P + blk * S, S, H * HD, B);
-    copy_tokens(d_k, S, 0, d_k_all, J, P + blk * S, S, HD, B);
+    if (direct) {
+      rope_back(d_q_rot, P + blk * S, S, d_q, H);
+      rope_back(d_k_rot, P + blk * S, S, d_k, 1);
+    } else {
+      copy_tokens(d_q, S, 0, d_q_all, J, P + blk * S, S, H * HD, B);
+      copy_tokens(d_k, S, 0, d_k_all, J, P + blk * S, S, HD, B);
+    }
     copy_tokens(d_v, S, 0, d_v_all, J, P + blk * S, S, HD, B);
     DTensor d_hn = alloc(DType::BF16, {B, S, DE});
     linear_backward(e.hn, layer_name(kExpert, layer, "self_attn.q_proj"), false, d_q, &d_hn, false);

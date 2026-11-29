@@ -48,5 +48,6 @@ inline constexpr bool kGegluBackwardOnePass = false;      // the VLM MLP backwar
 inline constexpr bool kKeptLogitsLast = false;            // the plan keeps the joint attention logits last, after SigLIP (FRT_TRAIN_KEPT_LOGITS=last|with_core; not timed on this class)
 inline constexpr bool kJointStreamsHandOff = false;       // the joint layers' streams become their kept inputs (FRT_TRAIN_JOINT_STREAMS=hand_off|copy; not timed on this class)
 inline constexpr bool kStatedProbsFromRecompute = false;  // the stated attention's recompute writes the probabilities its backward reads (FRT_TRAIN_STATED_BACKWARD=reuse|again; not timed on this class)
+inline constexpr bool kJointRowsDirect = false;           // the joint layer's RoPE rows and gradients without copies (FRT_TRAIN_JOINT_ROWS=direct|copies; not timed on this class)
 
 }  // namespace flashrt_train::pi05::bundle

@@ -443,6 +443,23 @@ inline bool stated_probs_from_recompute_setting() {
   return on;
 }
 
+// The joint layer's rows without copies (FRT_TRAIN_JOINT_ROWS=direct): RoPE reads each projection's rows and writes
+// them into the joint layout (kernels::rope_rows_bf16), its backward writes each segment's rows where the projections'
+// backward reads them (kernels::rope_backward_rows_bf16), and below the last layer the attention output's gradient is
+// not zeroed (every row of it is written); copies: q and k copied into [B, J] scratch before RoPE, the gradients copied
+// out after it, the gradient zeroed. Speed only, the same bits: per layer two [B, J, 2048]-sized copies, two smaller
+// ones and a zero fill fewer.
+inline bool joint_rows_direct_setting() {
+  static const bool on = [] {
+    const char* env = std::getenv("FRT_TRAIN_JOINT_ROWS");
+    if (!env) return bundle::kJointRowsDirect;
+    if (std::strcmp(env, "direct") == 0) return true;
+    if (std::strcmp(env, "copies") == 0) return false;
+    throw std::runtime_error("FRT_TRAIN_JOINT_ROWS must be direct or copies");
+  }();
+  return on;
+}
+
 // Row pitch of the kept fp32 attention probabilities: the bf16 logits and probabilities keep the packed key pitch the
 // GEMMs read, the fp32 copy (read by the softmax backward alone) a multiple of 8 so its rows take 16-byte stores.
 inline int64_t probs_pitch(int64_t key_pitch) { return (key_pitch + 7) / 8 * 8; }
