@@ -195,6 +195,7 @@ class Step {
   static bool default_layer_norm_tree();
   static bool default_rms_norm_tree();
   static bool default_ada_norm_tree();
+  static bool default_patch_embed_bf16();
 
   // Host part of a step: resets `state`, reads the token ids (synchronizes) and fills the inputs derived on the host (time
   // embeddings, text-embedding backward indices and, with `tables`, attention masks and RoPE tables) through queued
@@ -295,6 +296,7 @@ class Step {
   bool layer_norm_tree_ = default_layer_norm_tree();  // SigLIP's LayerNorm in the tree form (FRT_TRAIN_LAYER_NORM=tree)
   bool rms_norm_tree_ = default_rms_norm_tree();      // the language model's RMS norm in the tree form (FRT_TRAIN_RMS_NORM=tree)
   bool ada_norm_tree_ = default_ada_norm_tree();      // the action expert's adaptive norm in the tree form (FRT_TRAIN_ADA_NORM=tree)
+  bool patch_embed_bf16_ = default_patch_embed_bf16();  // the patch embedding as a bf16 product (FRT_TRAIN_PATCH_EMBED=bf16)
   // The bf16 norms in the step's form, with the statistics the backward reads (the kernels' signatures).
   void layer_norm_rows(const uint16_t* x, const uint16_t* weight, const uint16_t* bias, uint16_t* out, float* mean, float* inv, float eps,
                        int64_t rows, int64_t dim);

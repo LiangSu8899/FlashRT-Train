@@ -158,6 +158,7 @@ bool Step::default_action_in_rounded() { return action_in_rounded_setting(); }
 bool Step::default_layer_norm_tree() { return layer_norm_tree_setting(); }
 bool Step::default_rms_norm_tree() { return rms_norm_tree_setting(); }
 bool Step::default_ada_norm_tree() { return ada_norm_tree_setting(); }
+bool Step::default_patch_embed_bf16() { return patch_embed_bf16_setting(); }
 
 void Step::layer_norm_rows(const uint16_t* x, const uint16_t* weight, const uint16_t* bias, uint16_t* out, float* mean, float* inv, float eps,
                            int64_t rows, int64_t dim) {
@@ -1577,6 +1578,26 @@ DTensor Step::embed_prefix(const StepInputs& in, StepState& st, const Activation
         DTensor embedded = alloc(DType::BF16, {BF, T, VD});
         linear_into(patches, kVision + "embeddings.patch_embedding", true, embedded, 3 * kPatch * kPatch);
         kernels::add_broadcast_rows_bf16_f32(u16(embedded), f32(pos), f32(h_cam), BF, T, VD);
+        arena_.release(cam_mark);
+        if (hooks.after_patch_embedding) hooks.after_patch_embedding(cam, h_cam);
+        continue;
+      }
+      if (patch_embed_bf16_ && patch_w.dtype == DType::F32) {
+        // The form of a native inference pipeline: a bf16 product whose operands are the pixels and the fp32 weight
+        // rounded to bf16, the patch's elements with the channel last; then (product + position) + bias, the fp32
+        // position and bias rounded to bf16, the two sums in that order and one rounding. The parameters stay the
+        // fp32 ones: the casts are made here, from their current values, and the backward is the host form's
+        // (the gradient of a product, a table and a bias does not depend on these roundings).
+        const int64_t K = 3 * kPatch * kPatch;
+        if (in.images[cam].dtype != DType::BF16) throw std::runtime_error("the bf16 patch embedding takes bf16 images");
+        DTensor patches = alloc(DType::BF16, {BF, T, K}), weight = alloc(DType::BF16, {VD, K}), product = alloc(DType::BF16, {BF, T, VD});
+        DTensor table = alloc(DType::BF16, {T, VD}), bias = alloc(DType::BF16, {VD});
+        kernels::im2col_patches_channels_last_bf16(u16(in.images[cam]), u16(patches), BF, 3, kImage, kPatch);
+        kernels::conv_weight_channels_last_bf16(f32(patch_w), u16(weight), VD, 3, kPatch);
+        kernels::cast_f32_to_bf16(f32(pos), u16(table), table.numel());
+        kernels::cast_f32_to_bf16(static_cast<const float*>(param(kVision + "embeddings.patch_embedding.bias")), u16(bias), VD);
+        blas_.linear_bf16(patches.data, weight.data, nullptr, product.data, BF * T, K, VD);
+        kernels::add_table_bias_bf16(u16(product), u16(table), u16(bias), u16(h_cam), BF, T, VD);
         arena_.release(cam_mark);
         if (hooks.after_patch_embedding) hooks.after_patch_embedding(cam, h_cam);
         continue;

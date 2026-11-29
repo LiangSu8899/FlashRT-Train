@@ -369,6 +369,14 @@ checked against a host evaluation of the stated arithmetic
   instructions. With the adaptive norm in this form the policy schedule's
   evaluations run call by call (the fused boundary computes the chunk
   order).
+- **The patch embedding** (`FRT_TRAIN_PATCH_EMBED=bf16`; `f32`, the default,
+  is the host's: the product with its bias and the position in fp32, one
+  rounding). The product runs in bf16 over the pixels and the fp32 weight
+  rounded to bf16, a patch's elements with the channel last, and is rounded;
+  then `(product + position) + bias` with the fp32 position and bias rounded
+  to bf16, one rounding. The parameters stay the fp32 ones (the bf16
+  operands are cast from their current values in every forward), and the
+  backward is the host form's.
 
 ## Partial-parameter forms
 

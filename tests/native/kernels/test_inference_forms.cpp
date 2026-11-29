@@ -456,6 +456,56 @@ void test_ada_rms_norm_fma() {
   expect(unfused > 0, "control: the product and the sum rounded apart is another arithmetic, " + std::to_string(unfused) + " codes apart");
 }
 
+// The bf16 patch product's operands with the channel last, and the table and bias added with one rounding.
+void test_patch_operands() {
+  const size_t batch = 2, channels = 3, size = 28, patch = 14, grid = size / patch, filters = 5, k = channels * patch * patch;
+  const auto images = activations(batch * channels * size * size, 0.6f, 81);
+  std::vector<float> weight(filters * k);
+  std::mt19937_64 rng(82);
+  std::normal_distribution<float> normal(0.0f, 0.05f);
+  for (auto& v : weight) v = normal(rng);
+  const Dev<uint16_t> dimg(images);
+  const Dev<float> dw(weight);
+  Dev<uint16_t> patches(batch * grid * grid * k), rows(filters * k), first(batch * grid * grid * k);
+  kernels::im2col_patches_channels_last_bf16(dimg.ptr(), patches.ptr(), batch, channels, size, patch);
+  kernels::conv_weight_channels_last_bf16(dw.ptr(), rows.ptr(), filters, channels, patch);
+  kernels::im2col_patches_bf16(dimg.ptr(), first.ptr(), batch, channels, size, patch);
+  const auto got_p = patches.download(), got_w = rows.download(), channel_first = first.download();
+  size_t wrong_p = 0, wrong_w = 0;
+  for (size_t b = 0; b < batch; ++b)
+    for (size_t py = 0; py < grid; ++py)
+      for (size_t px = 0; px < grid; ++px)
+        for (size_t ky = 0; ky < patch; ++ky)
+          for (size_t kx = 0; kx < patch; ++kx)
+            for (size_t c = 0; c < channels; ++c)
+              wrong_p += got_p[((b * grid + py) * grid + px) * k + (ky * patch + kx) * channels + c] !=
+                         images[((b * channels + c) * size + py * patch + ky) * size + px * patch + kx];
+  for (size_t o = 0; o < filters; ++o)
+    for (size_t ky = 0; ky < patch; ++ky)
+      for (size_t kx = 0; kx < patch; ++kx)
+        for (size_t c = 0; c < channels; ++c)
+          wrong_w += got_w[o * k + (ky * patch + kx) * channels + c] != f32_to_bf16(weight[((o * channels + c) * patch + ky) * patch + kx]);
+  expect(wrong_p == 0 && wrong_w == 0, "channel-last patches and weight rows: " + std::to_string(wrong_p) + " and " + std::to_string(wrong_w) + " elements differ");
+  expect(got_p != channel_first, "control: the channel-first patches are another order");
+
+  const size_t blocks = 4, row_len = 16, dim = 96, n = blocks * row_len * dim;
+  auto x = activations(n, 2.0f, 83);
+  for (size_t i = 0; i < n; i += 13) x[i] = f32_to_bf16(bf16_to_f32(x[i]) * 200.0f);
+  const auto table = activations(row_len * dim, 0.7f, 84), bias = activations(dim, 0.3f, 85);
+  const Dev<uint16_t> dx(x), dt(table), db(bias);
+  Dev<uint16_t> out(n);
+  kernels::add_table_bias_bf16(dx.ptr(), dt.ptr(), db.ptr(), out.ptr(), blocks, row_len, dim);
+  const auto got = out.download();
+  size_t differ = 0, rounded_first = 0;
+  for (size_t i = 0; i < n; ++i) {
+    const float xv = bf16_to_f32(x[i]), tv = bf16_to_f32(table[i % (row_len * dim)]), bv = bf16_to_f32(bias[i % dim]);
+    differ += got[i] != f32_to_bf16((xv + tv) + bv);
+    rounded_first += got[i] != f32_to_bf16(bf16_to_f32(f32_to_bf16(xv + tv)) + bv);
+  }
+  expect(differ == 0, "add_table_bias_bf16 against (x + table) + bias: " + std::to_string(differ) + " of " + std::to_string(n) + " differ");
+  expect(rounded_first > 0, "control: with x + table rounded first it is " + std::to_string(rounded_first) + " codes apart");
+}
+
 }  // namespace
 
 int main() {
@@ -468,6 +518,7 @@ int main() {
   test_row_inv_rms_tree();
   test_layer_norm_tree();
   test_ada_rms_norm_fma();
+  test_patch_operands();
   std::printf("%s\n", failures == 0 ? "INFERENCE_FORMS PASS" : "INFERENCE_FORMS FAIL");
   return failures == 0 ? 0 : 1;
 }

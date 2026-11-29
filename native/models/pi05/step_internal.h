@@ -274,6 +274,20 @@ inline bool ada_norm_tree_setting() {
   return on;
 }
 
+// The patch embedding as a bf16 product over bf16 casts of its fp32 parameters, rounded, then (product + position) + bias
+// with one rounding (FRT_TRAIN_PATCH_EMBED=bf16; see Step::embed_prefix); f32: the host's, the product with its bias
+// and the position in fp32, one rounding into the tower's bf16 stream.
+inline bool patch_embed_bf16_setting() {
+  static const bool on = [] {
+    const char* env = std::getenv("FRT_TRAIN_PATCH_EMBED");
+    if (!env) return bundle::kPatchEmbedBf16;
+    if (std::strcmp(env, "f32") == 0) return false;
+    if (std::strcmp(env, "bf16") == 0) return true;
+    throw std::runtime_error("FRT_TRAIN_PATCH_EMBED must be f32 or bf16");
+  }();
+  return on;
+}
+
 // Row pitch of the kept fp32 attention probabilities: the bf16 logits and probabilities keep the packed key pitch the
 // GEMMs read, the fp32 copy (read by the softmax backward alone) a multiple of 8 so its rows take 16-byte stores.
 inline int64_t probs_pitch(int64_t key_pitch) { return (key_pitch + 7) / 8 * 8; }

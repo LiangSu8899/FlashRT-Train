@@ -48,6 +48,8 @@ void add_broadcast_rows_f32(const float* x, const float* table, float* out, int6
 // out[rows, dim] = bf16((a + b) + bias[dim]): a residual stream, a product rounded to bf16 and its bias, the two fp32
 // sums in that order and one rounding. out may alias a or b.
 void add_rows_bias_bf16(const uint16_t* a, const uint16_t* b, const uint16_t* bias, uint16_t* out, int64_t rows, int64_t dim);
+// The same with a table in b's place: out[rows, row_len, dim] = bf16((x + table[row_len, dim]) + bias[dim]).
+void add_table_bias_bf16(const uint16_t* x, const uint16_t* table, const uint16_t* bias, uint16_t* out, int64_t rows, int64_t row_len, int64_t dim);
 // ---- fp32 activation streams (a host with fp32 parameters under bf16 autocast keeps its residual streams in fp32;
 // linears read bf16 casts of them and write bf16, norms read fp32 and hand the next linear bf16) ----
 void add_broadcast_rows_bf16_f32(const uint16_t* x, const float* table, float* out, int64_t rows, int64_t row_len, int64_t dim);
@@ -470,6 +472,11 @@ void im2col_patches_bf16(const uint16_t* images, uint16_t* out, int64_t batch, i
                          int64_t patch);
 // Same with images and patches each bf16 or f32; a bf16 output rounds f32 pixels (pixel_values.to(weight.dtype)).
 void im2col_patches(const DTensor& images, const DTensor& out, int64_t batch, int64_t channels, int64_t size, int64_t patch);
+// The patches with the channel last (a patch's element (ky * patch + kx) * channels + c), and a convolution's fp32
+// weight [filters, channels, patch, patch] as bf16 rows [filters, patch * patch * channels] in that order, each value
+// rounded to nearest even: the two operands of a bf16 product whose inner dimension runs in that order.
+void im2col_patches_channels_last_bf16(const uint16_t* images, uint16_t* out, int64_t batch, int64_t channels, int64_t size, int64_t patch);
+void conv_weight_channels_last_bf16(const float* weight, uint16_t* out, int64_t filters, int64_t channels, int64_t patch);
 
 // ---- objective ------------------------------------------------------------------------------------
 // Blend of actions and noise with per-sample coefficients, fp32 math rounded once to bf16:

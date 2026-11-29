@@ -13,6 +13,34 @@ __global__ void k_embedding_gather(const T* table, const int64_t* ids, T* out, i
   if (i < n) out[i] = table[ids[i / dim] * dim + i % dim];
 }
 
+// The same patches with the channel last: element (ky * patch + kx) * channels + c of a patch's row. The values are the
+// images' (a copy).
+__global__ void k_im2col_channels_last(const uint16_t* images, uint16_t* out, int64_t channels, int64_t size, int64_t patch, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t grid = size / patch;
+  const int64_t patch_elems = channels * patch * patch;
+  const int64_t e = i % patch_elems;
+  const int64_t p = (i / patch_elems) % (grid * grid);
+  const int64_t b = i / (patch_elems * grid * grid);
+  const int64_t c = e % channels;
+  const int64_t kx = (e / channels) % patch;
+  const int64_t ky = e / (channels * patch);
+  const int64_t py = p / grid, px = p % grid;
+  out[i] = images[((b * channels + c) * size + (py * patch + ky)) * size + (px * patch + kx)];
+}
+
+// A convolution's fp32 weight [filters, channels, patch, patch] as bf16 rows in that element order (rounded to nearest
+// even): the operand of the product over channel-last patches.
+__global__ void k_conv_weight_channels_last(const float* weight, uint16_t* out, int64_t channels, int64_t patch, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t patch_elems = channels * patch * patch;
+  const int64_t o = i / patch_elems, e = i % patch_elems;
+  const int64_t c = e % channels, kx = (e / channels) % patch, ky = e / (channels * patch);
+  out[i] = bf16_store(weight[((o * channels + c) * patch + ky) * patch + kx]);
+}
+
 template <typename In, typename Out>
 __global__ void k_im2col(const In* images, Out* out, int64_t channels, int64_t size, int64_t patch, int64_t n) {
   const int64_t i = FRT_INDEX();
@@ -129,6 +157,15 @@ void embedding_gather_bf16(const uint16_t* table, const int64_t* ids, uint16_t* 
 
 void embedding_gather_f32(const float* table, const int64_t* ids, float* out, int64_t count, int64_t dim) {
   FRT_LAUNCH(k_embedding_gather<float>, count * dim, table, ids, out, dim);
+}
+
+void im2col_patches_channels_last_bf16(const uint16_t* images, uint16_t* out, int64_t batch, int64_t channels, int64_t size, int64_t patch) {
+  const int64_t grid = size / patch;
+  FRT_LAUNCH(k_im2col_channels_last, batch * grid * grid * channels * patch * patch, images, out, channels, size, patch);
+}
+
+void conv_weight_channels_last_bf16(const float* weight, uint16_t* out, int64_t filters, int64_t channels, int64_t patch) {
+  FRT_LAUNCH(k_conv_weight_channels_last, filters * channels * patch * patch, weight, out, channels, patch);
 }
 
 void im2col_patches_bf16(const uint16_t* images, uint16_t* out, int64_t batch, int64_t channels, int64_t size,
