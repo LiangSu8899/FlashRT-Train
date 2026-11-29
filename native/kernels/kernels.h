@@ -81,13 +81,21 @@ void linear_ordered_f32(const DTensor& x, const float* weight, const float* bias
 // the head of that file: a row's bits depend on the row and on those keys and values alone. q, out [groups, rows,
 // minor, head_dim] (q_group elements a group), k, v [groups, keys, minor, head_dim] (kv_group elements a group), all
 // bf16; counts int32 [groups] on the device. With w_out (bf16 [groups, minor, rows, w_pitch]) and l_out (fp32 [groups,
-// minor, rows]) the weights and their sums are written too (the columns of the 32-key tiles the kernel walks, below
+// minor, rows]) the weights and their sums are written too (the columns of the 128-key segments the kernel walks, below
 // w_pitch: the caller zeroes the rest), and with t_out (fp32, w's layout) the scaled scores; out's bits are the same.
 // pairs: q and k are stored with their rotary pairs adjacent (stored column 2 j is column j, 2 j + 1 is head_dim / 2 +
 // j); the result is that of the rows in the model's column order.
 void attention_stated_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out, const int32_t* counts, uint16_t* w_out,
                            float* l_out, float* t_out, int64_t w_pitch, float scale, int64_t groups, int64_t minor, int64_t rows, int64_t head_dim,
                            int64_t q_group, int64_t kv_group, bool pairs = false);
+// A test's view of the same attention: with w_out and l_out also M (m_out, fp32 [groups, minor, rows]), the segments'
+// sums l_j (l_seg, fp32 [groups, minor, rows, seg_pitch]) and their products with the values A_j (a_seg, fp32 [groups,
+// minor, rows, seg_pitch, head_dim]), each optional; spread (the blocks a row tile's segments are spread over, 1 .. 8)
+// and block_rows (32 or 64) are the launch's choices, 0 to let it pick. out's bits are the same with any of them.
+void attention_stated_bf16_view(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out, const int32_t* counts, uint16_t* w_out,
+                                float* l_out, float* t_out, float* m_out, float* l_seg, float* a_seg, int64_t w_pitch, int64_t seg_pitch, float scale,
+                                int64_t groups, int64_t minor, int64_t rows, int64_t head_dim, int64_t q_group, int64_t kv_group, bool pairs, int spread,
+                                int block_rows);
 // The probabilities p = w / l of that attention in a layout whose key columns are not compact: p32 fp32 [batch,
 // dst_rows, p32_pitch] (and probs bf16 [batch, dst_rows, k_pitch], optional, its rounding), the `rows` query rows of a
 // sample at rows dst_row0 .. . A compact key below counts[b] is its own column; the `tail` keys behind it are the

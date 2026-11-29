@@ -57,18 +57,17 @@ __global__ void k_add_to_counts(const int32_t* in, int32_t* out, int32_t add, in
 
 }  // namespace
 
-void attention_stated_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out, const int32_t* counts, uint16_t* w_out,
-                           float* l_out, float* t_out, int64_t w_pitch, float scale, int64_t groups, int64_t minor, int64_t rows, int64_t head_dim,
-                           int64_t q_group, int64_t kv_group, bool pairs) {
-  if (groups <= 0 || rows <= 0) return;
-  shared_arith::AttentionArgs a;
+namespace {
+
+void launch_stated(shared_arith::AttentionArgs& a, const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out, const int32_t* counts,
+                   float scale, int64_t groups, int64_t minor, int64_t rows, int64_t head_dim, int64_t q_group, int64_t kv_group, bool pairs,
+                   const char* name) {
   a.pairs = pairs ? 1 : 0;
-  a.q = q, a.k = k, a.v = v, a.out = out, a.counts = counts, a.w_out = w_out, a.l_out = l_out, a.t_out = t_out;
+  a.q = q, a.k = k, a.v = v, a.out = out, a.counts = counts;
   a.q_group = q_group, a.kv_group = kv_group;
   a.groups = static_cast<int>(groups), a.minor = static_cast<int>(minor), a.rows = static_cast<int>(rows), a.head_dim = static_cast<int>(head_dim);
-  a.w_pitch = static_cast<int>(w_pitch);
   a.c = shared_arith::scale_log2e(scale);
-  const ::flashrt_train::profile::Scope scope("op:", w_out ? "attention_stated_w" : "attention_stated", groups * minor * rows);
+  const ::flashrt_train::profile::Scope scope("op:", a.w_out ? "attention_stated_w" : "attention_stated", groups * minor * rows);
   const cudaStream_t stream = static_cast<cudaStream_t>(::flashrt_train::compute_stream());
   cudaError_t err = cudaErrorInvalidValue;
   if (head_dim > 80 && head_dim <= 256) {
@@ -76,7 +75,31 @@ void attention_stated_bf16(const uint16_t* q, const uint16_t* k, const uint16_t*
   } else if (head_dim <= 80) {
     err = shared_arith::attention<80>(a, stream);
   }
-  if (err != cudaSuccess) throw std::runtime_error(std::string("attention_stated_bf16: ") + cudaGetErrorName(err));
+  if (err != cudaSuccess) throw std::runtime_error(std::string(name) + ": " + cudaGetErrorName(err));
+}
+
+}  // namespace
+
+void attention_stated_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out, const int32_t* counts, uint16_t* w_out,
+                           float* l_out, float* t_out, int64_t w_pitch, float scale, int64_t groups, int64_t minor, int64_t rows, int64_t head_dim,
+                           int64_t q_group, int64_t kv_group, bool pairs) {
+  if (groups <= 0 || rows <= 0) return;
+  shared_arith::AttentionArgs a;
+  a.w_out = w_out, a.l_out = l_out, a.t_out = t_out;
+  a.w_pitch = static_cast<int>(w_pitch);
+  launch_stated(a, q, k, v, out, counts, scale, groups, minor, rows, head_dim, q_group, kv_group, pairs, "attention_stated_bf16");
+}
+
+void attention_stated_bf16_view(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out, const int32_t* counts, uint16_t* w_out,
+                                float* l_out, float* t_out, float* m_out, float* l_seg, float* a_seg, int64_t w_pitch, int64_t seg_pitch, float scale,
+                                int64_t groups, int64_t minor, int64_t rows, int64_t head_dim, int64_t q_group, int64_t kv_group, bool pairs, int spread,
+                                int block_rows) {
+  if (groups <= 0 || rows <= 0) return;
+  shared_arith::AttentionArgs a;
+  a.w_out = w_out, a.l_out = l_out, a.t_out = t_out, a.m_out = m_out, a.ls_out = l_seg, a.a_out = a_seg;
+  a.w_pitch = static_cast<int>(w_pitch), a.seg_pitch = static_cast<int>(seg_pitch);
+  a.spread = spread, a.block_rows = block_rows;
+  launch_stated(a, q, k, v, out, counts, scale, groups, minor, rows, head_dim, q_group, kv_group, pairs, "attention_stated_bf16_view");
 }
 
 void attention_stated_probs(const uint16_t* w, const float* l, const int32_t* counts, float* p32, uint16_t* probs, int64_t batch, int64_t rows,

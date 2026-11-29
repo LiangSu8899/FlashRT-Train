@@ -1,14 +1,20 @@
 // The softmax attention of stated arithmetic (native/kernels/shared_arith/attention.cuh) against a host evaluation of
 // what it states. A host does not reproduce the tensor-core products bit for bit, so the test takes the kernel's own
-// scaled scores t (its t_out) for everything after them and bounds the products:
+// scaled scores t and its segments' products A_j (kernels::attention_stated_bf16_view) for everything after them and
+// bounds the products:
 //   - t against the dot products in double, within the fp32 accumulation's bound;
-//   - from t: the row maximum M, the weights e (the stated power-of-two chain), their bf16 rounding w and the sum l in
-//     the stated structure, bit for bit against the kernel's w_out and l_out;
-//   - controls that must differ: l as one ascending chain (another summation structure), and w as bf16(e / l) (another
-//     rounding point);
-//   - out against sum(w v) / l in double within the accumulation's bound, then one bf16 code;
-//   - a row alone and a group alone give the bits they have in the batch; what lies behind a group's valid keys does
-//     not matter; the output is the same with and without the w output; counts of 1, 31, 32, 33 and more.
+//   - from t: the row maximum M, the weights e (the stated power-of-two chain), their bf16 rounding w, the segments'
+//     sums l_j (128 keys a segment, chunks of 32 inside) and l (the l_j in ascending order), bit for bit against the
+//     kernel's outputs;
+//   - each A_j against the sum of its segment's w v in double within the accumulation's bound, and the output from the
+//     kernel's A_j (ascending order from +0, one division, bf16), bit for bit; the output against sum(w v) / l in
+//     double within the bound;
+//   - controls that must differ: l as one ascending chain over every chunk (no segments), l with segments of 64 keys, l
+//     and A with the segments added pairwise or in descending order, and w as bf16(e / l) (the weights divided first);
+//   - a row alone and a group alone give the bits they have in the batch; so does every launch choice (the blocks a row
+//     tile's segments are spread over, the rows a block); what lies behind a group's valid keys does not matter; the
+//     output is the same with and without the w output; counts of 1, 31, 32, 33, one segment, one segment + 1, a
+//     segment short of two, and many segments (more than a cluster's blocks: the passes).
 // Usage: test_stated_attention
 #include <algorithm>
 #include <cmath>
@@ -26,6 +32,8 @@
 using namespace flashrt_train;
 
 namespace {
+
+constexpr int kSegment = 128;  // G of the definition
 
 int failures = 0;
 void expect(bool ok, const std::string& what) {
@@ -69,56 +77,97 @@ float host_weight(float t, float m) {
   return std::ldexp(g, -static_cast<int>(below));
 }
 
-// l of the definition: chunks of 32 keys ascending, a chunk's sum (a0 + a1) + (a2 + a3) with a_j over the keys with
-// (k mod 8) in {2j, 2j + 1} ascending from +0.
-float host_sum(const std::vector<float>& e, int count) {
-  volatile float l = 0.0f;
-  for (int k0 = 0; k0 < count; k0 += 32) {
-    volatile float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int k = k0; k < std::min(k0 + 32, count); ++k) a[(k % 8) / 2] = a[(k % 8) / 2] + e[k];
-    volatile float lo = a[0] + a[1], hi = a[2] + a[3];
-    volatile float chunk = lo + hi;
-    l = l + chunk;
+// a chunk's sum over keys [k0, k1): (a0 + a1) + (a2 + a3), a_i over the keys with (k mod 8) in {2 i, 2 i + 1}, ascending
+// from +0
+float host_chunk(const std::vector<float>& e, int k0, int k1) {
+  volatile float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (int k = k0; k < k1; ++k) a[(k % 8) / 2] = a[(k % 8) / 2] + e[k];
+  volatile float lo = a[0] + a[1], hi = a[2] + a[3];
+  volatile float sum = lo + hi;
+  return sum;
+}
+// the segments' sums for segments of `segment` keys: a segment's chunks of 32 in ascending order from +0
+std::vector<float> host_segment_sums(const std::vector<float>& e, int count, int segment) {
+  std::vector<float> out;
+  for (int s0 = 0; s0 < count; s0 += segment) {
+    volatile float l = 0.0f;
+    for (int k0 = s0; k0 < std::min(s0 + segment, count); k0 += 32) l = l + host_chunk(e, k0, std::min(k0 + 32, count));
+    out.push_back(static_cast<float>(l));
   }
-  return l;
+  return out;
+}
+// the stated combine: ascending order from +0
+float host_ascending(const std::vector<float>& parts) {
+  volatile float sum = 0.0f;
+  for (const float p : parts) sum = sum + p;
+  return sum;
+}
+// a control: adjacent pairs level by level (an odd last one passes up)
+float host_pairwise(std::vector<float> parts) {
+  while (parts.size() > 1) {
+    std::vector<float> next;
+    for (size_t i = 0; i + 1 < parts.size(); i += 2) {
+      volatile float sum = parts[i] + parts[i + 1];
+      next.push_back(static_cast<float>(sum));
+    }
+    if (parts.size() % 2) next.push_back(parts.back());
+    parts = next;
+  }
+  return parts.empty() ? 0.0f : parts[0];
 }
 
 struct Case {
-  int64_t groups, minor, rows, head_dim, keys;  // keys: the capacity of k and v
+  int64_t groups, minor, rows, head_dim, keys;  // keys: the room of k and v
   std::vector<int32_t> counts;
 };
 
 struct Result {
   std::vector<uint16_t> out, w;
-  std::vector<float> l, t;
+  std::vector<float> l, t, m, l_seg, a_seg;
 };
 
-Result run(const Case& c, const std::vector<uint16_t>& q, const std::vector<uint16_t>& k, const std::vector<uint16_t>& v, bool weights, int64_t w_pitch,
-           bool pairs = false) {
+int64_t seg_pitch(const Case& c) { return (c.keys + kSegment - 1) / kSegment; }
+
+struct Launch {
+  bool view = false;  // the w, l, t, M, l_j and A_j outputs
+  int spread = 0, block_rows = 0;
+  bool pairs = false;
+};
+
+Result run(const Case& c, const std::vector<uint16_t>& q, const std::vector<uint16_t>& k, const std::vector<uint16_t>& v, const Launch& how) {
   const int64_t q_group = c.rows * c.minor * c.head_dim, kv_group = c.keys * c.minor * c.head_dim;
+  const int64_t w_pitch = (c.keys + 7) / 8 * 8, rows_all = c.groups * c.minor * c.rows, sp = seg_pitch(c);
   const Dev<uint16_t> dq(q), dk(k), dv(v);
   const Dev<int32_t> dc(c.counts);
-  Dev<uint16_t> out(c.groups * q_group), w(weights ? c.groups * c.minor * c.rows * w_pitch : 0);
-  Dev<float> l(weights ? c.groups * c.minor * c.rows : 0), t(weights ? c.groups * c.minor * c.rows * w_pitch : 0);
-  if (weights) kernels::zero_bytes(w.ptr(), static_cast<int64_t>(w.count * 2));
+  Dev<uint16_t> out(std::vector<uint16_t>(c.groups * q_group, 0xffff)), w(how.view ? rows_all * w_pitch : 0);  // out: NaN before
+  Dev<float> l(how.view ? rows_all : 0), t(how.view ? rows_all * w_pitch : 0), m(how.view ? rows_all : 0), l_seg(how.view ? rows_all * sp : 0),
+      a_seg(how.view ? rows_all * sp * c.head_dim : 0);
+  if (how.view) kernels::zero_bytes(w.ptr(), static_cast<int64_t>(w.count * 2));
   const float scale = 1.0f / std::sqrt(static_cast<float>(c.head_dim));
-  kernels::attention_stated_bf16(dq.ptr(), dk.ptr(), dv.ptr(), out.ptr(), dc.ptr(), weights ? w.ptr() : nullptr, weights ? l.ptr() : nullptr,
-                                 weights ? t.ptr() : nullptr, w_pitch, scale, c.groups, c.minor, c.rows, c.head_dim, q_group, kv_group, pairs);
+  kernels::attention_stated_bf16_view(dq.ptr(), dk.ptr(), dv.ptr(), out.ptr(), dc.ptr(), how.view ? w.ptr() : nullptr, how.view ? l.ptr() : nullptr,
+                                      how.view ? t.ptr() : nullptr, how.view ? m.ptr() : nullptr, how.view ? l_seg.ptr() : nullptr,
+                                      how.view ? a_seg.ptr() : nullptr, w_pitch, sp, scale, c.groups, c.minor, c.rows, c.head_dim, q_group, kv_group, how.pairs,
+                                      how.spread, how.block_rows);
   Result r;
   r.out = out.download();
-  if (weights) r.w = w.download(), r.l = l.download(), r.t = t.download();
+  if (how.view) r.w = w.download(), r.l = l.download(), r.t = t.download(), r.m = m.download(), r.l_seg = l_seg.download(), r.a_seg = a_seg.download();
   return r;
 }
 
+struct Controls {
+  size_t rows = 0, multi = 0, l_chain = 0, l_seg64 = 0, l_pairwise = 0, l_descending = 0, w_normalized = 0, o_pairwise = 0, o_descending = 0, pairs_order = 0;
+};
+Controls controls;
+
 void check(const Case& c, uint64_t seed, const std::string& name) {
-  const int64_t HD = c.head_dim, q_group = c.rows * c.minor * HD, kv_group = c.keys * c.minor * HD;
+  const int64_t HD = c.head_dim, q_group = c.rows * c.minor * HD, kv_group = c.keys * c.minor * HD, sp = seg_pitch(c);
   const auto q = normal_bf16(c.groups * q_group, 1.0f, seed), k = normal_bf16(c.groups * kv_group, 1.0f, seed + 1);
   const auto v = normal_bf16(c.groups * kv_group, 1.0f, seed + 2);
   const int64_t w_pitch = (c.keys + 7) / 8 * 8;
-  const Result got = run(c, q, k, v, true, w_pitch);
+  const Result got = run(c, q, k, v, Launch{true});
   const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
   const float cf = static_cast<float>(static_cast<double>(scale) * 1.4426950408889634);
-  size_t t_far = 0, w_differ = 0, l_differ = 0, l_chain_differs = 0, w_normalized_differs = 0, out_far = 0, elements = 0;
+  size_t t_far = 0, m_differ = 0, w_differ = 0, ls_differ = 0, l_differ = 0, o_differ = 0, a_far = 0, out_far = 0, elements = 0;
   double t_worst = 0.0;
   for (int64_t g = 0; g < c.groups; ++g)
     for (int64_t h = 0; h < c.minor; ++h)
@@ -142,42 +191,68 @@ void check(const Case& c, uint64_t seed, const std::string& name) {
           t_worst = std::max(t_worst, err / (mag * cf + 1e-30));
           m = std::max(m, std::nearbyintf(t));
         }
+        m_differ += std::memcmp(&m, &got.m[row], 4) != 0;
         for (int key = 0; key < count; ++key) e[key] = host_weight(got.t[row * w_pitch + key], m);
-        const float l = host_sum(e, count);
-        volatile float running = 0.0f;
-        for (int key = 0; key < count; ++key) running = running + e[key];
-        const float chain = running;
+        const std::vector<float> lj = host_segment_sums(e, count, kSegment);
+        const float l = host_ascending(lj);
+        for (size_t j = 0; j < lj.size(); ++j) ls_differ += std::memcmp(&lj[j], &got.l_seg[row * sp + j], 4) != 0;
         l_differ += std::memcmp(&l, &got.l[row], 4) != 0;
-        l_chain_differs += std::memcmp(&chain, &got.l[row], 4) != 0;
+        // the controls of l: one chain over every chunk, segments of 64 keys, the segments pairwise or descending
+        const float chain = host_ascending(host_segment_sums(e, count, 1 << 30)), seg64 = host_ascending(host_segment_sums(e, count, 64));
+        const float pairwise = host_pairwise(lj), descending = host_ascending(std::vector<float>(lj.rbegin(), lj.rend()));
+        ++controls.rows;
+        controls.multi += lj.size() > 2;
+        controls.l_chain += std::memcmp(&chain, &l, 4) != 0, controls.l_seg64 += std::memcmp(&seg64, &l, 4) != 0;
+        controls.l_pairwise += std::memcmp(&pairwise, &l, 4) != 0, controls.l_descending += std::memcmp(&descending, &l, 4) != 0;
         for (int key = 0; key < count; ++key) {
           w_differ += got.w[row * w_pitch + key] != f32_to_bf16(e[key]);
-          w_normalized_differs += got.w[row * w_pitch + key] != f32_to_bf16(e[key] / l);
+          controls.w_normalized += got.w[row * w_pitch + key] != f32_to_bf16(e[key] / l);
         }
         for (int64_t d = 0; d < HD; ++d) {
-          double acc = 0.0, mag = 0.0;
-          for (int key = 0; key < count; ++key) {
-            const double p = static_cast<double>(bf16_to_f32(got.w[row * w_pitch + key])) * bf16_to_f32(v[g * kv_group + (key * c.minor + h) * HD + d]);
-            acc += p, mag += std::fabs(p);
+          std::vector<float> parts(lj.size());
+          double all = 0.0, all_mag = 0.0;
+          for (size_t j = 0; j < lj.size(); ++j) {
+            double acc = 0.0, mag = 0.0;
+            for (int key = static_cast<int>(j) * kSegment; key < std::min<int>((static_cast<int>(j) + 1) * kSegment, count); ++key) {
+              const double p = static_cast<double>(bf16_to_f32(got.w[row * w_pitch + key])) * bf16_to_f32(v[g * kv_group + (key * c.minor + h) * HD + d]);
+              acc += p, mag += std::fabs(p);
+            }
+            parts[j] = got.a_seg[(row * sp + j) * HD + d];
+            if (std::fabs(parts[j] - acc) > (kSegment / 16 + 2) * 6.0e-8 * mag + 1e-30) ++a_far;  // 8 steps of 16 products
+            all += acc, all_mag += mag;
           }
-          const double want = acc / got.l[row], have = bf16_to_f32(got.out[g * q_group + (r * c.minor + h) * HD + d]);
-          const double bound = (count / 16 + 3) * 6.0e-8 * mag / got.l[row] + std::fabs(want) / 128.0 + 1e-30;  // the accumulation, then one bf16 step
-          if (std::fabs(have - want) > bound) ++out_far;
+          const float A = host_ascending(parts);
+          const uint16_t have = got.out[g * q_group + (r * c.minor + h) * HD + d];
+          o_differ += f32_to_bf16(A / l) != have;
+          controls.o_pairwise += f32_to_bf16(host_pairwise(parts) / l) != have;
+          controls.o_descending += f32_to_bf16(host_ascending(std::vector<float>(parts.rbegin(), parts.rend())) / l) != have;
+          const double want = all / l, have_f = bf16_to_f32(have);
+          const double bound = (count / 16 + 3) * 6.0e-8 * all_mag / l + std::fabs(want) / 128.0 + 1e-30;  // the accumulation, then one bf16 step
+          if (std::fabs(have_f - want) > bound) ++out_far;
           ++elements;
         }
       }
   expect(t_far == 0, name + ": the scaled scores against the dot products in double, " + std::to_string(t_far) + " beyond the fp32 accumulation's bound (worst " +
                          std::to_string(t_worst / 6.0e-8) + " units of the products' magnitude)");
-  expect(w_differ == 0 && l_differ == 0, name + ": w and l from the kernel's scores by the stated arithmetic, bit for bit (" + std::to_string(w_differ) +
-                                             " weights, " + std::to_string(l_differ) + " sums differ)");
-  if (c.counts[0] > 40) {
-    expect(l_chain_differs > 0, "control: one ascending chain is another sum for " + std::to_string(l_chain_differs) + " rows");
-    expect(w_normalized_differs > 0, "control: bf16(e / l) is another rounding point for " + std::to_string(w_normalized_differs) + " weights");
-  }
-  expect(out_far == 0, name + ": out against sum(w v) / l in double, " + std::to_string(out_far) + " of " + std::to_string(elements) + " beyond the bound");
+  expect(m_differ == 0 && w_differ == 0 && ls_differ == 0 && l_differ == 0,
+         name + ": M, w, l_j and l from the kernel's scores by the stated arithmetic, bit for bit (" + std::to_string(m_differ) + " maxima, " +
+             std::to_string(w_differ) + " weights, " + std::to_string(ls_differ) + " segment sums, " + std::to_string(l_differ) + " sums differ)");
+  expect(o_differ == 0, name + ": out = bf16(the kernel's A_j added in ascending order / l), bit for bit (" + std::to_string(o_differ) + " of " +
+                            std::to_string(elements) + " differ)");
+  expect(a_far == 0 && out_far == 0, name + ": A_j against its segment's sum(w v) and out against sum(w v) / l in double, " + std::to_string(a_far) + " and " +
+                                         std::to_string(out_far) + " beyond the bound");
 
-  // with and without the weights' output
-  const Result plain = run(c, q, k, v, false, w_pitch);
+  // with and without the weights' output; every launch choice
+  const Result plain = run(c, q, k, v, Launch{});
   expect(plain.out == got.out, name + ": the output is the same bits without the w output");
+  size_t choices_differ = 0;
+  std::string choices;
+  for (const Launch how : {Launch{false, 1, 32}, Launch{false, 2, 0}, Launch{false, 3, 0}, Launch{false, 8, 0}, Launch{false, 0, 64}, Launch{false, 2, 64},
+                           Launch{false, 5, 64}}) {
+    choices_differ += run(c, q, k, v, how).out != got.out;
+    choices += " " + std::to_string(how.spread) + "x" + std::to_string(how.block_rows);
+  }
+  expect(choices_differ == 0, name + ": the same bits for every launch choice (spread x block rows:" + choices + ")");
   // what lies behind the valid keys does not matter
   auto k_dirty = k, v_dirty = v;
   for (int64_t g = 0; g < c.groups; ++g)
@@ -186,7 +261,7 @@ void check(const Case& c, uint64_t seed, const std::string& name) {
         k_dirty[g * kv_group + key * c.minor * HD + x] = 0x7fc0;  // NaN
         v_dirty[g * kv_group + key * c.minor * HD + x] = 0x7f80;  // infinity
       }
-  expect(run(c, q, k_dirty, v_dirty, false, w_pitch).out == got.out, name + ": NaN keys and infinite values behind the valid keys change nothing");
+  expect(run(c, q, k_dirty, v_dirty, Launch{}).out == got.out, name + ": NaN keys and infinite values behind the valid keys change nothing");
   // rows stored with their rotary pairs adjacent: the model's column order is read back, the same bits
   if (HD == 256) {
     const auto interleave = [&](const std::vector<uint16_t>& x) {
@@ -199,11 +274,9 @@ void check(const Case& c, uint64_t seed, const std::string& name) {
       return y;
     };
     const auto q_pairs = interleave(q), k_pairs = interleave(k);
-    expect(run(c, q_pairs, k_pairs, v, false, w_pitch, true).out == got.out, name + ": q and k stored as adjacent rotary pairs give the same bits");
-    if (c.rows >= 64 && c.counts[0] > 40) {  // (enough elements for an accumulation-order difference to reach a bf16 code)
-      expect(run(c, q_pairs, k_pairs, v, false, w_pitch, false).out != got.out,
-             "control: the pairs' order taken as the columns' is another accumulation (other bits)");
-    }
+    expect(run(c, q_pairs, k_pairs, v, Launch{false, 0, 0, true}).out == got.out, name + ": q and k stored as adjacent rotary pairs give the same bits");
+    const Result swapped = run(c, q_pairs, k_pairs, v, Launch{});  // control: the pairs' order taken as the columns'
+    for (size_t i = 0; i < swapped.out.size(); ++i) controls.pairs_order += swapped.out[i] != got.out[i];
   }
   // a row alone, a group alone
   {
@@ -213,9 +286,11 @@ void check(const Case& c, uint64_t seed, const std::string& name) {
     one.counts = {c.counts[g]};
     std::vector<uint16_t> q1(q.begin() + g * q_group + r * c.minor * HD, q.begin() + g * q_group + (r + 1) * c.minor * HD);
     std::vector<uint16_t> k1(k.begin() + g * kv_group, k.begin() + (g + 1) * kv_group), v1(v.begin() + g * kv_group, v.begin() + (g + 1) * kv_group);
-    const Result alone = run(one, q1, k1, v1, false, w_pitch);
-    expect(std::memcmp(alone.out.data(), &got.out[g * q_group + r * c.minor * HD], c.minor * HD * 2) == 0,
+    expect(std::memcmp(run(one, q1, k1, v1, Launch{}).out.data(), &got.out[g * q_group + r * c.minor * HD], c.minor * HD * 2) == 0,
            name + ": a row alone (its group alone) is the same bits as in the batch");
+    one.rows = c.rows;
+    std::vector<uint16_t> qg(q.begin() + g * q_group, q.begin() + (g + 1) * q_group);
+    expect(std::memcmp(run(one, qg, k1, v1, Launch{}).out.data(), &got.out[g * q_group], q_group * 2) == 0, name + ": a group alone is the same bits as in the batch");
   }
 }
 
@@ -223,11 +298,24 @@ void check(const Case& c, uint64_t seed, const std::string& name) {
 
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
-  check(Case{2, 1, 70, 256, 150, {97, 131}}, 1, "2 groups x 70 rows, 256 wide, 97 and 131 of 150 keys");
-  check(Case{1, 1, 400, 256, 866, {831}}, 11, "400 rows over 831 keys");
-  check(Case{3, 1, 9, 256, 64, {1, 32, 33}}, 21, "counts 1, 32 and 33");
-  check(Case{1, 1, 130, 256, 40, {31}}, 31, "130 rows, 31 keys");
-  check(Case{2, 4, 40, 72, 48, {48, 17}}, 41, "4 interleaved heads of 72, 40 rows");
+  check(Case{1, 1, 400, 256, 866, {866}}, 1, "the action rows: 400 rows over 866 keys (7 segments)");
+  check(Case{2, 1, 70, 256, 150, {97, 131}}, 11, "2 groups x 70 rows, 256 wide, 97 and 131 of 150 keys");
+  check(Case{3, 1, 70, 256, 1100, {1, 1025, 600}}, 21, "counts 1, 1025 (9 segments: more than a cluster's blocks) and 600");
+  check(Case{4, 1, 40, 256, 300, {31, 32, 33, 300}}, 31, "counts 31, 32, 33 and 300");
+  check(Case{3, 1, 33, 256, 260, {128, 129, 255}}, 41, "one segment, one segment + 1, a segment short of two");
+  check(Case{1, 1, 130, 256, 40, {31}}, 51, "130 rows, 31 keys");
+  check(Case{2, 4, 40, 72, 300, {300, 17}}, 61, "4 interleaved heads of 72, 40 rows");
+  std::printf("controls over %zu rows (%zu with more than two segments): l as one chain over every chunk differs in %zu, with segments of 64 keys in %zu, "
+              "the segments added pairwise in %zu, descending in %zu; bf16(e / l) differs in %zu weights; out from the A_j added pairwise differs in %zu "
+              "elements, descending in %zu\n",
+              controls.rows, controls.multi, controls.l_chain, controls.l_seg64, controls.l_pairwise, controls.l_descending, controls.w_normalized, controls.o_pairwise,
+              controls.o_descending);
+  expect(controls.l_chain > 0 && controls.l_seg64 > 0 && controls.l_pairwise > 0 && controls.l_descending > 0,
+         "control: another structure of l (no segments, other segments, another order of the segments) is another sum");
+  expect(controls.w_normalized > 0, "control: bf16(e / l) is another rounding point");
+  expect(controls.o_pairwise > 0 && controls.o_descending > 0, "control: the segments' products added in another order give other output bits");
+  expect(controls.pairs_order > 0, "control: q and k's rotary pairs taken in the stored order are another accumulation (" + std::to_string(controls.pairs_order) +
+                                        " output elements differ)");
   std::printf("%s\n", failures == 0 ? "STATED_ATTENTION PASS" : "STATED_ATTENTION FAIL");
   return failures == 0 ? 0 : 1;
 }

@@ -415,14 +415,22 @@ checked against a host evaluation of the stated arithmetic
   `c = scale * log2 e`; `n` = `t` rounded to the nearest integer, `f = t - n`;
   `M` the maximum of `n` over the valid keys (exact); the weight
   `e = 2^f * 2^(n - M)` with `2^f` a stated fma chain (0 when `M - n > 64`);
-  `l` the sum of the weights in a structure fixed by the key index (chunks of
-  32 keys in ascending order, a chunk's sum `(a0 + a1) + (a2 + a3)` over its
-  four lanes); `w = bf16(e)`; the output `bf16(sum(w v) / l)` with the
-  products by tensor cores over ascending steps of 16 keys and one division
-  per output element. Every fp32 operation other than the tensor-core
-  products is an IEEE instruction, so a host evaluates everything between
-  the scores and the weights bit for bit; the scores and the output it
-  bounds (`tests/native/kernels/test_stated_attention.cpp`). Two changes
+  `w = bf16(e)`. The sums over the keys fall into segments of 128 keys (a
+  constant of the definition): a segment's weight sum `l_j` is its chunks of
+  32 keys in ascending order (a chunk's sum `(a0 + a1) + (a2 + a3)` over its
+  four lanes), its products `A_j = sum(w v)` are tensor-core products over
+  its ascending steps of 16 keys from +0, and `l` and `A` are the segments'
+  `l_j` and `A_j` added in ascending order of the segment from +0; the
+  output is `bf16(A / l)`, one division per output element. A launch can
+  so spread a row's keys over the blocks of a cluster (each block a segment;
+  the blocks exchange their maxima, then add the segments' partial results
+  in the stated order through distributed shared memory) without changing a
+  bit; which blocks take which segments is the launch's choice. Every fp32
+  operation other than the tensor-core products is an IEEE instruction, so a
+  host evaluates everything between the scores and the weights, the `l_j`
+  and `l`, and the output from the kernel's `A_j`, bit for bit; the scores
+  and the products it bounds (`tests/native/kernels/test_stated_attention.cpp`).
+  Two changes
   against the form "probabilities rounded after normalizing": the weights are
   not divided by `l` before the products with the values (a third walk over
   the keys otherwise), and the exponential is the stated power of two, not
