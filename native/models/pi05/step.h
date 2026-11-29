@@ -43,6 +43,7 @@ struct StepState {
   DTensor mask_a, mask_b, rope_cos, rope_sin;
   DTensor mask_s;  // block A's action-token query rows of mask_a, [B, S, K_P]: the attention backward over those rows alone
                    // (joint layers whose VLM half is frozen); empty when no layer runs it
+  DTensor key_count, key_count_s;  // with the stated attention: int32 [B] valid prefix keys of every sample, and that plus the action rows
   DTensor loss_elements;
   int64_t text_len = 0;  // text columns kept in the prefix (Step::set_dynamic_text)
   DTensor text_ids;      // [B * text_len] token ids of the kept columns
@@ -70,6 +71,10 @@ struct PolicyState {
   int64_t batch = 0;
   int64_t text_len = 0;
   std::vector<DTensor> k, v;       // [layer] -> bf16 [B, prefix + suffix, 256]: prefix rows from policy_prefix, action rows per evaluation
+  // With the stated attention: the same keys and values compact (a sample's action rows right behind its valid prefix
+  // rows), and the valid prefix rows of every sample (int32 [B]) and that plus the action rows.
+  std::vector<DTensor> kc, vc;
+  DTensor key_count, key_count_s;
   DTensor mask_s;                  // u8 [B, S, key pitch]: what the action tokens attend (the valid prefix and each other)
   DTensor rope_cos, rope_sin;      // bf16 [B, prefix + suffix, 256]: every token's rotary tables (the backward's layout)
   DTensor rope_cos_s, rope_sin_s;  // bf16 [B, S, 256]: the action tokens' rows of them, contiguous
@@ -196,6 +201,9 @@ class Step {
   static bool default_rms_norm_tree();
   static bool default_ada_norm_tree();
   static bool default_patch_embed_bf16();
+  static bool default_time_path_ordered();
+  static bool default_action_tail_ordered();
+  static bool default_joint_attention_stated();
 
   // Host part of a step: resets `state`, reads the token ids (synchronizes) and fills the inputs derived on the host (time
   // embeddings, text-embedding backward indices and, with `tables`, attention masks and RoPE tables) through queued
@@ -297,6 +305,23 @@ class Step {
   bool rms_norm_tree_ = default_rms_norm_tree();      // the language model's RMS norm in the tree form (FRT_TRAIN_RMS_NORM=tree)
   bool ada_norm_tree_ = default_ada_norm_tree();      // the action expert's adaptive norm in the tree form (FRT_TRAIN_ADA_NORM=tree)
   bool patch_embed_bf16_ = default_patch_embed_bf16();  // the patch embedding as a bf16 product (FRT_TRAIN_PATCH_EMBED=bf16)
+  bool time_path_ordered_ = default_time_path_ordered();      // the time path's linears as ordered chains (FRT_TRAIN_TIME_PATH=ordered)
+  bool action_tail_ordered_ = default_action_tail_ordered();  // the action head as an ordered chain (FRT_TRAIN_ACTION_TAIL=ordered)
+  bool attention_stated_ = default_joint_attention_stated();  // the joint attention by the kernel of stated arithmetic (FRT_TRAIN_JOINT_ATTENTION=stated)
+  // The stated attention of `rows` query rows a sample (heads included) over the sample's first counts[b] keys of k and
+  // v (compact, kv_group elements a sample); q and out q_group elements a sample. With p32 (fp32 [B, rows, probs pitch])
+  // also the probabilities in the step's key layout: a compact key below counts[b] its own column, the `tail` keys
+  // behind it the columns from the prefix length on; probs (bf16 [B, rows, key pitch], optional) their rounding.
+  // A sample's rows land at rows dst_row0 .. of its dst_rows in p32 and probs (0: the rows are the tensors').
+  void attention_stated(const void* q, const void* k, const void* v, void* out, const DTensor& counts, int64_t batch, int64_t rows, int64_t q_group,
+                        int64_t kv_group, const DTensor* p32 = nullptr, const DTensor* probs = nullptr, int64_t tail = 0, int64_t dst_rows = 0,
+                        int64_t dst_row0 = 0);
+  // The stated attention of one group of the joint layout's query rows (the training forward's and the backward's):
+  // group 0 the prefix rows over the sample's valid prefix keys; 1 block A's action rows, 2 block B's, over those keys
+  // and the block's own. q_rot [B, J, heads, 256], k_rot and v_all [B, J, 256], out [B, J, width] (the group's rows are
+  // written). p32, probs, dst_rows, dst_row0 as attention_stated's.
+  void joint_attention_stated(const StepState& st, const DTensor& q_rot, const DTensor& k_rot, const DTensor& v_all, const DTensor& out, int group,
+                              const DTensor* p32 = nullptr, const DTensor* probs = nullptr, int64_t dst_rows = 0, int64_t dst_row0 = 0);
   // The bf16 norms in the step's form, with the statistics the backward reads (the kernels' signatures).
   void layer_norm_rows(const uint16_t* x, const uint16_t* weight, const uint16_t* bias, uint16_t* out, float* mean, float* inv, float eps,
                        int64_t rows, int64_t dim);
@@ -307,6 +332,15 @@ class Step {
   void row_inv_rms_expert(const uint16_t* x, float* inv, int64_t rows, int64_t dim, bool after_projection);
   // The action projection of x (in the layer's dtype) into the expert's bf16 stream, in the step's form.
   DTensor action_in(const DTensor& x);
+  // The projection's operand: x in the layer's dtype; in the rounded form of an fp32 layer, x rounded to bf16 (the
+  // value the product reads and the backward's weight gradient takes).
+  DTensor action_operand(const DTensor& x);
+  // An fp32 linear whose inner sum has a stated order (kernels::linear_ordered_f32, `lanes` lanes); x fp32 or bf16.
+  void linear_ordered_into(const DTensor& x, const std::string& prefix, bool has_bias, const DTensor& y, int lanes);
+  DTensor linear_ordered(const DTensor& x, const std::string& prefix, bool has_bias, int64_t out_features, int lanes);
+  // A linear of the time path with its bias, and the action head over the final norm's bf16 rows, in the step's form.
+  DTensor time_linear(const DTensor& x, const std::string& prefix, int64_t out_features);
+  void action_head(const DTensor& normed, const DTensor& pi);
   // A bf16 linear with its bias: in the product's epilogue, or (bias_late) added to the product rounded to bf16.
   DTensor linear_bias(const DTensor& x, const std::string& prefix, int64_t out_features, bool bias_late);
   const uint16_t* bias_bf16(const std::string& prefix) const;  // the bias of a linear that computes in bf16

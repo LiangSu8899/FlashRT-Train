@@ -41,6 +41,10 @@ void Step::policy_vlm_layer(const DTensor& prefix_in, DTensor& prefix_out, int64
     }
     arena_.release(mark);
   }
+  if (attention_stated_) {  // the compact layout's prefix rows are the same rows (the valid ones lead)
+    copy_tokens(ps.kc[layer], K_A, 0, ps.k[layer], K_A, 0, R, HD, B);
+    copy_tokens(ps.vc[layer], K_A, 0, ps.v[layer], K_A, 0, R, HD, B);
+  }
   if (layer == kLayers - 1) return;  // the last layer's prefix output has no reader: only its keys and values are needed
 
   DTensor att_p = alloc(DType::BF16, {B, R, DV});
@@ -49,14 +53,18 @@ void Step::policy_vlm_layer(const DTensor& prefix_in, DTensor& prefix_out, int64
     DTensor q_p = linear(hn_p, layer_name(kVlm, layer, "self_attn.q_proj"), false, H * HD);
     DTensor q_rot = alloc(DType::BF16, {B, R, H, HD});
     kernels::rope_bf16(u16(q_p), u16(cos_p), u16(sin_p), u16(q_rot), B, R, H, HD);
-    const DType logits_dtype = fp32_attention_logits_ ? DType::F32 : DType::BF16;
-    const float att_scale = 1.0f / std::sqrt(static_cast<float>(HD));
-    DTensor logits = alloc(logits_dtype, {B, R * H, K_P}), probs = alloc(DType::BF16, {B, R * H, K_P});
-    blas_.matmul(DType::BF16, logits_dtype, false, q_rot.data, R * H, HD, HD, R * H * HD, true, ps.k[layer].data, K_A, HD, HD, K_A * HD, logits.data,
-                 K_P, R * H * K_P, B);
-    joint_softmax(logits, mask_p.as<uint8_t>(), probs, DTensor{}, att_scale, B, R, H, K_A, K_P, K_P32);
-    blas_.matmul(DType::BF16, false, probs.data, R * H, K_A, K_P, R * H * K_P, false, ps.v[layer].data, K_A, HD, HD, K_A * HD, att_p.data, HD,
-                 R * H * HD, B);
+    if (attention_stated_) {  // every row over its sample's valid prefix keys
+      attention_stated(q_rot.data, ps.k[layer].data, ps.v[layer].data, att_p.data, ps.key_count, B, R * H, R * H * HD, K_A * HD);
+    } else {
+      const DType logits_dtype = fp32_attention_logits_ ? DType::F32 : DType::BF16;
+      const float att_scale = 1.0f / std::sqrt(static_cast<float>(HD));
+      DTensor logits = alloc(logits_dtype, {B, R * H, K_P}), probs = alloc(DType::BF16, {B, R * H, K_P});
+      blas_.matmul(DType::BF16, logits_dtype, false, q_rot.data, R * H, HD, HD, R * H * HD, true, ps.k[layer].data, K_A, HD, HD, K_A * HD, logits.data,
+                   K_P, R * H * K_P, B);
+      joint_softmax(logits, mask_p.as<uint8_t>(), probs, DTensor{}, att_scale, B, R, H, K_A, K_P, K_P32);
+      blas_.matmul(DType::BF16, false, probs.data, R * H, K_A, K_P, R * H * K_P, false, ps.v[layer].data, K_A, HD, HD, K_A * HD, att_p.data, HD,
+                   R * H * HD, B);
+    }
     arena_.release(mark);
   }
   DTensor r1 = alloc(DType::BF16, {B, R, DV}), inv2 = alloc(DType::F32, {B * R}), hn2 = alloc(DType::BF16, {B, R, DV});
@@ -102,7 +110,7 @@ void Step::policy_expert_layer(const DTensor& suffix_in, DTensor& suffix_out, in
                                JointCache* keep) {
   const int64_t B = suffix_in.shape[0], P = prefix_len(), S = config_.suffix_len, H = kHeads, HD = kHeadDim, DV = kVlmDim, DE = kExpertDim, K_A = P + S;
   const int64_t K_P = key_pitch(), K_P32 = probs_pitch(K_P);
-  DTensor mod_in = linear(dense_condition, layer_name(kExpert, layer, "input_layernorm.dense"), true, 3 * DE);
+  DTensor mod_in = time_linear(dense_condition, layer_name(kExpert, layer, "input_layernorm.dense"), 3 * DE);
   DTensor inv_in = alloc(DType::F32, {B * S}), hn = alloc(DType::BF16, {B, S, DE}), gate_in = alloc(DType::BF16, {B, DE});
   ada_norm_rows(u16(suffix_in), f32(inv_in), mod_in, u16(hn), u16(gate_in), B, S, DE, layer == 0);
   DTensor att_s = alloc(DType::BF16, {B, S, DV});
@@ -120,20 +128,26 @@ void Step::policy_expert_layer(const DTensor& suffix_in, DTensor& suffix_out, in
     copy_tokens(ps.k[layer], K_A, P, k_rot, S, 0, S, HD, B);  // the action rows behind the prefix's
     copy_tokens(ps.v[layer], K_A, P, v, S, 0, S, HD, B);
     if (keep) copy_tokens(q_kept, K_A, P, q_rot, S, 0, S, H * HD, B);
-    const DType logits_dtype = fp32_attention_logits_ ? DType::F32 : DType::BF16;
-    const float att_scale = 1.0f / std::sqrt(static_cast<float>(HD));
-    DTensor logits = alloc(logits_dtype, {B, S * H, K_P}), probs = alloc(DType::BF16, {B, S * H, K_P});
-    blas_.matmul(DType::BF16, logits_dtype, false, q_rot.data, S * H, HD, HD, S * H * HD, true, ps.k[layer].data, K_A, HD, HD, K_A * HD, logits.data,
-                 K_P, S * H * K_P, B);
-    joint_softmax(logits, ps.mask_s.as<uint8_t>(), probs, DTensor{}, att_scale, B, S, H, K_A, K_P, K_P32);
-    blas_.matmul(DType::BF16, false, probs.data, S * H, K_A, K_P, S * H * K_P, false, ps.v[layer].data, K_A, HD, HD, K_A * HD, att_s.data, HD,
-                 S * H * HD, B);
+    if (attention_stated_) {  // the action rows right behind a sample's valid prefix keys, then every row over its sample's keys
+      kernels::copy_rows_at(ps.kc[layer].data, K_A, k_rot.data, S, ps.key_count.as<int32_t>(), S, HD * 2, B);
+      kernels::copy_rows_at(ps.vc[layer].data, K_A, v.data, S, ps.key_count.as<int32_t>(), S, HD * 2, B);
+      attention_stated(q_rot.data, ps.kc[layer].data, ps.vc[layer].data, att_s.data, ps.key_count_s, B, S * H, S * H * HD, K_A * HD);
+    } else {
+      const DType logits_dtype = fp32_attention_logits_ ? DType::F32 : DType::BF16;
+      const float att_scale = 1.0f / std::sqrt(static_cast<float>(HD));
+      DTensor logits = alloc(logits_dtype, {B, S * H, K_P}), probs = alloc(DType::BF16, {B, S * H, K_P});
+      blas_.matmul(DType::BF16, logits_dtype, false, q_rot.data, S * H, HD, HD, S * H * HD, true, ps.k[layer].data, K_A, HD, HD, K_A * HD, logits.data,
+                   K_P, S * H * K_P, B);
+      joint_softmax(logits, ps.mask_s.as<uint8_t>(), probs, DTensor{}, att_scale, B, S, H, K_A, K_P, K_P32);
+      blas_.matmul(DType::BF16, false, probs.data, S * H, K_A, K_P, S * H * K_P, false, ps.v[layer].data, K_A, HD, HD, K_A * HD, att_s.data, HD,
+                   S * H * HD, B);
+    }
     arena_.release(mark);
   }
   DTensor o = linear(att_s, layer_name(kExpert, layer, "self_attn.o_proj"), false, DE);
   DTensor r1 = alloc(DType::BF16, {B, S, DE});
   gated_residual(u16(suffix_in), u16(o), u16(gate_in), u16(r1), B, S, DE);
-  DTensor mod2 = linear(dense_condition, layer_name(kExpert, layer, "post_attention_layernorm.dense"), true, 3 * DE);
+  DTensor mod2 = time_linear(dense_condition, layer_name(kExpert, layer, "post_attention_layernorm.dense"), 3 * DE);
   DTensor inv2 = alloc(DType::F32, {B * S}), hn2 = alloc(DType::BF16, {B, S, DE}), gate_post = alloc(DType::BF16, {B, DE});
   ada_norm_rows(u16(r1), f32(inv2), mod2, u16(hn2), u16(gate_post), B, S, DE, false);
   DTensor g_pre = linear(hn2, layer_name(kExpert, layer, "mlp.gate_proj"), false, kExpertMlp);
@@ -194,6 +208,16 @@ void Step::policy_allocate(int64_t B, PolicyState& ps, bool zero_keys) {
   ps.rope_cos_s = alloc(DType::BF16, {B, S, HD});
   ps.rope_sin_s = alloc(DType::BF16, {B, S, HD});
   ps.feature = alloc(DType::F32, {B, kVlmDim});
+  if (attention_stated_) {
+    ps.kc.resize(kLayers);
+    ps.vc.resize(kLayers);
+    for (int64_t layer = 0; layer < kLayers; ++layer) {
+      ps.kc[layer] = alloc(DType::BF16, {B, K_A, HD});
+      ps.vc[layer] = alloc(DType::BF16, {B, K_A, HD});
+    }
+    ps.key_count = alloc(DType::I32, {B});
+    ps.key_count_s = alloc(DType::I32, {B});
+  }
 }
 
 // A record: every layer's keys then values ([prefix + suffix, 256] bf16 each, the action rows as the last evaluation
@@ -251,6 +275,15 @@ void Step::policy_import(int64_t B, const void* records, PolicyState& ps, const 
   part(ps.rope_sin, at_byte + kv, kv);
   copy_tokens(ps.rope_cos_s, S, 0, ps.rope_cos, K_A, P, S, HD, B);
   copy_tokens(ps.rope_sin_s, S, 0, ps.rope_sin, K_A, P, S, HD, B);
+  if (attention_stated_) {
+    // the keys' counts from the action tokens' mask (the valid prefix columns lead), and the compact layout's prefix rows
+    kernels::leading_count_u8(ps.mask_s.as<uint8_t>(), S * K_P, P, ps.key_count.as<int32_t>(), B);
+    kernels::add_to_counts(ps.key_count.as<int32_t>(), ps.key_count_s.as<int32_t>(), static_cast<int32_t>(S), B);
+    for (int64_t layer = 0; layer < kLayers; ++layer) {
+      copy_tokens(ps.kc[layer], K_A, 0, ps.k[layer], K_A, 0, P, HD, B);
+      copy_tokens(ps.vc[layer], K_A, 0, ps.v[layer], K_A, 0, P, HD, B);
+    }
+  }
 }
 
 void Step::policy_prefix(const StepInputs& in, PolicyState& ps, PolicyTables* tables) {
@@ -316,6 +349,18 @@ void Step::policy_prefix(const StepInputs& in, PolicyState& ps, PolicyTables* ta
     for (int64_t b = 0; b < B; ++b) {
       const uint8_t* rows = allowed.data() + b * K_A * K_A;
       for (int64_t q = 0; q < R; ++q) host_valid[static_cast<size_t>(b * R + q)] = rows[q * K_A + q];  // a real token attends itself
+      if (attention_stated_) {  // compact keys: the real tokens first (padded text is behind them; an absent camera is not)
+        bool ended = false;
+        for (int64_t q = 0; q < R; ++q) {
+          const bool real = host_valid[static_cast<size_t>(b * R + q)] != 0;
+          if (real && ended) {
+            throw std::runtime_error("policy schedule: the stated attention takes a sample's keys compact; a sample whose real tokens do not "
+                                     "lead its prefix (an absent camera) is not supported");
+          }
+          ended = ended || !real;
+        }
+        if (!host_valid[static_cast<size_t>(b * R)]) throw std::runtime_error("policy schedule: a sample without a real prefix token");
+      }
       for (int64_t q = 0; q < R; ++q) std::copy_n(rows + q * K_A, K_A, host_p.data() + (b * R + q) * K_P);
       for (int64_t q = 0; q < S; ++q) std::copy_n(rows + (P + q) * K_A, K_A, host_s.data() + (b * S + q) * K_P);
     }
@@ -373,6 +418,10 @@ void Step::policy_prefix(const StepInputs& in, PolicyState& ps, PolicyTables* ta
     copy_tokens(sin_p, R, 0, ps.rope_sin, K_A, 0, R, HD, B);
     copy_tokens(ps.rope_cos_s, S, 0, ps.rope_cos, K_A, P, S, HD, B);
     copy_tokens(ps.rope_sin_s, S, 0, ps.rope_sin, K_A, P, S, HD, B);
+    if (attention_stated_) {  // a sample's valid prefix rows lead: their number is its keys' count
+      kernels::leading_count_u8(valid_p.as<uint8_t>(), R, R, ps.key_count.as<int32_t>(), B);
+      kernels::add_to_counts(ps.key_count.as<int32_t>(), ps.key_count_s.as<int32_t>(), static_cast<int32_t>(S), B);
+    }
   }
   DTensor other = alloc(DType::BF16, {B, R, DV});
   // The layers' linears are declared at the whole layout's rows per sample: the algorithms pinned for it, whatever
@@ -434,11 +483,11 @@ void Step::policy_velocity(PolicyState& ps, const DTensor& x, const DTensor& tim
   blas_.set_samples(B);
   const size_t mark = arena_.mark();
   // the time MLP and the action projection: the training forward's calls and cast points
-  const DTensor x_in = as_dtype(x, compute_dtype("model.action_in_proj"));
+  const DTensor x_in = action_operand(x);
   DTensor suffix = action_in(x_in);
-  DTensor h1 = linear(time_embedding, "model.time_mlp_in", true, DE);
+  DTensor h1 = time_linear(time_embedding, "model.time_mlp_in", DE);
   silu(h1, h1);
-  DTensor condition = linear(h1, "model.time_mlp_out", true, DE);
+  DTensor condition = time_linear(h1, "model.time_mlp_out", DE);
   silu(condition, condition);
   const DTensor dense_condition = as_dtype(condition, compute_dtype(kExpertNorm));
   std::shared_ptr<SavedActivations> saved;
@@ -453,6 +502,8 @@ void Step::policy_velocity(PolicyState& ps, const DTensor& x, const DTensor& tim
     tape->conditions = {condition};
     tape->dense_conditions = {dense_condition};
     tape->mask_s = ps.mask_s;
+    tape->key_count = ps.key_count;
+    tape->key_count_s = ps.key_count_s;
     tape->rope_cos = ps.rope_cos;
     tape->rope_sin = ps.rope_sin;
     saved = std::make_shared<SavedActivations>();
@@ -476,7 +527,7 @@ void Step::policy_velocity(PolicyState& ps, const DTensor& x, const DTensor& tim
     std::swap(suffix, other);
   }
   // final adaptive norm and the action head (in its weights' dtype), the velocity out in fp32
-  DTensor modulation = linear(dense_condition, kExpertNorm, true, 3 * DE);
+  DTensor modulation = time_linear(dense_condition, kExpertNorm, 3 * DE);
   DTensor normed = alloc(DType::BF16, {B, S, DE}), gate = alloc(DType::BF16, {B, DE});
   if (ada_norm_tree_) {
     DTensor inv = alloc(DType::F32, {B * S});
@@ -486,7 +537,7 @@ void Step::policy_velocity(PolicyState& ps, const DTensor& x, const DTensor& tim
   }
   const DType head_dtype = compute_dtype("model.action_out_proj");
   DTensor pi = alloc(head_dtype, {B, S, A});
-  linear_into(as_dtype(normed, head_dtype), "model.action_out_proj", true, pi);
+  action_head(normed, pi);
   if (head_dtype == DType::F32) {
     kernels::copy_rows(v.data, static_cast<int64_t>(pi.nbytes()), pi.data, static_cast<int64_t>(pi.nbytes()), static_cast<int64_t>(pi.nbytes()), 1);
   } else {
@@ -519,9 +570,9 @@ PolicyConditions Step::policy_conditions(const DTensor& time_embedding, int step
   // one row per sample whatever the number of evaluations: every linear here runs the algorithm of its per-evaluation call
   Blas::SampleScope scope(blas_, rows);
   const DTensor te{time_embedding.data, {rows, DE}, time_embedding.dtype};
-  DTensor h1 = linear(te, "model.time_mlp_in", true, DE);
+  DTensor h1 = time_linear(te, "model.time_mlp_in", DE);
   silu(h1, h1);
-  DTensor condition = linear(h1, "model.time_mlp_out", true, DE);
+  DTensor condition = time_linear(h1, "model.time_mlp_out", DE);
   silu(condition, condition);
   const DTensor dense_condition = as_dtype(condition, compute_dtype(kExpertNorm));
   PolicyConditions c;
@@ -529,10 +580,10 @@ PolicyConditions Step::policy_conditions(const DTensor& time_embedding, int step
   c.steps = steps;
   c.modulation.reserve(2 * kLayers + 1);
   for (int64_t layer = 0; layer < kLayers; ++layer) {
-    c.modulation.push_back(linear(dense_condition, layer_name(kExpert, layer, "input_layernorm.dense"), true, 3 * DE));
-    c.modulation.push_back(linear(dense_condition, layer_name(kExpert, layer, "post_attention_layernorm.dense"), true, 3 * DE));
+    c.modulation.push_back(time_linear(dense_condition, layer_name(kExpert, layer, "input_layernorm.dense"), 3 * DE));
+    c.modulation.push_back(time_linear(dense_condition, layer_name(kExpert, layer, "post_attention_layernorm.dense"), 3 * DE));
   }
-  c.modulation.push_back(linear(dense_condition, kExpertNorm, true, 3 * DE));
+  c.modulation.push_back(time_linear(dense_condition, kExpertNorm, 3 * DE));
   return c;
 }
 
@@ -557,7 +608,7 @@ void Step::policy_velocity(PolicyState& ps, const DTensor& x, const PolicyCondit
     return DTensor{static_cast<char*>(all.data) + static_cast<size_t>(step) * static_cast<size_t>(B * 3 * DE) * dtype_size(all.dtype), {B, 3 * DE},
                    all.dtype};
   };
-  const DTensor x_in = as_dtype(x, compute_dtype("model.action_in_proj"));
+  const DTensor x_in = action_operand(x);
   const DTensor embedded = action_in(x_in);
   // the residual stream between two sublayers is never materialized by a launch of its own: a sublayer's output `y`
   // waits with the stream it adds to (`base`) and its gate for the next norm's launch, which writes the sum
@@ -583,12 +634,18 @@ void Step::policy_velocity(PolicyState& ps, const DTensor& x, const PolicyCondit
       DTensor q_rot = alloc(DType::BF16, {B, S, H, HD});
       kernels::policy_rope_keys_bf16(u16(q), u16(k), u16(val), u16(ps.rope_cos_s), u16(ps.rope_sin_s), u16(q_rot), u16(ps.k[layer]), u16(ps.v[layer]), B,
                                      S, H, HD, K_A, P);
-      DTensor logits = alloc(logits_dtype, {B, S * H, K_P}), probs = alloc(DType::BF16, {B, S * H, K_P});
-      blas_.matmul(DType::BF16, logits_dtype, false, q_rot.data, S * H, HD, HD, S * H * HD, true, ps.k[layer].data, K_A, HD, HD, K_A * HD, logits.data,
-                   K_P, S * H * K_P, B);
-      joint_softmax(logits, ps.mask_s.as<uint8_t>(), probs, DTensor{}, att_scale, B, S, H, K_A, K_P, K_P32);
-      blas_.matmul(DType::BF16, false, probs.data, S * H, K_A, K_P, S * H * K_P, false, ps.v[layer].data, K_A, HD, HD, K_A * HD, att_s.data, HD,
-                   S * H * HD, B);
+      if (attention_stated_) {
+        kernels::copy_rows_at(ps.kc[layer].data, K_A, at(ps.k[layer], P * HD), K_A, ps.key_count.as<int32_t>(), S, HD * 2, B);
+        kernels::copy_rows_at(ps.vc[layer].data, K_A, at(ps.v[layer], P * HD), K_A, ps.key_count.as<int32_t>(), S, HD * 2, B);
+        attention_stated(q_rot.data, ps.kc[layer].data, ps.vc[layer].data, att_s.data, ps.key_count_s, B, S * H, S * H * HD, K_A * HD);
+      } else {
+        DTensor logits = alloc(logits_dtype, {B, S * H, K_P}), probs = alloc(DType::BF16, {B, S * H, K_P});
+        blas_.matmul(DType::BF16, logits_dtype, false, q_rot.data, S * H, HD, HD, S * H * HD, true, ps.k[layer].data, K_A, HD, HD, K_A * HD, logits.data,
+                     K_P, S * H * K_P, B);
+        joint_softmax(logits, ps.mask_s.as<uint8_t>(), probs, DTensor{}, att_scale, B, S, H, K_A, K_P, K_P32);
+        blas_.matmul(DType::BF16, false, probs.data, S * H, K_A, K_P, S * H * K_P, false, ps.v[layer].data, K_A, HD, HD, K_A * HD, att_s.data, HD,
+                     S * H * HD, B);
+      }
     }
     DTensor o = linear(att_s, layer_name(kExpert, layer, "self_attn.o_proj"), false, DE);
     DTensor hn2 = alloc(DType::BF16, {B, S, DE});
@@ -606,7 +663,7 @@ void Step::policy_velocity(PolicyState& ps, const DTensor& x, const PolicyCondit
                                 gated_residual_one_rounding_);
   const DType head_dtype = compute_dtype("model.action_out_proj");
   DTensor pi = alloc(head_dtype, {B, S, A});
-  linear_into(as_dtype(hn, head_dtype), "model.action_out_proj", true, pi);
+  action_head(hn, pi);
   if (head_dtype == DType::F32) {
     kernels::copy_rows(v.data, static_cast<int64_t>(pi.nbytes()), pi.data, static_cast<int64_t>(pi.nbytes()), static_cast<int64_t>(pi.nbytes()), 1);
   } else {

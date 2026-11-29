@@ -288,6 +288,52 @@ inline bool patch_embed_bf16_setting() {
   return on;
 }
 
+// The lanes of the ordered linears over the 1024-wide rows of the time path and the action head.
+inline constexpr int kOrderedLanes = 32;
+
+// The time path's fp32 linears (the time MLP and the adaptive norms' dense layers, one row per sample) as sums of a
+// stated order, 32 lanes added as a tree, then the bias (kernels::linear_ordered_f32; FRT_TRAIN_TIME_PATH=ordered);
+// library: the library's fp32 product, whose algorithm splits the inner dimension by the row count for these shapes.
+inline bool time_path_ordered_setting() {
+  static const bool on = [] {
+    const char* env = std::getenv("FRT_TRAIN_TIME_PATH");
+    if (!env) return bundle::kTimePathOrdered;
+    if (std::strcmp(env, "library") == 0) return false;
+    if (std::strcmp(env, "ordered") == 0) return true;
+    throw std::runtime_error("FRT_TRAIN_TIME_PATH must be library or ordered");
+  }();
+  return on;
+}
+
+// The action head (the fp32 projection of the final norm's bf16 rows to the velocity) as that ordered sum
+// (FRT_TRAIN_ACTION_TAIL=ordered); library: the library's fp32 product with its bias in the epilogue. The Euler step
+// that follows is the same instructions either way (kernels::policy_step_f32).
+inline bool action_tail_ordered_setting() {
+  static const bool on = [] {
+    const char* env = std::getenv("FRT_TRAIN_ACTION_TAIL");
+    if (!env) return bundle::kActionTailOrdered;
+    if (std::strcmp(env, "library") == 0) return false;
+    if (std::strcmp(env, "ordered") == 0) return true;
+    throw std::runtime_error("FRT_TRAIN_ACTION_TAIL must be library or ordered");
+  }();
+  return on;
+}
+
+// The joint attention (the language model's and the action expert's) by the kernel of stated arithmetic
+// (kernels::attention_stated_bf16; FRT_TRAIN_JOINT_ATTENTION=stated): a sample's keys compact, fp32 scores, an exact
+// maximum, weights rounded once, one division per output element. products: the library's products around the masked
+// softmax kernel.
+inline bool joint_attention_stated_setting() {
+  static const bool on = [] {
+    const char* env = std::getenv("FRT_TRAIN_JOINT_ATTENTION");
+    if (!env) return bundle::kJointAttentionStated;
+    if (std::strcmp(env, "products") == 0) return false;
+    if (std::strcmp(env, "stated") == 0) return true;
+    throw std::runtime_error("FRT_TRAIN_JOINT_ATTENTION must be products or stated");
+  }();
+  return on;
+}
+
 // Row pitch of the kept fp32 attention probabilities: the bf16 logits and probabilities keep the packed key pitch the
 // GEMMs read, the fp32 copy (read by the softmax backward alone) a multiple of 8 so its rows take 16-byte stores.
 inline int64_t probs_pitch(int64_t key_pitch) { return (key_pitch + 7) / 8 * 8; }

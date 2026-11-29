@@ -346,7 +346,12 @@ checked against a host evaluation of the stated arithmetic
   rounding into the expert's bf16 stream). The product of the actions and
   the weight is rounded to bf16, the bias is added in fp32 and the sum is
   rounded to bf16 again, in the layer's own dtype (fp32 under the openpi
-  profiles). The backward is unchanged.
+  profiles). In an fp32 layer the product's operand is the state rounded to
+  bf16 (the denoising state itself stays fp32), and the product is one fma
+  chain over the fp32 weights in the columns' order
+  (`kernels::linear_ordered_f32`, one lane), the same bits whatever the row
+  count. The backward is unchanged in form; its weight gradient reads the
+  rounded operand.
 - **The normalizations**, a setting each: SigLIP's LayerNorm
   (`FRT_TRAIN_LAYER_NORM=tree`), the language model's RMS norm
   (`FRT_TRAIN_RMS_NORM=tree`) and the action expert's adaptive RMS norm
@@ -369,6 +374,61 @@ checked against a host evaluation of the stated arithmetic
   instructions. With the adaptive norm in this form the policy schedule's
   evaluations run call by call (the fused boundary computes the chunk
   order).
+- **The time path** (`FRT_TRAIN_TIME_PATH=ordered`; `library`, the default,
+  is the library's fp32 product, whose algorithm splits the inner dimension
+  by the row count for these one-row-per-sample shapes). The time MLP's two
+  linears and the adaptive norms' dense layers are sums of a stated order
+  (`kernels::linear_ordered_f32`, the source in
+  `native/kernels/shared_arith/linear.cuh`): 32 lanes, lane c the chain
+  `p = fma(x[k], w[k], p)` from +0 over the columns `c, c + 32, ...`, the
+  lanes added pairwise in index order (five levels), then the bias. A host
+  evaluates it bit for bit and a row does not depend on its batch. The
+  sinusoid is unchanged (a float64 phase rounded once to fp32), SiLU is
+  unchanged (`x / (1 + exp(-x))` in fp32 with the device's exponential), and
+  the modulation stays fp32 into the adaptive norm. The backward is
+  unchanged: it reads the linears' inputs.
+- **The action head** (`FRT_TRAIN_ACTION_TAIL=ordered`; `library`, the
+  default, is the library's fp32 product with the bias in its epilogue). The
+  fp32 projection of the final norm's bf16 rows to the velocity is that
+  ordered sum over the unscaled fp32 weights. The Euler step
+  `x + dt * v` (the product rounded, then the sum, in fp32) is the same
+  instructions in both forms. The backward is unchanged.
+- **The joint attention** (`FRT_TRAIN_JOINT_ATTENTION=stated`; `products`,
+  the default, is the library's products around the masked softmax kernel).
+  The language model's and the action expert's attention run on one kernel
+  whose arithmetic is stated operation by operation
+  (`native/kernels/shared_arith/attention.cuh`,
+  `kernels::attention_stated_bf16`), so that a row's result depends on that
+  row and on its sample's valid keys and values alone: not on the batch, the
+  launch grid or what lies behind the valid keys. A sample's keys are
+  compact (the valid prefix rows, then the action rows right behind them;
+  the prefix rows see the first, the action rows both). Per query row: the
+  fp32 dot products with the keys by tensor-core products over the head
+  dimension in ascending steps of 16 columns; `t = s * c` with
+  `c = scale * log2 e`; `n` = `t` rounded to the nearest integer, `f = t - n`;
+  `M` the maximum of `n` over the valid keys (exact); the weight
+  `e = 2^f * 2^(n - M)` with `2^f` a stated fma chain (0 when `M - n > 64`);
+  `l` the sum of the weights in a structure fixed by the key index (chunks of
+  32 keys in ascending order, a chunk's sum `(a0 + a1) + (a2 + a3)` over its
+  four lanes); `w = bf16(e)`; the output `bf16(sum(w v) / l)` with the
+  products by tensor cores over ascending steps of 16 keys and one division
+  per output element. Every fp32 operation other than the tensor-core
+  products is an IEEE instruction, so a host evaluates everything between
+  the scores and the weights bit for bit; the scores and the output it
+  bounds (`tests/native/kernels/test_stated_attention.cpp`). Two changes
+  against the form "probabilities rounded after normalizing": the weights are
+  not divided by `l` before the products with the values (a third walk over
+  the keys otherwise), and the exponential is the stated power of two, not
+  the device library's. The backward is unchanged in form and reads the
+  forward's probabilities: the kernel's `w` and `l` give `p = w / l` in fp32
+  and its bf16 rounding in the step's key layout
+  (`kernels::attention_stated_probs`), which
+  `masked_softmax_backward_from_probs_bf16` and the products with the keys,
+  queries and values take as before; the kernel's output is the same bits
+  with and without that output. A sample whose real tokens do not lead its
+  prefix (an absent camera) is refused: its keys are not compact without a
+  gather the step does not do yet. SigLIP's attention is unchanged (the fused
+  vision kernels).
 - **The patch embedding** (`FRT_TRAIN_PATCH_EMBED=bf16`; `f32`, the default,
   is the host's: the product with its bias and the position in fp32, one
   rounding). The product runs in bf16 over the pixels and the fp32 weight

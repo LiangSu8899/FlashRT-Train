@@ -31,6 +31,9 @@ inline constexpr bool kLayerNormTree = false;        // SigLIP's LayerNorm: the 
 inline constexpr bool kRmsNormTree = false;          // the language model's RMS norm in that form (FRT_TRAIN_RMS_NORM=chunks|tree)
 inline constexpr bool kAdaNormTree = false;          // the action expert's adaptive RMS norm in that form (FRT_TRAIN_ADA_NORM=chunks|tree)
 inline constexpr bool kPatchEmbedBf16 = false;       // the patch embedding as a bf16 product, then (product + position) + bias (FRT_TRAIN_PATCH_EMBED=f32|bf16)
+inline constexpr bool kTimePathOrdered = false;      // the time MLP and the adaptive norms' dense layers as ordered fma chains (FRT_TRAIN_TIME_PATH=library|ordered)
+inline constexpr bool kActionTailOrdered = false;    // the action head as an ordered fma chain (FRT_TRAIN_ACTION_TAIL=library|ordered)
+inline constexpr bool kJointAttentionStated = false; // the joint attention by the kernel of stated arithmetic (FRT_TRAIN_JOINT_ATTENTION=products|stated)
 
 // ---- speed ----
 inline constexpr bool kFusedVisionAttention = true;    // SigLIP's attention as fused kernels (FRT_TRAIN_VISION_ATTENTION=fused|split; sm80's)
