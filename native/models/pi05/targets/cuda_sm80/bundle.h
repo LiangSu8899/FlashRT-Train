@@ -42,5 +42,6 @@ inline constexpr bool kPolicyValidTextRows = true;     // the prefix pass over t
 inline constexpr int64_t kPolicyRowMultiple = 1;       // those rows rounded up to a multiple of this (FRT_TRAIN_POLICY_ROW_MULTIPLE)
 inline constexpr int64_t kPolicyMlpChunkSamples = 32;  // samples a call of the prefix's MLP under pinned algorithms (FRT_TRAIN_POLICY_MLP_CHUNK_SAMPLES)
 inline constexpr bool kNormBackwardResidual = false;  // a norm's input gradient written into the residual stream's in its backward pass (FRT_TRAIN_NORM_RESIDUAL=fused|separate; not timed on this class)
+inline constexpr bool kSoftmaxBackwardProbsOut = false;   // the joint softmax backward writes the probabilities dV reads (FRT_TRAIN_SOFTMAX_BACKWARD=probs_out|separate; not timed on this class)
 
 }  // namespace flashrt_train::pi05::bundle

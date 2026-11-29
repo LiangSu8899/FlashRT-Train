@@ -1339,6 +1339,9 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
     const bool cached = c.p32_a.data != nullptr;
     // block A
     const DType logits_dtype = fp32_attention_logits_ ? DType::F32 : DType::BF16;
+    // From logits (neither the stated attention's backward nor kept fp32 probabilities), the softmax backward writes the
+    // probabilities: d_probs before dV, and no forward softmax here (softmax_backward_probs_out_setting).
+    const bool probs_out = softmax_backward_probs_out_setting() && !attention_stated_;
     if (!vlm) {
       // The action tokens' S query rows of block A alone: their logits and probabilities recomputed from q and k (the
       // kept probabilities cover every row and are not read), dV and dK of their own keys from these rows.
@@ -1355,14 +1358,15 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
         logits_s = alloc(logits_dtype, {B, S * H, K_P});
         blas_.matmul(DType::BF16, logits_dtype, false, q_s, S * H, HD, HD, q_stride, true, c.k_rot.data, K_E, HD, HD, kv_stride, logits_s.data, K_P,
                      probs_s_len, B);
-        joint_softmax(logits_s, mask_s, probs_s, DTensor{}, attn_scale, B, S, H, K_A, K_P, K_P32);
+        if (!probs_out) joint_softmax(logits_s, mask_s, probs_s, DTensor{}, attn_scale, B, S, H, K_A, K_P, K_P32);
       }
       blas_.matmul(DType::BF16, false, d_out_s, S * H, HD, HD, q_stride, true, c.v_all.data, K_E, HD, HD, kv_stride, d_probs_s.data, K_P, probs_s_len, B);
+      if (probs_out) joint_softmax_backward_with_probs(logits_s, mask_s, d_probs_s, probs_s, attn_scale, B, S, H, K_A, K_P);
       blas_.matmul(DType::BF16, true, at(probs_s, P), S * H, S, K_P, probs_s_len, false, d_out_s, S * H, HD, HD, q_stride, at(d_v_all, P * HD), HD,
                    kv_stride, B);
       if (attention_stated_) {
         kernels::masked_softmax_backward_from_probs_bf16(f32(p32_s), mask_s, u16(d_probs_s), u16(d_probs_s), attn_scale, B, S, H, K_A, K_P, K_P32);
-      } else {
+      } else if (!probs_out) {
         joint_softmax_backward(logits_s, mask_s, d_probs_s, attn_scale, B, S, H, K_A, K_P);
       }
       if (K_E > K_A) kernels::zero_row_tail_bf16(u16(d_probs_s), B * S * H, K_A, K_P);
@@ -1392,14 +1396,16 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
         blas_.matmul(DType::BF16, logits_dtype, false, c.q_rot.data, K_A * H, HD, HD, q_stride, true, c.k_rot.data, K_E, HD, HD, kv_stride, logits.data,
                      K_P, probs_a_len, B);
       }
-      joint_softmax(logits, mask_a, probs, DTensor{}, attn_scale, B, K_A, H, K_A, K_P, K_P32);
+      if (!probs_out) joint_softmax(logits, mask_a, probs, DTensor{}, attn_scale, B, K_A, H, K_A, K_P, K_P32);
     }
     if (vlm) {
+      const bool probs_out_a = probs_out && !cached;
       blas_.matmul(DType::BF16, false, d_att.data, K_A * H, HD, HD, q_stride, true, c.v_all.data, K_E, HD, HD, kv_stride, d_probs.data, K_P, probs_a_len, B);
+      if (probs_out_a) joint_softmax_backward_with_probs(logits, mask_a, d_probs, probs, attn_scale, B, K_A, H, K_A, K_P);
       blas_.matmul(DType::BF16, true, probs.data, K_A * H, K_A, K_P, probs_a_len, false, d_att.data, K_A * H, HD, HD, q_stride, d_v_all.data, HD, kv_stride, B);
       if (cached || attention_stated_) {
         kernels::masked_softmax_backward_from_probs_bf16(f32(p32_a), mask_a, u16(d_probs), u16(d_probs), attn_scale, B, K_A, H, K_A, K_P, K_P32);
-      } else {
+      } else if (!probs_out_a) {
         joint_softmax_backward(logits, mask_a, d_probs, attn_scale, B, K_A, H, K_A, K_P);
       }
       if (K_E > K_A) kernels::zero_row_tail_bf16(u16(d_probs), B * K_A * H, K_A, K_P);
@@ -1428,14 +1434,16 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
           blas_.matmul(DType::BF16, logits_dtype, false, q_b, S * H, HD, HD, q_stride, true, k_b.data, K_E, HD, HD, K_E * HD, logits_b.data, K_P,
                        probs_b_len, B);
         }
-        joint_softmax(logits_b, mask_b, probs_b, DTensor{}, attn_scale, B, S, H, K_A, K_P, K_P32);
+        if (!probs_out) joint_softmax(logits_b, mask_b, probs_b, DTensor{}, attn_scale, B, S, H, K_A, K_P, K_P32);
       }
+      const bool probs_out_b = probs_out && !cached;
       DTensor d_k_b = alloc(DType::BF16, {B, K_A, HD}), d_v_b = alloc(DType::BF16, {B, K_A, HD});
       blas_.matmul(DType::BF16, false, d_out_b, S * H, HD, HD, q_stride, true, v_b.data, K_E, HD, HD, K_E * HD, d_probs_b.data, K_P, probs_b_len, B);
+      if (probs_out_b) joint_softmax_backward_with_probs(logits_b, mask_b, d_probs_b, probs_b, attn_scale, B, S, H, K_A, K_P);
       blas_.matmul(DType::BF16, true, probs_b.data, S * H, K_A, K_P, probs_b_len, false, d_out_b, S * H, HD, HD, q_stride, d_v_b.data, HD, K_A * HD, B);
       if (cached || attention_stated_) {
         kernels::masked_softmax_backward_from_probs_bf16(f32(p32_b), mask_b, u16(d_probs_b), u16(d_probs_b), attn_scale, B, S, H, K_A, K_P, K_P32);
-      } else {
+      } else if (!probs_out_b) {
         joint_softmax_backward(logits_b, mask_b, d_probs_b, attn_scale, B, S, H, K_A, K_P);
       }
       if (K_E > K_A) kernels::zero_row_tail_bf16(u16(d_probs_b), B * S * H, K_A, K_P);

@@ -349,6 +349,23 @@ inline bool joint_attention_stated_setting() {
   return on;
 }
 
+// The joint attention's backward from logits (the products form): the softmax backward also writes the bf16
+// probabilities the value gradient reads, the forward kernel's values bit for bit (its mask handling and its rounding),
+// so d_probs comes first and the forward softmax over the logits is not run again
+// (FRT_TRAIN_SOFTMAX_BACKWARD=probs_out); separate: that forward softmax, then the backward recomputing the same
+// probabilities. Speed only, the same bits. The stated attention (FRT_TRAIN_JOINT_ATTENTION=stated) has its own backward
+// from its kernel's probabilities and does not read this; neither does a backward from kept fp32 probabilities.
+inline bool softmax_backward_probs_out_setting() {
+  static const bool on = [] {
+    const char* env = std::getenv("FRT_TRAIN_SOFTMAX_BACKWARD");
+    if (!env) return bundle::kSoftmaxBackwardProbsOut;
+    if (std::strcmp(env, "probs_out") == 0) return true;
+    if (std::strcmp(env, "separate") == 0) return false;
+    throw std::runtime_error("FRT_TRAIN_SOFTMAX_BACKWARD must be probs_out or separate");
+  }();
+  return on;
+}
+
 // Row pitch of the kept fp32 attention probabilities: the bf16 logits and probabilities keep the packed key pitch the
 // GEMMs read, the fp32 copy (read by the softmax backward alone) a multiple of 8 so its rows take 16-byte stores.
 inline int64_t probs_pitch(int64_t key_pitch) { return (key_pitch + 7) / 8 * 8; }
@@ -380,6 +397,17 @@ inline void joint_softmax_backward(const DTensor& logits, const uint8_t* mask, c
   }
 }
 
+
+// The same backward writing, in its pass, the bf16 probabilities joint_softmax writes from these logits (their keys
+// [0, k_len); the padding columns are not written).
+inline void joint_softmax_backward_with_probs(const DTensor& logits, const uint8_t* mask, const DTensor& d_probs, const DTensor& probs, float scale,
+                                              int64_t B, int64_t q_len, int64_t H, int64_t k_len, int64_t k_pitch) {
+  if (logits.dtype == DType::F32) {
+    kernels::masked_softmax_backward_with_probs_f32_logits(f32(logits), mask, u16(d_probs), u16(d_probs), u16(probs), scale, B, q_len, H, k_len, k_pitch);
+  } else {
+    kernels::masked_softmax_backward_with_probs_bf16(u16(logits), mask, u16(d_probs), u16(d_probs), u16(probs), scale, B, q_len, H, k_len, k_pitch);
+  }
+}
 
 // dst[b, dst_pos .. dst_pos + count) = src[b, src_pos .. src_pos + count), `width` elements per token.
 // One strided copy kernel: the samples are the rows, a sample's token range the row width.
