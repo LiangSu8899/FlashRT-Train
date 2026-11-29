@@ -10,6 +10,7 @@
 #include <map>
 #include <numeric>
 #include <string>
+#include <unordered_map>
 #include <utility>
 
 #include "core/profile.h"
@@ -424,25 +425,47 @@ inline void silu_backward(const DTensor& x, const DTensor& grad_out, const DTens
 inline void fill_rope_tables(const std::vector<int64_t>& positions, int64_t B, int64_t J, int64_t row0, int64_t rows, uint16_t* cos_host, uint16_t* sin_host,
                              bool phase_f64) {
   const int64_t HD = kHeadDim;
+  // An entry is a function of the position and the pair alone: each distinct position's row once, then copied to every
+  // (sample, token) that has it.
+  std::vector<int64_t> distinct;
+  std::vector<int32_t> slot(static_cast<size_t>(B * rows));
+  {
+    std::unordered_map<int64_t, int32_t> seen;
+    for (int64_t b = 0; b < B; ++b)
+      for (int64_t t = 0; t < rows; ++t) {
+        const int64_t pos = positions[b * J + row0 + t];
+        const auto [it, fresh] = seen.emplace(pos, static_cast<int32_t>(distinct.size()));
+        if (fresh) distinct.push_back(pos);
+        slot[b * rows + t] = it->second;
+      }
+  }
+  std::vector<uint16_t> cos_rows(distinct.size() * (HD / 2)), sin_rows(distinct.size() * (HD / 2));
   for (int64_t j = 0; j < HD / 2; ++j) {
     const double inv_freq_f64 = 1.0 / std::pow(10000.0, static_cast<double>(2 * j) / static_cast<double>(HD));
     const float inv_freq = 1.0f / static_cast<float>(std::pow(10000.0, static_cast<double>(2 * j) / static_cast<double>(HD)));
     const float inv_freq_bf16 = bf16_to_f32(f32_to_bf16(inv_freq));
-    for (int64_t b = 0; b < B; ++b)
-      for (int64_t t = 0; t < rows; ++t) {
-        uint16_t cv, sv;
-        if (phase_f64) {
-          const double phase = static_cast<double>(positions[b * J + row0 + t]) * inv_freq_f64;
-          cv = f64_to_bf16(std::cos(phase));
-          sv = f64_to_bf16(std::sin(phase));
-        } else {
-          const float freq = inv_freq_bf16 * static_cast<float>(positions[b * J + row0 + t]);
-          cv = f32_to_bf16(static_cast<float>(std::cos(freq)));
-          sv = f32_to_bf16(static_cast<float>(std::sin(freq)));
-        }
-        cos_host[(b * rows + t) * HD + j] = cos_host[(b * rows + t) * HD + j + HD / 2] = cv;
-        sin_host[(b * rows + t) * HD + j] = sin_host[(b * rows + t) * HD + j + HD / 2] = sv;
+    for (size_t d = 0; d < distinct.size(); ++d) {
+      uint16_t cv, sv;
+      if (phase_f64) {
+        const double phase = static_cast<double>(distinct[d]) * inv_freq_f64;
+        cv = f64_to_bf16(std::cos(phase));
+        sv = f64_to_bf16(std::sin(phase));
+      } else {
+        const float freq = inv_freq_bf16 * static_cast<float>(distinct[d]);
+        cv = f32_to_bf16(static_cast<float>(std::cos(freq)));
+        sv = f32_to_bf16(static_cast<float>(std::sin(freq)));
       }
+      cos_rows[d * (HD / 2) + j] = cv;
+      sin_rows[d * (HD / 2) + j] = sv;
+    }
+  }
+  for (int64_t bt = 0; bt < B * rows; ++bt) {
+    const uint16_t* const cr = &cos_rows[static_cast<size_t>(slot[bt]) * (HD / 2)];
+    const uint16_t* const sr = &sin_rows[static_cast<size_t>(slot[bt]) * (HD / 2)];
+    for (int64_t j = 0; j < HD / 2; ++j) {
+      cos_host[bt * HD + j] = cos_host[bt * HD + j + HD / 2] = cr[j];
+      sin_host[bt * HD + j] = sin_host[bt * HD + j + HD / 2] = sr[j];
+    }
   }
 }
 
