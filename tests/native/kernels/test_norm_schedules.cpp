@@ -229,7 +229,31 @@ void test_applies(const Shape& sh) {
     }
     expect(std::string(form ? "ada_rms_norm_from_inv f32 modulation" : "ada_rms_norm_from_inv bf16 modulation") + sh.str(), tail(out, off, m), ref_a,
            control_a);
+    // the gate: bf16 of the modulation's third part; control: its second
+    std::vector<uint16_t> ref_g(batch * dim), control_g(batch * dim);
+    for (int64_t i = 0; i < batch * dim; ++i) {
+      ref_g[i] = f32_to_bf16(mf[(i / dim) * 3 * dim + 2 * dim + i % dim]);
+      control_g[i] = f32_to_bf16(mf[(i / dim) * 3 * dim + dim + i % dim]);
+    }
+    expect(std::string(form ? "ada gate f32 modulation" : "ada gate bf16 modulation") + sh.str(), download<uint16_t>(gate, batch * dim), ref_g, control_g);
+    // the tree form's apply: bf16(fma(x * inv, 1 + scale, shift)) as instructions (no subnormals here); the same gate
+    copy_host_to_device(gate.as<uint16_t>(), std::vector<uint16_t>(batch * dim, 0).data(), batch * dim * 2);
+    kernels::ada_rms_norm_fma_from_inv_bf16(x, dinv.as<float>(), mod, o, gate.as<uint16_t>(), batch, len, dim);
+    expect(std::string(form ? "ada_rms_norm_fma_from_inv f32 modulation" : "ada_rms_norm_fma_from_inv bf16 modulation") + sh.str(), tail(out, off, m), ref_a,
+           control_a);
+    expect(std::string(form ? "ada fma gate f32 modulation" : "ada fma gate bf16 modulation") + sh.str(), download<uint16_t>(gate, batch * dim), ref_g,
+           control_g);
   }
+
+  // the tree form's LayerNorm apply: bf16(fma(inv * (x - mean), w, b)); control: the product rounded before the sum
+  kernels::layer_norm_fma_from_stats_bf16(x, dmean.as<float>(), dinv.as<float>(), dwb.as<uint16_t>(), dbb.as<uint16_t>(), o, rows, dim);
+  for (int64_t i = 0; i < n; ++i) {
+    const int64_t r = i / dim, d = i % dim;
+    const float h = inv[r] * (X(i) - mean[r]);
+    ref[i] = f32_to_bf16(std::fma(h, wf[d], bf[d]));
+    control[i] = f32_to_bf16(h * wf[d] + bf[d]);
+  }
+  expect("layer_norm_fma_from_stats" + sh.str(), tail(out, off, n), ref, control);
 }
 
 // The input gradients, the row sums from the kernels' reductions in chunk order.
@@ -515,7 +539,7 @@ void test_bias_folds(int64_t rows, int64_t dim, int64_t off) {
 }  // namespace
 
 int main() {
-  for (const char* v : {"FRT_TRAIN_COL_COMBINE", "FRT_TRAIN_NORM_VECTORS", "FRT_TRAIN_ROW_REDUCE", "FRT_TRAIN_ROW_NORM"}) std::printf("%s=%s\n", v, std::getenv(v) ? std::getenv(v) : "(the target's)");
+  for (const char* v : {"FRT_TRAIN_COL_COMBINE", "FRT_TRAIN_NORM_VECTORS", "FRT_TRAIN_ROW_REDUCE", "FRT_TRAIN_ROW_NORM", "FRT_TRAIN_TREE_ROWS"}) std::printf("%s=%s\n", v, std::getenv(v) ? std::getenv(v) : "(the target's)");
   test_column_sums(1024, 1152);
   test_column_sums(8200, 1000);  // three tiles of chunks, the last part of one; a last block of 8 columns
   test_column_sums(300, 37);

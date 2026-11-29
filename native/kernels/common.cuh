@@ -337,6 +337,12 @@ inline bool row_norm_one_launch_setting() {
   return on;
 }
 
+// The tree-ordered row sums a warp per row instead of a block (FRT_TRAIN_TREE_ROWS=warp|block).
+inline bool tree_row_warp_setting() {
+  static const bool on = target_setting("FRT_TRAIN_TREE_ROWS", target::kTreeRowWarp, "warp", "block");
+  return on;
+}
+
 inline bool col_combine_block_setting() {
   static const bool on = target_setting("FRT_TRAIN_COL_COMBINE", target::kColCombineBlock, "block", "thread");
   return on;

@@ -35,9 +35,10 @@ inline constexpr int64_t kGemmReferenceBatch = 8;            // and its batch, f
 
 // ---- the reductions' and the normalizations' schedules (kernels/common.cuh, kernels/norm.cu) ----
 // Speed only, the same bits: each value is another schedule of the same operations in the same order.
-inline constexpr bool kNormVectors = false;      // the normalizations' elementwise halves (applies from the statistics, input gradients) 8 elements a thread where the shapes allow (FRT_TRAIN_NORM_VECTORS=8|1; not timed on this class)
+inline constexpr bool kNormVectors = false;      // the normalizations' elementwise halves (the applies from the statistics in both forms, the adaptive norm's gate in its apply's launch, the input gradients) 8 elements a thread where the shapes allow (FRT_TRAIN_NORM_VECTORS=8|1; not timed on this class)
 inline constexpr bool kColCombineBlock = false;  // a column reduction's chunk partials combined by a block per 32 columns from shared memory, or a thread per column (FRT_TRAIN_COL_COMBINE=block|thread; not timed on this class)
 inline constexpr bool kRowReduceLane = false;     // the cooperative row reductions a lane per chunk, or four lanes a chunk (FRT_TRAIN_ROW_REDUCE=lane|coop; the form before the setting, the other not timed on this class)
 inline constexpr bool kRowNormOneLaunch = true;   // a row normalization's statistics and apply in one launch, or in two (FRT_TRAIN_ROW_NORM=one|two; the form before the setting, the other not timed on this class)
 
+inline constexpr bool kTreeRowWarp = false;       // LayerNorm's tree-ordered row sums (the tree form) a warp per row in calls of 4096 rows or more, the block's 256 lanes held 8 a thread, or a block per row (FRT_TRAIN_TREE_ROWS=warp|block; not timed on this class)
 }  // namespace flashrt_train::target

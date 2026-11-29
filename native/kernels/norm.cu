@@ -637,8 +637,19 @@ __global__ void k_rms_norm_from_inv8(const X* x, const float* inv, const W* weig
   store8(out + r * dim + d, v);
 }
 
+// The gate of a sample's modulation in the activation dtype, k_ada_gate's values, written by the sample's first row's
+// threads of an 8-wide apply (gate_out null: by k_ada_gate).
 template <typename M>
-__global__ void k_ada_rms_norm_from_inv8(const uint16_t* x, const float* inv, const M* modulation, uint16_t* out, int64_t len, int64_t dim) {
+__device__ __forceinline__ void ada_gate8(const M* mod, uint16_t* gate_out, int64_t r, int64_t len, int64_t dim, int64_t d) {
+  if (!gate_out || r % len != 0) return;
+  float g[8];
+  load8(mod + 2 * dim + d, g);
+  store8(gate_out + (r / len) * dim + d, g);
+}
+
+template <typename M>
+__global__ void k_ada_rms_norm_from_inv8(const uint16_t* x, const float* inv, const M* modulation, uint16_t* out, uint16_t* gate_out, int64_t len,
+                                         int64_t dim) {
   const int64_t r = blockIdx.x, d = 8 * static_cast<int64_t>(threadIdx.x);
   if (d >= dim) return;
   const M* mod = modulation + (r / len) * 3 * dim;
@@ -650,6 +661,7 @@ __global__ void k_ada_rms_norm_from_inv8(const uint16_t* x, const float* inv, co
 #pragma unroll
   for (int k = 0; k < 8; ++k) v[k] = ada_rms_norm_element(v[k], s, scale[k], shift[k]);
   store8(out + r * dim + d, v);
+  ada_gate8(mod, gate_out, r, len, dim, d);
 }
 
 template <typename X, typename W>
@@ -945,11 +957,11 @@ namespace {
 template <typename M>
 void ada_rms_norm_apply(const uint16_t* x, const float* inv, const M* modulation, uint16_t* out, uint16_t* gate_out, int64_t batch, int64_t len,
                         int64_t dim) {
-  if (len > 0 && vector8_rows(batch * len, dim, x, modulation, out)) {
-    launch_rows8("ada_rms_norm_from_inv8", k_ada_rms_norm_from_inv8<M>, batch * len, dim, x, inv, modulation, out, len, dim);
-  } else {
-    FRT_LAUNCH(k_ada_rms_norm_from_inv<M>, batch * len * dim, x, inv, modulation, out, len, dim);
+  if (len > 0 && vector8_rows(batch * len, dim, x, modulation, out, gate_out)) {  // the gate in the same launch
+    launch_rows8("ada_rms_norm_from_inv8", k_ada_rms_norm_from_inv8<M>, batch * len, dim, x, inv, modulation, out, gate_out, len, dim);
+    return;
   }
+  FRT_LAUNCH(k_ada_rms_norm_from_inv<M>, batch * len * dim, x, inv, modulation, out, len, dim);
   FRT_LAUNCH(k_ada_gate<M>, batch * dim, modulation, gate_out, dim);
 }
 
@@ -1083,6 +1095,30 @@ __device__ __forceinline__ float tree_sum(float v, float* shared) {
   return shared[kTreeWarps];
 }
 
+// The same sum computed by one warp for a row (target::kTreeRowWarp; LayerNorm's two sums, where it is faster than a
+// block a row at the model's shapes; the RMS sums keep the block form): thread t holds the partials of the block form's
+// lanes t + 32 w, w = 0 .. 7, and runs the eight warps' shuffle trees side by side (the same adds in the same order);
+// then every thread evaluates the block form's second stage, warp 0's tree over [S_0 .. S_7, 0 x 24] in which lane j
+// adds lane j + step's value, or its own past lane 31 (a shuffle's value out of range), as those instructions do.
+__device__ __forceinline__ float tree_sum_warp(float (&p)[kTreeWarps]) {
+#pragma unroll
+  for (int step = 16; step > 0; step >>= 1)
+#pragma unroll
+    for (int w = 0; w < kTreeWarps; ++w) p[w] = add_ftz(p[w], __shfl_down_sync(0xffffffffu, p[w], step));
+  float v[32];
+#pragma unroll
+  for (int j = 0; j < 32; ++j) v[j] = j < kTreeWarps ? __shfl_sync(0xffffffffu, p[j < kTreeWarps ? j : 0], 0) : 0.0f;
+#pragma unroll
+  for (int step = 16; step > 0; step >>= 1)
+#pragma unroll
+    for (int j = 0; j < 32; ++j) v[j] = add_ftz(v[j], j + step < 32 ? v[j + step] : v[j]);
+  return v[0];
+}
+
+constexpr int kTreeRowsPerBlock = 8;  // the warp form: a row a warp
+// Below this many rows a block a row fills the device better than a warp a row (the setting takes the warp form above).
+constexpr int64_t kTreeWarpMinRows = 4096;
+
 __device__ __forceinline__ int64_t tree_row() { return static_cast<int64_t>(blockIdx.y) * gridDim.x + blockIdx.x; }
 
 // inv = rsqrt(mean(x^2) + eps). A run's term: the first element's square, then fma(e, e, term) for the others.
@@ -1139,13 +1175,22 @@ __global__ void k_row_mean_inv_std_tree(const uint16_t* x, float* mean, float* i
   }
 }
 
+// The applies of this form, an element each (shared by the scalar and the 8-wide kernels; every operation an instruction):
+// LayerNorm fma(inv * (x - mean), weight, bias), the adaptive norm fma(x * inv, 1 + scale, shift).
+__device__ __forceinline__ float layer_norm_fma_element(float x, float mean, float inv, float w, float b) {
+  return fma_ftz(mul_ftz(inv, sub_ftz(x, mean)), w, b);
+}
+__device__ __forceinline__ float ada_rms_norm_fma_element(float x, float inv, float scale, float shift) {
+  return fma_ftz(mul_ftz(x, inv), add_ftz(1.0f, scale), shift);
+}
+
 // out = fma(inv * (x - mean), weight, bias), one rounding to bf16.
 __global__ void k_layer_norm_fma_from_stats(const uint16_t* x, const float* mean, const float* inv, const uint16_t* weight, const uint16_t* bias,
                                             uint16_t* out, int64_t dim, int64_t n) {
   const int64_t i = FRT_INDEX();
   if (i >= n) return;
   const int64_t r = i / dim, d = i % dim;
-  out[i] = bf16_store(fma_ftz(mul_ftz(inv[r], sub_ftz(bf16_load(x[i]), mean[r])), bf16_load(weight[d]), bf16_load(bias[d])));
+  out[i] = bf16_store(layer_norm_fma_element(bf16_load(x[i]), mean[r], inv[r], bf16_load(weight[d]), bf16_load(bias[d])));
 }
 
 // out = fma(x * inv, 1 + scale, shift), one rounding to bf16; the modulation's rows are [scale | shift | gate].
@@ -1156,7 +1201,103 @@ __global__ void k_ada_rms_norm_fma_from_inv(const uint16_t* x, const float* inv,
   if (i >= n) return;
   const int64_t r = i / dim, d = i % dim;
   const M* mod = modulation + (r / len) * 3 * dim;
-  out[i] = bf16_store(fma_ftz(mul_ftz(bf16_load(x[i]), inv[r]), add_ftz(1.0f, load_f32(mod[d])), load_f32(mod[dim + d])));
+  out[i] = bf16_store(ada_rms_norm_fma_element(bf16_load(x[i]), inv[r], load_f32(mod[d]), load_f32(mod[dim + d])));
+}
+
+// The same by rows of 8-wide threads (vector8_rows), the adaptive one with the gate in the same launch.
+__global__ void k_layer_norm_fma_from_stats8(const uint16_t* x, const float* mean, const float* inv, const uint16_t* weight, const uint16_t* bias,
+                                             uint16_t* out, int64_t dim) {
+  const int64_t r = blockIdx.x, d = 8 * static_cast<int64_t>(threadIdx.x);
+  if (d >= dim) return;
+  float v[8], w[8], b[8];
+  load8(x + r * dim + d, v);
+  load8(weight + d, w);
+  load8(bias + d, b);
+  const float m = mean[r], s = inv[r];
+#pragma unroll
+  for (int k = 0; k < 8; ++k) v[k] = layer_norm_fma_element(v[k], m, s, w[k], b[k]);
+  store8(out + r * dim + d, v);
+}
+
+template <typename M>
+__global__ void k_ada_rms_norm_fma_from_inv8(const uint16_t* x, const float* inv, const M* modulation, uint16_t* out, uint16_t* gate_out, int64_t len,
+                                             int64_t dim) {
+  const int64_t r = blockIdx.x, d = 8 * static_cast<int64_t>(threadIdx.x);
+  if (d >= dim) return;
+  const M* mod = modulation + (r / len) * 3 * dim;
+  float v[8], scale[8], shift[8];
+  load8(x + r * dim + d, v);
+  load8(mod + d, scale);
+  load8(mod + dim + d, shift);
+  const float s = inv[r];
+#pragma unroll
+  for (int k = 0; k < 8; ++k) v[k] = ada_rms_norm_fma_element(v[k], s, scale[k], shift[k]);
+  store8(out + r * dim + d, v);
+  ada_gate8(mod, gate_out, r, len, dim, d);
+}
+
+template <typename M>
+void ada_rms_norm_fma_apply(const uint16_t* x, const float* inv, const M* modulation, uint16_t* out, uint16_t* gate_out, int64_t batch, int64_t len,
+                            int64_t dim) {
+  if (len > 0 && vector8_rows(batch * len, dim, x, modulation, out, gate_out)) {
+    launch_rows8("ada_rms_norm_fma_from_inv8", k_ada_rms_norm_fma_from_inv8<M>, batch * len, dim, x, inv, modulation, out, gate_out, len, dim);
+    return;
+  }
+  FRT_LAUNCH(k_ada_rms_norm_fma_from_inv<M>, batch * len * dim, x, inv, modulation, out, len, dim);
+  FRT_LAUNCH(k_ada_gate<M>, batch * dim, modulation, gate_out, dim);
+}
+
+// The warp form of k_row_mean_inv_std_tree.
+__global__ void k_row_mean_inv_std_tree_warp(const uint16_t* x, float* mean, float* inv, float* sums, float eps, int64_t rows, int64_t dim) {
+  const int t = threadIdx.x & 31;
+  const int64_t r = static_cast<int64_t>(blockIdx.x) * kTreeRowsPerBlock + (threadIdx.x >> 5);
+  if (r >= rows) return;
+  const uint16_t* row = x + r * dim;
+  const int pairs = static_cast<int>(dim / 2);
+  float p[kTreeWarps];
+#pragma unroll
+  for (int w = 0; w < kTreeWarps; ++w) p[w] = 0.0f;
+  for (int i0 = t; i0 < pairs; i0 += kTreeLanes)
+#pragma unroll
+    for (int w = 0; w < kTreeWarps; ++w) {
+      const int i = i0 + 32 * w;
+      if (i < pairs) p[w] = add_ftz(p[w], add_ftz(bf16_load(row[2 * i]), bf16_load(row[2 * i + 1])));
+    }
+  const float sum = tree_sum_warp(p);
+  const float rcp = rcp_approx_ftz(mul_ftz(static_cast<float>(dim), 0.25f));
+  const float m = mul_ftz(rcp, mul_ftz(sum, 0.25f));
+#pragma unroll
+  for (int w = 0; w < kTreeWarps; ++w) p[w] = 0.0f;
+  for (int i0 = t; i0 < pairs; i0 += kTreeLanes)
+#pragma unroll
+    for (int w = 0; w < kTreeWarps; ++w) {
+      const int i = i0 + 32 * w;
+      if (i < pairs) {
+        const float d0 = sub_ftz(bf16_load(row[2 * i]), m), d1 = sub_ftz(bf16_load(row[2 * i + 1]), m);
+        p[w] = add_ftz(p[w], fma_ftz(d0, d0, mul_ftz(d1, d1)));
+      }
+    }
+  const float centered_sum = tree_sum_warp(p);
+  if (t == 0) {
+    mean[r] = m;
+    inv[r] = rsqrt_approx_ftz(fma_ftz(rcp, mul_ftz(centered_sum, 0.25f), eps));
+    if (sums) {
+      sums[2 * r] = sum;
+      sums[2 * r + 1] = centered_sum;
+    }
+  }
+}
+
+// A warp-form launch: kTreeRowsPerBlock rows a block.
+template <typename Kernel, typename... Args>
+void launch_tree_warp(const char* name, Kernel kernel, int64_t rows, int64_t dim, int run, Args... args) {
+  if (rows <= 0) return;
+  if (dim <= 0 || run <= 0 || dim % run != 0) throw std::runtime_error(std::string(name) + ": the row must be whole runs");
+  const int64_t blocks = (rows + kTreeRowsPerBlock - 1) / kTreeRowsPerBlock;
+  if (blocks > 0x7fffffffLL) throw std::runtime_error(std::string(name) + ": too many rows");
+  const ::flashrt_train::profile::Scope scope("op:", name, rows * dim);
+  kernel<<<static_cast<unsigned>(blocks), kTreeRowsPerBlock * 32, 0, static_cast<cudaStream_t>(::flashrt_train::compute_stream())>>>(args...);
+  check_launch(name);
 }
 
 template <typename Kernel, typename... Args>
@@ -1177,11 +1318,19 @@ void row_inv_rms_tree(const uint16_t* x, float* inv, float eps, int64_t rows, in
 }
 
 void row_mean_inv_std_tree(const uint16_t* x, float* mean, float* inv, float eps, int64_t rows, int64_t dim, float* sums) {
+  if (tree_row_warp_setting() && rows >= kTreeWarpMinRows) {
+    launch_tree_warp("row_mean_inv_std_tree_warp", k_row_mean_inv_std_tree_warp, rows, dim, 2, x, mean, inv, sums, eps, rows, dim);
+    return;
+  }
   launch_tree("row_mean_inv_std_tree", k_row_mean_inv_std_tree, rows, dim, 2, x, mean, inv, sums, eps, rows, dim);
 }
 
 void layer_norm_fma_from_stats_bf16(const uint16_t* x, const float* mean, const float* inv, const uint16_t* weight, const uint16_t* bias,
                                     uint16_t* out, int64_t rows, int64_t dim) {
+  if (vector8_rows(rows, dim, x, weight, bias, out)) {
+    launch_rows8("layer_norm_fma_from_stats8", k_layer_norm_fma_from_stats8, rows, dim, x, mean, inv, weight, bias, out, dim);
+    return;
+  }
   FRT_LAUNCH(k_layer_norm_fma_from_stats, rows * dim, x, mean, inv, weight, bias, out, dim);
 }
 
@@ -1189,11 +1338,9 @@ void ada_rms_norm_fma_from_inv_bf16(const uint16_t* x, const float* inv, const D
                                     int64_t len, int64_t dim) {
   require_param_dtype(modulation, "ada_rms_norm modulation");
   if (modulation.dtype == DType::F32) {
-    FRT_LAUNCH(k_ada_rms_norm_fma_from_inv<float>, batch * len * dim, x, inv, modulation.as<float>(), out, len, dim);
-    FRT_LAUNCH(k_ada_gate<float>, batch * dim, modulation.as<float>(), gate_out, dim);
+    ada_rms_norm_fma_apply(x, inv, modulation.as<const float>(), out, gate_out, batch, len, dim);
   } else {
-    FRT_LAUNCH(k_ada_rms_norm_fma_from_inv<uint16_t>, batch * len * dim, x, inv, modulation.as<uint16_t>(), out, len, dim);
-    FRT_LAUNCH(k_ada_gate<uint16_t>, batch * dim, modulation.as<uint16_t>(), gate_out, dim);
+    ada_rms_norm_fma_apply(x, inv, modulation.as<const uint16_t>(), out, gate_out, batch, len, dim);
   }
 }
 
