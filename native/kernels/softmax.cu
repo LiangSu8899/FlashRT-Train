@@ -464,13 +464,21 @@ __device__ __forceinline__ WarpRowStats warp_softmax_load(const TL* row, const u
   return WarpRowStats{max_z, count, lane_ordered_sum(part)};
 }
 
-// Two blocks per SM at least (16 warps): the row's registers (up to 8 runs of 8 keys, their mask bits and gradients)
-// would otherwise leave an SM with one block of these latency-bound warps.
+// Blocks per SM at least: two (16 warps) for rows of more than four segments, whose registers (up to 8 runs of 8 keys,
+// their mask bits and gradients) would otherwise leave an SM with one block of these latency-bound warps; for rows of up
+// to four segments four blocks of the forward and three of the backward, so more rows' loads are in flight. The bound
+// moves register allocation only: the instructions' arithmetic is the same.
+template <int kSeg>
+constexpr int kWarpSoftmaxBlocks = kSeg <= 4 ? 4 : 2;
+
+template <int kSeg>
+constexpr int kWarpSoftmaxBackwardBlocks = kSeg <= 4 ? 3 : 2;
+
 // AP: the fp32 probabilities' alignment (their rows have their own pitch p_pitch). TL: the logits' element type.
 template <int kSeg, Align A, Align AP, bool kProbs, typename TL>
-__global__ void __launch_bounds__(32 * kSoftmaxWarps, 2) k_softmax_warp(const TL* logits, const uint8_t* allowed, uint16_t* out, float* probs,
-                                                                        float scale, int64_t q_len, int64_t heads, int64_t k_len, int64_t k_pitch,
-                                                                        int64_t p_pitch, int64_t rows) {
+__global__ void __launch_bounds__(32 * kSoftmaxWarps, kWarpSoftmaxBlocks<kSeg>)
+    k_softmax_warp(const TL* logits, const uint8_t* allowed, uint16_t* out, float* probs, float scale, int64_t q_len, int64_t heads, int64_t k_len,
+                   int64_t k_pitch, int64_t p_pitch, int64_t rows) {
   const int lane = threadIdx.x & 31;
   const int64_t t = static_cast<int64_t>(blockIdx.x) * kSoftmaxWarps + threadIdx.x / 32;
   if (t >= rows) return;
@@ -499,10 +507,9 @@ __global__ void __launch_bounds__(32 * kSoftmaxWarps, 2) k_softmax_warp(const TL
 // p: the lane's probabilities (recomputed from the logits, or the kept fp32 ones); on: whether the key takes part
 // (k_softmax_bwd_out / k_softmax_bwd_from_probs's rule). dot = sum of p * dp over those keys in the stated order.
 template <int kSeg, Align A, Align AP, bool kFromProbs, typename TL>
-__global__ void __launch_bounds__(32 * kSoftmaxWarps, 2) k_softmax_bwd_warp(const TL* logits, const float* probs_in, const uint8_t* allowed,
-                                                                            const uint16_t* grad_probs, uint16_t* grad_logits, float scale,
-                                                                            int64_t q_len, int64_t heads, int64_t k_len, int64_t k_pitch,
-                                                                            int64_t p_pitch, int64_t rows) {
+__global__ void __launch_bounds__(32 * kSoftmaxWarps, kWarpSoftmaxBackwardBlocks<kSeg>)
+    k_softmax_bwd_warp(const TL* logits, const float* probs_in, const uint8_t* allowed, const uint16_t* grad_probs, uint16_t* grad_logits, float scale,
+                       int64_t q_len, int64_t heads, int64_t k_len, int64_t k_pitch, int64_t p_pitch, int64_t rows) {
   const int lane = threadIdx.x & 31;
   const int64_t t = static_cast<int64_t>(blockIdx.x) * kSoftmaxWarps + threadIdx.x / 32;
   if (t >= rows) return;
