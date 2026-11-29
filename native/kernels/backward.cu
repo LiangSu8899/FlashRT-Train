@@ -316,7 +316,87 @@ __global__ void k_geglu_logistic_bwd_rows_vec(const uint16_t* gate, const uint16
   Vec16<uint16_t>::store(grad_gate + r * grad_stride + c, g_gate);
 }
 
+// ---- GeGLU backward writing the product ------------------------------------------------------------
+// One pass over gate, up and grad_out (the product's gradient) that writes the product, as the forward writes it, and
+// both gradients: per element the device functions of the forward and backward kernels of the form, so the same
+// instructions and rounding points, each output rounded to bf16 once at its store.
+struct GegluTanhForm {
+  __device__ static float product(float x, float u) { return geglu_elem(x, u); }
+  __device__ static void gradients(float x, float u, float d, float& g_up, float& g_gate) { geglu_bwd_elem(x, u, d, g_up, g_gate); }
+};
+
+struct GegluLogisticForm {
+  __device__ static float product(float x, float u) { return geglu_logistic_elem(x, u); }
+  __device__ static void gradients(float x, float u, float d, float& g_up, float& g_gate) { geglu_logistic_bwd_elem(x, u, d, g_up, g_gate); }
+};
+
+// Every input of an element is read before its outputs are written: grad_up may be `up`, grad_gate may be `gate`; prod
+// is its own tensor.
+template <typename Form>
+__global__ void k_geglu_bwd_product_rows(const uint16_t* gate, const uint16_t* up, int64_t in_stride, const uint16_t* grad_out, int64_t grad_out_stride,
+                                         uint16_t* prod, int64_t prod_stride, uint16_t* grad_up, uint16_t* grad_gate, int64_t grad_stride, int64_t width,
+                                         int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t r = i / width, c = i % width, at = r * in_stride + c;
+  const float x = bf16_load(gate[at]), u = bf16_load(up[at]), d = bf16_load(grad_out[r * grad_out_stride + c]);
+  float g_up, g_gate;
+  const float p = Form::product(x, u);
+  Form::gradients(x, u, d, g_up, g_gate);
+  prod[r * prod_stride + c] = bf16_store(p);
+  grad_up[r * grad_stride + c] = bf16_store(g_up);
+  grad_gate[r * grad_stride + c] = bf16_store(g_gate);
+}
+
+template <typename Form>
+__global__ void k_geglu_bwd_product_rows_vec(const uint16_t* gate, const uint16_t* up, int64_t in_stride, const uint16_t* grad_out,
+                                             int64_t grad_out_stride, uint16_t* prod, int64_t prod_stride, uint16_t* grad_up, uint16_t* grad_gate,
+                                             int64_t grad_stride, int64_t vec_width, int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  const int64_t r = j / vec_width, c = (j % vec_width) * 8, at = r * in_stride + c;
+  float x[8], u[8], d[8], p[8], g_up[8], g_gate[8];
+  Vec16<uint16_t>::load(gate + at, x);
+  Vec16<uint16_t>::load(up + at, u);
+  Vec16<uint16_t>::load(grad_out + r * grad_out_stride + c, d);
+  for (int i = 0; i < 8; ++i) {
+    p[i] = Form::product(x[i], u[i]);
+    Form::gradients(x[i], u[i], d[i], g_up[i], g_gate[i]);
+  }
+  Vec16<uint16_t>::store(prod + r * prod_stride + c, p);
+  Vec16<uint16_t>::store(grad_up + r * grad_stride + c, g_up);
+  Vec16<uint16_t>::store(grad_gate + r * grad_stride + c, g_gate);
+}
+
+template <typename Form>
+void geglu_backward_product_rows(const uint16_t* gate, const uint16_t* up, int64_t in_stride, const uint16_t* grad_out, int64_t grad_out_stride,
+                                 uint16_t* prod, int64_t prod_stride, uint16_t* grad_up, uint16_t* grad_gate, int64_t grad_stride, int64_t rows,
+                                 int64_t width) {
+  if (width % 8 == 0 && in_stride % 8 == 0 && grad_out_stride % 8 == 0 && prod_stride % 8 == 0 && grad_stride % 8 == 0 && aligned_to(gate, 16) &&
+      aligned_to(up, 16) && aligned_to(grad_out, 16) && aligned_to(prod, 16) && aligned_to(grad_up, 16) && aligned_to(grad_gate, 16)) {
+    FRT_LAUNCH(k_geglu_bwd_product_rows_vec<Form>, rows * (width / 8), gate, up, in_stride, grad_out, grad_out_stride, prod, prod_stride, grad_up,
+               grad_gate, grad_stride, width / 8);
+  } else {
+    FRT_LAUNCH(k_geglu_bwd_product_rows<Form>, rows * width, gate, up, in_stride, grad_out, grad_out_stride, prod, prod_stride, grad_up, grad_gate,
+               grad_stride, width);
+  }
+}
+
 }  // namespace
+
+void geglu_backward_with_product_rows_bf16(const uint16_t* gate, const uint16_t* up, int64_t in_stride, const uint16_t* grad_out,
+                                           int64_t grad_out_stride, uint16_t* prod, int64_t prod_stride, uint16_t* grad_up, uint16_t* grad_gate,
+                                           int64_t grad_stride, int64_t rows, int64_t width) {
+  geglu_backward_product_rows<GegluTanhForm>(gate, up, in_stride, grad_out, grad_out_stride, prod, prod_stride, grad_up, grad_gate, grad_stride, rows,
+                                             width);
+}
+
+void geglu_logistic_backward_with_product_rows_bf16(const uint16_t* gate, const uint16_t* up, int64_t in_stride, const uint16_t* grad_out,
+                                                    int64_t grad_out_stride, uint16_t* prod, int64_t prod_stride, uint16_t* grad_up, uint16_t* grad_gate,
+                                                    int64_t grad_stride, int64_t rows, int64_t width) {
+  geglu_backward_product_rows<GegluLogisticForm>(gate, up, in_stride, grad_out, grad_out_stride, prod, prod_stride, grad_up, grad_gate, grad_stride,
+                                                 rows, width);
+}
 
 void gelu_tanh_backward_bf16(const uint16_t* x, const uint16_t* grad_out, uint16_t* grad_in, int64_t n) {
   if (n % 8 == 0 && aligned_to(x, 16) && aligned_to(grad_out, 16) && aligned_to(grad_in, 16)) {

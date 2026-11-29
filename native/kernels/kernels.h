@@ -608,6 +608,15 @@ void geglu_logistic_backward_bf16(const uint16_t* gate, const uint16_t* up, cons
                                   int64_t n);
 void geglu_logistic_backward_rows_bf16(const uint16_t* gate, const uint16_t* up, int64_t in_stride, const uint16_t* grad_out, int64_t grad_out_stride,
                                        uint16_t* grad_up, uint16_t* grad_gate, int64_t grad_stride, int64_t rows, int64_t width);
+// The backward of either form writing, in the same pass, the product the forward of that form writes from the same gate
+// and up (geglu_rows_bf16 / geglu_logistic_rows_bf16), bit for bit: prod with prod_stride, the gradients as in the
+// backward above (grad_up may alias up, grad_gate may alias gate). prod must not alias an input or a gradient.
+void geglu_backward_with_product_rows_bf16(const uint16_t* gate, const uint16_t* up, int64_t in_stride, const uint16_t* grad_out,
+                                           int64_t grad_out_stride, uint16_t* prod, int64_t prod_stride, uint16_t* grad_up, uint16_t* grad_gate,
+                                           int64_t grad_stride, int64_t rows, int64_t width);
+void geglu_logistic_backward_with_product_rows_bf16(const uint16_t* gate, const uint16_t* up, int64_t in_stride, const uint16_t* grad_out,
+                                                    int64_t grad_out_stride, uint16_t* prod, int64_t prod_stride, uint16_t* grad_up, uint16_t* grad_gate,
+                                                    int64_t grad_stride, int64_t rows, int64_t width);
 
 // Per-row 1 / sqrt(mean(x^2) + eps) in fp32, identical to the forward.
 void row_inv_rms(const uint16_t* x, float* inv, float eps, int64_t rows, int64_t dim);

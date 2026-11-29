@@ -1,8 +1,11 @@
 // Backward kernels that write a forward tensor in the same pass, against the stated arithmetic:
 //   masked_softmax_backward_with_probs_{bf16,f32_logits}: the gradient and the forward's bf16 probabilities, bit for bit
 //     a host evaluation (z rounded as the logits' type says, exp from the device, the sums in the softmax order) and the
-//     two kernels they stand for (masked_softmax_* and masked_softmax_backward_*).
-// Every case has a control: the same comparison of an output from moved inputs (one element's sign turned) must differ.
+//     two kernels they stand for (masked_softmax_* and masked_softmax_backward_*);
+//   geglu_{,logistic_}backward_with_product_rows_bf16: the product and both gradients, bit for bit the forward and
+//     backward kernels of the form (the logistic form's division a host cannot evaluate bit for bit).
+// Every case has a control: the same comparison of an output from moved inputs (one element's sign turned), or of the
+// other GeGLU form, must differ.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -212,6 +215,76 @@ void test_softmax_backward_with_probs(int64_t q_len, int64_t k_len, int64_t pitc
   expect_differs("probs, a logit moved: " + f, keys(pm), probs_ref);
 }
 
+// ---- GeGLU backward writing the product ----
+// gate | up as one [rows, 2 * width] tensor (the fused projection's output) with the gradients written over it, as the
+// step calls it; or the packed form with its own tensors at `offset` elements (off 16-byte alignment: the scalar path).
+void test_geglu_backward_with_product(bool logistic, int64_t rows, int64_t width, bool fused, int64_t offset) {
+  const int64_t n = rows * width, in_stride = fused ? 2 * width : width;
+  auto gate_up = random_bf16(static_cast<size_t>(2 * n + offset), 2.0f);  // [rows, 2 * width], or gate then up
+  const auto d = random_bf16(static_cast<size_t>(n + offset), 0.05f);
+  // edge values in the gate: zeros of either sign, large magnitudes, the smallest normals
+  const uint16_t edges[] = {0x0000, 0x8000, 0x4120, 0xc120, 0x4300, 0xc300, 0x0080, 0x8080, 0x3f80, 0xbf80};
+  for (size_t i = 0; i < sizeof edges / sizeof edges[0] && static_cast<int64_t>(i) < width; ++i) gate_up[offset + i] = edges[i];
+  const auto run = [&](bool logistic_form, const std::vector<uint16_t>& in, std::vector<uint16_t>& prod, std::vector<uint16_t>& g_gate,
+                       std::vector<uint16_t>& g_up, bool one_pass) {
+    Dev dgu = upload(in), dd = upload(d), dprod((n + offset) * 2);
+    uint16_t* gate = dgu.as<uint16_t>() + offset;
+    uint16_t* up = fused ? gate + width : gate + n;
+    const uint16_t* grad_out = dd.as<uint16_t>() + offset;
+    uint16_t* p = dprod.as<uint16_t>() + offset;
+    if (one_pass) {
+      if (logistic_form) {
+        kernels::geglu_logistic_backward_with_product_rows_bf16(gate, up, in_stride, grad_out, width, p, width, up, gate, in_stride, rows, width);
+      } else {
+        kernels::geglu_backward_with_product_rows_bf16(gate, up, in_stride, grad_out, width, p, width, up, gate, in_stride, rows, width);
+      }
+    } else if (fused) {  // the step's two passes: the product, then the gradients over gate and up
+      if (logistic_form) {
+        kernels::geglu_logistic_rows_bf16(gate, up, in_stride, p, width, rows, width);
+        kernels::geglu_logistic_backward_rows_bf16(gate, up, in_stride, grad_out, width, up, gate, in_stride, rows, width);
+      } else {
+        kernels::geglu_rows_bf16(gate, up, in_stride, p, width, rows, width);
+        kernels::geglu_backward_rows_bf16(gate, up, in_stride, grad_out, width, up, gate, in_stride, rows, width);
+      }
+    } else {  // the packed kernels
+      if (logistic_form) {
+        kernels::geglu_logistic_bf16(gate, up, p, n);
+        kernels::geglu_logistic_backward_bf16(gate, up, grad_out, up, gate, n);
+      } else {
+        kernels::geglu_bf16(gate, up, p, n);
+        kernels::geglu_backward_bf16(gate, up, grad_out, up, gate, n);
+      }
+    }
+    prod = download<uint16_t>(dprod, n, offset);
+    g_gate.assign(n, 0);
+    g_up.assign(n, 0);
+    const auto all = download<uint16_t>(dgu, 2 * n, offset);
+    for (int64_t r = 0; r < rows; ++r)
+      for (int64_t c = 0; c < width; ++c) {
+        g_gate[r * width + c] = fused ? all[r * in_stride + c] : all[r * width + c];
+        g_up[r * width + c] = fused ? all[r * in_stride + width + c] : all[n + r * width + c];
+      }
+  };
+  std::vector<uint16_t> p1, gg1, gu1, p2, gg2, gu2, p3, gg3, gu3;
+  run(logistic, gate_up, p1, gg1, gu1, true);
+  run(logistic, gate_up, p2, gg2, gu2, false);
+  char form[128];
+  std::snprintf(form, sizeof form, "%s %s rows=%lld width=%lld%s", logistic ? "logistic" : "tanh", fused ? "gate|up rows" : "packed", (long long)rows,
+                (long long)width, offset ? " unaligned" : "");
+  const std::string f = form;
+  expect_same("geglu product: " + f, p1, p2);
+  expect_same("geglu grad_gate: " + f, gg1, gg2);
+  expect_same("geglu grad_up: " + f, gu1, gu2);
+  // controls: the other form's two passes; one gate element's sign turned
+  run(!logistic, gate_up, p3, gg3, gu3, false);
+  expect_differs("geglu product vs the other form: " + f, p1, p3);
+  expect_differs("geglu grad_gate vs the other form: " + f, gg1, gg3);
+  auto moved = gate_up;
+  moved[offset + width / 2] ^= 0x8000u;
+  run(logistic, moved, p3, gg3, gu3, true);
+  expect_differs("geglu product, a gate moved: " + f, p3, p2);
+}
+
 }  // namespace
 
 int main() {
@@ -230,6 +303,11 @@ int main() {
   test_softmax_backward_with_probs<float>(8, 1800, 1808, true);
   test_softmax_backward_with_probs<uint16_t>(4, 2100, 2104, true);
   test_softmax_backward_with_probs<float>(4, 2100, 2104, false);
+  for (const bool logistic : {false, true}) {
+    test_geglu_backward_with_product(logistic, 96, 2048, true, 0);
+    test_geglu_backward_with_product(logistic, 64, 1024, false, 0);
+    test_geglu_backward_with_product(logistic, 33, 1000, false, 3);
+  }
   std::printf("backward one-pass kernels %s (%d failures)\n", failures == 0 ? "OK" : "FAILED", failures);
   return failures == 0 ? 0 : 1;
 }
