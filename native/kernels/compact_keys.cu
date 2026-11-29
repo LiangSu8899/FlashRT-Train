@@ -45,23 +45,48 @@ __global__ void k_gather_rows_index(char* dst, int64_t dst_len, const char* src,
   *reinterpret_cast<uint4*>(dst + (b * dst_len + j) * width + piece * 16) = v;
 }
 
+// Four columns a thread: the rank of each among the attention's keys, p = w / l (rounded to nearest), stored four at
+// a time where the pitches allow (each element's arithmetic is the element's alone).
 __global__ void k_probs_by_rank(const uint16_t* w, const float* l, const int32_t* counts, const int32_t* rank, float* p32, uint16_t* probs, int64_t rows,
                                 int64_t w_pitch, int64_t p32_pitch, int64_t k_pitch, int64_t tail, int64_t tail_col, int64_t dst_rows, int64_t dst_row0,
-                                int64_t n) {
+                                int64_t quads, int64_t n) {
   const int64_t i = FRT_INDEX();
   if (i >= n) return;
-  const int64_t col = i % p32_pitch, r = i / p32_pitch, b = r / rows;
-  const int64_t dst = b * dst_rows + dst_row0 + r % rows;  // the row in the destination tensors
-  int64_t key = -1;
-  if (col < tail_col) {
-    key = rank[b * tail_col + col];
-  } else if (col < tail_col + tail) {
-    key = counts[b] - tail + (col - tail_col);  // the last `tail` of the attention's keys
+  const int64_t r = i / quads, col0 = (i - r * quads) * 4, b = r / rows;
+  const int64_t dst = b * dst_rows + dst_row0 + (r - b * rows);  // the row in the destination tensors
+  const float lr = l[r];
+  const int64_t last = counts[b] - tail;  // the key of column tail_col
+  const uint16_t* wr = w + r * w_pitch;
+  float p[4];
+#pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    const int64_t col = col0 + c;
+    int64_t key = -1;
+    if (col < tail_col) {
+      key = rank[b * tail_col + col];
+    } else if (col < tail_col + tail) {
+      key = last + (col - tail_col);  // the last `tail` of the attention's keys
+    }
+    p[c] = key >= 0 && key < w_pitch && col < p32_pitch ? shared_arith::div_rn(bf16_load(wr[key]), lr) : 0.0f;
   }
-  float p = 0.0f;
-  if (key >= 0 && key < w_pitch) p = shared_arith::div_rn(bf16_load(w[r * w_pitch + key]), l[r]);
-  p32[dst * p32_pitch + col] = p;
-  if (probs && col < k_pitch) probs[dst * k_pitch + col] = shared_arith::bf16_round(p);
+  float* const pd = p32 + dst * p32_pitch + col0;
+  if (p32_pitch % 4 == 0) {
+    *reinterpret_cast<float4*>(pd) = make_float4(p[0], p[1], p[2], p[3]);
+  } else {
+#pragma unroll
+    for (int c = 0; c < 4; ++c)
+      if (col0 + c < p32_pitch) pd[c] = p[c];
+  }
+  if (!probs) return;
+  uint16_t* const bd = probs + dst * k_pitch + col0;
+  if (k_pitch % 4 == 0 && col0 + 3 < k_pitch) {
+    *reinterpret_cast<uint2*>(bd) = make_uint2(static_cast<uint32_t>(shared_arith::bf16_round(p[0])) | (static_cast<uint32_t>(shared_arith::bf16_round(p[1])) << 16),
+                                               static_cast<uint32_t>(shared_arith::bf16_round(p[2])) | (static_cast<uint32_t>(shared_arith::bf16_round(p[3])) << 16));
+  } else {
+#pragma unroll
+    for (int c = 0; c < 4; ++c)
+      if (col0 + c < k_pitch) bd[c] = shared_arith::bf16_round(p[c]);
+  }
 }
 
 }  // namespace
@@ -81,8 +106,10 @@ void gather_rows_index(void* dst, int64_t dst_len, const void* src, int64_t src_
 void attention_probs_by_rank(const uint16_t* w, const float* l, const int32_t* counts, const int32_t* rank, float* p32, uint16_t* probs, int64_t batch,
                              int64_t rows, int64_t w_pitch, int64_t p32_pitch, int64_t k_pitch, int64_t tail, int64_t tail_col, int64_t dst_rows,
                              int64_t dst_row0) {
-  FRT_LAUNCH(k_probs_by_rank, batch * rows * p32_pitch, w, l, counts, rank, p32, probs, rows, w_pitch, p32_pitch, k_pitch, tail, tail_col, dst_rows,
-             dst_row0);
+  if (k_pitch > p32_pitch) throw std::runtime_error("attention_probs_by_rank: the bf16 pitch must not exceed the fp32 one");
+  const int64_t quads = (p32_pitch + 3) / 4;
+  FRT_LAUNCH(k_probs_by_rank, batch * rows * quads, w, l, counts, rank, p32, probs, rows, w_pitch, p32_pitch, k_pitch, tail, tail_col, dst_rows, dst_row0,
+             quads);
 }
 
 }  // namespace flashrt_train::kernels
