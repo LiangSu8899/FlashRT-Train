@@ -125,7 +125,8 @@ def main():
         # captures, the later ones replay; the masks are the layout, the images and the ids are the call's.
         def prefix_and_rollout(obs):
             trainer.policy_prefix(*obs)
-            records = torch.empty(W, trainer.policy_record_bytes(), dtype=torch.uint8, device=device)
+            # zeros: a record's length is rounded up to 64 bytes and the export leaves the padding as it finds it
+            records = torch.zeros(W, trainer.policy_record_bytes(), dtype=torch.uint8, device=device)
             trainer.policy_export(records)
             feature = torch.empty(W, trainer.policy_feature_dim(), device=device)
             trainer.policy_prefix_features(feature)
