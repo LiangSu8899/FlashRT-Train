@@ -2,6 +2,8 @@
 
 #include "models/pi05/step_internal.h"
 
+#include <cstdio>
+
 namespace flashrt_train {
 namespace pi05 {
 
@@ -70,6 +72,18 @@ Step::Step(const ModelWeights& weights, Blas& blas, Arena& arena, const Config& 
     const ParamView& w = weights_.get(prefix + ".weight");
     if (w.shape[1] != p.shape[1] || w.shape[0] != bw.shape[0]) throw std::runtime_error("pi05 step: LoRA pair does not fit its linear at " + prefix);
     lora_[w.name] = {p.name, b};
+  }
+
+  // The ordered time path is defined over fp32 parameters. A precision profile that keeps the adaptive norms' dense
+  // layers in bf16 (openpi_jax, the JAX host's arithmetic) has no inference pipeline to align with: the bundle's
+  // default yields to the profile (one line on stderr), and asking for the ordered path explicitly is refused.
+  if (time_path_ordered_ && compute_dtype(layer_name(kExpert, 0, "input_layernorm.dense")) != DType::F32) {
+    if (std::getenv("FRT_TRAIN_TIME_PATH")) {
+      throw std::runtime_error("pi05 step: FRT_TRAIN_TIME_PATH=ordered needs the time path's parameters in fp32; this profile keeps the adaptive "
+                               "norms' dense layers in bf16");
+    }
+    std::fprintf(stderr, "pi05 step: the profile keeps the adaptive norms' dense layers in bf16: the time path is the library's\n");
+    time_path_ordered_ = false;
   }
 }
 

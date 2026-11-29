@@ -485,6 +485,13 @@ host's own one-code draws beside the engine; sigma as defined above):
 The aligned arithmetic sits within the host's own perturbation, as the
 host's arithmetic does: a step-level difference of the same class.
 
+The `openpi_jax` precision profile (the JAX host's arithmetic) keeps the
+adaptive norms' dense layers in bf16; the ordered time path is defined over
+fp32 parameters, so under that profile the bundle's default yields and the
+time path is the library's (a line on stderr says so), and
+`FRT_TRAIN_TIME_PATH=ordered` with it is refused. No inference pipeline
+computes that profile, so there is no rollout to align it with.
+
 ## Partial-parameter forms
 
 A host that freezes parameters (`requires_grad=False`) or trains a PEFT LoRA
