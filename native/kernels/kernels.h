@@ -654,6 +654,14 @@ void masked_softmax_backward_bf16(const uint16_t* logits, const uint8_t* allowed
 // gradient keeps the bf16 rounding points above.
 void masked_softmax_backward_f32_logits(const float* logits, const uint8_t* allowed, const uint16_t* grad_probs, uint16_t* grad_logits,
                                         float scale, int64_t batch, int64_t q_len, int64_t heads, int64_t k_len, int64_t k_pitch);
+// Those two backwards writing, in the same pass, the bf16 probabilities the forward (masked_softmax_bf16 /
+// masked_softmax_f32_logits) writes from the same logits, bit for bit (its keys [0, k_len) of each row; the pitch's
+// padding is not written). probs must not alias grad_probs or grad_logits.
+void masked_softmax_backward_with_probs_bf16(const uint16_t* logits, const uint8_t* allowed, const uint16_t* grad_probs, uint16_t* grad_logits,
+                                             uint16_t* probs, float scale, int64_t batch, int64_t q_len, int64_t heads, int64_t k_len, int64_t k_pitch = 0);
+void masked_softmax_backward_with_probs_f32_logits(const float* logits, const uint8_t* allowed, const uint16_t* grad_probs, uint16_t* grad_logits,
+                                                   uint16_t* probs, float scale, int64_t batch, int64_t q_len, int64_t heads, int64_t k_len,
+                                                   int64_t k_pitch);
 // The same backward from masked_softmax_with_probs_bf16's fp32 probabilities (identical result, no recomputation).
 // grad_logits may alias grad_probs. probs_pitch as in masked_softmax_with_probs_bf16.
 void masked_softmax_backward_from_probs_bf16(const float* probs, const uint8_t* allowed, const uint16_t* grad_probs, uint16_t* grad_logits,

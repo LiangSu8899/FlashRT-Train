@@ -24,6 +24,7 @@ frt_train_test(test_inference_forms kernels/test_inference_forms.cpp)
 frt_train_test(test_stated_attention kernels/test_stated_attention.cpp)
 frt_train_test(test_compact_keys kernels/test_compact_keys.cpp)
 frt_train_test(test_norm_schedules kernels/test_norm_schedules.cpp)
+frt_train_test(test_backward_one_pass kernels/test_backward_one_pass.cpp)
 
 # pi05/: the step against the host's reference (m0 to m3), its forms, its digest, the C ABI, the policy schedule.
 frt_train_test(test_weights_load pi05/test_m0_load.cpp)
