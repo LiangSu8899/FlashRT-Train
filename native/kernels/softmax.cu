@@ -41,6 +41,28 @@ __global__ void k_rope_vec(const uint16_t* x, const uint16_t* cos, const uint16_
   Vec16<uint16_t>::store(out + i, v);
 }
 
+// Rotary embedding of `count` tokens of every sample of a [batch, in_len] layout (from token in_first) into tokens
+// out_first.. of a [batch, out_len] layout, with the table rows of the output's tokens ([batch, out_len, head_dim]):
+// k_rope_vec's loads, products and sum per element, without a copy of the rows into the output's layout first.
+__global__ void k_rope_rows_vec(const uint16_t* x, int64_t in_len, int64_t in_first, const uint16_t* cos, const uint16_t* sin, uint16_t* out,
+                                int64_t out_len, int64_t out_first, int64_t count, int64_t heads, int64_t head_dim, int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  const int64_t per_token = heads * head_dim, per_sample = count * per_token;
+  const int64_t b = (j * 8) / per_sample, within = (j * 8) % per_sample, l = within / per_token, e = within % per_token;
+  const int64_t i = (b * in_len + in_first + l) * per_token + e, o = (b * out_len + out_first + l) * per_token + e;
+  const int64_t d = e % head_dim;
+  const int64_t half = head_dim / 2;
+  const int64_t t = (b * out_len + out_first + l) * head_dim + d;
+  float v[8], r[8], c[8], s[8];
+  Vec16<uint16_t>::load(x + i, v);
+  Vec16<uint16_t>::load(x + (d < half ? i + half : i - half), r);
+  Vec16<uint16_t>::load(cos + t, c);
+  Vec16<uint16_t>::load(sin + t, s);
+  for (int k = 0; k < 8; ++k) v[k] = v[k] * c[k] + (d < half ? -r[k] : r[k]) * s[k];
+  Vec16<uint16_t>::store(out + o, v);
+}
+
 // Masked softmax over rows t of z = bf16(logit * scale) in fp32, like PyTorch's float softmax: row max and count of
 // allowed keys, then sum(exp(z - max)) over allowed keys, both chunked; outputs elementwise. A row with no allowed key
 // yields the uniform distribution. The mask row of t is allowed[(b * q_len + q) * k_len ..] (query rows grouped as
@@ -837,6 +859,16 @@ void rope_bf16(const uint16_t* x, const uint16_t* cos, const uint16_t* sin, uint
     return;
   }
   FRT_LAUNCH(k_rope, batch * len * heads * head_dim, x, cos, sin, out, len, heads, head_dim);
+}
+
+bool rope_rows_bf16(const uint16_t* x, int64_t in_len, int64_t in_first, const uint16_t* cos, const uint16_t* sin, uint16_t* out, int64_t out_len,
+                    int64_t out_first, int64_t batch, int64_t count, int64_t heads, int64_t head_dim) {
+  if (in_first < 0 || out_first < 0 || in_first + count > in_len || out_first + count > out_len) {
+    throw std::runtime_error("rope_rows_bf16: tokens outside the layouts");
+  }
+  if (!(head_dim % 16 == 0 && aligned_to(x, 16) && aligned_to(cos, 16) && aligned_to(sin, 16) && aligned_to(out, 16))) return false;
+  FRT_LAUNCH(k_rope_rows_vec, batch * count * heads * head_dim / 8, x, in_len, in_first, cos, sin, out, out_len, out_first, count, heads, head_dim);
+  return true;
 }
 
 void masked_softmax_bf16(const uint16_t* logits, const uint8_t* allowed, uint16_t* out, float scale, int64_t batch,

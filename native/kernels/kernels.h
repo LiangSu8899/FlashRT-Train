@@ -227,6 +227,13 @@ void policy_rope_keys_bf16(const uint16_t* q, const uint16_t* k, const uint16_t*
 // RoPE on x [batch, len, heads, head_dim] with cos/sin [batch, len, head_dim]; out must not alias x.
 void rope_bf16(const uint16_t* x, const uint16_t* cos, const uint16_t* sin, uint16_t* out, int64_t batch, int64_t len,
                int64_t heads, int64_t head_dim);
+// The same over `count` tokens of every sample, read from tokens in_first.. of a [batch, in_len, heads, head_dim] layout
+// and written to tokens out_first.. of a [batch, out_len, heads, head_dim] one, with the table rows ([batch, out_len,
+// head_dim]) of the output's tokens: rope_bf16's arithmetic per element, so a layout's rows from several sources take no
+// copy. Runs the 16-byte form only: returns false (nothing launched) when head_dim % 16 or an operand's alignment does
+// not allow it.
+bool rope_rows_bf16(const uint16_t* x, int64_t in_len, int64_t in_first, const uint16_t* cos, const uint16_t* sin, uint16_t* out, int64_t out_len,
+                    int64_t out_first, int64_t batch, int64_t count, int64_t heads, int64_t head_dim);
 // Row softmax of (logits * scale) in fp32. logits/out [batch, q_len * heads, k_len] with query rows grouped as
 // (position, head). allowed [batch, q_len, k_len] (1 = attend) may be null. Rows with no allowed key produce
 // the uniform distribution (what fp32 softmax over an all -2.38e38 row yields in PyTorch). k_pitch, when nonzero, is
@@ -666,6 +673,10 @@ void rope_backward_bf16(const uint16_t* grad_out, const uint16_t* cos, const uin
                         int64_t len, int64_t heads, int64_t head_dim);
 // The same over tokens [first, first + count) of every sample of the [batch, len] layout: those tokens' bits, the
 // others of grad_in left as they were (written too when the operands are not 16-byte aligned).
+// rope_backward_bf16 over `count` tokens of grad_out's [batch, in_len] layout from in_first (their table rows), written
+// to tokens out_first.. of grad_in's [batch, out_len] layout; the 16-byte form only, false when it does not apply.
+bool rope_backward_rows_bf16(const uint16_t* grad_out, int64_t in_len, int64_t in_first, const uint16_t* cos, const uint16_t* sin, uint16_t* grad_in,
+                             int64_t out_len, int64_t out_first, int64_t batch, int64_t count, int64_t heads, int64_t head_dim);
 void rope_backward_tokens_bf16(const uint16_t* grad_out, const uint16_t* cos, const uint16_t* sin, uint16_t* grad_in, int64_t batch, int64_t len,
                                int64_t heads, int64_t head_dim, int64_t first, int64_t count);
 // Softmax backward with the fp32 probabilities recomputed from logits exactly as in the forward;
