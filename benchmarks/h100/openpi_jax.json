@@ -1,0 +1,100 @@
+{
+ "title": "π0.5 training step, H100 PCIe 80GB, one GPU: openpi JAX host vs FlashRT-Train",
+ "receipt": "2026-11-29, the hosts read beside the engine of that day (a build since superseded; the engine's readings here are 5cf9830's, see note) built for cuda_sm90; JAX 0.5.3, openpi 215abfb; CUDA toolkit 13.2; two rounds JAX -> engine, then JAX without augmentation; medians of 6 steps after 2 warm-up steps",
+ "step": {
+  "batch": [
+   1,
+   4,
+   8
+  ],
+  "jax_train": [
+   [
+    227.8,
+    228.5
+   ],
+   [
+    449.2,
+    453.5
+   ],
+   [
+    730.1,
+    727.0
+   ]
+  ],
+  "jax_no_augmentation": [
+   227.2,
+   451.9,
+   720.9
+  ],
+  "engine": [
+   [
+    106.6
+   ],
+   [
+    260.5
+   ],
+   [
+    470.8
+   ]
+  ],
+  "engine_fp32_master": [
+   [
+    131.3
+   ],
+   [
+    284.6
+   ],
+   [
+    496.6
+   ]
+  ],
+  "engine_jax_form": [
+   [
+    132.3
+   ],
+   [
+    284.3
+   ],
+   [
+    496.0
+   ]
+  ],
+  "engine_adamw_ms": {
+   "foreach": [
+    27.4,
+    27.8,
+    27.9
+   ],
+   "fused_fp32_master": [
+    52.7,
+    52.8,
+    52.8
+   ],
+   "jax_form": [
+    53.2,
+    53.4,
+    53.4
+   ]
+  },
+  "jax_peak_gib": [
+   53.68,
+   53.81,
+   54.05
+  ],
+  "jax_compile_s": [
+   [
+    177,
+    187
+   ],
+   [
+    186,
+    202
+   ],
+   [
+    208,
+    198
+   ]
+  ]
+ },
+ "note": "engine columns: one reading of 5cf9830 (cuda_sm90 with the native pipeline's arithmetic), 2026-11-29; host columns: the earlier window of the same day"
+}

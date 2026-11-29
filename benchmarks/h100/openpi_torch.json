@@ -1,0 +1,97 @@
+{
+ "title": "π0.5 training step, H100 PCIe 80GB, one GPU: openpi PyTorch host vs FlashRT-Train",
+ "subtitle": "same window, interleaved, two rounds, medians of 6 steps; host TF32 on, foreach AdamW; engine openpi_bf16 profile, auto activation budget, target cuda_sm90",
+ "receipt": "H100 PCIe 80 GB (114 multiprocessors, 310 W power limit), driver 595.112.07, CUDA toolkit 13.2 (nvcc 13.2.86, cuBLAS 13.3), g++ 13.3; engine at 5cf9830 built for cuda_sm90 (the native pipeline's arithmetic, openpi_bf16, gemm_algo invariant);  openpi 215abfb, torch 2.7.1+cu126; 2026-11-29; the machine is shared: a container of about 15 cores on a 128-core host whose load average was 8 to 27 during the readings, which the host's small-batch steps follow (they are CPU-bound) and the engine's do not",
+ "labels": {
+  "host_ckpt": "openpi PyTorch, gradient checkpointing on (its training form)",
+  "host_nockpt": "openpi PyTorch, gradient checkpointing off",
+  "engine": "FlashRT-Train"
+ },
+ "step": {
+  "batch": [
+   1,
+   4,
+   8
+  ],
+  "host_ckpt": [
+   [
+    796.0,
+    807.6
+   ],
+   [
+    816.8,
+    832.9
+   ],
+   [
+    1098.5,
+    1106.2
+   ]
+  ],
+  "host_nockpt": [
+   [
+    592.6,
+    507.1
+   ],
+   [
+    607.9,
+    566.7
+   ],
+   [
+    835.8,
+    817.3
+   ]
+  ],
+  "engine": [
+   [
+    106.6
+   ],
+   [
+    260.5
+   ],
+   [
+    470.8
+   ]
+  ],
+  "engine_sm80_arithmetic": [
+   96.2,
+   243.7,
+   436.1
+  ]
+ },
+ "engine_parts_ms": {
+  "batch": [
+   1,
+   4,
+   8
+  ],
+  "forward": [
+   27.4,
+   66.2,
+   126.8
+  ],
+  "backward": [
+   48.4,
+   162.9,
+   312.1
+  ],
+  "clip": [
+   3.6,
+   3.6,
+   3.7
+  ],
+  "adamw": [
+   27.4,
+   27.8,
+   27.9
+  ]
+ },
+ "engine_batch_32_ms": [
+  1746.7
+ ],
+ "host_peak_gib": [
+  32.19,
+  32.19,
+  32.21
+ ],
+ "note": "engine columns: one reading of 5cf9830 (cuda_sm90 with the native pipeline's arithmetic), 2026-11-29; host columns: the earlier window of the same day"
+}

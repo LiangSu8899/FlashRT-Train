@@ -1,0 +1,195 @@
+{
+ "title": "π0.5 training step, H100 PCIe 80GB, one GPU: LeRobot host in its training forms vs FlashRT-Train",
+ "receipt": "2026-11-29, the hosts read beside the engine of that day (a build since superseded; the engine's readings here are 5cf9830's, see note) built for cuda_sm90 (openpi_bf16, foreach, auto activation budget); LeRobot 3f797de, transformers 5.16.1, peft 0.21.2, torch 2.7.1+cu128; CUDA toolkit 13.2; order per round: engine -> bf16 -> bf16+checkpointing -> engine -> engine LoRA -> LeRobot LoRA -> engine frozen PaliGemma -> LeRobot train_expert_only -> engine frozen tower -> LeRobot freeze_vision_encoder, two rounds; then the other forms once; engine again at the end",
+ "step_ms": {
+  "batch": [
+   1,
+   4,
+   8
+  ],
+  "engine": [
+   [
+    106.6
+   ],
+   [
+    260.5
+   ],
+   [
+    470.8
+   ]
+  ],
+  "lerobot_bf16": [
+   [
+    460.3,
+    443.1
+   ],
+   [
+    516.8,
+    510.5
+   ],
+   [
+    767.8,
+    767.6
+   ]
+  ],
+  "lerobot_bf16_checkpointing": [
+   [
+    774.7,
+    750.4
+   ],
+   [
+    818.7,
+    792.6
+   ],
+   [
+    1162.5,
+    1155.8
+   ]
+  ],
+  "lerobot_fp32": [
+   461.0,
+   722.9,
+   null
+  ],
+  "lerobot_fp32_amp": [
+   479.6,
+   577.3,
+   null
+  ],
+  "lerobot_bf16_compile_max_autotune": [
+   229.4,
+   397.2,
+   630.3
+  ],
+  "lerobot_bf16_lora": [
+   [
+    227.8,
+    220.0
+   ],
+   [
+    251.3,
+    250.8
+   ],
+   [
+    414.1,
+    412.6
+   ]
+  ],
+  "lerobot_bf16_train_expert_only": [
+   [
+    233.2,
+    232.8
+   ],
+   [
+    262.1,
+    260.7
+   ],
+   [
+    426.8,
+    426.3
+   ]
+  ],
+  "lerobot_bf16_freeze_vision_encoder": [
+   [
+    312.4,
+    306.4
+   ],
+   [
+    375.3,
+    374.8
+   ],
+   [
+    578.0,
+    577.6
+   ]
+  ],
+  "engine_lora": [
+   [
+    35.8
+   ],
+   [
+    80.3
+   ],
+   [
+    144.7
+   ]
+  ],
+  "engine_frozen_paligemma": [
+   [
+    39.3
+   ],
+   [
+    84.6
+   ],
+   [
+    147.3
+   ]
+  ],
+  "engine_frozen_vision_tower": [
+   [
+    91.4
+   ],
+   [
+    225.4
+   ],
+   [
+    405.3
+   ]
+  ]
+ },
+ "peak_gib": {
+  "lerobot_bf16": [
+   37.0,
+   45.1,
+   67.2
+  ],
+  "lerobot_bf16_checkpointing": [
+   37.0,
+   37.0,
+   37.0
+  ],
+  "lerobot_fp32": [
+   64.0,
+   70.6,
+   null
+  ],
+  "lerobot_fp32_amp": [
+   64.1,
+   66.8,
+   null
+  ],
+  "lerobot_bf16_compile_max_autotune": [
+   36.9,
+   40.4,
+   57.5
+  ],
+  "lerobot_bf16_lora": [
+   11.8,
+   21.5,
+   34.1
+  ],
+  "lerobot_bf16_train_expert_only": [
+   14.0,
+   23.6,
+   36.2
+  ],
+  "lerobot_bf16_freeze_vision_encoder": [
+   30.9,
+   36.5,
+   53.1
+  ]
+ },
+ "trainable_parameters": {
+  "full": 4143404816,
+  "lora": 676352,
+  "train_expert_only": 693422112,
+  "freeze_vision_encoder": 3730962464
+ },
+ "notes": [
+  "null in the fp32 rows = CUDA out of memory on the 80 GB device at that batch (fp32 parameters, gradients and moments: 64 GB before activations)",
+  "torch.compile: PI05Config.compile_model with its max-autotune mode, autotune candidates failing at run time as on the A800; batch 1 compiled in over 20 minutes on this machine's 15 cores; batch 4 and 8 were read in a second run of that form alone (the first run's 40-minute limit ended during batch 4's compile)",
+  "LeRobot's bf16 form keeps the SigLIP tower and the multi-modal projector in fp32 (533.6 M of 4143.4 M parameters); the engine is in the openpi form, bf16 there",
+  "checkpoint: lerobot/pi05_base; 812 of 812 tensors placed after remapping the vision tower's key prefix, the tied embedding read through lm_head"
+ ],
+ "note": "engine columns: one reading of 5cf9830 (cuda_sm90 with the native pipeline's arithmetic), 2026-11-29; host columns: the earlier window of the same day"
+}

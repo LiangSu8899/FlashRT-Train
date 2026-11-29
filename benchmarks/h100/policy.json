@@ -1,0 +1,306 @@
+{
+ "title": "On-policy improvement of π0.5 on an H100 PCIe 80GB: rollout, replay and update on one arithmetic",
+ "receipt": "H100 PCIe 80 GB (114 multiprocessors, 310 W power limit), driver 595.112.07, CUDA toolkit 13.2 (nvcc 13.2.86, cuBLAS 13.3), g++ 13.3; the hosts read beside the engine of that day (a build since superseded; the engine's readings here are 5cf9830's, see note) built for cuda_sm90 (openpi_bf16, gemm_algo invariant, reference width 8 samples); openpi 215abfb, torch 2.7.1+cu126; 2026-11-29; the machine is shared: a container of about 15 cores on a 128-core host whose load average was 8 to 27 during the readings, which the host's small-batch steps follow (they are CPU-bound) and the engine's do not; synthetic observations, ten steps, sigma 0.1; the action expert training (frozen paligemma.) unless stated",
+ "rollout_by_width": {
+  "width": [
+   1,
+   2,
+   8,
+   32,
+   64
+  ],
+  "reference": "width 8 samples (rows floor 32); strided-batch products at 256 rows; the fixed reference 2048 rows, batch 8",
+  "note": "three passes of the invariant form; the first is listed, the others under passes",
+  "prefix_ms": [
+   21.6,
+   32.0,
+   111.1,
+   457.7,
+   957.4
+  ],
+  "velocity_ms_per_step": [
+   3.07,
+   3.95,
+   6.09,
+   11.99,
+   21.62
+  ],
+  "rollout_ms_per_sample": [
+   52.29,
+   35.73,
+   21.5,
+   18.05,
+   18.34
+  ],
+  "passes_rollout_ms_per_sample": {
+   "1": [
+    52.29
+   ],
+   "2": [
+    35.73
+   ],
+   "8": [
+    21.5
+   ],
+   "32": [
+    18.05
+   ],
+   "64": [
+    18.34
+   ]
+  },
+  "heuristic_rollout_ms_per_sample": [
+   47.82,
+   33.85,
+   22.31,
+   18.51,
+   18.71
+  ],
+  "fixed_reference_rollout_ms_per_sample": [
+   59.81,
+   39.56,
+   22.79,
+   18.2,
+   18.04
+  ],
+  "kept_prefix_update_ms_per_transition": {
+   "4": 4.52,
+   "8": 3.0,
+   "32": 1.62,
+   "64": 1.31
+  },
+  "lora_rollout_ms_per_sample": {
+   "8": 22.97,
+   "32": 19.0,
+   "64": 18.85
+  },
+  "lora_kept_prefix_update_ms_per_transition": {
+   "8": 3.33,
+   "32": 1.65,
+   "64": 1.35
+  },
+  "ten_training_forwards_over_rollout_width_8": 8.2
+ },
+ "loop": [
+  {
+   "width": 8,
+   "minibatch": 4,
+   "engine": {
+    "rollout_ms_per_sample": [
+     21.92,
+     21.75
+    ],
+    "replay_differing": [
+     0,
+     0
+    ],
+    "elements": 115200,
+    "update_kept_ms": 23.1,
+    "update_recomputed_ms": 93.1
+   },
+   "host": {
+    "rollout_ms_per_sample": [
+     47.41,
+     48.14
+    ],
+    "replay_differing": [
+     0,
+     0
+    ],
+    "elements": 115200,
+    "update_kept_ms": 136.9,
+    "update_recomputed_ms": 242.1
+   }
+  },
+  {
+   "width": 32,
+   "minibatch": 8,
+   "engine": {
+    "rollout_ms_per_sample": [
+     18.85,
+     18.88
+    ],
+    "replay_differing": [
+     0,
+     0
+    ],
+    "elements": 460800,
+    "update_kept_ms": 27.1,
+    "update_recomputed_ms": 150.9
+   },
+   "host": {
+    "rollout_ms_per_sample": [
+     31.23,
+     31.08
+    ],
+    "replay_differing": [
+     0,
+     0
+    ],
+    "elements": 460800,
+    "update_kept_ms": 136.3,
+    "update_recomputed_ms": 308.6
+   }
+  },
+  {
+   "width": 32,
+   "minibatch": 32,
+   "engine": {
+    "rollout_ms_per_sample": [
+     18.59,
+     18.67
+    ],
+    "replay_differing": [
+     0,
+     0
+    ],
+    "elements": 460800,
+    "update_kept_ms": 48.9,
+    "update_recomputed_ms": 548.1
+   },
+   "host": {
+    "rollout_ms_per_sample": [
+     31.09,
+     31.06
+    ],
+    "replay_differing": [
+     0,
+     0
+    ],
+    "elements": 460800,
+    "update_kept_ms": 135.8,
+    "update_recomputed_ms": 785.9
+   }
+  },
+  {
+   "width": 64,
+   "minibatch": 64,
+   "engine": {
+    "rollout_ms_per_sample": [
+     18.42,
+     18.48
+    ],
+    "replay_differing": [
+     0,
+     0
+    ],
+    "elements": 921600,
+    "update_kept_ms": 84.0,
+    "update_recomputed_ms": 1123.5
+   },
+   "host": {
+    "rollout_ms_per_sample": [
+     30.32,
+     30.54
+    ],
+    "replay_differing": [
+     0,
+     0
+    ],
+    "elements": 921600,
+    "update_kept_ms": 170.7,
+    "update_recomputed_ms": 1516.0
+   }
+  },
+  {
+   "width": 32,
+   "minibatch": 32,
+   "form": "lora",
+   "engine": {
+    "update_kept_ms": 46.4,
+    "update_recomputed_ms": 547.0
+   }
+  }
+ ],
+ "loop_note": "rollout_ms_per_sample: with the prefix kept, with it recomputed. On this card and library the host's own replay returns its rollout at these widths (0 differing); on the A800 it does not (benchmarks/a800/policy.json)",
+ "gradient_cosine_engine_vs_host_autograd": {
+  "action_out_proj.weight": [
+   0.999987,
+   0.999989
+  ],
+  "time_mlp_out.weight": [
+   0.998045,
+   0.999237
+  ],
+  "self_attn.q_proj": [
+   0.999814,
+   0.999892
+  ],
+  "mlp.down_proj": [
+   0.999691,
+   0.999821
+  ],
+  "mlp.gate_proj": [
+   0.999912,
+   0.999941
+  ]
+ },
+ "sampler_graph": {
+  "note": "ten velocity steps with the trace, eager vs captured; replayed rollouts are the eager ones bit for bit",
+  "width": [
+   1,
+   2,
+   8,
+   32
+  ],
+  "expert_eager_ms": [
+   31.5,
+   37.9,
+   53.2,
+   111.8
+  ],
+  "expert_graph_ms": [
+   25.0,
+   31.5,
+   45.9,
+   106.7
+  ],
+  "lora_width": [
+   1,
+   8,
+   32
+  ],
+  "lora_eager_ms": [
+   39.8,
+   63.3,
+   127.3
+  ],
+  "lora_graph_ms": [
+   31.4,
+   53.6,
+   120.4
+  ]
+ },
+ "loop_pieces": {
+  "note": "tools/pi05/policy_bench.py: the on-policy loop's pieces as the LIBERO example runs them (two camera slots, 40 text tokens, five sampler steps with one stochastic step and the trace, a fine-tuned checkpoint, micro-batches of 64 transitions; 16 at width 8); each piece synchronized, the median of three runs, ms",
+  "width": [
+   8,
+   32,
+   64
+  ],
+  "decision_ms": [
+   91.67,
+   316.73,
+   615.06
+  ],
+  "micro_batch_64": {
+   "total_ms": [
+    17.86,
+    30.4,
+    30.48
+   ]
+  }
+ },
+ "note": "engine columns: one reading of 5cf9830 (cuda_sm90 with the native pipeline's arithmetic), 2026-11-29; host columns: the earlier window of the same day",
+ "native_pipeline_train_isomorphic": {
+  "note": "FlashRT's SM90 binding in arithmetic train_isomorphic, three views, horizon 50 / two views, horizon 10: whole call p50 ms; its rollouts and the stochastic sampler's trace are this engine's bit for bit",
+  "call_ms": [
+   25.4,
+   21.5
+  ],
+  "deploy_call_ms": [
+   23.7,
+   19.0
+  ]
+ }
+}

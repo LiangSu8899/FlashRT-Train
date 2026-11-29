@@ -350,6 +350,61 @@ Reading:
   host's autograd (the lowest is the time MLP, which the host computes with
   TF32 and the engine in fp32).
 
+### On an H100 (`cuda_sm90`)
+
+One H100 PCIe 80 GB, the engine at `5cf9830` built for `cuda_sm90` (the native pipeline's arithmetic, [EQUIVALENCE.md](EQUIVALENCE.md)), the same
+tools and settings as above, 2026-11-29; the machine and its caveats are in
+[BENCHMARKS.md](BENCHMARKS.md) § 7. Data:
+[benchmarks/h100/policy.json](../benchmarks/h100/policy.json).
+
+| width | prefix | velocity step | rollout per sample | heuristic's algorithms | one fixed reference | update on the kept prefix, per transition |
+|---|---|---|---|---|---|---|
+| 1 | 21.6 ms | 3.07 ms | **52.3 ms** | 47.8 | 59.8 | |
+| 2 | 32.0 | 3.95 | **35.7** | 33.9 | 39.6 | |
+| 8 | 111.1 | 6.09 | **21.5** | 22.3 | 22.8 | 3.00 ms |
+| 32 | 457.7 | 11.99 | **18.1** | 18.5 | 18.2 | 1.62 |
+| 64 | 957.4 | 21.62 | **18.3** | 18.7 | 18.0 | 1.31 |
+
+With a LoRA adapter over the action expert: rollout 23.0 / 19.0 / 18.9 ms per
+sample at width 8 / 32 / 64, update 3.33 / 1.65 / 1.35 ms per transition. Ten
+velocity steps as a graph: 31.5 → 25.0 ms at width 1, 53.2 → 45.9 at 8,
+111.8 → 106.7 at 32.
+
+The loop next to the host's (rollout per sample; one update on the kept
+prefix; one with the prefix recomputed):
+
+| width / minibatch | engine | openpi PyTorch | engine vs host |
+|---|---|---|---|
+| 8 / 4 | 21.9 ms; 23.1 ms; 93.1 ms | 47.4; 136.9; 242.1 | 2.16×; 5.93×; 2.60× |
+| 32 / 8 | 18.9; 27.1; 150.9 | 31.2; 136.3; 308.6 | 1.65×; 5.03×; 2.05× |
+| 32 / 32 | 18.6; 48.9; 548.1 | 31.1; 135.8; 785.9 | 1.67×; 2.78×; 1.43× |
+| 64 / 64 | 18.4; 84.0; 1123.5 | 30.3; 170.7; 1516.0 | 1.65×; 2.03×; 1.35× |
+
+The host's columns are the readings of the earlier window (the same tools,
+the same day); the engine's are one reading of this build.
+
+On this card and library the host's replay returns its own rollout at these
+widths (0 of 115 200 to 921 600 elements differ), where on the A800 it does
+not (section 1): the mismatch is a property of the host on a device and a
+library, not of the model. The engine's replay is zero on both by
+construction. At 64 / 64 with the prefix recomputed the update is a whole
+training step at batch 64 inside the tool's 24 GiB arena, where the engine
+recomputes most of what it would keep; the kept-prefix update is the loop's.
+
+The loop's pieces as the LIBERO example runs them (`tools/pi05/policy_bench.py`,
+micro-batches of 64): a decision at width 32 is 316.7 ms, 9.9 ms per
+environment; a micro-batch is 30.4 ms, 0.48 ms per transition. At width 64 a
+decision is 615 ms, at width 8 92 ms. These are slower than in the arithmetic
+of `cuda_sm80` on this card (the update by about half): the stated attention's
+backward over the kept prefix keys is the cost, and it is the next work on
+this target.
+
+FlashRT's own H100 pipeline in its `train_isomorphic` arithmetic computes
+these rollouts bit for bit, the stochastic sampler's trace included: a call
+is 25.4 ms at three views and horizon 50 (23.7 ms in its
+deploy arithmetic), so a rollout served at that speed is the one the update
+recomputes.
+
 ## 6. Behind FlashRT's Pi0.5 frontend
 
 [FlashRT](https://github.com/flashrt-project/FlashRT) (branch

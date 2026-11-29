@@ -550,7 +550,127 @@ Reading:
   and the batch's bookkeeping on the compute stream; the reads and the upload
   are hidden behind the step.
 
-## 7. Method notes
+## 7. H100 (`cuda_sm90`)
+
+One H100 PCIe 80 GB (114 multiprocessors, 310 W power limit), driver
+595.112, CUDA toolkit 13.2 (cuBLAS 13.3), g++ 13.3; the engine at `5cf9830` built for the `cuda_sm90` target ([LAYOUT.md](LAYOUT.md), Targets); the
+hosts as in § 1 (openpi `215abfb`, PyTorch 2.7.1+cu126). The hosts were read on
+2026-11-29 in one window, interleaved with the engine of that day, two rounds;
+the engine's columns are its build of `5cf9830` (2026-11-29, one round), medians of 6
+steps, the hosts' columns as read then. Data:
+[benchmarks/h100/](../benchmarks/h100/) (`openpi_torch.json`, `openpi_jax.json`, `lerobot.json`, `data_path.json`, `policy.json`).
+
+The machine is a container of about 15 cores on a shared 128-core host whose
+load average ran from 8 to 27 during the readings. The hosts' small-batch
+steps are CPU-bound and follow that load (their two rounds differ by up to
+15%); the engine's steps do not (0.4% between rounds). This board measures
+478 TFLOPS on an 8192-cubed BF16 GEMM, well under an SXM board's, so the
+absolute times are this board's. The native pipeline's arithmetic costs the
+step 10.4 / 16.8 / 34.7 ms at batch 1 / 4 / 8 against `cuda_sm80`'s on the same build (below).
+
+### 7.1 The whole step
+
+| batch | openpi PyTorch, checkpointing on | checkpointing off | engine | engine vs host (on / off) |
+|---|---|---|---|---|
+| 1 | 796.0 / 807.6 | 592.6 / 507.1 | **106.6** | 7.5× / 4.8–5.6× |
+| 4 | 816.8 / 832.9 | 607.9 / 566.7 | **260.5** | 3.1–3.2× / 2.2–2.3× |
+| 8 | 1098.5 / 1106.2 | 835.8 / 817.3 | **470.8** | 2.33–2.35× / 1.74–1.78× |
+
+The engine's step at batch 8 is forward 126.8, backward 312.1, clip 3.7, AdamW 27.9 ms; at batch 32 it is 1746.7 ms. The multiple at
+batch 1 is larger than on the A800 (§ 2) because the host's fixed per-step
+cost is CPU time and this machine's cores are slower; batch 8 is the closer
+reading of the two programs on the card.
+
+What the target computes is the native inference pipeline's arithmetic
+([EQUIVALENCE.md](EQUIVALENCE.md), "The aligned arithmetic of `cuda_sm90`"):
+the step is within the openpi host's own perturbation there, and a rollout is
+the pipeline's to the bit. Its speed settings beyond `cuda_sm80`'s values:
+the column reductions' partials combined by a block per 32 columns, the norms' elementwise halves 8 elements a thread, a norm's backward writing the residual stream's gradient in its pass, the GeGLU backward's product and gradients in one pass, the joint layers handing their streams over as kept inputs, the stated attention's recompute keeping its probabilities for the backward, the rollout's prefix as a device graph (each the same bits on and off; together 3–4% of a step at batch 8 and 32). With every arithmetic setting off (`cuda_sm80`'s
+arithmetic on this card) the step reads 96.2 / 243.7 / 436.1 ms at batch 1 / 4 / 8.
+
+### 7.2 The JAX host
+
+The JAX host as in § 4 (JAX 0.5.3, its training form), JAX → engine → JAX →
+engine, then JAX without augmentation; the first step compiles in 177–208 s
+here. The engine's three forms are those of § 4.2. Data:
+[benchmarks/h100/openpi_jax.json](../benchmarks/h100/openpi_jax.json).
+
+| batch | JAX host, training form | no augmentation | engine, A (the PyTorch host's form) | B `fused_fp32_master` | C (the JAX host's form) | A vs JAX | C vs JAX |
+|---|---|---|---|---|---|---|---|
+| 1 | 227.8 / 228.5 | 227.2 | **106.6** | 131.3 | **132.3** | 2.14× | 1.72× |
+| 4 | 449.2 / 453.5 | 451.9 | **260.5** | 284.6 | **284.3** | 1.72–1.74× | 1.58–1.60× |
+| 8 | 730.1 / 727.0 | 720.9 | **470.8** | 496.6 | **496.0** | 1.54–1.55× | 1.47× |
+
+The fp32-master optimizer costs 25 ms per step at any batch size here (AdamW
+27.4–27.9 ms as `foreach`, 52.7–53.4 ms with fp32 masters); the JAX form costs
+the same within 1 ms. Under `openpi_jax` the time path is the library's (that
+profile keeps the adaptive norms' dense layers in bf16, [EQUIVALENCE.md](EQUIVALENCE.md)). Peak device memory of the JAX host is 53.7–54.1 GiB, as on the
+A800.
+
+### 7.3 The LeRobot host
+
+LeRobot's forms as in § 5 (LeRobot `3f797de`, transformers 5.16.1, PEFT
+0.21.2, PyTorch 2.7.1+cu128), each against the engine in the openpi form and,
+for the partial forms, against the engine in the same form; two rounds where
+two numbers; the engine's columns are one reading of `5cf9830`. Data:
+[benchmarks/h100/lerobot.json](../benchmarks/h100/lerobot.json).
+
+| LeRobot form | batch 1 | batch 4 | batch 8 | peak memory, host (GiB) |
+|---|---|---|---|---|
+| `dtype=bfloat16` | 460.3 / 443.1 → **4.2×** | 516.8 / 510.5 → **1.97×** | 767.8 / 767.6 → **1.63×** | 37.0 / 45.1 / 67.2 |
+| `dtype=bfloat16`, `gradient_checkpointing` | 774.7 / 750.4 → 7.2× | 818.7 / 792.6 → 3.1× | 1162.5 / 1155.8 → 2.46× | 37.0 / 37.0 / 37.0 |
+| `dtype=float32` (the config default; TF32 matmuls) | 461.0 → 4.3× | 722.9 → 2.78× | out of memory | 64.0 / 70.6 / — |
+| `dtype=float32`, `use_amp` (bf16 autocast) | 479.6 → 4.5× | 577.3 → 2.22× | out of memory | 64.1 / 66.8 / — |
+| `dtype=bfloat16`, `compile_model` (max-autotune) | 229.4 → 2.15× | 397.2 → 1.52× | 630.3 → 1.34× | 36.9 / 40.4 / 57.5 |
+| **engine**, `openpi_bf16` + `foreach` | **106.6** | **260.5** | **470.8** | |
+
+| form | batch 1 | batch 4 | batch 8 |
+|---|---|---|---|
+| LeRobot PEFT LoRA r 8 → engine, the same adapter | 227.8 / 220.0 → **35.8, 6.3×** | 251.3 / 250.8 → **80.3, 3.1×** | 414.1 / 412.6 → **144.7, 2.86×** |
+| LeRobot `train_expert_only` → engine, `frozen=paligemma.` | 233.2 / 232.8 → 39.3, 5.9× | 262.1 / 260.7 → 84.6, 3.1× | 426.8 / 426.3 → 147.3, 2.9× |
+| LeRobot `freeze_vision_encoder` → engine, `frozen=vision_tower` | 312.4 / 306.4 → 91.4, 3.4× | 375.3 / 374.8 → 225.4, 1.66× | 578.0 / 577.6 → 405.3, 1.43× |
+
+The host's batch-1 steps carry this machine's CPU time, as in § 7.1; batch 8
+is the closer reading. `torch.compile` took over 20 minutes per batch size on
+this machine's 15 cores (not timed); its batch 4 and 8 were read in a second
+run of that form alone. The engine's LoRA and expert-only steps are the forward plus
+7 to 17 ms of backward (batch 1 / 8: forward 28.7 / 127.1, backward 7.0 /
+17.3 ms for LoRA).
+
+### 7.4 The data path
+
+The feed of § 6 on this machine's 15 cores: a synthetic LeRobot v3 dataset
+(30 episodes, 6000 frames, three 224×224 cameras, AV1 with a keyframe every
+two frames), LeRobot's default decoder as installed here (`pyav`), batch 8.
+These readings are of the engine of that day, whose step at batch 8 was
+410 ms (19.5 samples/s); at `5cf9830` it is 471 ms, **17.0 samples/s**, which
+the hosts' feed and the cache hold as well. Data:
+[benchmarks/h100/data_path.json](../benchmarks/h100/data_path.json).
+
+| DataLoader workers | 0 | 4 | 8 |
+|---|---|---|---|
+| `LeRobotDataset`, samples/s | 6.1 | 23.8 | 24.8 |
+| `CachedLeRobotDataset`, samples/s | 150.2 | 679.4 | 752.8 |
+
+The cache was built in 9 s with 4 workers (542 frames/s per worker, 2.5 GiB)
+and serves `LeRobotDataset`'s items bit for bit (`check_frame_cache.py`, 64
+items). The hosts' feed tops out at 25 samples/s in this container, 1.3 times
+what the full step consumes; the cache holds 750.
+
+| batch 8 | step, median of 20 | max | samples/s end to end |
+|---|---|---|---|
+| engine alone, synthetic inputs | 408.8 ms | — | 19.6 |
+| fed by the cached data path, GPU augmentation on, 8 workers | 413.2 ms | 424.3 ms | 19.3 |
+| at 8 cores, 6 workers: alone | 410.3 ms | — | 19.5 |
+| at 8 cores: fed by `LeRobotDataset` + LeRobot's CPU transforms | 415.8 ms | 429.2 ms | 19.2 |
+| at 8 cores: fed by the cache | 418.6 ms | 428.5 ms | 19.1 |
+
+The data path costs the full step 4 to 8 ms (1–2%) either way here: at 410 ms
+per step the hosts' decode still keeps up. The partial forms' steps (140 ms
+at batch 8, § 7.3) ask for 57 samples/s, more than the hosts' feed delivers in
+this container; that combination was not read.
+
+## 8. Method notes
 
 - Interleaving order and timestamps are in the logs named by each receipt
   (`s29.log`, `s30.log`, `s31.log`, `s46.log`, `s47a.log`–`s47c.log`, `s48.log`, `s49.log`, `s49b.log`, `s50b.log`, `s50c.log`; the host JSON lines beside them). A run

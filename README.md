@@ -214,7 +214,10 @@ the openpi JAX profile (the same points, the adaptive-norm dense layers in
 bf16, fp32 masters for every parameter), an all-bf16 profile, and an
 fp32-master profile trained under bf16 autocast. The policy schedule and the
 on-policy loop over it (`flashrt_train.rl`) run on sm80, on one device or a
-data-parallel group; a run's state is saved and restored by parameter and byte
+data-parallel group. On one H100 the `cuda_sm90` target computes FlashRT's
+H100 pipeline's arithmetic, so a rollout the pipeline serves is the one the
+trainer recomputes, bit for bit ([docs/BENCHMARKS.md](docs/BENCHMARKS.md) § 7);
+a group of H100s is not read yet. A run's state is saved and restored by parameter and byte
 range (`flashrt_train.train_state`). Nothing here is released
 yet; see [docs/ROADMAP.md](docs/ROADMAP.md) for the order of work and
 [CONTRIBUTING.md](CONTRIBUTING.md) for the rules every change follows.
