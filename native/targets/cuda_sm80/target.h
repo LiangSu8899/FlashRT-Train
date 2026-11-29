@@ -41,4 +41,5 @@ inline constexpr bool kRowReduceLane = false;     // the cooperative row reducti
 inline constexpr bool kRowNormOneLaunch = true;   // a row normalization's statistics and apply in one launch, or in two (FRT_TRAIN_ROW_NORM=one|two; the form before the setting, the other not timed on this class)
 
 inline constexpr bool kTreeRowWarp = false;       // LayerNorm's tree-ordered row sums (the tree form) a warp per row in calls of 4096 rows or more, the block's 256 lanes held 8 a thread, or a block per row (FRT_TRAIN_TREE_ROWS=warp|block; not timed on this class)
+inline constexpr bool kOrderedSchedules = false;  // the ordered linears (kernels::linear_ordered_f32) by the engine's tiled schedules where they take the shapes, or shared_arith's launches (FRT_TRAIN_ORDERED_SCHEDULE=own|shared; not timed on this class)
 }  // namespace flashrt_train::target

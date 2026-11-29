@@ -83,6 +83,13 @@ void add_rounded_f32_into_bf16(const float* src, uint16_t* dst, int64_t n);     
 // one order. (One lane over 1024 columns takes tens of microseconds a launch whatever its size; 32 lanes a few.)
 void linear_ordered_f32(const DTensor& x, const float* weight, const float* bias, float* out, int64_t rows, int64_t in_features, int64_t out_features,
                         int lanes);
+// The 32-lane sums of linear_ordered_f32 for `count` linears over one x in one launch (the same instructions, the same
+// bits): weight[l] f32 [out_features, 1024], bias[l] (bias null, or an entry null: none), out[l] f32 [rows, out_features].
+// in_features must be 1024 and count 1 to 40; linear_ordered_list_fits also says whether the engine's schedules are on
+// (target::kOrderedSchedules), the callers' condition for taking it.
+bool linear_ordered_list_fits(int64_t in_features, int count);
+void linear_ordered_list_f32(const DTensor& x, const float* const* weight, const float* const* bias, float* const* out, int count, int64_t rows,
+                             int64_t in_features, int64_t out_features);
 // ---- softmax attention of stated arithmetic (kernels/shared_arith/attention.cuh) ----
 // out = the attention of every query row over its group's first `counts[group]` keys and values, by the definition at
 // the head of that file: a row's bits depend on the row and on those keys and values alone. q, out [groups, rows,

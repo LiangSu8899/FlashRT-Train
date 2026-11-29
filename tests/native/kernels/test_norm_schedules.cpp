@@ -536,10 +536,95 @@ void test_bias_folds(int64_t rows, int64_t dim, int64_t off) {
   }
 }
 
+// ---- several ordered linears in one launch (linear_ordered_list_f32) ----
+// Against linear_ordered_f32 with 32 lanes for every linear, and the first two against the host's evaluation of the
+// stated sum (lane chains with fmaf, the xor butterfly, then the bias). Control: the one-lane chain.
+float host_lanes(const float* x, const float* w, int64_t in, float bias, bool has_bias) {
+  float p[32];
+  for (int c = 0; c < 32; ++c) {
+    float acc = 0.0f;
+    for (int64_t k = c; k < in; k += 32) acc = std::fma(x[k], w[k], acc);
+    p[c] = acc;
+  }
+  for (int step = 1; step < 32; step <<= 1) {
+    float q[32];
+    for (int c = 0; c < 32; ++c) q[c] = p[c] + p[c ^ step];
+    std::copy(q, q + 32, p);
+  }
+  return has_bias ? p[0] + bias : p[0];
+}
+
+void test_ordered_list(int count, int64_t rows, int64_t out_features, bool bf16_x, bool with_bias) {
+  const int64_t in = 1024;
+  std::normal_distribution<float> normal(0.0f, 1.0f);
+  std::vector<float> x(rows * in), w(count * out_features * in), b(count * out_features);
+  for (auto& v : x) v = bf16_x ? L(f32_to_bf16(normal(rng))) : normal(rng);
+  for (auto& v : w) v = 0.03f * normal(rng);
+  for (auto& v : b) v = normal(rng);
+  std::vector<uint16_t> xb(rows * in);
+  for (size_t i = 0; i < x.size(); ++i) xb[i] = f32_to_bf16(x[i]);
+  Dev dx = bf16_x ? upload(xb) : upload(x), dw = upload(w), db = upload(b), dout(count * rows * out_features * 4), dref(count * rows * out_features * 4),
+      dchain(rows * out_features * 4);
+  const DTensor xt{dx.buf.data(), {rows, in}, bf16_x ? DType::BF16 : DType::F32};
+  std::vector<const float*> wp(count), bp(count);
+  std::vector<float*> op(count);
+  for (int l = 0; l < count; ++l) {
+    wp[l] = dw.as<float>() + l * out_features * in;
+    bp[l] = db.as<float>() + l * out_features;
+    op[l] = dout.as<float>() + l * rows * out_features;
+    kernels::linear_ordered_f32(xt, wp[l], with_bias ? bp[l] : nullptr, dref.as<float>() + l * rows * out_features, rows, in, out_features, 32);
+  }
+  kernels::linear_ordered_list_f32(xt, wp.data(), with_bias ? bp.data() : nullptr, op.data(), count, rows, in, out_features);
+  kernels::linear_ordered_f32(xt, wp[0], with_bias ? bp[0] : nullptr, dchain.as<float>(), rows, in, out_features, 1);
+  const auto got = download<float>(dout, count * rows * out_features), ref = download<float>(dref, count * rows * out_features);
+  auto control = got;
+  const auto chain = download<float>(dchain, rows * out_features);
+  std::copy(chain.begin(), chain.end(), control.begin());
+  const std::string shape = " count=" + std::to_string(count) + " rows=" + std::to_string(rows) + " out=" + std::to_string(out_features) +
+                            (bf16_x ? " bf16 x" : "") + (with_bias ? "" : " no bias");
+  expect("linear_ordered_list = linear_ordered_f32" + shape, got, ref, control);
+  const int host_count = std::min(count, 2);
+  std::vector<float> host(host_count * rows * out_features), host_got(host.size()), host_ctl(host.size());
+  for (int l = 0; l < host_count; ++l)
+    for (int64_t r = 0; r < rows; ++r)
+      for (int64_t o = 0; o < out_features; ++o) {
+        const size_t i = (l * rows + r) * out_features + o;
+        host[i] = host_lanes(&x[r * in], &w[(l * out_features + o) * in], in, b[l * out_features + o], with_bias);
+        host_got[i] = got[i];
+        host_ctl[i] = l == 0 ? chain[r * out_features + o] : host[i] + 1.0f;
+      }
+  expect("linear_ordered_list = the host's lanes" + shape, host_got, host, host_ctl);
+}
+
+// The one-lane chain (linear_ordered_f32 with lanes 1) against the host's fmaf chain; control: the 32-lane sum.
+void test_ordered_chain(int64_t rows, int64_t in, int64_t out_features, bool bf16_x) {
+  std::normal_distribution<float> normal(0.0f, 1.0f);
+  std::vector<float> x(rows * in), w(out_features * in), b(out_features);
+  for (auto& v : x) v = bf16_x ? L(f32_to_bf16(normal(rng))) : normal(rng);
+  for (auto& v : w) v = 0.2f * normal(rng);
+  for (auto& v : b) v = normal(rng);
+  std::vector<uint16_t> xb(rows * in);
+  for (size_t i = 0; i < x.size(); ++i) xb[i] = f32_to_bf16(x[i]);
+  Dev dx = bf16_x ? upload(xb) : upload(x), dw = upload(w), db = upload(b), dout(rows * out_features * 4), dl(rows * out_features * 4);
+  const DTensor xt{dx.buf.data(), {rows, in}, bf16_x ? DType::BF16 : DType::F32};
+  const bool lanes_ok = in <= 32 * 64;
+  kernels::linear_ordered_f32(xt, dw.as<float>(), db.as<float>(), dout.as<float>(), rows, in, out_features, 1);
+  if (lanes_ok) kernels::linear_ordered_f32(xt, dw.as<float>(), db.as<float>(), dl.as<float>(), rows, in, out_features, 32);
+  std::vector<float> ref(rows * out_features);
+  for (int64_t r = 0; r < rows; ++r)
+    for (int64_t o = 0; o < out_features; ++o) {
+      float acc = 0.0f;
+      for (int64_t k = 0; k < in; ++k) acc = std::fma(x[r * in + k], w[o * in + k], acc);
+      ref[r * out_features + o] = acc + b[o];
+    }
+  const std::string shape = " rows=" + std::to_string(rows) + " in=" + std::to_string(in) + " out=" + std::to_string(out_features) + (bf16_x ? " bf16 x" : "");
+  expect("linear_ordered_f32 one chain" + shape, download<float>(dout, rows * out_features), ref, download<float>(dl, rows * out_features));
+}
+
 }  // namespace
 
 int main() {
-  for (const char* v : {"FRT_TRAIN_COL_COMBINE", "FRT_TRAIN_NORM_VECTORS", "FRT_TRAIN_ROW_REDUCE", "FRT_TRAIN_ROW_NORM", "FRT_TRAIN_TREE_ROWS"}) std::printf("%s=%s\n", v, std::getenv(v) ? std::getenv(v) : "(the target's)");
+  for (const char* v : {"FRT_TRAIN_COL_COMBINE", "FRT_TRAIN_NORM_VECTORS", "FRT_TRAIN_ROW_REDUCE", "FRT_TRAIN_ROW_NORM", "FRT_TRAIN_ORDERED_SCHEDULE", "FRT_TRAIN_TREE_ROWS"}) std::printf("%s=%s\n", v, std::getenv(v) ? std::getenv(v) : "(the target's)");
   test_column_sums(1024, 1152);
   test_column_sums(8200, 1000);  // three tiles of chunks, the last part of one; a last block of 8 columns
   test_column_sums(300, 37);
@@ -563,6 +648,13 @@ int main() {
   test_bias_folds(256, 1152, 0);
   test_bias_folds(64, 1152, 1);   // off alignment: the scalar kernels
   test_bias_folds(30, 1030, 0);
+  test_ordered_list(37, 1, 3072, false, true);   // the adaptive norms' dense layers of one evaluation at width 1
+  test_ordered_list(37, 10, 3072, false, true);  // a rollout's ten evaluations
+  test_ordered_list(3, 77, 3072, false, true);   // rows not a whole number of blocks
+  test_ordered_list(2, 33, 1024, true, false);   // bf16 x, no bias
+  test_ordered_chain(1600, 32, 1024, false);    // the action projection: the tiled chain
+  test_ordered_chain(77, 64, 100, true);
+  test_ordered_chain(40, 100, 64, false);       // a row too long for the tile: shared_arith's chain
   std::printf("%s\n", failures ? "FAILED" : "all passed");
   return failures ? 1 : 0;
 }
