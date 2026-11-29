@@ -50,7 +50,7 @@ def main():
     with open(tiny / "config.json") as f:
         config = json.load(f)
     hidden = config["text_config"]["hidden_size"]
-    run(ROOT / "tools" / "dump_reference_lm_vision.py", "--make-tiny", tower, "--out", tower / "reference.safetensors", "--grids", "4x4,4x4",
+    run(HOST / "dump_reference_lm_vision.py", "--make-tiny", tower, "--out", tower / "reference.safetensors", "--grids", "4x4,4x4",
         "--out-hidden", hidden)
     from safetensors.torch import load_file, save_file
 
