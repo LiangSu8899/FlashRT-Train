@@ -8,11 +8,13 @@
 #include <cuda_runtime_api.h>
 
 #include "core/profile.h"
+#include "targets/target.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 #include <type_traits>
 #include <limits>
@@ -259,6 +261,21 @@ __device__ __forceinline__ float ordered_sum(const Fn& fn, const float* parts, i
 }
 
 bool aligned_to(const void* p, size_t a) { return p == nullptr || reinterpret_cast<uintptr_t>(p) % a == 0; }
+
+// A speed setting of the target (targets/<target>/target.h): its default, or the environment variable naming one of
+// the two values. Read once per process by the setting's own function below.
+inline bool target_setting(const char* variable, bool fallback, const char* on, const char* off) {
+  const char* env = std::getenv(variable);
+  if (!env) return fallback;
+  if (std::strcmp(env, on) == 0) return true;
+  if (std::strcmp(env, off) == 0) return false;
+  throw std::runtime_error(std::string(variable) + " must be " + on + " or " + off);
+}
+
+inline bool col_combine_block_setting() {
+  static const bool on = target_setting("FRT_TRAIN_COL_COMBINE", target::kColCombineBlock, "block", "thread");
+  return on;
+}
 
 }  // namespace
 

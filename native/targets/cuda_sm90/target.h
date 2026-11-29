@@ -34,4 +34,8 @@ inline constexpr int64_t kGemmReferenceBatch = 8;            // and its batch, f
 //                         the partial sums of a scan are arithmetic (FRT_TRAIN_LM_SCAN_PARTS)
 // The rules are the shared kernels' and run on this class's counts.
 
+// ---- the reductions' and the normalizations' schedules (kernels/common.cuh, kernels/norm.cu) ----
+// Speed only, the same bits: each value is another schedule of the same operations in the same order.
+inline constexpr bool kColCombineBlock = true;  // a column reduction's chunk partials combined by a block per 32 columns from shared memory, or a thread per column (FRT_TRAIN_COL_COMBINE=block|thread)
+
 }  // namespace flashrt_train::target
