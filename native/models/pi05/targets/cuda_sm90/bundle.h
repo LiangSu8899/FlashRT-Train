@@ -27,6 +27,9 @@ inline constexpr bool kGegluLogistic = false;        // GeGLU in the logistic fo
 inline constexpr bool kGatedResidualOneRounding = false;  // the action expert's gated residual bf16(x + y * gate), one rounding (FRT_TRAIN_GATED_RESIDUAL=two|one)
 inline constexpr bool kBiasAfterRounding = false;    // SigLIP's and the projector's biases added to the rounded product (FRT_TRAIN_LINEAR_BIAS=epilogue|rounded)
 inline constexpr bool kActionInRounded = false;      // the action projection rounded to bf16, then its bias, rounded again (FRT_TRAIN_ACTION_IN=epilogue|rounded)
+inline constexpr bool kLayerNormTree = false;        // SigLIP's LayerNorm: the row sums as a 256-lane tree, approximate reciprocals (FRT_TRAIN_LAYER_NORM=chunks|tree)
+inline constexpr bool kRmsNormTree = false;          // the language model's RMS norm in that form (FRT_TRAIN_RMS_NORM=chunks|tree)
+inline constexpr bool kAdaNormTree = false;          // the action expert's adaptive RMS norm in that form (FRT_TRAIN_ADA_NORM=chunks|tree)
 
 // ---- speed ----
 inline constexpr bool kFusedVisionAttention = true;    // SigLIP's attention as fused kernels (FRT_TRAIN_VISION_ATTENTION=fused|split; sm80's)

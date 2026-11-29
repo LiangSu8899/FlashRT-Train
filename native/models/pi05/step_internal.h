@@ -235,6 +235,45 @@ inline bool action_in_rounded_setting() {
   return on;
 }
 
+// The normalizations in the form of a native inference pipeline (kernels::row_inv_rms_tree and its neighbours): the row
+// sums as a 256-lane tree, the device's approximate reciprocal and reciprocal square root, the applies as fmas; chunks:
+// the host's order (sums over fixed chunks, combined in chunk order). SigLIP's LayerNorm (FRT_TRAIN_LAYER_NORM=tree):
+inline bool layer_norm_tree_setting() {
+  static const bool on = [] {
+    const char* env = std::getenv("FRT_TRAIN_LAYER_NORM");
+    if (!env) return bundle::kLayerNormTree;
+    if (std::strcmp(env, "chunks") == 0) return false;
+    if (std::strcmp(env, "tree") == 0) return true;
+    throw std::runtime_error("FRT_TRAIN_LAYER_NORM must be chunks or tree");
+  }();
+  return on;
+}
+
+// the language model's RMS norm (FRT_TRAIN_RMS_NORM=tree):
+inline bool rms_norm_tree_setting() {
+  static const bool on = [] {
+    const char* env = std::getenv("FRT_TRAIN_RMS_NORM");
+    if (!env) return bundle::kRmsNormTree;
+    if (std::strcmp(env, "chunks") == 0) return false;
+    if (std::strcmp(env, "tree") == 0) return true;
+    throw std::runtime_error("FRT_TRAIN_RMS_NORM must be chunks or tree");
+  }();
+  return on;
+}
+
+// the action expert's adaptive RMS norm (FRT_TRAIN_ADA_NORM=tree); the norm that follows the action projection takes its
+// lanes' elements four at a time, every other one two at a time:
+inline bool ada_norm_tree_setting() {
+  static const bool on = [] {
+    const char* env = std::getenv("FRT_TRAIN_ADA_NORM");
+    if (!env) return bundle::kAdaNormTree;
+    if (std::strcmp(env, "chunks") == 0) return false;
+    if (std::strcmp(env, "tree") == 0) return true;
+    throw std::runtime_error("FRT_TRAIN_ADA_NORM must be chunks or tree");
+  }();
+  return on;
+}
+
 // Row pitch of the kept fp32 attention probabilities: the bf16 logits and probabilities keep the packed key pitch the
 // GEMMs read, the fp32 copy (read by the softmax backward alone) a multiple of 8 so its rows take 16-byte stores.
 inline int64_t probs_pitch(int64_t key_pitch) { return (key_pitch + 7) / 8 * 8; }

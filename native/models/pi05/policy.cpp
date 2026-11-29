@@ -25,7 +25,7 @@ void Step::policy_vlm_layer(const DTensor& prefix_in, DTensor& prefix_out, int64
   const int64_t B = prefix_in.shape[0], R = prefix_in.shape[1], P = prefix_len(), S = config_.suffix_len, H = kHeads, HD = kHeadDim, DV = kVlmDim;
   const int64_t K_A = P + S, K_P = key_pitch(), K_P32 = probs_pitch(K_P);
   DTensor inv_p = alloc(DType::F32, {B * R}), hn_p = alloc(DType::BF16, {B, R, DV});
-  kernels::rms_norm_rows_bf16(u16(prefix_in), param_tensor(layer_name(kVlm, layer, "input_layernorm.weight")), u16(hn_p), f32(inv_p), kEps, B * R, DV);
+  rms_norm_rows(u16(prefix_in), param_tensor(layer_name(kVlm, layer, "input_layernorm.weight")), u16(hn_p), f32(inv_p), kEps, B * R, DV);
   {  // keys (rotated) and values of the prefix rows, kept for every evaluation
     const size_t mark = arena_.mark();
     DTensor k_p = linear(hn_p, layer_name(kVlm, layer, "self_attn.k_proj"), false, HD);
@@ -66,7 +66,7 @@ void Step::policy_vlm_layer(const DTensor& prefix_in, DTensor& prefix_out, int64
     kernels::add_bf16(u16(prefix_in), u16(o), u16(r1), r1.numel());
     arena_.release(mark);
   }
-  kernels::rms_norm_rows_bf16(u16(r1), param_tensor(layer_name(kVlm, layer, "post_attention_layernorm.weight")), u16(hn2), f32(inv2), kEps, B * R, DV);
+  rms_norm_rows(u16(r1), param_tensor(layer_name(kVlm, layer, "post_attention_layernorm.weight")), u16(hn2), f32(inv2), kEps, B * R, DV);
   const ParamView& gate_w = weights_.get(layer_name(kVlm, layer, "mlp.gate_proj.weight"));
   const ParamView& up_w = weights_.get(layer_name(kVlm, layer, "mlp.up_proj.weight"));
   const bool fused = fused_gate_up(gate_w, up_w);
@@ -104,8 +104,7 @@ void Step::policy_expert_layer(const DTensor& suffix_in, DTensor& suffix_out, in
   const int64_t K_P = key_pitch(), K_P32 = probs_pitch(K_P);
   DTensor mod_in = linear(dense_condition, layer_name(kExpert, layer, "input_layernorm.dense"), true, 3 * DE);
   DTensor inv_in = alloc(DType::F32, {B * S}), hn = alloc(DType::BF16, {B, S, DE}), gate_in = alloc(DType::BF16, {B, DE});
-  kernels::row_inv_rms(u16(suffix_in), f32(inv_in), kEps, B * S, DE);
-  kernels::ada_rms_norm_from_inv_bf16(u16(suffix_in), f32(inv_in), mod_in, u16(hn), u16(gate_in), B, S, DE);
+  ada_norm_rows(u16(suffix_in), f32(inv_in), mod_in, u16(hn), u16(gate_in), B, S, DE, layer == 0);
   DTensor att_s = alloc(DType::BF16, {B, S, DV});
   // kept for the backward: the rotated queries in the joint layout the backward reads ([B, prefix + suffix, heads, 256],
   // the action rows written; the prefix rows are never read with a frozen prefix)
@@ -136,8 +135,7 @@ void Step::policy_expert_layer(const DTensor& suffix_in, DTensor& suffix_out, in
   gated_residual(u16(suffix_in), u16(o), u16(gate_in), u16(r1), B, S, DE);
   DTensor mod2 = linear(dense_condition, layer_name(kExpert, layer, "post_attention_layernorm.dense"), true, 3 * DE);
   DTensor inv2 = alloc(DType::F32, {B * S}), hn2 = alloc(DType::BF16, {B, S, DE}), gate_post = alloc(DType::BF16, {B, DE});
-  kernels::row_inv_rms(u16(r1), f32(inv2), kEps, B * S, DE);
-  kernels::ada_rms_norm_from_inv_bf16(u16(r1), f32(inv2), mod2, u16(hn2), u16(gate_post), B, S, DE);
+  ada_norm_rows(u16(r1), f32(inv2), mod2, u16(hn2), u16(gate_post), B, S, DE, false);
   DTensor g_pre = linear(hn2, layer_name(kExpert, layer, "mlp.gate_proj"), false, kExpertMlp);
   DTensor up = linear(hn2, layer_name(kExpert, layer, "mlp.up_proj"), false, kExpertMlp);
   DTensor prod = alloc(DType::BF16, g_pre.shape);
@@ -480,7 +478,12 @@ void Step::policy_velocity(PolicyState& ps, const DTensor& x, const DTensor& tim
   // final adaptive norm and the action head (in its weights' dtype), the velocity out in fp32
   DTensor modulation = linear(dense_condition, kExpertNorm, true, 3 * DE);
   DTensor normed = alloc(DType::BF16, {B, S, DE}), gate = alloc(DType::BF16, {B, DE});
-  kernels::ada_rms_norm_bf16(u16(suffix), modulation, u16(normed), u16(gate), kEps, B, S, DE);
+  if (ada_norm_tree_) {
+    DTensor inv = alloc(DType::F32, {B * S});
+    ada_norm_rows(u16(suffix), f32(inv), modulation, u16(normed), u16(gate), B, S, DE, false);
+  } else {
+    kernels::ada_rms_norm_bf16(u16(suffix), modulation, u16(normed), u16(gate), kEps, B, S, DE);
+  }
   const DType head_dtype = compute_dtype("model.action_out_proj");
   DTensor pi = alloc(head_dtype, {B, S, A});
   linear_into(as_dtype(normed, head_dtype), "model.action_out_proj", true, pi);
@@ -500,8 +503,9 @@ void Step::policy_velocity(PolicyState& ps, const DTensor& x, const DTensor& tim
 }
 
 bool Step::policy_fused() const {
-  return policy_fused_ && kernels::policy_fused_fits(1, kExpertDim, kHeadDim) && compute_dtype(layer_name(kExpert, 0, "input_layernorm.dense")) ==
-                                                                                      compute_dtype(kExpertNorm);
+  // the fused boundary computes the norm in the chunk order: with the tree form the evaluations run call by call
+  return policy_fused_ && !ada_norm_tree_ && kernels::policy_fused_fits(1, kExpertDim, kHeadDim) &&
+         compute_dtype(layer_name(kExpert, 0, "input_layernorm.dense")) == compute_dtype(kExpertNorm);
 }
 
 bool Step::policy_hoists() const { return blas_.invariant(); }

@@ -155,6 +155,46 @@ bool Step::default_geglu_logistic() { return geglu_logistic_setting(); }
 bool Step::default_gated_residual_one_rounding() { return gated_residual_one_rounding_setting(); }
 bool Step::default_bias_after_rounding() { return bias_after_rounding_setting(); }
 bool Step::default_action_in_rounded() { return action_in_rounded_setting(); }
+bool Step::default_layer_norm_tree() { return layer_norm_tree_setting(); }
+bool Step::default_rms_norm_tree() { return rms_norm_tree_setting(); }
+bool Step::default_ada_norm_tree() { return ada_norm_tree_setting(); }
+
+void Step::layer_norm_rows(const uint16_t* x, const uint16_t* weight, const uint16_t* bias, uint16_t* out, float* mean, float* inv, float eps,
+                           int64_t rows, int64_t dim) {
+  if (layer_norm_tree_) {
+    kernels::row_mean_inv_std_tree(x, mean, inv, eps, rows, dim);
+    kernels::layer_norm_fma_from_stats_bf16(x, mean, inv, weight, bias, out, rows, dim);
+  } else {
+    kernels::layer_norm_rows_bf16(x, weight, bias, out, mean, inv, eps, rows, dim);
+  }
+}
+
+void Step::rms_norm_rows(const uint16_t* x, const DTensor& weight, uint16_t* out, float* inv, float eps, int64_t rows, int64_t dim) {
+  if (rms_norm_tree_) {  // the apply x * inv * (1 + w) is the same product either way
+    kernels::row_inv_rms_tree(x, inv, eps, rows, dim);
+    kernels::rms_norm_from_inv_bf16(x, inv, weight, out, rows, dim);
+  } else {
+    kernels::rms_norm_rows_bf16(x, weight, out, inv, eps, rows, dim);
+  }
+}
+
+void Step::row_inv_rms_expert(const uint16_t* x, float* inv, int64_t rows, int64_t dim, bool after_projection) {
+  if (ada_norm_tree_) {
+    kernels::row_inv_rms_tree(x, inv, kEps, rows, dim, after_projection ? 4 : 2);
+  } else {
+    kernels::row_inv_rms(x, inv, kEps, rows, dim);
+  }
+}
+
+void Step::ada_norm_rows(const uint16_t* x, float* inv, const DTensor& modulation, uint16_t* out, uint16_t* gate_out, int64_t batch, int64_t len,
+                         int64_t dim, bool after_projection) {
+  row_inv_rms_expert(x, inv, batch * len, dim, after_projection);
+  if (ada_norm_tree_) {
+    kernels::ada_rms_norm_fma_from_inv_bf16(x, inv, modulation, out, gate_out, batch, len, dim);
+  } else {
+    kernels::ada_rms_norm_from_inv_bf16(x, inv, modulation, out, gate_out, batch, len, dim);
+  }
+}
 
 DTensor Step::action_in(const DTensor& x) {
   const std::string prefix = "model.action_in_proj";
@@ -495,7 +535,7 @@ void Step::siglip_layer(const DTensor& h_in_layer, DTensor& h_out, int64_t B, in
                                                static_cast<const float*>(param(base + "layer_norm1.weight")),
                                                static_cast<const float*>(param(base + "layer_norm1.bias")), u16(c.ln1), B * T, D);
   } else {
-    kernels::layer_norm_rows_bf16(u16(h_in), static_cast<uint16_t*>(param(base + "layer_norm1.weight")),
+    layer_norm_rows(u16(h_in), static_cast<uint16_t*>(param(base + "layer_norm1.weight")),
                                   static_cast<uint16_t*>(param(base + "layer_norm1.bias")), u16(c.ln1), f32(c.ln1_mean), f32(c.ln1_inv), kEps, B * T,
                                   D);
   }
@@ -576,7 +616,7 @@ void Step::siglip_layer(const DTensor& h_in_layer, DTensor& h_out, int64_t B, in
                                                static_cast<const float*>(param(base + "layer_norm2.weight")),
                                                static_cast<const float*>(param(base + "layer_norm2.bias")), u16(c.ln2), B * T, D);
   } else {
-    kernels::layer_norm_rows_bf16(u16(c.h_mid), static_cast<uint16_t*>(param(base + "layer_norm2.weight")),
+    layer_norm_rows(u16(c.h_mid), static_cast<uint16_t*>(param(base + "layer_norm2.weight")),
                                   static_cast<uint16_t*>(param(base + "layer_norm2.bias")), u16(c.ln2), f32(c.ln2_mean), f32(c.ln2_inv), kEps, B * T,
                                   D);
   }
@@ -844,17 +884,16 @@ void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTens
     kernels::rms_norm_from_inv_f32_to_bf16(f32(prefix_in), f32(c.inv_p), static_cast<const float*>(param(layer_name(kVlm, layer, "input_layernorm.weight"))),
                                            u16(c.hn_p), B * P, DV);
   } else {
-    kernels::rms_norm_rows_bf16(u16(prefix_in), param_tensor(layer_name(kVlm, layer, "input_layernorm.weight")), u16(c.hn_p), f32(c.inv_p), kEps, B * P, DV);
+    rms_norm_rows(u16(prefix_in), param_tensor(layer_name(kVlm, layer, "input_layernorm.weight")), u16(c.hn_p), f32(c.inv_p), kEps, B * P, DV);
   }
   for (int blk = 0; blk < blocks_; ++blk) {
     ExpertBlockCache& e = c.blocks[blk];
     e.x_in = gather_block(suffix_in, blk);
     e.mod_in = linear(st.dense_conditions[blk], layer_name(kExpert, layer, "input_layernorm.dense"), true, 3 * DE);
     e.inv_in = alloc(DType::F32, {B * S});
-    kernels::row_inv_rms(u16(e.x_in), f32(e.inv_in), kEps, B * S, DE);
     e.hn = alloc(DType::BF16, {B, S, DE});
     e.gate_in = alloc(DType::BF16, {B, DE});
-    kernels::ada_rms_norm_from_inv_bf16(u16(e.x_in), f32(e.inv_in), e.mod_in, u16(e.hn), u16(e.gate_in), B, S, DE);
+    ada_norm_rows(u16(e.x_in), f32(e.inv_in), e.mod_in, u16(e.hn), u16(e.gate_in), B, S, DE, layer == 0);
   }
 
   // q/k/v in joint token order, RoPE
@@ -964,7 +1003,7 @@ void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTens
                                              static_cast<const float*>(param(layer_name(kVlm, layer, "post_attention_layernorm.weight"))), u16(c.hn2_p),
                                              B * P, DV);
     } else {
-      kernels::rms_norm_rows_bf16(u16(c.r1_p), param_tensor(layer_name(kVlm, layer, "post_attention_layernorm.weight")), u16(c.hn2_p), f32(c.inv2_p),
+      rms_norm_rows(u16(c.r1_p), param_tensor(layer_name(kVlm, layer, "post_attention_layernorm.weight")), u16(c.hn2_p), f32(c.inv2_p),
                                   kEps, B * P, DV);
     }
     const ParamView& gate_w = weights_.get(layer_name(kVlm, layer, "mlp.gate_proj.weight"));
@@ -1021,10 +1060,9 @@ void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTens
     gated_residual(u16(e.x_in), u16(e.o), u16(e.gate_in), u16(e.r1), B, S, DE);
     e.mod2 = linear(st.dense_conditions[blk], layer_name(kExpert, layer, "post_attention_layernorm.dense"), true, 3 * DE);
     e.inv2 = alloc(DType::F32, {B * S});
-    kernels::row_inv_rms(u16(e.r1), f32(e.inv2), kEps, B * S, DE);
     e.hn2 = alloc(DType::BF16, {B, S, DE});
     e.gate_post = alloc(DType::BF16, {B, DE});
-    kernels::ada_rms_norm_from_inv_bf16(u16(e.r1), f32(e.inv2), e.mod2, u16(e.hn2), u16(e.gate_post), B, S, DE);
+    ada_norm_rows(u16(e.r1), f32(e.inv2), e.mod2, u16(e.hn2), u16(e.gate_post), B, S, DE, false);
     e.g_pre = linear(e.hn2, layer_name(kExpert, layer, "mlp.gate_proj"), false, kExpertMlp);
     e.up = linear(e.hn2, layer_name(kExpert, layer, "mlp.up_proj"), false, kExpertMlp);
     e.prod = alloc(DType::BF16, e.g_pre.shape);
@@ -1605,8 +1643,14 @@ DTensor Step::embed_prefix(const StepInputs& in, StepState& st, const Activation
       kernels::layer_norm_f32_to_bf16(f32(h), static_cast<const float*>(param(kVision + "post_layernorm.weight")),
                                       static_cast<const float*>(param(kVision + "post_layernorm.bias")), u16(post), kEps, BV * T, VD);
     } else {
-      kernels::layer_norm_bf16(u16(h), static_cast<uint16_t*>(param(kVision + "post_layernorm.weight")),
-                               static_cast<uint16_t*>(param(kVision + "post_layernorm.bias")), u16(post), kEps, BV * T, VD);
+      if (layer_norm_tree_) {
+        DTensor mean = alloc(DType::F32, {BV * T}), inv = alloc(DType::F32, {BV * T});
+        layer_norm_rows(u16(h), static_cast<uint16_t*>(param(kVision + "post_layernorm.weight")), static_cast<uint16_t*>(param(kVision + "post_layernorm.bias")),
+                        u16(post), f32(mean), f32(inv), kEps, BV * T, VD);
+      } else {
+        kernels::layer_norm_bf16(u16(h), static_cast<uint16_t*>(param(kVision + "post_layernorm.weight")),
+                                 static_cast<uint16_t*>(param(kVision + "post_layernorm.bias")), u16(post), kEps, BV * T, VD);
+      }
     }
     DTensor features = linear_bias(post, kProjector, DV, bias_after_rounding_ && !f32_stream_);
     for (int cam = 0; cam < config_.cameras; ++cam) {
@@ -1751,7 +1795,12 @@ StepOutputs Step::forward(const StepInputs& in, StepState& st, const CaptureFn& 
       const size_t mark = arena_.mark();
       DTensor x_c = gather_block(suffix, blk);
       DTensor gate = alloc(DType::BF16, {B, DE});
-      kernels::ada_rms_norm_bf16(u16(x_c), st.final_modulation[blk], u16(st.final_normed[blk]), u16(gate), kEps, B, S, DE);
+      if (ada_norm_tree_) {
+        DTensor inv = alloc(DType::F32, {B * S});
+        ada_norm_rows(u16(x_c), f32(inv), st.final_modulation[blk], u16(st.final_normed[blk]), u16(gate), B, S, DE, false);
+      } else {
+        kernels::ada_rms_norm_bf16(u16(x_c), st.final_modulation[blk], u16(st.final_normed[blk]), u16(gate), kEps, B, S, DE);
+      }
       // the action head runs in its weights' dtype (suffix_out.to(float32) ahead of an f32 head)
       linear_into(as_dtype(st.final_normed[blk], head_dtype), "model.action_out_proj", true, st.pi[blk]);
       arena_.release(mark);
@@ -1812,7 +1861,7 @@ void Step::backward(const StepInputs& in, const StepState& st, DeviceBuffer& gra
     if (capture) capture("grad.action_out_in." + std::to_string(blk), d_normed);
     DTensor x_c = gather_block(st.suffix_final, blk);
     DTensor inv = alloc(DType::F32, {B * S});
-    kernels::row_inv_rms(u16(x_c), f32(inv), kEps, B * S, DE);
+    row_inv_rms_expert(u16(x_c), f32(inv), B * S, DE, false);
     DTensor d_gate = zeros(DType::BF16, {B, DE});
     DTensor d_mod = alloc(st.final_modulation[blk].dtype, {B, 3 * DE}), d_x = alloc(DType::BF16, {B, S, DE});
     kernels::ada_rms_norm_backward_bf16(u16(x_c), f32(inv), st.final_modulation[blk], u16(d_normed), u16(d_gate), u16(d_x), d_mod, B, S, DE);
@@ -1947,9 +1996,14 @@ void Step::backward(const StepInputs& in, const StepState& st, DeviceBuffer& gra
       kernels::layer_norm_from_stats_f32_to_bf16(f32(tower_out), f32(mean), f32(inv), static_cast<const float*>(param(post_ln_w)),
                                                  static_cast<const float*>(param(post_ln_b)), u16(post), BV * T, VD);
     } else {
-      kernels::row_mean_inv_std(u16(tower_out), f32(mean), f32(inv), kEps, BV * T, VD);
-      kernels::layer_norm_bf16(u16(tower_out), static_cast<uint16_t*>(param(post_ln_w)), static_cast<uint16_t*>(param(post_ln_b)), u16(post), kEps,
-                               BV * T, VD);
+      if (layer_norm_tree_) {
+        layer_norm_rows(u16(tower_out), static_cast<uint16_t*>(param(post_ln_w)), static_cast<uint16_t*>(param(post_ln_b)), u16(post), f32(mean), f32(inv),
+                        kEps, BV * T, VD);
+      } else {
+        kernels::row_mean_inv_std(u16(tower_out), f32(mean), f32(inv), kEps, BV * T, VD);
+        kernels::layer_norm_bf16(u16(tower_out), static_cast<uint16_t*>(param(post_ln_w)), static_cast<uint16_t*>(param(post_ln_b)), u16(post), kEps,
+                                 BV * T, VD);
+      }
     }
     if (!tower_backward_) {  // the projector's weight gradient alone; its input gradient reaches nothing trainable
       linear_backward(post, kProjector, true, d_features, nullptr, false);

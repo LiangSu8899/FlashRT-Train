@@ -192,6 +192,9 @@ class Step {
   static bool default_gated_residual_one_rounding();
   static bool default_bias_after_rounding();
   static bool default_action_in_rounded();
+  static bool default_layer_norm_tree();
+  static bool default_rms_norm_tree();
+  static bool default_ada_norm_tree();
 
   // Host part of a step: resets `state`, reads the token ids (synchronizes) and fills the inputs derived on the host (time
   // embeddings, text-embedding backward indices and, with `tables`, attention masks and RoPE tables) through queued
@@ -289,6 +292,17 @@ class Step {
   bool gated_residual_one_rounding_ = default_gated_residual_one_rounding();  // bf16(x + y * gate), one rounding (FRT_TRAIN_GATED_RESIDUAL=one)
   bool bias_after_rounding_ = default_bias_after_rounding();  // SigLIP's and the projector's biases after the product's rounding (FRT_TRAIN_LINEAR_BIAS=rounded)
   bool action_in_rounded_ = default_action_in_rounded();  // the action projection: product, rounding, bias, rounding (FRT_TRAIN_ACTION_IN=rounded)
+  bool layer_norm_tree_ = default_layer_norm_tree();  // SigLIP's LayerNorm in the tree form (FRT_TRAIN_LAYER_NORM=tree)
+  bool rms_norm_tree_ = default_rms_norm_tree();      // the language model's RMS norm in the tree form (FRT_TRAIN_RMS_NORM=tree)
+  bool ada_norm_tree_ = default_ada_norm_tree();      // the action expert's adaptive norm in the tree form (FRT_TRAIN_ADA_NORM=tree)
+  // The bf16 norms in the step's form, with the statistics the backward reads (the kernels' signatures).
+  void layer_norm_rows(const uint16_t* x, const uint16_t* weight, const uint16_t* bias, uint16_t* out, float* mean, float* inv, float eps,
+                       int64_t rows, int64_t dim);
+  void rms_norm_rows(const uint16_t* x, const DTensor& weight, uint16_t* out, float* inv, float eps, int64_t rows, int64_t dim);
+  // after_projection: the norm that reads the action projection's output (the first of an evaluation)
+  void ada_norm_rows(const uint16_t* x, float* inv, const DTensor& modulation, uint16_t* out, uint16_t* gate_out, int64_t batch, int64_t len,
+                     int64_t dim, bool after_projection);
+  void row_inv_rms_expert(const uint16_t* x, float* inv, int64_t rows, int64_t dim, bool after_projection);
   // The action projection of x (in the layer's dtype) into the expert's bf16 stream, in the step's form.
   DTensor action_in(const DTensor& x);
   // A bf16 linear with its bias: in the product's epilogue, or (bias_late) added to the product rounded to bf16.

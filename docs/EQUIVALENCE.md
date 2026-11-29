@@ -347,6 +347,28 @@ checked against a host evaluation of the stated arithmetic
   the weight is rounded to bf16, the bias is added in fp32 and the sum is
   rounded to bf16 again, in the layer's own dtype (fp32 under the openpi
   profiles). The backward is unchanged.
+- **The normalizations**, a setting each: SigLIP's LayerNorm
+  (`FRT_TRAIN_LAYER_NORM=tree`), the language model's RMS norm
+  (`FRT_TRAIN_RMS_NORM=tree`) and the action expert's adaptive RMS norm
+  (`FRT_TRAIN_ADA_NORM=tree`); `chunks`, the default, is the engine's own
+  order (sums over fixed chunks combined in chunk order, a division and a
+  square root rounded to nearest). In the tree form a row's sums are those
+  of 256 lanes combined as a tree (`kernels::row_inv_rms_tree`,
+  `row_mean_inv_std_tree`), the mean and the inverse deviation come from the
+  device's approximate reciprocal and reciprocal square root with eps fused
+  into the root's argument, and the applies are written as the fmas they
+  are (`fma(inv * (x - mean), w, b)`, `fma(x * inv, 1 + scale, shift)`; the
+  RMS norm's `x * inv * (1 + w)` is the same product in both forms, with
+  `1 + w` in fp32). The epsilon stays the model's (1e-6). The adaptive norm
+  that follows the action projection takes its lanes' elements four at a
+  time, every other norm two at a time, as the pipeline's kernels do. The
+  statistics the backward reads (mean, inverse deviation, inverse rms) are
+  the forward's, and a row's result depends on its row alone. A host does
+  not reproduce the two approximate instructions bit for bit: the kernels'
+  test checks the sums' order and the applies bit for bit and bounds the two
+  instructions. With the adaptive norm in this form the policy schedule's
+  evaluations run call by call (the fused boundary computes the chunk
+  order).
 
 ## Partial-parameter forms
 
