@@ -1,6 +1,6 @@
 // The normalizations' and the reductions' speed settings (native/targets/<target>/target.h): each schedule of the
 // kernels against a host evaluation of the stated arithmetic, bit for bit, under whatever values the environment sets
-// (FRT_TRAIN_COL_COMBINE). Run it once per value: every run must pass, so every schedule gives the same bits. Each
+// (FRT_TRAIN_COL_COMBINE, FRT_TRAIN_NORM_VECTORS). Run it once per value: every run must pass, so every schedule gives the same bits. Each
 // check has a control, a host evaluation of a neighbouring arithmetic (another order of the sums), which must differ
 // from the kernel's result.
 #include <algorithm>
@@ -148,15 +148,182 @@ void test_norm_weight_grads(int64_t rows, int64_t dim) {
   expect("layer_norm_backward db (f32)" + shape, download<float>(dgb, dim), gb, gb_c);
 }
 
+// ---- the normalizations' elementwise halves: the stated element arithmetic ----
+// Every apply and input gradient against the host's evaluation of its expression with its rounding points; the
+// control is the same expression rounded elsewhere (another association or contraction). `offset` moves the
+// activations off 16-byte alignment and an odd `dim` off whole vectors: the scalar kernels.
+struct Shape {
+  int64_t rows, dim, offset;
+  std::string str() const {
+    return " rows=" + std::to_string(rows) + " dim=" + std::to_string(dim) + (offset ? " unaligned" : "");
+  }
+};
+
+std::vector<float> row_values(int64_t rows, float base, float step, int period) {
+  std::vector<float> v(rows);
+  for (int64_t r = 0; r < rows; ++r) v[r] = base + step * static_cast<float>(r % period);
+  return v;
+}
+
+std::vector<uint16_t> tail(const Dev& d, int64_t offset, int64_t n) {
+  std::vector<uint16_t> all(n + offset);
+  copy_device_to_host(all.data(), const_cast<Dev&>(d).buf.data(), all.size() * 2);
+  return {all.begin() + offset, all.end()};
+}
+
+void test_applies(const Shape& sh) {
+  const int64_t rows = sh.rows, dim = sh.dim, off = sh.offset, n = rows * dim;
+  const auto xb = random_bf16(n + off, 2.0f), wb = random_bf16(dim, 0.5f), bb = random_bf16(dim, 0.5f);
+  const auto xf = to_f32(xb), wf = to_f32(wb), bf = to_f32(bb);
+  const int64_t batch = 3, len = rows / batch;
+  const auto mb = random_bf16(batch * 3 * dim, 0.5f);
+  const auto mf = to_f32(mb);
+  const auto inv = row_values(rows, 0.37f, 0.013f, 11), mean = row_values(rows, -0.21f, 0.017f, 7);
+  Dev dxb = upload(xb), dxf = upload(xf), dwb = upload(wb), dwf = upload(wf), dbb = upload(bb), dbf = upload(bf), dmb = upload(mb), dmf = upload(mf);
+  Dev dinv = upload(inv), dmean = upload(mean), out((n + off) * 2), gate(batch * dim * 2);
+  const uint16_t* x = dxb.as<uint16_t>() + off;
+  uint16_t* o = out.as<uint16_t>() + off;
+  std::vector<uint16_t> ref(n), control(n);
+  const auto X = [&](int64_t i) { return L(xb[off + i]); };
+
+  // the RMS norm, bf16 and fp32 weights (the bf16 activations) and the fp32 activations: bf16((x * inv) * (1 + w))
+  for (int form = 0; form < 3; ++form) {
+    if (form == 0) kernels::rms_norm_from_inv_bf16(x, dinv.as<float>(), DTensor{dwb.as<uint16_t>(), {dim}, DType::BF16}, o, rows, dim);
+    if (form == 1) kernels::rms_norm_from_inv_bf16(x, dinv.as<float>(), DTensor{dwf.as<float>(), {dim}, DType::F32}, o, rows, dim);
+    if (form == 2) kernels::rms_norm_from_inv_f32_to_bf16(dxf.as<float>() + off, dinv.as<float>(), dwf.as<float>(), o, rows, dim);
+    for (int64_t i = 0; i < n; ++i) {
+      const float xv = X(i), r = inv[i / dim], w = wf[i % dim];
+      ref[i] = f32_to_bf16((xv * r) * (1.0f + w));
+      control[i] = f32_to_bf16(xv * (r * (1.0f + w)));
+    }
+    const char* names[] = {"rms_norm_from_inv bf16 weight", "rms_norm_from_inv f32 weight", "rms_norm_from_inv f32 rows"};
+    expect(names[form] + sh.str(), tail(out, off, n), ref, control);
+  }
+
+  // LayerNorm, bf16 and fp32 activations: bf16(fma((x - mean) * inv, w, b))
+  for (int form = 0; form < 2; ++form) {
+    if (form == 0) kernels::layer_norm_from_stats_bf16(x, dmean.as<float>(), dinv.as<float>(), dwb.as<uint16_t>(), dbb.as<uint16_t>(), o, rows, dim);
+    if (form == 1)
+      kernels::layer_norm_from_stats_f32_to_bf16(dxf.as<float>() + off, dmean.as<float>(), dinv.as<float>(), dwf.as<float>(), dbf.as<float>(), o, rows, dim);
+    for (int64_t i = 0; i < n; ++i) {
+      const int64_t r = i / dim, d = i % dim;
+      const float h = (X(i) - mean[r]) * inv[r];
+      ref[i] = f32_to_bf16(std::fma(h, wf[d], bf[d]));
+      control[i] = f32_to_bf16(h * wf[d] + bf[d]);
+    }
+    expect(std::string(form ? "layer_norm_from_stats f32 rows" : "layer_norm_from_stats bf16") + sh.str(), tail(out, off, n), ref, control);
+  }
+
+  // the adaptive RMS norm, bf16 and fp32 modulations: bf16(fma(x * inv, 1 + scale, shift))
+  for (int form = 0; form < 2; ++form) {
+    const DTensor mod = form ? DTensor{dmf.as<float>(), {batch, 3 * dim}, DType::F32} : DTensor{dmb.as<uint16_t>(), {batch, 3 * dim}, DType::BF16};
+    kernels::ada_rms_norm_from_inv_bf16(x, dinv.as<float>(), mod, o, gate.as<uint16_t>(), batch, len, dim);
+    const int64_t m = batch * len * dim;
+    std::vector<uint16_t> ref_a(m), control_a(m);
+    for (int64_t i = 0; i < m; ++i) {
+      const int64_t r = i / dim, d = i % dim, b = r / len;
+      const float h = X(i) * inv[r], sc = mf[b * 3 * dim + d], sh_ = mf[b * 3 * dim + dim + d];
+      ref_a[i] = f32_to_bf16(std::fma(h, 1.0f + sc, sh_));
+      control_a[i] = f32_to_bf16(h * (1.0f + sc) + sh_);
+    }
+    expect(std::string(form ? "ada_rms_norm_from_inv f32 modulation" : "ada_rms_norm_from_inv bf16 modulation") + sh.str(), tail(out, off, m), ref_a,
+           control_a);
+  }
+}
+
+// The input gradients, the row sums from the kernels' reductions in chunk order.
+void test_input_grads(const Shape& sh) {
+  const int64_t rows = sh.rows, dim = sh.dim, off = sh.offset, n = rows * dim;
+  // The output gradient near a multiple of the input and the statistics the rows' own: the two terms of each gradient
+  // nearly cancel, where a rounding point shows past bf16.
+  const auto xb = random_bf16(n + off, 2.0f), noise = random_bf16(n + off, 0.02f), wb = random_bf16(dim, 0.05f);
+  std::vector<uint16_t> dyb(n + off);
+  for (int64_t i = 0; i < n + off; ++i) dyb[i] = f32_to_bf16(0.5f * L(xb[i]) + L(noise[i]));
+  const auto wf = to_f32(wb);
+  std::vector<uint16_t> wl(dim);  // LayerNorm's weight near 1 (the RMS norms' 1 + w is)
+  for (int64_t d = 0; d < dim; ++d) wl[d] = f32_to_bf16(1.0f + L(wb[d]));
+  const auto wlf = to_f32(wl);
+  const int64_t batch = 3, len = rows / batch;
+  const auto mb = random_bf16(batch * 3 * dim, 0.05f), gg = random_bf16(batch * dim, 0.1f);
+  const auto mf = to_f32(mb);
+  std::vector<float> inv(rows), mean(rows), inv_c(rows);
+  for (int64_t r = 0; r < rows; ++r) {
+    double s1 = 0.0, s2 = 0.0;
+    for (int64_t d = 0; d < dim; ++d) {
+      const double v = L(xb[off + r * dim + d]);
+      s1 += v;
+      s2 += v * v;
+    }
+    mean[r] = static_cast<float>(s1 / dim);
+    inv[r] = static_cast<float>(1.0 / std::sqrt(s2 / dim + 1e-6));                                 // the RMS norms'
+    inv_c[r] = static_cast<float>(1.0 / std::sqrt(s2 / dim - (s1 / dim) * (s1 / dim) + 1e-6));  // LayerNorm's
+  }
+  Dev dxb = upload(xb), ddy = upload(dyb), dwb = upload(wb), dwl = upload(wl), dwf = upload(wf), dmb = upload(mb), dmf = upload(mf), dgg = upload(gg);
+  Dev dinv = upload(inv), dinvc = upload(inv_c), dmean = upload(mean), gx((n + off) * 2), gw(dim * 4), gb(dim * 4), gm(batch * 3 * dim * 4);
+  const uint16_t* x = dxb.as<uint16_t>() + off;
+  const uint16_t* dy = ddy.as<uint16_t>() + off;
+  uint16_t* g_x = gx.as<uint16_t>() + off;
+  const auto X = [&](int64_t i) { return L(xb[off + i]); };
+  const auto DY = [&](int64_t i) { return L(dyb[off + i]); };
+
+  // the RMS norms: dx = fma(r, g, -(coef * x)), coef = ((r * r * r) / dim) * sum(g * x), g = dy * (1 + s)
+  for (int form = 0; form < 3; ++form) {  // fp32 weight; the adaptive norm with a bf16 and an fp32 modulation
+    if (form == 0)
+      kernels::rms_norm_backward_bf16(x, dinv.as<float>(), DTensor{dwf.as<float>(), {dim}, DType::F32}, dy, g_x, DTensor{gw.as<float>(), {dim}, DType::F32},
+                                      rows, dim, false);
+    if (form == 1)
+      kernels::ada_rms_norm_backward_bf16(x, dinv.as<float>(), DTensor{dmb.as<uint16_t>(), {batch, 3 * dim}, DType::BF16}, dy, dgg.as<uint16_t>(), g_x,
+                                          DTensor{gm.as<uint16_t>(), {batch, 3 * dim}, DType::BF16}, batch, len, dim);
+    if (form == 2)
+      kernels::ada_rms_norm_backward_bf16(x, dinv.as<float>(), DTensor{dmf.as<float>(), {batch, 3 * dim}, DType::F32}, dy, dgg.as<uint16_t>(), g_x,
+                                          DTensor{gm.as<float>(), {batch, 3 * dim}, DType::F32}, batch, len, dim);
+    const int64_t used = form ? batch * len : rows;
+    std::vector<uint16_t> ref(used * dim), control(used * dim);
+    for (int64_t r = 0; r < used; ++r) {
+      const auto S = [&](int64_t d) { return form ? mf[(r / len) * 3 * dim + d] : wf[d]; };
+      const auto G = [&](int64_t d) { return DY(r * dim + d) * (1.0f + S(d)); };
+      const float sum_gx = chunked(dim, [&](int64_t d, float acc) { return std::fma(G(d), X(r * dim + d), acc); });
+      const float rr = inv[r], coef = ((rr * rr * rr) / static_cast<float>(dim)) * sum_gx;
+      for (int64_t d = 0; d < dim; ++d) {
+        ref[r * dim + d] = f32_to_bf16(std::fma(rr, G(d), -(coef * X(r * dim + d))));
+        control[r * dim + d] = f32_to_bf16(std::fma(-coef, X(r * dim + d), rr * G(d)));
+      }
+    }
+    const char* names[] = {"rms_norm_backward dx f32 weight", "ada_rms_norm_backward dx bf16 modulation", "ada_rms_norm_backward dx f32 modulation"};
+    expect(names[form] + sh.str(), tail(gx, off, used * dim), ref, control);
+  }
+
+  // LayerNorm: dx = inv * fma(-x_hat, mean_gx, g - mean_g), g = dy * w, x_hat = (x - mean) * inv
+  kernels::layer_norm_backward_bf16(x, dmean.as<float>(), dinvc.as<float>(), dwl.as<uint16_t>(), dy, g_x, gw.as<uint16_t>(), gb.as<uint16_t>(), rows, dim,
+                                    false);
+  std::vector<uint16_t> ref(n), control(n);
+  for (int64_t r = 0; r < rows; ++r) {
+    const auto G = [&](int64_t d) { return DY(r * dim + d) * wlf[d]; };
+    const auto XH = [&](int64_t d) { return (X(r * dim + d) - mean[r]) * inv_c[r]; };
+    const float sum_g = chunked(dim, [&](int64_t d, float acc) { return acc + G(d); });
+    const float sum_gx = chunked(dim, [&](int64_t d, float acc) { return std::fma(G(d), XH(d), acc); });
+    const float mean_g = sum_g / static_cast<float>(dim), mean_gx = sum_gx / static_cast<float>(dim);
+    for (int64_t d = 0; d < dim; ++d) {
+      ref[r * dim + d] = f32_to_bf16(inv_c[r] * std::fma(-XH(d), mean_gx, G(d) - mean_g));
+      control[r * dim + d] = f32_to_bf16(inv_c[r] * (G(d) - mean_g - XH(d) * mean_gx));
+    }
+  }
+  expect("layer_norm_backward dx" + sh.str(), tail(gx, off, n), ref, control);
+}
+
 }  // namespace
 
 int main() {
-  for (const char* v : {"FRT_TRAIN_COL_COMBINE"}) std::printf("%s=%s\n", v, std::getenv(v) ? std::getenv(v) : "(the target's)");
+  for (const char* v : {"FRT_TRAIN_COL_COMBINE", "FRT_TRAIN_NORM_VECTORS"}) std::printf("%s=%s\n", v, std::getenv(v) ? std::getenv(v) : "(the target's)");
   test_column_sums(1024, 1152);
   test_column_sums(8200, 1000);  // three tiles of chunks, the last part of one; a last block of 8 columns
   test_column_sums(300, 37);
   test_norm_weight_grads(4500, 1152);
   test_norm_weight_grads(3000, 72);
+  for (const Shape& sh : {Shape{300, 2048, 0}, Shape{99, 1152, 0}, Shape{48, 1024, 0}, Shape{99, 1152, 1}, Shape{30, 1030, 0}}) {
+    test_applies(sh);
+    test_input_grads(sh);
+  }
   std::printf("%s\n", failures ? "FAILED" : "all passed");
   return failures ? 1 : 0;
 }

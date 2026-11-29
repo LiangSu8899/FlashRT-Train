@@ -35,6 +35,7 @@ inline constexpr int64_t kGemmReferenceBatch = 8;            // and its batch, f
 
 // ---- the reductions' and the normalizations' schedules (kernels/common.cuh, kernels/norm.cu) ----
 // Speed only, the same bits: each value is another schedule of the same operations in the same order.
+inline constexpr bool kNormVectors = false;      // the normalizations' elementwise halves (applies from the statistics, input gradients) 8 elements a thread where the shapes allow (FRT_TRAIN_NORM_VECTORS=8|1; not timed on this class)
 inline constexpr bool kColCombineBlock = false;  // a column reduction's chunk partials combined by a block per 32 columns from shared memory, or a thread per column (FRT_TRAIN_COL_COMBINE=block|thread; not timed on this class)
 
 }  // namespace flashrt_train::target

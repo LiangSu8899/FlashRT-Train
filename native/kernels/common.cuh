@@ -272,6 +272,12 @@ inline bool target_setting(const char* variable, bool fallback, const char* on, 
   throw std::runtime_error(std::string(variable) + " must be " + on + " or " + off);
 }
 
+// The normalizations' elementwise halves 8 elements a thread where the shapes allow (FRT_TRAIN_NORM_VECTORS=8|1).
+inline bool norm_vectors_setting() {
+  static const bool on = target_setting("FRT_TRAIN_NORM_VECTORS", target::kNormVectors, "8", "1");
+  return on;
+}
+
 inline bool col_combine_block_setting() {
   static const bool on = target_setting("FRT_TRAIN_COL_COMBINE", target::kColCombineBlock, "block", "thread");
   return on;
