@@ -394,6 +394,20 @@ __global__ void k_rms_norm_from_inv(const X* x, const float* inv, const W* weigh
   out[i] = bf16_store(load_f32(x[i]) * inv[i / dim] * (1.0f + load_f32(weight[i % dim])));
 }
 
+// bf16 x and fp32 weight, 8 elements a thread (dim % 8 == 0): each element's arithmetic as k_rms_norm_from_inv's.
+__global__ void k_rms_norm_from_inv_vec_wf32(const uint16_t* x, const float* inv, const float* weight, uint16_t* out, int64_t dim, int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  const int64_t i = j * 8;
+  const float scale = inv[i / dim];
+  float v[8], w[8];
+  Vec16<uint16_t>::load(x + i, v);
+  Vec16<float>::load(weight + i % dim, w);
+  Vec16<float>::load(weight + i % dim + 4, w + 4);
+  for (int k = 0; k < 8; ++k) v[k] = v[k] * scale * (1.0f + w[k]);
+  Vec16<uint16_t>::store(out + i, v);
+}
+
 // bf16 x and weight by 16-byte vectors (dim % 8 == 0).
 __global__ void k_rms_norm_from_inv_vec(const uint16_t* x, const float* inv, const uint16_t* weight, uint16_t* out, int64_t dim, int64_t vectors) {
   const int64_t j = FRT_INDEX();
@@ -677,6 +691,10 @@ void rms_norm_from_inv_f32_to_bf16(const float* x, const float* inv, const float
 void rms_norm_from_inv_bf16(const uint16_t* x, const float* inv, const DTensor& weight, uint16_t* out, int64_t rows, int64_t dim) {
   require_param_dtype(weight, "rms_norm weight");
   if (weight.dtype == DType::F32) {
+    if (dim % 8 == 0 && aligned_to(x, 16) && aligned_to(weight.as<float>(), 16) && aligned_to(out, 16)) {
+      FRT_LAUNCH(k_rms_norm_from_inv_vec_wf32, rows * dim / 8, x, inv, weight.as<float>(), out, dim);
+      return;
+    }
     FRT_LAUNCH(k_rms_norm_from_inv<float>, rows * dim, x, inv, weight.as<float>(), out, dim);
   } else {
     rms_norm_from_inv_bf16(x, inv, weight.as<const uint16_t>(), out, rows, dim);  // the vector path when the shapes allow
