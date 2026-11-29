@@ -364,21 +364,23 @@ void Step::policy_prefix(const StepInputs& in, PolicyState& ps, PolicyTables* ta
       for (int64_t q = 0; q < R; ++q) std::copy_n(rows + q * K_A, K_A, host_p.data() + (b * R + q) * K_P);
       for (int64_t q = 0; q < S; ++q) std::copy_n(rows + (P + q) * K_A, K_A, host_s.data() + (b * S + q) * K_P);
     }
-    // a token's table row depends on its position alone: one row per position, computed once, gathered per sample
-    if (static_cast<int64_t>(policy_rope_cos_.size()) < K_A * HD) {
-      std::vector<int64_t> every(K_A);
-      std::iota(every.begin(), every.end(), int64_t{0});
-      policy_rope_cos_.assign(static_cast<size_t>(K_A * HD), 0);
-      policy_rope_sin_.assign(static_cast<size_t>(K_A * HD), 0);
-      fill_rope_tables(every, 1, K_A, 0, K_A, policy_rope_cos_.data(), policy_rope_sin_.data(), rope_phase_f64_);
+    // a token's table row depends on its position alone: one row per position, computed once, gathered per sample.
+    // The positions run from -1 (the padding before a sample's first real token, an absent first camera: the training
+    // forward's tables hold that position's row there too).
+    if (static_cast<int64_t>(policy_rope_cos_.size()) < (K_A + 1) * HD) {
+      std::vector<int64_t> every(K_A + 1);
+      std::iota(every.begin(), every.end(), int64_t{-1});
+      policy_rope_cos_.assign(static_cast<size_t>((K_A + 1) * HD), 0);
+      policy_rope_sin_.assign(static_cast<size_t>((K_A + 1) * HD), 0);
+      fill_rope_tables(every, 1, K_A + 1, 0, K_A + 1, policy_rope_cos_.data(), policy_rope_sin_.data(), rope_phase_f64_);
     }
     std::vector<uint16_t> cos_host(static_cast<size_t>(B * K_A * HD)), sin_host(cos_host.size());  // [B, prefix + suffix, HD]
     for (int64_t b = 0; b < B; ++b) {
       for (int64_t t = 0; t < K_A; ++t) {
         const int64_t pos = positions[b * K_A + t];
-        if (pos < 0 || pos >= K_A) throw std::runtime_error("policy schedule: position id outside the table");
-        std::copy_n(policy_rope_cos_.data() + pos * HD, HD, cos_host.data() + (b * K_A + t) * HD);
-        std::copy_n(policy_rope_sin_.data() + pos * HD, HD, sin_host.data() + (b * K_A + t) * HD);
+        if (pos < -1 || pos >= K_A) throw std::runtime_error("policy schedule: position id outside the table");
+        std::copy_n(policy_rope_cos_.data() + (pos + 1) * HD, HD, cos_host.data() + (b * K_A + t) * HD);
+        std::copy_n(policy_rope_sin_.data() + (pos + 1) * HD, HD, sin_host.data() + (b * K_A + t) * HD);
       }
     }
     if (tables) {  // kept on the device for the calls that share these masks

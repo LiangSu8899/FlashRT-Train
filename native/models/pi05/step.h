@@ -396,7 +396,7 @@ class Step {
                            JointCache* keep = nullptr);
   void policy_allocate(int64_t batch, PolicyState& policy, bool zero_keys = true);  // the state's tensors (keys and values zeroed)
   bool policy_fused_ = default_policy_fused();  // rollouts through the fused boundaries (FRT_TRAIN_POLICY_FUSED=0: the unfused calls)
-  std::vector<uint16_t> policy_rope_cos_, policy_rope_sin_;  // host: the rotary table row of every position [positions, 256]
+  std::vector<uint16_t> policy_rope_cos_, policy_rope_sin_;  // host: the rotary table row of every position from -1 [positions + 1, 256]
   void* param(const std::string& name) const;
   uint16_t* grad(const std::string& name) const;
   DTensor param_tensor(const std::string& name) const;  // with the parameter's shape and dtype
