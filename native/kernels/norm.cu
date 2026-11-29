@@ -766,4 +766,143 @@ void layer_norm_f32_to_bf16(const float* x, const float* weight, const float* bi
   row_mean_inv_std_f32(x, mean, inv, eps, rows, dim);
   layer_norm_from_stats_f32_to_bf16(x, mean, inv, weight, bias, out, rows, dim);
 }
+// ---- row statistics in the order of a 256-lane tree ---------------------------------------------------------------
+// The form a native inference pipeline's norms compute. One block of 256 lanes per row. The row is cut into runs of
+// `run` elements; run i belongs to lane i mod 256, and a lane adds the terms of a run together before it adds them to
+// its partial, its runs in ascending order. The lanes' partials are summed as a tree: within a warp lane i takes lane
+// i + 16, then i + 8, i + 4, i + 2 and i + 1, and the eight warp sums are summed the same way. The mean of a sum is
+// the device's approximate reciprocal of dim / 4 times a quarter of the sum, and the inverse deviation the device's
+// approximate reciprocal square root, with eps fused into its argument. Every operation is flush-to-zero. A row's
+// result depends on that row alone.
+namespace {
+
+constexpr int kTreeLanes = 256, kTreeWarps = kTreeLanes / 32;
+
+__device__ __forceinline__ float tree_sum(float v, float* shared) {
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  for (int step = 16; step > 0; step >>= 1) v = add_ftz(v, __shfl_down_sync(0xffffffffu, v, step));
+  if (lane == 0) shared[warp] = v;
+  __syncthreads();
+  v = threadIdx.x < kTreeWarps ? shared[threadIdx.x] : 0.0f;
+  if (warp == 0)
+    for (int step = 16; step > 0; step >>= 1) v = add_ftz(v, __shfl_down_sync(0xffffffffu, v, step));
+  if (threadIdx.x == 0) shared[kTreeWarps] = v;
+  __syncthreads();
+  return shared[kTreeWarps];
+}
+
+__device__ __forceinline__ int64_t tree_row() { return static_cast<int64_t>(blockIdx.y) * gridDim.x + blockIdx.x; }
+
+// inv = rsqrt(mean(x^2) + eps). A run's term: the first element's square, then fma(e, e, term) for the others.
+__global__ void k_row_inv_rms_tree(const uint16_t* x, float* inv, float* sums, float eps, int64_t rows, int64_t dim, int run) {
+  __shared__ float shared[kTreeWarps + 1];
+  const int64_t r = tree_row();
+  if (r >= rows) return;
+  const uint16_t* row = x + r * dim;
+  const int runs = static_cast<int>(dim / run);
+  float partial = 0.0f;
+  for (int i = threadIdx.x; i < runs; i += kTreeLanes) {
+    const float first = bf16_load(row[static_cast<int64_t>(i) * run]);
+    float term = mul_ftz(first, first);
+    for (int k = 1; k < run; ++k) {
+      const float e = bf16_load(row[static_cast<int64_t>(i) * run + k]);
+      term = fma_ftz(e, e, term);
+    }
+    partial = add_ftz(partial, term);
+  }
+  const float sum = tree_sum(partial, shared);
+  if (threadIdx.x == 0) {
+    const float rcp = rcp_approx_ftz(mul_ftz(static_cast<float>(dim), 0.25f));
+    inv[r] = rsqrt_approx_ftz(fma_ftz(rcp, mul_ftz(sum, 0.25f), eps));
+    if (sums) sums[r] = sum;
+  }
+}
+
+// mean and inv = rsqrt(mean((x - mean)^2) + eps) over pairs of elements: a pair's sum, and for the centered squares
+// fma(d0, d0, d1 * d1) with d = x - mean.
+__global__ void k_row_mean_inv_std_tree(const uint16_t* x, float* mean, float* inv, float* sums, float eps, int64_t rows, int64_t dim) {
+  __shared__ float shared[kTreeWarps + 1];
+  const int64_t r = tree_row();
+  if (r >= rows) return;
+  const uint16_t* row = x + r * dim;
+  const int pairs = static_cast<int>(dim / 2);
+  float partial = 0.0f;
+  for (int i = threadIdx.x; i < pairs; i += kTreeLanes) partial = add_ftz(partial, add_ftz(bf16_load(row[2 * i]), bf16_load(row[2 * i + 1])));
+  const float sum = tree_sum(partial, shared);
+  const float rcp = rcp_approx_ftz(mul_ftz(static_cast<float>(dim), 0.25f));
+  const float m = mul_ftz(rcp, mul_ftz(sum, 0.25f));
+  float centered = 0.0f;
+  for (int i = threadIdx.x; i < pairs; i += kTreeLanes) {
+    const float d0 = sub_ftz(bf16_load(row[2 * i]), m), d1 = sub_ftz(bf16_load(row[2 * i + 1]), m);
+    centered = add_ftz(centered, fma_ftz(d0, d0, mul_ftz(d1, d1)));
+  }
+  const float centered_sum = tree_sum(centered, shared);
+  if (threadIdx.x == 0) {
+    mean[r] = m;
+    inv[r] = rsqrt_approx_ftz(fma_ftz(rcp, mul_ftz(centered_sum, 0.25f), eps));
+    if (sums) {
+      sums[2 * r] = sum;
+      sums[2 * r + 1] = centered_sum;
+    }
+  }
+}
+
+// out = fma(inv * (x - mean), weight, bias), one rounding to bf16.
+__global__ void k_layer_norm_fma_from_stats(const uint16_t* x, const float* mean, const float* inv, const uint16_t* weight, const uint16_t* bias,
+                                            uint16_t* out, int64_t dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t r = i / dim, d = i % dim;
+  out[i] = bf16_store(fma_ftz(mul_ftz(inv[r], sub_ftz(bf16_load(x[i]), mean[r])), bf16_load(weight[d]), bf16_load(bias[d])));
+}
+
+// out = fma(x * inv, 1 + scale, shift), one rounding to bf16; the modulation's rows are [scale | shift | gate].
+template <typename M>
+__global__ void k_ada_rms_norm_fma_from_inv(const uint16_t* x, const float* inv, const M* modulation, uint16_t* out, int64_t len, int64_t dim,
+                                            int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t r = i / dim, d = i % dim;
+  const M* mod = modulation + (r / len) * 3 * dim;
+  out[i] = bf16_store(fma_ftz(mul_ftz(bf16_load(x[i]), inv[r]), add_ftz(1.0f, load_f32(mod[d])), load_f32(mod[dim + d])));
+}
+
+template <typename Kernel, typename... Args>
+void launch_tree(const char* name, Kernel kernel, int64_t rows, int64_t dim, int run, Args... args) {
+  if (rows <= 0) return;
+  if (dim <= 0 || run <= 0 || dim % run != 0) throw std::runtime_error(std::string(name) + ": the row must be whole runs");
+  const int64_t grid_y = (rows + kMaxGrid - 1) / kMaxGrid;
+  const ::flashrt_train::profile::Scope scope("op:", name, rows * dim);
+  kernel<<<dim3(static_cast<unsigned>(std::min<int64_t>(rows, kMaxGrid)), static_cast<unsigned>(grid_y)), kTreeLanes, 0,
+           static_cast<cudaStream_t>(::flashrt_train::compute_stream())>>>(args...);
+  check_launch(name);
+}
+
+}  // namespace
+
+void row_inv_rms_tree(const uint16_t* x, float* inv, float eps, int64_t rows, int64_t dim, int run, float* sums) {
+  launch_tree("row_inv_rms_tree", k_row_inv_rms_tree, rows, dim, run, x, inv, sums, eps, rows, dim, run);
+}
+
+void row_mean_inv_std_tree(const uint16_t* x, float* mean, float* inv, float eps, int64_t rows, int64_t dim, float* sums) {
+  launch_tree("row_mean_inv_std_tree", k_row_mean_inv_std_tree, rows, dim, 2, x, mean, inv, sums, eps, rows, dim);
+}
+
+void layer_norm_fma_from_stats_bf16(const uint16_t* x, const float* mean, const float* inv, const uint16_t* weight, const uint16_t* bias,
+                                    uint16_t* out, int64_t rows, int64_t dim) {
+  FRT_LAUNCH(k_layer_norm_fma_from_stats, rows * dim, x, mean, inv, weight, bias, out, dim);
+}
+
+void ada_rms_norm_fma_from_inv_bf16(const uint16_t* x, const float* inv, const DTensor& modulation, uint16_t* out, uint16_t* gate_out, int64_t batch,
+                                    int64_t len, int64_t dim) {
+  require_param_dtype(modulation, "ada_rms_norm modulation");
+  if (modulation.dtype == DType::F32) {
+    FRT_LAUNCH(k_ada_rms_norm_fma_from_inv<float>, batch * len * dim, x, inv, modulation.as<float>(), out, len, dim);
+    FRT_LAUNCH(k_ada_gate<float>, batch * dim, modulation.as<float>(), gate_out, dim);
+  } else {
+    FRT_LAUNCH(k_ada_rms_norm_fma_from_inv<uint16_t>, batch * len * dim, x, inv, modulation.as<uint16_t>(), out, len, dim);
+    FRT_LAUNCH(k_ada_gate<uint16_t>, batch * dim, modulation.as<uint16_t>(), gate_out, dim);
+  }
+}
+
 }  // namespace flashrt_train::kernels

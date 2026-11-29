@@ -5,6 +5,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <random>
 #include <string>
 #include <vector>
@@ -302,6 +304,158 @@ void test_add_rows_bias() {
   expect(in_place.download() == got, "in place over the stream: the same codes");
 }
 
+// ---- the norms' row statistics as a 256-lane tree ---------------------------------------------------------------
+float sub_ftz(float a, float b) { return ftz(ftz(a) - ftz(b)); }
+
+// The sum of 256 lanes' partials: within a warp lane i takes lane i + 16, then i + 8, i + 4, i + 2, i + 1 (a lane
+// without that neighbour takes itself, and is not read again); the eight warp sums the same way.
+float host_tree(const std::vector<float>& lanes) {
+  const auto fold = [](std::vector<float> v) {
+    for (int step = 16; step > 0; step >>= 1) {
+      std::vector<float> next(32);
+      for (int i = 0; i < 32; ++i) next[i] = add_ftz(v[i], i + step < 32 ? v[i + step] : v[i]);
+      v = next;
+    }
+    return v[0];
+  };
+  std::vector<float> warps(32, 0.0f);
+  for (int w = 0; w < 8; ++w) warps[w] = fold(std::vector<float>(lanes.begin() + 32 * w, lanes.begin() + 32 * (w + 1)));
+  return fold(warps);
+}
+
+// A row's sum of squares in that order (runs of `run`), and in the order of fixed 32-element chunks (the control).
+float host_squares_tree(const uint16_t* row, size_t dim, size_t run) {
+  std::vector<float> lanes(256, 0.0f);
+  for (size_t t = 0; t < 256; ++t)
+    for (size_t i = t; i < dim / run; i += 256) {
+      const float first = bf16_to_f32(row[i * run]);
+      float term = mul_ftz(first, first);
+      for (size_t k = 1; k < run; ++k) term = fma_ftz(bf16_to_f32(row[i * run + k]), bf16_to_f32(row[i * run + k]), term);
+      lanes[t] = add_ftz(lanes[t], term);
+    }
+  return host_tree(lanes);
+}
+float host_squares_chunks(const uint16_t* row, size_t dim) {
+  float total = 0.0f;
+  for (size_t c = 0; c < dim; c += 32) {
+    float acc = 0.0f;
+    for (size_t i = c; i < std::min(dim, c + 32); ++i) acc = std::fma(bf16_to_f32(row[i]), bf16_to_f32(row[i]), acc);
+    total += acc;
+  }
+  return total;
+}
+
+size_t units_apart(float a, float b) {  // units in the last place between two floats of one sign
+  int32_t x, y;
+  std::memcpy(&x, &a, 4);
+  std::memcpy(&y, &b, 4);
+  return static_cast<size_t>(std::abs(static_cast<int64_t>(x) - static_cast<int64_t>(y)));
+}
+
+void test_row_inv_rms_tree() {
+  struct Shape {
+    size_t rows, dim, run;
+  };
+  for (const Shape& sh : {Shape{211, 2048, 2}, Shape{50, 1024, 2}, Shape{50, 1024, 4}}) {
+    auto x = activations(sh.rows * sh.dim, 3.0f, 51 + sh.dim + sh.run);
+    for (size_t i = 0; i < x.size(); i += 61) x[i] = f32_to_bf16(bf16_to_f32(x[i]) * 90.0f);  // massive channels
+    const Dev<uint16_t> dx(x);
+    Dev<float> inv(sh.rows), sums(sh.rows);
+    const float eps = 1e-6f;
+    kernels::row_inv_rms_tree(dx.ptr(), inv.ptr(), eps, static_cast<int64_t>(sh.rows), static_cast<int64_t>(sh.dim), static_cast<int>(sh.run), sums.ptr());
+    const auto got_sum = sums.download(), got_inv = inv.download();
+    size_t order = 0, chunk_order = 0, far = 0;
+    for (size_t r = 0; r < sh.rows; ++r) {
+      order += got_sum[r] != host_squares_tree(x.data() + r * sh.dim, sh.dim, sh.run);
+      chunk_order += got_sum[r] != host_squares_chunks(x.data() + r * sh.dim, sh.dim);
+      const double want = 1.0 / std::sqrt(static_cast<double>(got_sum[r]) / static_cast<double>(sh.dim) + static_cast<double>(eps));
+      far += units_apart(got_inv[r], static_cast<float>(want)) > 4;
+    }
+    const std::string tag = " (dim " + std::to_string(sh.dim) + ", runs of " + std::to_string(sh.run) + ")";
+    expect(order == 0, "row_inv_rms_tree: the row sums in the tree's order, bit for bit, " + std::to_string(order) + " of " + std::to_string(sh.rows) + " rows differ" + tag);
+    expect(chunk_order > 0, "control: the order of fixed chunks gives another sum for " + std::to_string(chunk_order) + " rows" + tag);
+    expect(far == 0, "the approximate reciprocal square root within 4 units of 1 / sqrt(sum / dim + eps): " + std::to_string(far) + " rows beyond" + tag);
+    // a row alone is its row in the batch
+    Dev<float> alone(1);
+    const size_t r = sh.rows / 2;
+    kernels::row_inv_rms_tree(dx.ptr() + r * sh.dim, alone.ptr(), eps, 1, static_cast<int64_t>(sh.dim), static_cast<int>(sh.run));
+    expect(alone.download()[0] == got_inv[r], "a row alone is the same bits as in the batch" + tag);
+  }
+}
+
+void test_layer_norm_tree() {
+  const size_t rows = 300, dim = 1152;
+  auto x = activations(rows * dim, 2.0f, 61);
+  for (size_t i = 0; i < x.size(); i += 71) x[i] = f32_to_bf16(bf16_to_f32(x[i]) * 60.0f);
+  const auto w = activations(dim, 1.0f, 62), b = activations(dim, 0.5f, 63);
+  const Dev<uint16_t> dx(x), dw(w), db(b);
+  Dev<float> mean(rows), inv(rows), sums(2 * rows);
+  Dev<uint16_t> out(rows * dim);
+  const float eps = 1e-6f;
+  kernels::row_mean_inv_std_tree(dx.ptr(), mean.ptr(), inv.ptr(), eps, static_cast<int64_t>(rows), static_cast<int64_t>(dim), sums.ptr());
+  kernels::layer_norm_fma_from_stats_bf16(dx.ptr(), mean.ptr(), inv.ptr(), dw.ptr(), db.ptr(), out.ptr(), static_cast<int64_t>(rows), static_cast<int64_t>(dim));
+  const auto m = mean.download(), iv = inv.download(), sm = sums.download();
+  const auto got = out.download();
+  size_t sum_order = 0, centered_order = 0, mean_far = 0, inv_far = 0, apply = 0, apply_unfused = 0;
+  for (size_t r = 0; r < rows; ++r) {
+    const uint16_t* row = x.data() + r * dim;
+    std::vector<float> lanes(256, 0.0f), centered(256, 0.0f);
+    for (size_t t = 0; t < 256; ++t)
+      for (size_t i = t; i < dim / 2; i += 256) {
+        lanes[t] = add_ftz(lanes[t], add_ftz(bf16_to_f32(row[2 * i]), bf16_to_f32(row[2 * i + 1])));
+        const float d0 = sub_ftz(bf16_to_f32(row[2 * i]), m[r]), d1 = sub_ftz(bf16_to_f32(row[2 * i + 1]), m[r]);   // with the device's mean
+        centered[t] = add_ftz(centered[t], fma_ftz(d0, d0, mul_ftz(d1, d1)));
+      }
+    sum_order += sm[2 * r] != host_tree(lanes);
+    centered_order += sm[2 * r + 1] != host_tree(centered);
+    mean_far += units_apart(m[r], static_cast<float>(static_cast<double>(sm[2 * r]) / static_cast<double>(dim))) > 4 &&
+                std::fabs(static_cast<double>(m[r]) - static_cast<double>(sm[2 * r]) / static_cast<double>(dim)) > 4e-7 * std::fabs(static_cast<double>(sm[2 * r])) / static_cast<double>(dim);
+    inv_far += units_apart(iv[r], static_cast<float>(1.0 / std::sqrt(static_cast<double>(sm[2 * r + 1]) / static_cast<double>(dim) + static_cast<double>(eps)))) > 4;
+    for (size_t d = 0; d < dim; ++d) {
+      const float n = mul_ftz(iv[r], sub_ftz(bf16_to_f32(row[d]), m[r]));
+      apply += got[r * dim + d] != f32_to_bf16(fma_ftz(n, bf16_to_f32(w[d]), bf16_to_f32(b[d])));
+      apply_unfused += got[r * dim + d] != f32_to_bf16(add_ftz(mul_ftz(n, bf16_to_f32(w[d])), bf16_to_f32(b[d])));
+    }
+  }
+  expect(sum_order == 0 && centered_order == 0, "row_mean_inv_std_tree: the sum and the centered sum of squares in the tree's order, bit for bit (" +
+                                                    std::to_string(sum_order) + " and " + std::to_string(centered_order) + " of " + std::to_string(rows) + " rows differ)");
+  expect(mean_far == 0 && inv_far == 0, "the approximate reciprocal and reciprocal square root within 4 units of the quotient and the root (" +
+                                            std::to_string(mean_far) + " and " + std::to_string(inv_far) + " rows beyond)");
+  expect(apply == 0, "layer_norm_fma_from_stats_bf16 against fma(inv * (x - mean), w, b) with those statistics: " + std::to_string(apply) + " of " +
+                         std::to_string(rows * dim) + " differ");
+  expect(apply_unfused > 0, "control: the product and the sum rounded apart is another arithmetic, " + std::to_string(apply_unfused) + " codes apart");
+}
+
+void test_ada_rms_norm_fma() {
+  const size_t batch = 3, len = 50, dim = 1024, n = batch * len * dim;
+  const auto x = activations(n, 3.0f, 71);
+  std::vector<float> mod(batch * 3 * dim);
+  std::mt19937_64 rng(72);
+  std::normal_distribution<float> normal(0.0f, 0.4f);
+  for (auto& v : mod) v = normal(rng);
+  const Dev<uint16_t> dx(x);
+  const Dev<float> dmod(mod);
+  Dev<float> inv(batch * len);
+  Dev<uint16_t> out(n), gate(batch * dim);
+  kernels::row_inv_rms_tree(dx.ptr(), inv.ptr(), 1e-6f, static_cast<int64_t>(batch * len), static_cast<int64_t>(dim));
+  const DTensor modulation{dmod.ptr(), {static_cast<int64_t>(batch), static_cast<int64_t>(3 * dim)}, DType::F32};
+  kernels::ada_rms_norm_fma_from_inv_bf16(dx.ptr(), inv.ptr(), modulation, out.ptr(), gate.ptr(), static_cast<int64_t>(batch), static_cast<int64_t>(len),
+                                          static_cast<int64_t>(dim));
+  const auto iv = inv.download();
+  const auto got = out.download(), got_gate = gate.download();
+  size_t differ = 0, unfused = 0, gates = 0;
+  for (size_t i = 0; i < n; ++i) {
+    const size_t r = i / dim, d = i % dim, bb = r / len;
+    const float nrm = mul_ftz(bf16_to_f32(x[i]), iv[r]), scale = add_ftz(1.0f, mod[bb * 3 * dim + d]), shift = mod[bb * 3 * dim + dim + d];
+    differ += got[i] != f32_to_bf16(fma_ftz(nrm, scale, shift));
+    unfused += got[i] != f32_to_bf16(add_ftz(mul_ftz(nrm, scale), shift));
+  }
+  for (size_t i = 0; i < batch * dim; ++i) gates += got_gate[i] != f32_to_bf16(mod[(i / dim) * 3 * dim + 2 * dim + i % dim]);
+  expect(differ == 0 && gates == 0, "ada_rms_norm_fma_from_inv_bf16 against fma(x * inv, 1 + scale, shift) and the gate: " + std::to_string(differ) + " and " +
+                                        std::to_string(gates) + " differ");
+  expect(unfused > 0, "control: the product and the sum rounded apart is another arithmetic, " + std::to_string(unfused) + " codes apart");
+}
+
 }  // namespace
 
 int main() {
@@ -311,6 +465,9 @@ int main() {
   test_geglu_logistic_backward();
   test_gated_residual_fma();
   test_add_rows_bias();
+  test_row_inv_rms_tree();
+  test_layer_norm_tree();
+  test_ada_rms_norm_fma();
   std::printf("%s\n", failures == 0 ? "INFERENCE_FORMS PASS" : "INFERENCE_FORMS FAIL");
   return failures == 0 ? 0 : 1;
 }

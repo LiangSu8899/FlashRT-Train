@@ -241,31 +241,6 @@ __global__ void k_gated_residual_bwd_y(const uint16_t* grad_out, const uint16_t*
 }
 
 // ---- GeGLU in the logistic form ------------------------------------------------------------------------------
-// fp32 operations in flush-to-zero mode, written as the instructions they are: a subnormal operand or result is a zero
-// of its sign.
-__device__ __forceinline__ float mul_ftz(float a, float b) {
-  float r;
-  asm("mul.rn.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
-  return r;
-}
-__device__ __forceinline__ float add_ftz(float a, float b) {
-  float r;
-  asm("add.rn.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
-  return r;
-}
-__device__ __forceinline__ float fma_ftz(float a, float b, float c) {
-  float r;
-  asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(r) : "f"(a), "f"(b), "f"(c));
-  return r;
-}
-// The device's full-range approximate division: within two units in the last place of the quotient, not rounded to
-// nearest. It is part of this form's definition, so the quotient is the device's, not a host's.
-__device__ __forceinline__ float div_full_ftz(float a, float b) {
-  float r;
-  asm("div.full.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
-  return r;
-}
-
 constexpr float kGeluTwoBeta = 1.5957691216057308f;  // 2 sqrt(2 / pi)
 constexpr float kGeluThreeKappa = 3.0f * kGeluKappa;
 

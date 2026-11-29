@@ -122,6 +122,25 @@ void layer_norm_from_stats_bf16(const uint16_t* x, const float* mean, const floa
 // take the separate launches.
 bool row_norm_fits(int64_t dim);
 void rms_norm_rows_bf16(const uint16_t* x, const DTensor& weight, uint16_t* out, float* inv, float eps, int64_t rows, int64_t dim);
+
+// Row statistics in the order of a 256-lane tree, the form a native inference pipeline's norms compute: the row in runs
+// of `run` elements, run i in lane i mod 256, a run's terms added together before the lane's partial, the lanes summed
+// as a tree (lane i takes i + 16, i + 8, i + 4, i + 2, i + 1; the eight warp sums the same way). The mean of a sum is
+// rcp(dim / 4) * (sum / 4) with the device's approximate reciprocal, the inverse deviation the device's approximate
+// reciprocal square root of fma(rcp, sum / 4, eps); flush-to-zero throughout. A host does not reproduce the two
+// approximate instructions bit for bit; `sums` (optional) receives the raw tree sums, which it does.
+// row_inv_rms_tree: inv[rows] = rsqrt(mean(x^2) + eps), a run's term e0^2 then fma(e, e, term); sums [rows].
+// row_mean_inv_std_tree: pairs; mean[rows], inv[rows] = rsqrt(mean((x - mean)^2) + eps) with a pair's centered term
+// fma(d0, d0, d1 * d1); sums [rows, 2] = the sum and the centered sum of squares.
+void row_inv_rms_tree(const uint16_t* x, float* inv, float eps, int64_t rows, int64_t dim, int run = 2, float* sums = nullptr);
+void row_mean_inv_std_tree(const uint16_t* x, float* mean, float* inv, float eps, int64_t rows, int64_t dim, float* sums = nullptr);
+// out = bf16(fma(inv * (x - mean), weight, bias)) and out = bf16(fma(x * inv, 1 + scale, shift)) (gate_out as
+// ada_rms_norm_from_inv_bf16 writes it): the applies of that form, each product and sum as written, flush-to-zero.
+// Their backwards are layer_norm_backward_bf16 and ada_rms_norm_backward_bf16 on these statistics.
+void layer_norm_fma_from_stats_bf16(const uint16_t* x, const float* mean, const float* inv, const uint16_t* weight, const uint16_t* bias,
+                                    uint16_t* out, int64_t rows, int64_t dim);
+void ada_rms_norm_fma_from_inv_bf16(const uint16_t* x, const float* inv, const DTensor& modulation, uint16_t* out, uint16_t* gate_out, int64_t batch,
+                                    int64_t len, int64_t dim);
 void layer_norm_rows_bf16(const uint16_t* x, const uint16_t* weight, const uint16_t* bias, uint16_t* out, float* mean, float* inv, float eps,
                           int64_t rows, int64_t dim);
 

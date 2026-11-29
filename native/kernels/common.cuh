@@ -76,6 +76,50 @@ inline __host__ __device__ float bf16_load(uint16_t value) {
 #endif
 }
 
+#if defined(__CUDACC__)
+// fp32 operations in flush-to-zero mode, written as the instructions they are: a subnormal operand or result is a zero
+// of its sign.
+__device__ __forceinline__ float mul_ftz(float a, float b) {
+  float r;
+  asm("mul.rn.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+  return r;
+}
+__device__ __forceinline__ float add_ftz(float a, float b) {
+  float r;
+  asm("add.rn.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+  return r;
+}
+__device__ __forceinline__ float fma_ftz(float a, float b, float c) {
+  float r;
+  asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(r) : "f"(a), "f"(b), "f"(c));
+  return r;
+}
+// The device's full-range approximate division: within two units in the last place of the quotient, not rounded to
+// nearest. It is part of this form's definition, so the quotient is the device's, not a host's.
+__device__ __forceinline__ float div_full_ftz(float a, float b) {
+  float r;
+  asm("div.full.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+  return r;
+}
+__device__ __forceinline__ float sub_ftz(float a, float b) {
+  float r;
+  asm("sub.rn.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+  return r;
+}
+// The device's approximate reciprocal and reciprocal square root (not rounded to nearest; each within a few units in
+// the last place). Where a form is defined with them, the value is the device's, not a host's.
+__device__ __forceinline__ float rcp_approx_ftz(float a) {
+  float r;
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(a));
+  return r;
+}
+__device__ __forceinline__ float rsqrt_approx_ftz(float a) {
+  float r;
+  asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(a));
+  return r;
+}
+#endif
+
 inline __host__ __device__ float load_f32(uint16_t value) { return bf16_load(value); }
 
 inline __host__ __device__ float load_f32(float value) { return value; }
