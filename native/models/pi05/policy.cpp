@@ -116,6 +116,17 @@ void Step::policy_expert_layer(const DTensor& suffix_in, DTensor& suffix_out, in
   // kept for the backward: the rotated queries in the joint layout the backward reads ([B, prefix + suffix, heads, 256],
   // the action rows written; the prefix rows are never read with a frozen prefix)
   DTensor q_kept = keep ? alloc(DType::BF16, {B, K_A, H, HD}) : DTensor{};
+  // the stated attention's probabilities for the backward, written by this call (the output is the same bits with and
+  // without them) when they fit next to the backward's peak, as a recompute's calls write them
+  // (stated_probs_from_recompute_setting); else the backward runs the kernel again for them
+  if (keep && attention_stated_ && stated_probs_from_recompute_setting()) {
+    const size_t bytes = static_cast<size_t>(B * S * H) * static_cast<size_t>(K_P32 * 4 + K_P * 2);
+    const size_t headroom = static_cast<size_t>(B * K_A * DV) * 2 * 8 + static_cast<size_t>(B * S * kExpertMlp) * 2 * 3 + (size_t{256} << 20);
+    if (arena_.capacity() - arena_.used() >= bytes + headroom) {
+      keep->w32_a = alloc(DType::F32, {B, S * H, K_P32});
+      keep->w_a = alloc(DType::BF16, {B, S * H, K_P});
+    }
+  }
   {
     const size_t mark = arena_.mark();
     DTensor q = linear(hn, layer_name(kExpert, layer, "self_attn.q_proj"), false, H * HD);
@@ -130,7 +141,12 @@ void Step::policy_expert_layer(const DTensor& suffix_in, DTensor& suffix_out, in
     if (attention_stated_) {  // the action rows right behind a sample's valid prefix keys, then every row over its sample's keys
       kernels::copy_rows_at(ps.kc[layer].data, K_A, k_rot.data, S, ps.key_count.as<int32_t>(), S, HD * 2, B);
       kernels::copy_rows_at(ps.vc[layer].data, K_A, v.data, S, ps.key_count.as<int32_t>(), S, HD * 2, B);
-      attention_stated(q_rot.data, ps.kc[layer].data, ps.vc[layer].data, att_s.data, ps.key_count_s, B, S * H, S * H * HD, K_A * HD);
+      if (keep && keep->w_a.data) {  // the backward's probabilities in the joint layout's columns, as its own call places them
+        attention_stated(q_rot.data, ps.kc[layer].data, ps.vc[layer].data, att_s.data, ps.key_count_s, B, S * H, S * H * HD, K_A * HD, &keep->w32_a,
+                         &keep->w_a, S, 0, 0, &ps.key_rank);
+      } else {
+        attention_stated(q_rot.data, ps.kc[layer].data, ps.vc[layer].data, att_s.data, ps.key_count_s, B, S * H, S * H * HD, K_A * HD);
+      }
     } else {
       const DType logits_dtype = fp32_attention_logits_ ? DType::F32 : DType::BF16;
       const float att_scale = 1.0f / std::sqrt(static_cast<float>(HD));
