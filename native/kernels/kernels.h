@@ -301,6 +301,25 @@ void causal_attention_forward_bf16(const CausalAttention& a);
 void causal_attention_backward_kv_bf16(const CausalAttention& a);  // d_k, d_v
 void causal_attention_backward_q_bf16(const CausalAttention& a);   // d_q of the rows asked
 void causal_attention_backward_bf16(const CausalAttention& a);     // both
+// ---- a sample's keys compact (compact_keys.cu): the valid key columns gathered in their order, and the attention's
+// probabilities placed back in the layout they were gathered from ----------------------------------------------------
+// From a mask row a sample (rows of `pitch` bytes, a nonzero byte valid), of the columns c < limit: index[b, j] the
+// j-th valid one in ascending order (-1 from count[b] on), rank[b, c] the position of column c among them (-1 where it
+// is not valid, and for c >= limit), count[b] their number. index and rank int32 [batch, width], limit <= width.
+void compact_keys_u8(const uint8_t* mask, int64_t pitch, int64_t limit, int32_t* index, int32_t* rank, int64_t width, int32_t* count, int64_t batch);
+// dst[b, j] = src[b, index[b, j]] for j < min(counts[b], len): rows of `width` bytes (a multiple of 16), index
+// index_pitch entries a sample; dst's rows from counts[b] on are not written.
+void gather_rows_index(void* dst, int64_t dst_len, const void* src, int64_t src_len, const int32_t* index, int64_t index_pitch, const int32_t* counts,
+                       int64_t len, int64_t width, int64_t batch);
+// The probabilities p = w / l (the quotient rounded to nearest) of the stated attention (attention_stated_bf16's w and
+// l) over compact keys, placed in the layout the keys were gathered from: p32 fp32 [batch, dst_rows, p32_pitch] (and
+// probs bf16 [batch, dst_rows, k_pitch], optional, its rounding), the `rows` query rows of a sample at rows dst_row0 ..
+// . counts are the attention's (every key it read); its last `tail` keys (a block's own, behind the gathered ones) are
+// the columns tail_col ..; below tail_col, column c holds compact key rank[b, c] (rank int32 [batch, tail_col]; none
+// where it is -1); every other column is zero.
+void attention_probs_by_rank(const uint16_t* w, const float* l, const int32_t* counts, const int32_t* rank, float* p32, uint16_t* probs, int64_t batch,
+                             int64_t rows, int64_t w_pitch, int64_t p32_pitch, int64_t k_pitch, int64_t tail, int64_t tail_col, int64_t dst_rows,
+                             int64_t dst_row0);
 // ---- A linear over a few rows that only reads its weights (stream_linear.cu) -------------------------------------
 // y[rows, out] = x[rows, in] w[out, in]^T: bf16 operands, fp32 accumulation, y bf16 or (f32_out) the fp32 sums.
 // A row's result depends on the row, the weights and `segments` (the cut of `in` whose sums are added in order: part

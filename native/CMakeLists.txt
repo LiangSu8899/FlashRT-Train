@@ -95,6 +95,7 @@ add_library(flashrt_train_native STATIC
   kernels/policy_update.cu
   kernels/ordered_linear.cu
   kernels/stated_attention.cu
+  kernels/compact_keys.cu
   rl/value_head.cpp
   models/pi05/inputs.cpp
   models/pi05/flow_matching.cpp
