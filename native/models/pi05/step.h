@@ -359,6 +359,10 @@ class Step {
   void geglu_backward(const uint16_t* gate, const uint16_t* up, const uint16_t* grad_out, uint16_t* grad_up, uint16_t* grad_gate, int64_t n);
   void geglu_backward_rows(const uint16_t* gate, const uint16_t* up, int64_t in_stride, const uint16_t* grad_out, int64_t grad_out_stride,
                            uint16_t* grad_up, uint16_t* grad_gate, int64_t grad_stride, int64_t rows, int64_t width);
+  // The backward writing the forward's product too (prod with its own stride), in one pass.
+  void geglu_backward_with_product_rows(const uint16_t* gate, const uint16_t* up, int64_t in_stride, const uint16_t* grad_out, int64_t grad_out_stride,
+                                        uint16_t* prod, int64_t prod_stride, uint16_t* grad_up, uint16_t* grad_gate, int64_t grad_stride, int64_t rows,
+                                        int64_t width);
   uint16_t* grads_ = nullptr;
   std::unordered_set<std::string> grads_written_;  // stored names of the parameters whose gradient this backward has written
   std::vector<std::string> grads_unproduced_;      // in-graph parameters no producer wrote this step (their gradient is zeroed)

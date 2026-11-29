@@ -364,6 +364,18 @@ void Step::geglu_backward(const uint16_t* gate, const uint16_t* up, const uint16
   }
 }
 
+void Step::geglu_backward_with_product_rows(const uint16_t* gate, const uint16_t* up, int64_t in_stride, const uint16_t* grad_out, int64_t grad_out_stride,
+                                            uint16_t* prod, int64_t prod_stride, uint16_t* grad_up, uint16_t* grad_gate, int64_t grad_stride, int64_t rows,
+                                            int64_t width) {
+  if (geglu_logistic_) {
+    kernels::geglu_logistic_backward_with_product_rows_bf16(gate, up, in_stride, grad_out, grad_out_stride, prod, prod_stride, grad_up, grad_gate,
+                                                            grad_stride, rows, width);
+  } else {
+    kernels::geglu_backward_with_product_rows_bf16(gate, up, in_stride, grad_out, grad_out_stride, prod, prod_stride, grad_up, grad_gate, grad_stride,
+                                                   rows, width);
+  }
+}
+
 void Step::geglu_backward_rows(const uint16_t* gate, const uint16_t* up, int64_t in_stride, const uint16_t* grad_out, int64_t grad_out_stride,
                                uint16_t* grad_up, uint16_t* grad_gate, int64_t grad_stride, int64_t rows, int64_t width) {
   if (geglu_logistic_) {
@@ -1244,13 +1256,15 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
   if (sd != prefix_in.dtype) throw std::runtime_error("joint_layer_backward: prefix stream dtype mismatch");
   DTensor d_prefix_in = vlm ? zeros(sd, {B, P, DV}) : DTensor{};
   if (!last && vlm) {
-    // MLP: recompute and backpropagate per forward chunk. prod is freed after down_proj's dW, before d_prod exists;
-    // the GeGLU grads overwrite up and g_pre.
+    // MLP: recompute and backpropagate per forward chunk; the GeGLU grads overwrite up and g_pre. One pass: d_prod
+    // first, then the product and the GeGLU grads in one kernel, then down_proj's dW (prod and d_prod live together);
+    // recompute: prod is freed after down_proj's dW, before d_prod exists.
     DTensor d_hn2 = alloc(sd, {B, P, DV});
     const std::string down_w = layer_name(kVlm, layer, "mlp.down_proj.weight");
     const ParamView& gate_w = weights_.get(layer_name(kVlm, layer, "mlp.gate_proj.weight"));
     const ParamView& up_w = weights_.get(layer_name(kVlm, layer, "mlp.up_proj.weight"));
     const bool fused = fused_gate_up(gate_w, up_w) && sd == DType::BF16;
+    const bool one_pass = geglu_backward_one_pass_setting();  // the GeGLU product and gradients in one pass
     for (int64_t s0 = 0; s0 < B; s0 += kMlpChunkSamples) {
       const int64_t n = std::min(kMlpChunkSamples, B - s0);
       const Blas::SampleScope chunk_samples(blas_, n);
@@ -1266,16 +1280,23 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
         if (!kept) blas_.linear_bf16(x.data, operand_ptr(gate_w.name), nullptr, gu.data, n * P, DV, 2 * kVlmMlp);
         uint16_t* gate = u16(gu);
         uint16_t* up = gate + kVlmMlp;
-        {
-          const size_t prod_mark = arena_.mark();
-          DTensor prod = alloc(DType::BF16, {n, P, kVlmMlp});
-          geglu_rows(gate, up, 2 * kVlmMlp, u16(prod), kVlmMlp, n * P, kVlmMlp);
+        if (one_pass) {  // d_prod, then the product and both GeGLU gradients in one pass, then down_proj's dW
+          DTensor d_prod = alloc(DType::BF16, {n, P, kVlmMlp}), prod = alloc(DType::BF16, {n, P, kVlmMlp});
+          blas_.matmul_bf16(false, dy.data, n * P, DV, false, operand_ptr(down_w), DV, kVlmMlp, d_prod.data, 1);
+          geglu_backward_with_product_rows(gate, up, 2 * kVlmMlp, u16(d_prod), kVlmMlp, u16(prod), kVlmMlp, up, gate, 2 * kVlmMlp, n * P, kVlmMlp);
           linear_backward(prod, layer_name(kVlm, layer, "mlp.down_proj"), false, dy, nullptr, false);
-          arena_.release(prod_mark);
+        } else {
+          {
+            const size_t prod_mark = arena_.mark();
+            DTensor prod = alloc(DType::BF16, {n, P, kVlmMlp});
+            geglu_rows(gate, up, 2 * kVlmMlp, u16(prod), kVlmMlp, n * P, kVlmMlp);
+            linear_backward(prod, layer_name(kVlm, layer, "mlp.down_proj"), false, dy, nullptr, false);
+            arena_.release(prod_mark);
+          }
+          DTensor d_prod = alloc(DType::BF16, {n, P, kVlmMlp});
+          blas_.matmul_bf16(false, dy.data, n * P, DV, false, operand_ptr(down_w), DV, kVlmMlp, d_prod.data, 1);
+          geglu_backward_rows(gate, up, 2 * kVlmMlp, u16(d_prod), kVlmMlp, up, gate, 2 * kVlmMlp, n * P, kVlmMlp);
         }
-        DTensor d_prod = alloc(DType::BF16, {n, P, kVlmMlp});
-        blas_.matmul_bf16(false, dy.data, n * P, DV, false, operand_ptr(down_w), DV, kVlmMlp, d_prod.data, 1);
-        geglu_backward_rows(gate, up, 2 * kVlmMlp, u16(d_prod), kVlmMlp, up, gate, 2 * kVlmMlp, n * P, kVlmMlp);
         const bool acc_gate = touch(gate_w.name), acc_up = touch(up_w.name);
         if (acc_gate != acc_up) throw std::runtime_error("fused gate/up gradients produced out of step");
         blas_.matmul_bf16(true, gu.data, n * P, 2 * kVlmMlp, false, x.data, n * P, DV, grad(gate_w.name), 1, 1.0f, acc_gate ? 1.0f : 0.0f);
@@ -1286,16 +1307,24 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
       const bool kept = c.g_pre_p.data != nullptr;
       DTensor g_pre = kept ? view(c.g_pre_p, s0 * P * kVlmMlp, {n, P, kVlmMlp}) : linear(x, layer_name(kVlm, layer, "mlp.gate_proj"), false, kVlmMlp);
       DTensor up = kept ? view(c.up_p, s0 * P * kVlmMlp, {n, P, kVlmMlp}) : linear(x, layer_name(kVlm, layer, "mlp.up_proj"), false, kVlmMlp);
-      {
-        const size_t prod_mark = arena_.mark();
-        DTensor prod = alloc(DType::BF16, g_pre.shape);
-        geglu(u16(g_pre), u16(up), u16(prod), prod.numel());
+      if (one_pass) {
+        DTensor d_prod = alloc(DType::BF16, g_pre.shape), prod = alloc(DType::BF16, g_pre.shape);
+        blas_.matmul_bf16(false, dy.data, n * P, DV, false, operand_ptr(down_w), DV, kVlmMlp, d_prod.data, 1);
+        geglu_backward_with_product_rows(u16(g_pre), u16(up), kVlmMlp, u16(d_prod), kVlmMlp, u16(prod), kVlmMlp, u16(up), u16(g_pre), kVlmMlp, n * P,
+                                         kVlmMlp);
         linear_backward(prod, layer_name(kVlm, layer, "mlp.down_proj"), false, dy, nullptr, false);
-        arena_.release(prod_mark);
+      } else {
+        {
+          const size_t prod_mark = arena_.mark();
+          DTensor prod = alloc(DType::BF16, g_pre.shape);
+          geglu(u16(g_pre), u16(up), u16(prod), prod.numel());
+          linear_backward(prod, layer_name(kVlm, layer, "mlp.down_proj"), false, dy, nullptr, false);
+          arena_.release(prod_mark);
+        }
+        DTensor d_prod = alloc(DType::BF16, g_pre.shape);
+        blas_.matmul_bf16(false, dy.data, n * P, DV, false, operand_ptr(down_w), DV, kVlmMlp, d_prod.data, 1);
+        geglu_backward(u16(g_pre), u16(up), u16(d_prod), u16(up), u16(g_pre), d_prod.numel());
       }
-      DTensor d_prod = alloc(DType::BF16, g_pre.shape);
-      blas_.matmul_bf16(false, dy.data, n * P, DV, false, operand_ptr(down_w), DV, kVlmMlp, d_prod.data, 1);
-      geglu_backward(u16(g_pre), u16(up), u16(d_prod), u16(up), u16(g_pre), d_prod.numel());
       if (sd == DType::F32) {
         linear_backward_f32_input(x, layer_name(kVlm, layer, "mlp.up_proj"), false, up, d_x, false);
         linear_backward_f32_input(x, layer_name(kVlm, layer, "mlp.gate_proj"), false, g_pre, d_x, true);

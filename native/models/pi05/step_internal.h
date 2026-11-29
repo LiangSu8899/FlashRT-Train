@@ -366,6 +366,21 @@ inline bool softmax_backward_probs_out_setting() {
   return on;
 }
 
+// The VLM MLP's backward: d_prod first, then one pass over gate, up and d_prod writes the GeGLU product (for down_proj's
+// weight gradient) and both GeGLU gradients, the element arithmetic and rounding points of the two kernels it replaces,
+// in either GeGLU form (FRT_TRAIN_GEGLU_BACKWARD=one_pass; one more [rows, 16384] tensor lives during the pass);
+// recompute: the product in a pass of its own, then gate and up read again for the gradients. Speed only, the same bits.
+inline bool geglu_backward_one_pass_setting() {
+  static const bool on = [] {
+    const char* env = std::getenv("FRT_TRAIN_GEGLU_BACKWARD");
+    if (!env) return bundle::kGegluBackwardOnePass;
+    if (std::strcmp(env, "one_pass") == 0) return true;
+    if (std::strcmp(env, "recompute") == 0) return false;
+    throw std::runtime_error("FRT_TRAIN_GEGLU_BACKWARD must be one_pass or recompute");
+  }();
+  return on;
+}
+
 // Row pitch of the kept fp32 attention probabilities: the bf16 logits and probabilities keep the packed key pitch the
 // GEMMs read, the fp32 copy (read by the softmax backward alone) a multiple of 8 so its rows take 16-byte stores.
 inline int64_t probs_pitch(int64_t key_pitch) { return (key_pitch + 7) / 8 * 8; }
