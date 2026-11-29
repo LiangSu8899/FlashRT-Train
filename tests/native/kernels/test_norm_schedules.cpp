@@ -1,8 +1,9 @@
-// The normalizations' and the reductions' speed settings (native/targets/<target>/target.h): each schedule of the
-// kernels against a host evaluation of the stated arithmetic, bit for bit, under whatever values the environment sets
-// (FRT_TRAIN_COL_COMBINE, FRT_TRAIN_NORM_VECTORS, FRT_TRAIN_ROW_REDUCE, FRT_TRAIN_ROW_NORM). Run it once per value: every run must pass, so every schedule gives the same bits. Each
-// check has a control, a host evaluation of a neighbouring arithmetic (another order of the sums), which must differ
-// from the kernel's result.
+// The normalizations' and the reductions' speed settings (native/targets/<target>/target.h) and the residual sums'
+// vector kernels: each schedule of the kernels against a host evaluation of the stated arithmetic, bit for bit, under
+// whatever values the environment sets (FRT_TRAIN_COL_COMBINE, FRT_TRAIN_NORM_VECTORS, FRT_TRAIN_ROW_REDUCE,
+// FRT_TRAIN_ROW_NORM). Run it once per value: every run must pass, so every schedule gives the same bits. Each check
+// has a control, a host evaluation of a neighbouring arithmetic (another order or rounding), which must differ from the
+// kernel's result.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -406,6 +407,65 @@ void test_row_norms(int64_t rows, int64_t dim, int64_t off) {
   expect("layer_norm_rows inv" + shape, download<float>(inv, rows), std_r, std_c);
 }
 
+// ---- the residual sums with a bias or a table (elementwise.cu): 16-byte vectors where the shapes allow ----
+// add_rows_bias_bf16: bf16((a + b) + bias), control bf16(bf16(a + b) + bias); add_broadcast_rows (bf16, f32): x + table,
+// control the table one element on. Aligned whole-vector shapes take the vector kernels, `off` and an odd width the
+// scalar ones; each result is also compared with the scalar kernel's on the same values off alignment.
+void test_bias_sums(int64_t rows, int64_t dim, int64_t off) {
+  const int64_t n = rows * dim;
+  const auto ab = random_bf16(n + 1, 1.0f), bb = random_bf16(n + 1, 0.1f), biasb = random_bf16(dim + 1, 0.3f);
+  const std::string shape = " rows=" + std::to_string(rows) + " dim=" + std::to_string(dim) + (off ? " unaligned" : "");
+  Dev da = upload(ab), db = upload(bb), dbias = upload(biasb), out((n + 1) * 2), out_s((n + 1) * 2);
+  const auto A = [&](int64_t i) { return L(ab[off + i]); };
+  const auto B = [&](int64_t i) { return L(bb[off + i]); };
+  // the scalar kernel's result on the same values, one element off alignment
+  std::vector<uint16_t> shifted_a(ab.begin() + off, ab.begin() + off + n), shifted_b(bb.begin() + off, bb.begin() + off + n);
+  shifted_a.insert(shifted_a.begin(), 1, uint16_t{0});
+  shifted_b.insert(shifted_b.begin(), 1, uint16_t{0});
+  Dev sa = upload(shifted_a), sb = upload(shifted_b);
+  std::vector<uint16_t> shifted_bias(biasb.begin() + off, biasb.begin() + off + dim);
+  shifted_bias.insert(shifted_bias.begin(), 1, uint16_t{0});
+  Dev sbias = upload(shifted_bias);
+
+  kernels::add_rows_bias_bf16(da.as<uint16_t>() + off, db.as<uint16_t>() + off, dbias.as<uint16_t>() + off, out.as<uint16_t>() + off, rows, dim);
+  kernels::add_rows_bias_bf16(sa.as<uint16_t>() + 1, sb.as<uint16_t>() + 1, sbias.as<uint16_t>() + 1, out_s.as<uint16_t>() + 1, rows, dim);
+  std::vector<uint16_t> ref(n), control(n);
+  for (int64_t i = 0; i < n; ++i) {
+    const float bias = L(biasb[off + i % dim]);
+    ref[i] = f32_to_bf16((A(i) + B(i)) + bias);
+    control[i] = f32_to_bf16(L(f32_to_bf16(A(i) + B(i))) + bias);
+  }
+  expect("add_rows_bias_bf16" + shape, tail(out, off, n), ref, control);
+  expect("add_rows_bias_bf16 = the scalar kernel's" + shape, tail(out, off, n), tail(out_s, 1, n), control);
+
+  // x [rows, dim] + table [dim] (row_len 1)
+  kernels::add_broadcast_rows_bf16(da.as<uint16_t>() + off, dbias.as<uint16_t>() + off, out.as<uint16_t>() + off, rows, 1, dim);
+  kernels::add_broadcast_rows_bf16(sa.as<uint16_t>() + 1, sbias.as<uint16_t>() + 1, out_s.as<uint16_t>() + 1, rows, 1, dim);
+  for (int64_t i = 0; i < n; ++i) {
+    ref[i] = f32_to_bf16(A(i) + L(biasb[off + i % dim]));
+    control[i] = f32_to_bf16(A(i) + L(biasb[off + (i + 1) % dim]));
+  }
+  expect("add_broadcast_rows_bf16" + shape, tail(out, off, n), ref, control);
+  expect("add_broadcast_rows_bf16 = the scalar kernel's" + shape, tail(out, off, n), tail(out_s, 1, n), control);
+
+  const auto af = to_f32(ab), tf = to_f32(biasb);
+  std::vector<float> saf(af.begin() + off, af.begin() + off + n), stf(tf.begin() + off, tf.begin() + off + dim);
+  saf.insert(saf.begin(), 1, 0.0f);
+  stf.insert(stf.begin(), 1, 0.0f);
+  Dev dfa = upload(af), dft = upload(tf), dsa = upload(saf), dst = upload(stf), outf((n + 1) * 4), outf_s((n + 1) * 4);
+  kernels::add_broadcast_rows_f32(dfa.as<float>() + off, dft.as<float>() + off, outf.as<float>() + off, rows, 1, dim);
+  kernels::add_broadcast_rows_f32(dsa.as<float>() + 1, dst.as<float>() + 1, outf_s.as<float>() + 1, rows, 1, dim);
+  std::vector<float> reff(n), controlf(n);
+  for (int64_t i = 0; i < n; ++i) {
+    reff[i] = af[off + i] + tf[off + i % dim];
+    controlf[i] = af[off + i] + tf[off + (i + 1) % dim];
+  }
+  const auto got = download<float>(outf, n + off), got_s = download<float>(outf_s, n + 1);
+  expect("add_broadcast_rows_f32" + shape, std::vector<float>(got.begin() + off, got.end()), reff, controlf);
+  expect("add_broadcast_rows_f32 = the scalar kernel's" + shape, std::vector<float>(got.begin() + off, got.end()),
+         std::vector<float>(got_s.begin() + 1, got_s.end()), controlf);
+}
+
 }  // namespace
 
 int main() {
@@ -425,6 +485,10 @@ int main() {
   test_row_norms(37, 1152, 1);    // off alignment: scalar loads
   test_row_norms(19, 1030, 0);    // a last chunk that is not whole
   test_row_norms(5, 12000, 0);    // rows too long for one block
+  test_bias_sums(512, 1152, 0);   // the vector kernels
+  test_bias_sums(40, 1024, 0);
+  test_bias_sums(512, 1152, 1);   // off alignment: the scalar kernels
+  test_bias_sums(33, 1030, 0);    // a width that is not whole vectors
   std::printf("%s\n", failures ? "FAILED" : "all passed");
   return failures ? 1 : 0;
 }

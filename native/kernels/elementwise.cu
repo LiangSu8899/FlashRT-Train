@@ -121,10 +121,31 @@ __global__ void k_silu_mul(const uint16_t* gate, const uint16_t* up, uint16_t* o
   }
 }
 
+// x + table and (a + b) + bias: the element arithmetic of the scalar and the vector kernels below, each sum rounded
+// to fp32 as written, so both forms give the same bits.
+__device__ __forceinline__ float broadcast_sum_element(float x, float t) { return __fadd_rn(x, t); }
+__device__ __forceinline__ float rows_bias_sum_element(float a, float b, float bias) { return __fadd_rn(__fadd_rn(a, b), bias); }
+
 template <typename T>
 __global__ void k_add_broadcast_rows(const T* x, const T* table, T* out, int64_t row_elems, int64_t n) {
   const int64_t i = FRT_INDEX();
-  if (i < n) out[i] = store_as<T>(load_f32(x[i]) + load_f32(table[i % row_elems]));
+  if (i < n) out[i] = store_as<T>(broadcast_sum_element(load_f32(x[i]), load_f32(table[i % row_elems])));
+}
+
+// 16-byte vectors (8 bf16 or 4 f32 a thread; row_elems a multiple of the width, every operand aligned): one remainder a
+// vector instead of one an element.
+template <typename T>
+__global__ void k_add_broadcast_rows_vec(const T* x, const T* table, T* out, int64_t row_elems, int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  constexpr int kN = Vec16<T>::kN;
+  const int64_t i = j * kN;
+  float a[kN], t[kN];
+  Vec16<T>::load(x + i, a);
+  Vec16<T>::load(table + i % row_elems, t);
+#pragma unroll
+  for (int k = 0; k < kN; ++k) a[k] = broadcast_sum_element(a[k], t[k]);
+  Vec16<T>::store(out + i, a);
 }
 
 // fp32 stream + bf16 term (the host's residual add of a bf16 linear output to an fp32 residual: promoted to fp32).
@@ -261,7 +282,21 @@ __global__ void k_gated_residual(const uint16_t* x, const uint16_t* y, const uin
 // (a + b) + bias[d]: the two sums in that order in fp32, one rounding to bf16.
 __global__ void k_add_rows_bias(const uint16_t* a, const uint16_t* b, const uint16_t* bias, uint16_t* out, int64_t dim, int64_t n) {
   const int64_t i = FRT_INDEX();
-  if (i < n) out[i] = bf16_store(__fadd_rn(__fadd_rn(bf16_load(a[i]), bf16_load(b[i])), bf16_load(bias[i % dim])));
+  if (i < n) out[i] = bf16_store(rows_bias_sum_element(bf16_load(a[i]), bf16_load(b[i]), bf16_load(bias[i % dim])));
+}
+
+// 8 elements a thread (dim a multiple of 8, every operand 16-byte aligned).
+__global__ void k_add_rows_bias_vec(const uint16_t* a, const uint16_t* b, const uint16_t* bias, uint16_t* out, int64_t dim, int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  const int64_t i = j * 8;
+  float x[8], y[8], z[8];
+  Vec16<uint16_t>::load(a + i, x);
+  Vec16<uint16_t>::load(b + i, y);
+  Vec16<uint16_t>::load(bias + i % dim, z);
+#pragma unroll
+  for (int k = 0; k < 8; ++k) x[k] = rows_bias_sum_element(x[k], y[k], z[k]);
+  Vec16<uint16_t>::store(out + i, x);
 }
 
 // The same with a table of `period` elements in b's place, repeated over the rows: bf16((x + table) + bias).
@@ -390,12 +425,20 @@ void silu_f32(const float* in, float* out, int64_t n) { FRT_LAUNCH(k_silu<float>
 
 void add_broadcast_rows_bf16(const uint16_t* x, const uint16_t* table, uint16_t* out, int64_t rows, int64_t row_len,
                              int64_t dim) {
+  if (vectorizable<uint16_t>(row_len * dim, x, table, out)) {
+    FRT_LAUNCH(k_add_broadcast_rows_vec<uint16_t>, rows * row_len * dim / 8, x, table, out, row_len * dim);
+    return;
+  }
   FRT_LAUNCH(k_add_broadcast_rows<uint16_t>, rows * row_len * dim, x, table, out, row_len * dim);
 }
 
 void exp_f32(const float* in, float* out, int64_t n) { FRT_LAUNCH(k_exp_f32, n, in, out); }
 
 void add_broadcast_rows_f32(const float* x, const float* table, float* out, int64_t rows, int64_t row_len, int64_t dim) {
+  if (vectorizable<float>(row_len * dim, x, table, out)) {
+    FRT_LAUNCH(k_add_broadcast_rows_vec<float>, rows * row_len * dim / 4, x, table, out, row_len * dim);
+    return;
+  }
   FRT_LAUNCH(k_add_broadcast_rows<float>, rows * row_len * dim, x, table, out, row_len * dim);
 }
 
@@ -454,6 +497,10 @@ void gated_residual_bf16(const uint16_t* x, const uint16_t* y, const uint16_t* g
 }
 
 void add_rows_bias_bf16(const uint16_t* a, const uint16_t* b, const uint16_t* bias, uint16_t* out, int64_t rows, int64_t dim) {
+  if (vectorizable<uint16_t>(dim, a, b, bias, out)) {
+    FRT_LAUNCH(k_add_rows_bias_vec, rows * dim / 8, a, b, bias, out, dim);
+    return;
+  }
   FRT_LAUNCH(k_add_rows_bias, rows * dim, a, b, bias, out, dim);
 }
 
