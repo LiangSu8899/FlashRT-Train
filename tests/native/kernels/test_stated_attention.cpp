@@ -12,9 +12,10 @@
 //   - controls that must differ: l as one ascending chain over every chunk (no segments), l with segments of 64 keys, l
 //     and A with the segments added pairwise or in descending order, and w as bf16(e / l) (the weights divided first);
 //   - a row alone and a group alone give the bits they have in the batch; so does every launch choice (the blocks a row
-//     tile's segments are spread over, the rows a block); what lies behind a group's valid keys does not matter; the
-//     output is the same with and without the w output; counts of 1, 31, 32, 33, one segment, one segment + 1, a
-//     segment short of two, and many segments (more than a cluster's blocks: the passes).
+//     tile's segments are spread over, the rows a block, the walk of one block a tile, q and k in either layout); what
+//     lies behind a group's valid keys does not matter; the output is the same with and without the w output; counts of
+//     1, 31, 32, 33, one segment, one segment + 1, a segment short of two, and many segments (more than a cluster's
+//     blocks: the passes).
 // Usage: test_stated_attention
 #include <algorithm>
 #include <cmath>
@@ -159,12 +160,13 @@ struct Controls {
 };
 Controls controls;
 
-void check(const Case& c, uint64_t seed, const std::string& name) {
+void check(const Case& c, uint64_t seed, const std::string& name, Launch view = Launch{true}) {
   const int64_t HD = c.head_dim, q_group = c.rows * c.minor * HD, kv_group = c.keys * c.minor * HD, sp = seg_pitch(c);
   const auto q = normal_bf16(c.groups * q_group, 1.0f, seed), k = normal_bf16(c.groups * kv_group, 1.0f, seed + 1);
   const auto v = normal_bf16(c.groups * kv_group, 1.0f, seed + 2);
   const int64_t w_pitch = (c.keys + 7) / 8 * 8;
-  const Result got = run(c, q, k, v, Launch{true});
+  view.view = true;
+  const Result got = run(c, q, k, v, view);
   const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
   const float cf = static_cast<float>(static_cast<double>(scale) * 1.4426950408889634);
   size_t t_far = 0, m_differ = 0, w_differ = 0, ls_differ = 0, l_differ = 0, o_differ = 0, a_far = 0, out_far = 0, elements = 0;
@@ -245,14 +247,31 @@ void check(const Case& c, uint64_t seed, const std::string& name) {
   // with and without the weights' output; every launch choice
   const Result plain = run(c, q, k, v, Launch{});
   expect(plain.out == got.out, name + ": the output is the same bits without the w output");
-  size_t choices_differ = 0;
+  // q and k stored with their rotary pairs adjacent (HD 256): the model's column order read back
+  const auto interleave = [&](const std::vector<uint16_t>& x) {
+    std::vector<uint16_t> y(x.size());
+    for (size_t row = 0; row < x.size() / HD; ++row)
+      for (int64_t j = 0; j < HD / 2; ++j) {
+        y[row * HD + 2 * j] = x[row * HD + j];
+        y[row * HD + 2 * j + 1] = x[row * HD + HD / 2 + j];
+      }
+    return y;
+  };
+  const auto q_pairs = HD == 256 ? interleave(q) : q, k_pairs = HD == 256 ? interleave(k) : k;
+  size_t choices_differ = 0, pairs_differ = 0;
   std::string choices;
-  for (const Launch how : {Launch{false, 1, 32}, Launch{false, 2, 0}, Launch{false, 3, 0}, Launch{false, 8, 0}, Launch{false, 0, 64}, Launch{false, 2, 64},
-                           Launch{false, 5, 64}}) {
+  for (const Launch how : {Launch{false, 1, 32}, Launch{false, 1, 64}, Launch{false, 2, 0}, Launch{false, 3, 0}, Launch{false, 8, 0}, Launch{false, 0, 32},
+                           Launch{false, 0, 64}, Launch{false, 2, 64}, Launch{false, 5, 64}}) {
     choices_differ += run(c, q, k, v, how).out != got.out;
+    if (HD == 256) {
+      Launch paired = how;
+      paired.pairs = true;
+      pairs_differ += run(c, q_pairs, k_pairs, v, paired).out != got.out;
+    }
     choices += " " + std::to_string(how.spread) + "x" + std::to_string(how.block_rows);
   }
   expect(choices_differ == 0, name + ": the same bits for every launch choice (spread x block rows:" + choices + ")");
+  if (HD == 256) expect(pairs_differ == 0, name + ": q and k stored as adjacent rotary pairs give the same bits, every launch choice");
   // what lies behind the valid keys does not matter
   auto k_dirty = k, v_dirty = v;
   for (int64_t g = 0; g < c.groups; ++g)
@@ -262,20 +281,8 @@ void check(const Case& c, uint64_t seed, const std::string& name) {
         v_dirty[g * kv_group + key * c.minor * HD + x] = 0x7f80;  // infinity
       }
   expect(run(c, q, k_dirty, v_dirty, Launch{}).out == got.out, name + ": NaN keys and infinite values behind the valid keys change nothing");
-  // rows stored with their rotary pairs adjacent: the model's column order is read back, the same bits
-  if (HD == 256) {
-    const auto interleave = [&](const std::vector<uint16_t>& x) {
-      std::vector<uint16_t> y(x.size());
-      for (size_t row = 0; row < x.size() / HD; ++row)
-        for (int64_t j = 0; j < HD / 2; ++j) {
-          y[row * HD + 2 * j] = x[row * HD + j];
-          y[row * HD + 2 * j + 1] = x[row * HD + HD / 2 + j];
-        }
-      return y;
-    };
-    const auto q_pairs = interleave(q), k_pairs = interleave(k);
-    expect(run(c, q_pairs, k_pairs, v, Launch{false, 0, 0, true}).out == got.out, name + ": q and k stored as adjacent rotary pairs give the same bits");
-    const Result swapped = run(c, q_pairs, k_pairs, v, Launch{});  // control: the pairs' order taken as the columns'
+  if (HD == 256) {  // control: the pairs' order taken as the columns'
+    const Result swapped = run(c, q_pairs, k_pairs, v, Launch{});
     for (size_t i = 0; i < swapped.out.size(); ++i) controls.pairs_order += swapped.out[i] != got.out[i];
   }
   // a row alone, a group alone
@@ -305,6 +312,9 @@ int main() {
   check(Case{3, 1, 33, 256, 260, {128, 129, 255}}, 41, "one segment, one segment + 1, a segment short of two");
   check(Case{1, 1, 130, 256, 40, {31}}, 51, "130 rows, 31 keys");
   check(Case{2, 4, 40, 72, 300, {300, 17}}, 61, "4 interleaved heads of 72, 40 rows");
+  // the walk of one block a tile (the launch's choice for large launches), its own view: scores kept between its two
+  // walks (700 keys, 6 segments) and taken again (1025 keys, more segments than it keeps)
+  check(Case{2, 1, 200, 256, 1100, {1025, 700}}, 71, "the walk: 200 rows over 1025 and 700 keys", Launch{true, 1, 64});
   std::printf("controls over %zu rows (%zu with more than two segments): l as one chain over every chunk differs in %zu, with segments of 64 keys in %zu, "
               "the segments added pairwise in %zu, descending in %zu; bf16(e / l) differs in %zu weights; out from the A_j added pairwise differs in %zu "
               "elements, descending in %zu\n",
