@@ -1723,12 +1723,15 @@ DTensor Step::embed_prefix(const StepInputs& in, StepState& st, const Activation
         // rounded to bf16, the patch's elements with the channel last; then (product + position) + bias, the fp32
         // position and bias rounded to bf16, the two sums in that order and one rounding. The parameters stay the
         // fp32 ones: the casts are made here, from their current values, and the backward is the host form's
-        // (the gradient of a product, a table and a bias does not depend on these roundings).
+        // (the gradient of a product, a table and a bias does not depend on these roundings). The form's pixels are bf16:
+        // fp32 images (a host's training form) are rounded to bf16 first, to nearest even, as the product's operand.
         const int64_t K = 3 * kPatch * kPatch;
-        if (in.images[cam].dtype != DType::BF16) throw std::runtime_error("the bf16 patch embedding takes bf16 images");
+        const DTensor& image = in.images[cam];
+        if (image.dtype != DType::BF16 && image.dtype != DType::F32) throw std::runtime_error("the bf16 patch embedding takes bf16 or fp32 images");
         DTensor patches = alloc(DType::BF16, {BF, T, K}), weight = alloc(DType::BF16, {VD, K}), product = alloc(DType::BF16, {BF, T, VD});
         DTensor table = alloc(DType::BF16, {T, VD}), bias = alloc(DType::BF16, {VD});
-        kernels::im2col_patches_channels_last_bf16(u16(in.images[cam]), u16(patches), BF, 3, kImage, kPatch);
+        const DTensor pixels = image.dtype == DType::BF16 ? image : as_dtype(image, DType::BF16);
+        kernels::im2col_patches_channels_last_bf16(u16(pixels), u16(patches), BF, 3, kImage, kPatch);
         kernels::conv_weight_channels_last_bf16(f32(patch_w), u16(weight), VD, 3, kPatch);
         kernels::cast_f32_to_bf16(f32(pos), u16(table), table.numel());
         kernels::cast_f32_to_bf16(static_cast<const float*>(param(kVision + "embeddings.patch_embedding.bias")), u16(bias), VD);

@@ -444,7 +444,9 @@ checked against a host evaluation of the stated arithmetic
   then `(product + position) + bias` with the fp32 position and bias rounded
   to bf16, one rounding. The parameters stay the fp32 ones (the bf16
   operands are cast from their current values in every forward), and the
-  backward is the host form's.
+  backward is the host form's. The form's pixels are bf16: fp32 images (a
+  host's training form) are rounded to bf16, to nearest even, before the
+  product.
 
 ## Partial-parameter forms
 
