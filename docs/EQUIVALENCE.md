@@ -330,6 +330,17 @@ checked against a host evaluation of the stated arithmetic
   rounded once (`kernels::gated_residual_fma_bf16`, and the same sum inside
   the policy schedule's fused boundary). The backward is unchanged: the
   derivative does not depend on where the forward rounds.
+- **SigLIP's and the projector's biases** (`FRT_TRAIN_LINEAR_BIAS=rounded`;
+  `epilogue`, the default, is the host's: the bias inside the product's fp32
+  accumulation, one rounding, and a residual as `h + that`). The product is
+  rounded to bf16 without its bias; a query, key or value projection, the
+  MLP's first linear and the projector then add the bias and round again,
+  and the two linears that close a residual add it as `(h + product) + bias`
+  with one rounding (`kernels::add_rows_bias_bf16`). The MLP's
+  pre-activation the backward reads is the biased one, as before, and the
+  backward is unchanged (a bias's gradient is the sum of its output's). The
+  setting covers the tower's spatial layers on bf16 streams; the frame
+  attention of an image history keeps the epilogue.
 
 ## Partial-parameter forms
 

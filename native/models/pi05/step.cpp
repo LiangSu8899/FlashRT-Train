@@ -153,6 +153,21 @@ bool Step::default_padded_key_extent() { return padded_key_extent_setting(); }
 bool Step::default_rope_phase_f64() { return rope_phase_f64_setting(); }
 bool Step::default_geglu_logistic() { return geglu_logistic_setting(); }
 bool Step::default_gated_residual_one_rounding() { return gated_residual_one_rounding_setting(); }
+bool Step::default_bias_after_rounding() { return bias_after_rounding_setting(); }
+
+const uint16_t* Step::bias_bf16(const std::string& prefix) const {
+  if (compute_dtype(prefix) != DType::BF16 || weights_.get(prefix + ".bias").dtype != DType::BF16) {
+    throw std::runtime_error("a bias added after the product's rounding needs a bf16 linear with a bf16 bias: " + prefix);
+  }
+  return static_cast<const uint16_t*>(operand_ptr(prefix + ".bias"));
+}
+
+DTensor Step::linear_bias(const DTensor& x, const std::string& prefix, int64_t out_features, bool bias_late) {
+  if (!bias_late) return linear(x, prefix, true, out_features);
+  DTensor y = linear(x, prefix, false, out_features);
+  kernels::add_broadcast_rows_bf16(u16(y), bias_bf16(prefix), u16(y), y.numel() / out_features, 1, out_features);
+  return y;
+}
 
 void Step::gated_residual(const uint16_t* x, const uint16_t* y, const uint16_t* gate, uint16_t* out, int64_t batch, int64_t len, int64_t dim) {
   if (gated_residual_one_rounding_) {
@@ -449,6 +464,8 @@ void Step::siglip_layer(const DTensor& h_in_layer, DTensor& h_out, int64_t B, in
   const int64_t T = kVisionTokens, D = kVisionDim, H = kVisionHeads, HD = kVisionHeadDim;
   const std::string base = kVision + "encoder.layers." + std::to_string(layer) + ".";
   const bool f32s = h_in_layer.dtype == DType::F32;  // fp32 residual stream (norms read fp32, hand the linears bf16)
+  // the biases after the products' rounding, and a residual as (h + product) + bias (bf16 streams)
+  const bool late_bias = bias_after_rounding_ && !f32s;
   // image history: a temporal layer first attends over the frames of each token position; the spatial sub-layer reads
   // its output
   if (temporal_layer(layer)) siglip_temporal(h_in_layer, B / vision_frames_at(layer), vision_frames_at(layer), layer, c, lean);
@@ -472,18 +489,20 @@ void Step::siglip_layer(const DTensor& h_in_layer, DTensor& h_out, int64_t B, in
   if (fused_vision_attention_) {
     // q, k, v stay in the token-major rows the projections wrote; the fused kernels attend per head on them and write
     // the mixed rows the out projection reads, keeping only the softmax rows' max and sum for the backward
-    c.qh = linear(c.ln1, base + "self_attn.q_proj", true, D);
-    c.kh = linear(c.ln1, base + "self_attn.k_proj", true, D);
-    c.vh = linear(c.ln1, base + "self_attn.v_proj", true, D);
+    c.qh = linear_bias(c.ln1, base + "self_attn.q_proj", D, late_bias);
+    c.kh = linear_bias(c.ln1, base + "self_attn.k_proj", D, late_bias);
+    c.vh = linear_bias(c.ln1, base + "self_attn.v_proj", D, late_bias);
     c.att_m = alloc(DType::F32, {B * H * T});
     c.att_l = alloc(DType::F32, {B * H * T});
     c.attn = alloc(DType::BF16, {B, T, D});
     kernels::vision_attention_forward_bf16(u16(c.qh), u16(c.kh), u16(c.vh), u16(c.attn), f32(c.att_m), f32(c.att_l), scale, B, T, H, HD, D);
     c.h_mid = alloc(h_in.dtype, {B, T, D});
     const size_t mark = arena_.mark();
-    DTensor attn_out = linear(c.attn, base + "self_attn.out_proj", true, D);
+    DTensor attn_out = linear(c.attn, base + "self_attn.out_proj", !late_bias, D);
     if (f32s) {
       kernels::add_f32_bf16(f32(h_in), u16(attn_out), f32(c.h_mid), c.h_mid.numel());
+    } else if (late_bias) {
+      kernels::add_rows_bias_bf16(u16(h_in), u16(attn_out), bias_bf16(base + "self_attn.out_proj"), u16(c.h_mid), B * T, D);
     } else {
       kernels::add_bf16(u16(h_in), u16(attn_out), u16(c.h_mid), c.h_mid.numel());
     }
@@ -494,9 +513,9 @@ void Step::siglip_layer(const DTensor& h_in_layer, DTensor& h_out, int64_t B, in
   c.vh = alloc(DType::BF16, {B * H, T, HD});
   {
     const size_t mark = arena_.mark();
-    DTensor q = linear(c.ln1, base + "self_attn.q_proj", true, D);
-    DTensor k = linear(c.ln1, base + "self_attn.k_proj", true, D);
-    DTensor v = linear(c.ln1, base + "self_attn.v_proj", true, D);
+    DTensor q = linear_bias(c.ln1, base + "self_attn.q_proj", D, late_bias);
+    DTensor k = linear_bias(c.ln1, base + "self_attn.k_proj", D, late_bias);
+    DTensor v = linear_bias(c.ln1, base + "self_attn.v_proj", D, late_bias);
     kernels::permute_blhd_to_bhld_bf16(u16(q), u16(c.qh), B, T, H, HD);
     kernels::permute_blhd_to_bhld_bf16(u16(k), u16(c.kh), B, T, H, HD);
     kernels::permute_blhd_to_bhld_bf16(u16(v), u16(c.vh), B, T, H, HD);
@@ -520,9 +539,11 @@ void Step::siglip_layer(const DTensor& h_in_layer, DTensor& h_out, int64_t B, in
     DTensor mixed = alloc(DType::BF16, {B * H, T, HD});
     blas_.matmul_bf16(false, probs.data, T, T, false, c.vh.data, T, HD, mixed.data, B * H);
     kernels::permute_bhld_to_blhd_bf16(u16(mixed), u16(c.attn), B, T, H, HD);
-    DTensor attn_out = linear(c.attn, base + "self_attn.out_proj", true, D);
+    DTensor attn_out = linear(c.attn, base + "self_attn.out_proj", !late_bias, D);
     if (f32s) {
       kernels::add_f32_bf16(f32(h_in), u16(attn_out), f32(c.h_mid), c.h_mid.numel());
+    } else if (late_bias) {
+      kernels::add_rows_bias_bf16(u16(h_in), u16(attn_out), bias_bf16(base + "self_attn.out_proj"), u16(c.h_mid), B * T, D);
     } else {
       kernels::add_bf16(u16(h_in), u16(attn_out), u16(c.h_mid), c.h_mid.numel());
     }
@@ -543,7 +564,7 @@ void Step::siglip_layer(const DTensor& h_in_layer, DTensor& h_out, int64_t B, in
                                   static_cast<uint16_t*>(param(base + "layer_norm2.bias")), u16(c.ln2), f32(c.ln2_mean), f32(c.ln2_inv), kEps, B * T,
                                   D);
   }
-  c.fc1_pre = linear(c.ln2, base + "mlp.fc1", true, kVisionMlp);
+  c.fc1_pre = linear_bias(c.ln2, base + "mlp.fc1", kVisionMlp, late_bias);
   if (!lean) {
     c.fc1_act = alloc(DType::BF16, c.fc1_pre.shape);
     kernels::gelu_tanh_bf16(u16(c.fc1_pre), u16(c.fc1_act), c.fc1_pre.numel());
@@ -555,9 +576,11 @@ void Step::siglip_layer(const DTensor& h_in_layer, DTensor& h_out, int64_t B, in
     act = alloc(DType::BF16, c.fc1_pre.shape);
     kernels::gelu_tanh_bf16(u16(c.fc1_pre), u16(act), c.fc1_pre.numel());
   }
-  DTensor fc2 = linear(act, base + "mlp.fc2", true, D);
+  DTensor fc2 = linear(act, base + "mlp.fc2", !late_bias, D);
   if (f32s) {
     kernels::add_f32_bf16(f32(c.h_mid), u16(fc2), f32(h_out), h_out.numel());
+  } else if (late_bias) {
+    kernels::add_rows_bias_bf16(u16(c.h_mid), u16(fc2), bias_bf16(base + "mlp.fc2"), u16(h_out), B * T, D);
   } else {
     kernels::add_bf16(u16(c.h_mid), u16(fc2), u16(h_out), h_out.numel());
   }
@@ -1569,7 +1592,7 @@ DTensor Step::embed_prefix(const StepInputs& in, StepState& st, const Activation
       kernels::layer_norm_bf16(u16(h), static_cast<uint16_t*>(param(kVision + "post_layernorm.weight")),
                                static_cast<uint16_t*>(param(kVision + "post_layernorm.bias")), u16(post), kEps, BV * T, VD);
     }
-    DTensor features = linear(post, kProjector, true, DV);
+    DTensor features = linear_bias(post, kProjector, DV, bias_after_rounding_ && !f32_stream_);
     for (int cam = 0; cam < config_.cameras; ++cam) {
       const DTensor features_cam = view(features, cam * B * T * DV, {B, T, DV});
       if (capture) capture("image_features.cam" + std::to_string(cam), features_cam);

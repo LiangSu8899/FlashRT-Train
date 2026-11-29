@@ -190,6 +190,7 @@ class Step {
   static bool default_rope_phase_f64();
   static bool default_geglu_logistic();
   static bool default_gated_residual_one_rounding();
+  static bool default_bias_after_rounding();
 
   // Host part of a step: resets `state`, reads the token ids (synchronizes) and fills the inputs derived on the host (time
   // embeddings, text-embedding backward indices and, with `tables`, attention masks and RoPE tables) through queued
@@ -285,6 +286,10 @@ class Step {
   bool rope_phase_f64_ = default_rope_phase_f64();        // the rotary tables from a float64 phase (FRT_TRAIN_ROPE_TABLES=f64)
   bool geglu_logistic_ = default_geglu_logistic();        // GeGLU in the logistic form, one rounding (FRT_TRAIN_GEGLU=logistic)
   bool gated_residual_one_rounding_ = default_gated_residual_one_rounding();  // bf16(x + y * gate), one rounding (FRT_TRAIN_GATED_RESIDUAL=one)
+  bool bias_after_rounding_ = default_bias_after_rounding();  // SigLIP's and the projector's biases after the product's rounding (FRT_TRAIN_LINEAR_BIAS=rounded)
+  // A bf16 linear with its bias: in the product's epilogue, or (bias_late) added to the product rounded to bf16.
+  DTensor linear_bias(const DTensor& x, const std::string& prefix, int64_t out_features, bool bias_late);
+  const uint16_t* bias_bf16(const std::string& prefix) const;  // the bias of a linear that computes in bf16
   // The action expert's gated residual in the step's form (kernels::gated_residual_bf16's signature).
   void gated_residual(const uint16_t* x, const uint16_t* y, const uint16_t* gate, uint16_t* out, int64_t batch, int64_t len, int64_t dim);
   // GeGLU and its backward in the step's form: the kernels' packed and strided-row signatures.

@@ -45,6 +45,9 @@ void exp_f32(const float* in, float* out, int64_t n);
 void add_broadcast_rows_bf16(const uint16_t* x, const uint16_t* table, uint16_t* out, int64_t rows, int64_t row_len,
                              int64_t dim);
 void add_broadcast_rows_f32(const float* x, const float* table, float* out, int64_t rows, int64_t row_len, int64_t dim);
+// out[rows, dim] = bf16((a + b) + bias[dim]): a residual stream, a product rounded to bf16 and its bias, the two fp32
+// sums in that order and one rounding. out may alias a or b.
+void add_rows_bias_bf16(const uint16_t* a, const uint16_t* b, const uint16_t* bias, uint16_t* out, int64_t rows, int64_t dim);
 // ---- fp32 activation streams (a host with fp32 parameters under bf16 autocast keeps its residual streams in fp32;
 // linears read bf16 casts of them and write bf16, norms read fp32 and hand the next linear bf16) ----
 void add_broadcast_rows_bf16_f32(const uint16_t* x, const float* table, float* out, int64_t rows, int64_t row_len, int64_t dim);

@@ -208,6 +208,20 @@ inline bool gated_residual_one_rounding_setting() {
   return on;
 }
 
+// The biases of SigLIP's linears and of the projector added to the product after its rounding to bf16
+// (FRT_TRAIN_LINEAR_BIAS=rounded; see Step::linear_bias and siglip_layer), and a residual sum as (h + product) + bias with
+// one rounding; epilogue: the host's, the bias inside the product's fp32 accumulation, then h + that.
+inline bool bias_after_rounding_setting() {
+  static const bool on = [] {
+    const char* env = std::getenv("FRT_TRAIN_LINEAR_BIAS");
+    if (!env) return bundle::kBiasAfterRounding;
+    if (std::strcmp(env, "epilogue") == 0) return false;
+    if (std::strcmp(env, "rounded") == 0) return true;
+    throw std::runtime_error("FRT_TRAIN_LINEAR_BIAS must be epilogue or rounded");
+  }();
+  return on;
+}
+
 // Row pitch of the kept fp32 attention probabilities: the bf16 logits and probabilities keep the packed key pitch the
 // GEMMs read, the fp32 copy (read by the softmax backward alone) a multiple of 8 so its rows take 16-byte stores.
 inline int64_t probs_pitch(int64_t key_pitch) { return (key_pitch + 7) / 8 * 8; }

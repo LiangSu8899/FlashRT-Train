@@ -275,6 +275,33 @@ void test_gated_residual_fma() {
   expect(apart > 0 && got_two == two, "control: the form with two roundings is another arithmetic, " + std::to_string(apart) + " codes apart");
 }
 
+// (a + b) + bias with one rounding against the host, bit for bit; the control is the sum with the bias rounded into the
+// product first (a + bf16(b + bias)), another arithmetic.
+void test_add_rows_bias() {
+  const size_t rows = 768, dim = 1152, n = rows * dim;
+  auto a = activations(n, 3.0f, 41);
+  for (size_t i = 0; i < n; i += 53) a[i] = f32_to_bf16(bf16_to_f32(a[i]) * 120.0f);
+  const auto b = activations(n, 0.7f, 42), bias = activations(dim, 0.3f, 43);
+  std::vector<uint16_t> want(n);
+  size_t bias_first = 0;
+  for (size_t i = 0; i < n; ++i) {
+    const float av = bf16_to_f32(a[i]), bv = bf16_to_f32(b[i]), c = bf16_to_f32(bias[i % dim]);
+    want[i] = f32_to_bf16((av + bv) + c);
+    bias_first += f32_to_bf16(av + bf16_to_f32(f32_to_bf16(bv + c))) != want[i];
+  }
+  const Dev<uint16_t> da(a), db(b), dbias(bias);
+  Dev<uint16_t> out(n);
+  kernels::add_rows_bias_bf16(da.ptr(), db.ptr(), dbias.ptr(), out.ptr(), static_cast<int64_t>(rows), static_cast<int64_t>(dim));
+  const auto got = out.download();
+  size_t differ = 0;
+  for (size_t i = 0; i < n; ++i) differ += got[i] != want[i];
+  expect(differ == 0, "add_rows_bias_bf16 against (a + b) + bias: " + std::to_string(differ) + " of " + std::to_string(n) + " differ");
+  expect(bias_first > 0, "control: a + bf16(b + bias) is " + std::to_string(bias_first) + " codes apart");
+  Dev<uint16_t> in_place(a);
+  kernels::add_rows_bias_bf16(in_place.ptr(), db.ptr(), dbias.ptr(), in_place.ptr(), static_cast<int64_t>(rows), static_cast<int64_t>(dim));
+  expect(in_place.download() == got, "in place over the stream: the same codes");
+}
+
 }  // namespace
 
 int main() {
@@ -283,6 +310,7 @@ int main() {
   test_geglu_logistic();
   test_geglu_logistic_backward();
   test_gated_residual_fma();
+  test_add_rows_bias();
   std::printf("%s\n", failures == 0 ? "INFERENCE_FORMS PASS" : "INFERENCE_FORMS FAIL");
   return failures == 0 ? 0 : 1;
 }

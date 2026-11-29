@@ -258,6 +258,12 @@ __global__ void k_gated_residual(const uint16_t* x, const uint16_t* y, const uin
   }
 }
 
+// (a + b) + bias[d]: the two sums in that order in fp32, one rounding to bf16.
+__global__ void k_add_rows_bias(const uint16_t* a, const uint16_t* b, const uint16_t* bias, uint16_t* out, int64_t dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i < n) out[i] = bf16_store(__fadd_rn(__fadd_rn(bf16_load(a[i]), bf16_load(b[i])), bf16_load(bias[i % dim])));
+}
+
 // The same sum with one rounding: y * gate enters the add unrounded (the product of two bf16 values is exact in fp32,
 // so the fma is the sum of the exact product and x, rounded to fp32 and then to bf16).
 __global__ void k_gated_residual_fma(const uint16_t* x, const uint16_t* y, const uint16_t* gate, uint16_t* out, int64_t len, int64_t dim, int64_t n) {
@@ -439,6 +445,10 @@ void cast_ranges_f32_to_bf16(const float* src, uint16_t* dst, const int64_t* beg
 void gated_residual_bf16(const uint16_t* x, const uint16_t* y, const uint16_t* gate, uint16_t* out, int64_t batch,
                          int64_t len, int64_t dim) {
   FRT_LAUNCH(k_gated_residual, batch * len * dim, x, y, gate, out, len, dim);
+}
+
+void add_rows_bias_bf16(const uint16_t* a, const uint16_t* b, const uint16_t* bias, uint16_t* out, int64_t rows, int64_t dim) {
+  FRT_LAUNCH(k_add_rows_bias, rows * dim, a, b, bias, out, dim);
 }
 
 void gated_residual_fma_bf16(const uint16_t* x, const uint16_t* y, const uint16_t* gate, uint16_t* out, int64_t batch, int64_t len, int64_t dim) {
