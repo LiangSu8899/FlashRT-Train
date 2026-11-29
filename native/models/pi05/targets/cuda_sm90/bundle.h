@@ -47,5 +47,6 @@ inline constexpr bool kPolicyPrefixGraph = true;       // with the sampler's gra
 inline constexpr bool kPolicyValidTextRows = true;     // the prefix pass over the rows that hold tokens (FRT_TRAIN_POLICY_TEXT_ROWS=valid|all; sm80's)
 inline constexpr int64_t kPolicyRowMultiple = 1;       // those rows rounded up to a multiple of this (FRT_TRAIN_POLICY_ROW_MULTIPLE; sm80's)
 inline constexpr int64_t kPolicyMlpChunkSamples = 32;  // samples a call of the prefix's MLP under pinned algorithms (FRT_TRAIN_POLICY_MLP_CHUNK_SAMPLES; sm80's)
+inline constexpr bool kNormBackwardResidual = true;  // a norm's input gradient written into the residual stream's in its backward pass (FRT_TRAIN_NORM_RESIDUAL=fused|separate)
 
 }  // namespace flashrt_train::pi05::bundle

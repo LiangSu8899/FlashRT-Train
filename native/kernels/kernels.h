@@ -611,10 +611,13 @@ void geglu_logistic_backward_rows_bf16(const uint16_t* gate, const uint16_t* up,
 // Per-row 1 / sqrt(mean(x^2) + eps) in fp32, identical to the forward.
 void row_inv_rms(const uint16_t* x, float* inv, float eps, int64_t rows, int64_t dim);
 // Gemma RMSNorm(1 + w): grad_x overwritten, grad_weight accumulated (in the weight's dtype for the DTensor overload).
+// With `residual` (the residual stream's gradient, [rows, dim]; may alias grad_x): grad_x = bf16(bf16(dx) + residual),
+// what add_bf16(residual, dx) gives after the plain call, in the same pass. The same for layer_norm_backward_bf16.
 void rms_norm_backward_bf16(const uint16_t* x, const float* inv, const uint16_t* weight, const uint16_t* grad_out,
-                            uint16_t* grad_x, uint16_t* grad_weight, int64_t rows, int64_t dim, bool accumulate = true);
+                            uint16_t* grad_x, uint16_t* grad_weight, int64_t rows, int64_t dim, bool accumulate = true,
+                            const uint16_t* residual = nullptr);
 void rms_norm_backward_bf16(const uint16_t* x, const float* inv, const DTensor& weight, const uint16_t* grad_out, uint16_t* grad_x,
-                            const DTensor& grad_weight, int64_t rows, int64_t dim, bool accumulate = true);
+                            const DTensor& grad_weight, int64_t rows, int64_t dim, bool accumulate = true, const uint16_t* residual = nullptr);
 // AdaRMS: grad_gate [batch, dim] is the gradient of the returned gate summed over len; grad_modulation
 // [batch, 3*dim] = (d scale, d shift, d gate) is overwritten (in the modulation's dtype); grad_x overwritten.
 void ada_rms_norm_backward_bf16(const uint16_t* x, const float* inv, const uint16_t* modulation, const uint16_t* grad_out,
@@ -627,7 +630,7 @@ void ada_rms_norm_backward_bf16(const uint16_t* x, const float* inv, const DTens
 void row_mean_inv_std(const uint16_t* x, float* mean, float* inv, float eps, int64_t rows, int64_t dim);
 void layer_norm_backward_bf16(const uint16_t* x, const float* mean, const float* inv, const uint16_t* weight,
                               const uint16_t* grad_out, uint16_t* grad_x, uint16_t* grad_weight, uint16_t* grad_bias,
-                              int64_t rows, int64_t dim, bool accumulate = true);
+                              int64_t rows, int64_t dim, bool accumulate = true, const uint16_t* residual = nullptr);
 // fp32 residual streams: the norm's input, output gradient and input gradient are fp32, as are its parameters.
 void rms_norm_backward_f32(const float* x, const float* inv, const float* weight, const float* grad_out, float* grad_x, float* grad_weight,
                            int64_t rows, int64_t dim, bool accumulate = true);

@@ -788,10 +788,12 @@ void Step::siglip_layer_backward(const DTensor& h_in_layer, const SiglipCache& c
   } else {
     DTensor d_ln2 = alloc(DType::BF16, {B, T, D});
     linear_backward(c.ln2, base + "mlp.fc1", true, d_fc1, &d_ln2, false);
+    const bool into = norm_backward_residual_setting();  // the input gradient written into the residual's in the same pass
     kernels::layer_norm_backward_bf16(u16(c.h_mid), f32(c.ln2_mean), f32(c.ln2_inv), static_cast<uint16_t*>(param(base + "layer_norm2.weight")),
-                                      u16(d_ln2), u16(d_norm2), u16(grad_slot(base + "layer_norm2.weight")), u16(grad_slot(base + "layer_norm2.bias")), B * T, D,
-                                      ln_touch(base + "layer_norm2.weight", base + "layer_norm2.bias"));
-    kernels::add_bf16(u16(d_h_mid), u16(d_norm2), u16(d_h_mid), d_h_mid.numel());
+                                      u16(d_ln2), into ? u16(d_h_mid) : u16(d_norm2), u16(grad_slot(base + "layer_norm2.weight")),
+                                      u16(grad_slot(base + "layer_norm2.bias")), B * T, D, ln_touch(base + "layer_norm2.weight", base + "layer_norm2.bias"),
+                                      into ? u16(d_h_mid) : nullptr);
+    if (!into) kernels::add_bf16(u16(d_h_mid), u16(d_norm2), u16(d_h_mid), d_h_mid.numel());
   }
 
   // h_mid = h_in + out_proj(attention(ln1(h_in)))
@@ -834,10 +836,12 @@ void Step::siglip_layer_backward(const DTensor& h_in_layer, const SiglipCache& c
     linear_backward(c.ln1, base + "self_attn.q_proj", true, d_q, &d_ln1, false);
     linear_backward(c.ln1, base + "self_attn.k_proj", true, d_k, &d_ln1, true);
     linear_backward(c.ln1, base + "self_attn.v_proj", true, d_v, &d_ln1, true);
+    const bool into = norm_backward_residual_setting();
     kernels::layer_norm_backward_bf16(u16(h_in), f32(c.ln1_mean), f32(c.ln1_inv), static_cast<uint16_t*>(param(base + "layer_norm1.weight")),
-                                      u16(d_ln1), u16(d_norm1), u16(grad_slot(base + "layer_norm1.weight")), u16(grad_slot(base + "layer_norm1.bias")), B * T, D,
-                                      ln_touch(base + "layer_norm1.weight", base + "layer_norm1.bias"));
-    kernels::add_bf16(u16(d_h_mid), u16(d_norm1), u16(d_in), d_in.numel());
+                                      u16(d_ln1), into ? u16(d_in) : u16(d_norm1), u16(grad_slot(base + "layer_norm1.weight")),
+                                      u16(grad_slot(base + "layer_norm1.bias")), B * T, D, ln_touch(base + "layer_norm1.weight", base + "layer_norm1.bias"),
+                                      into ? u16(d_h_mid) : nullptr);
+    if (!into) kernels::add_bf16(u16(d_h_mid), u16(d_norm1), u16(d_in), d_in.numel());
   }
   if (temporal) siglip_temporal_backward(h_in_layer, c, B / vision_frames_at(layer), vision_frames_at(layer), layer, d_in, d_in_layer);
 }
@@ -958,10 +962,11 @@ void Step::siglip_temporal_backward(const DTensor& h_in, const SiglipCache& c, i
   linear_backward(c.t_ln1, base + "self_attn.k_proj", true, d_k, &d_ln1, true);
   linear_backward(c.t_ln1, base + "self_attn.v_proj", true, d_v, &d_ln1, true);
   DTensor d_norm1 = alloc(DType::BF16, {R, D});
+  const bool into = norm_backward_residual_setting();
   kernels::layer_norm_backward_bf16(u16(h_in), f32(c.t_ln1_mean), f32(c.t_ln1_inv), static_cast<uint16_t*>(param(base + "layer_norm1.weight")),
-                                    u16(d_ln1), u16(d_norm1), grad(base + "layer_norm1.weight"), grad(base + "layer_norm1.bias"), R, D,
-                                    ln_touch(base + "layer_norm1.weight", base + "layer_norm1.bias"));
-  kernels::add_bf16(u16(d_out), u16(d_norm1), u16(d_in), d_in.numel());
+                                    u16(d_ln1), into ? u16(d_in) : u16(d_norm1), grad(base + "layer_norm1.weight"), grad(base + "layer_norm1.bias"), R, D,
+                                    ln_touch(base + "layer_norm1.weight", base + "layer_norm1.bias"), into ? u16(d_out) : nullptr);
+  if (!into) kernels::add_bf16(u16(d_out), u16(d_norm1), u16(d_in), d_in.numel());
 }
 
 // ---- joint layer -------------------------------------------------------------------------------------------
@@ -1308,9 +1313,10 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
                                      f32(grad_slot(post_norm_w)), B * P, DV, touch(post_norm_w));
       kernels::add_f32(f32(d_r1), f32(d_r1_norm), f32(d_r1), d_r1.numel());
     } else {
-      kernels::rms_norm_backward_bf16(u16(c.r1_p), f32(c.inv2_p), param_tensor(post_norm_w), u16(d_hn2), u16(d_r1_norm), grad_slot(post_norm_w), B * P,
-                                      DV, touch(post_norm_w));
-      kernels::add_bf16(u16(d_r1), u16(d_r1_norm), u16(d_r1), d_r1.numel());
+      const bool into = norm_backward_residual_setting();
+      kernels::rms_norm_backward_bf16(u16(c.r1_p), f32(c.inv2_p), param_tensor(post_norm_w), u16(d_hn2), into ? u16(d_r1) : u16(d_r1_norm),
+                                      grad_slot(post_norm_w), B * P, DV, touch(post_norm_w), into ? u16(d_r1) : nullptr);
+      if (!into) kernels::add_bf16(u16(d_r1), u16(d_r1_norm), u16(d_r1), d_r1.numel());
     }
     DTensor d_att_p = alloc(DType::BF16, {B, P, DV});
     linear_backward(c.att_p, layer_name(kVlm, layer, "self_attn.o_proj"), false, as_dtype(d_r1, DType::BF16), &d_att_p, false);
@@ -1473,9 +1479,10 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
       linear_backward(c.hn_p, layer_name(kVlm, layer, "self_attn.q_proj"), false, d_q, &d_hn, false);
       linear_backward(c.hn_p, layer_name(kVlm, layer, "self_attn.k_proj"), false, d_k, &d_hn, true);
       linear_backward(c.hn_p, layer_name(kVlm, layer, "self_attn.v_proj"), false, d_v, &d_hn, true);
-      kernels::rms_norm_backward_bf16(u16(prefix_in), f32(c.inv_p), param_tensor(in_norm_w), u16(d_hn), u16(d_norm), grad_slot(in_norm_w), B * P, DV,
-                                      touch(in_norm_w));
-      kernels::add_bf16(u16(d_prefix_in), u16(d_norm), u16(d_prefix), d_prefix.numel());
+      const bool into = norm_backward_residual_setting();
+      kernels::rms_norm_backward_bf16(u16(prefix_in), f32(c.inv_p), param_tensor(in_norm_w), u16(d_hn), into ? u16(d_prefix) : u16(d_norm),
+                                      grad_slot(in_norm_w), B * P, DV, touch(in_norm_w), into ? u16(d_prefix_in) : nullptr);
+      if (!into) kernels::add_bf16(u16(d_prefix_in), u16(d_norm), u16(d_prefix), d_prefix.numel());
     }
   }
 

@@ -240,6 +240,7 @@ void test_input_grads(const Shape& sh) {
   std::vector<uint16_t> dyb(n + off);
   for (int64_t i = 0; i < n + off; ++i) dyb[i] = f32_to_bf16(0.5f * L(xb[i]) + L(noise[i]));
   const auto wf = to_f32(wb);
+  const auto res = random_bf16(n + off, 0.2f);  // a residual stream's gradient
   std::vector<uint16_t> wl(dim);  // LayerNorm's weight near 1 (the RMS norms' 1 + w is)
   for (int64_t d = 0; d < dim; ++d) wl[d] = f32_to_bf16(1.0f + L(wb[d]));
   const auto wlf = to_f32(wl);
@@ -291,6 +292,23 @@ void test_input_grads(const Shape& sh) {
     }
     const char* names[] = {"rms_norm_backward dx f32 weight", "ada_rms_norm_backward dx bf16 modulation", "ada_rms_norm_backward dx f32 modulation"};
     expect(names[form] + sh.str(), tail(gx, off, used * dim), ref, control);
+    if (form == 0) {  // into the residual stream's gradient, in place: bf16(bf16(dx) + residual); control: one rounding
+      copy_host_to_device(gx.as<uint16_t>(), res.data(), res.size() * 2);
+      kernels::rms_norm_backward_bf16(x, dinv.as<float>(), DTensor{dwf.as<float>(), {dim}, DType::F32}, dy, g_x, DTensor{gw.as<float>(), {dim}, DType::F32},
+                                      rows, dim, false, g_x);
+      std::vector<uint16_t> ref_r(n), control_r(n);
+      for (int64_t r = 0; r < rows; ++r) {
+        const auto G = [&](int64_t d) { return DY(r * dim + d) * (1.0f + wf[d]); };
+        const float sum_gx = chunked(dim, [&](int64_t d, float acc) { return std::fma(G(d), X(r * dim + d), acc); });
+        const float rr = inv[r], coef = ((rr * rr * rr) / static_cast<float>(dim)) * sum_gx;
+        for (int64_t d = 0; d < dim; ++d) {
+          const float dx = std::fma(rr, G(d), -(coef * X(r * dim + d))), rv = L(res[off + r * dim + d]);
+          ref_r[r * dim + d] = f32_to_bf16(L(f32_to_bf16(dx)) + rv);
+          control_r[r * dim + d] = f32_to_bf16(dx + rv);
+        }
+      }
+      expect("rms_norm_backward dx + residual" + sh.str(), tail(gx, off, n), ref_r, control_r);
+    }
   }
 
   // LayerNorm: dx = inv * fma(-x_hat, mean_gx, g - mean_g), g = dy * w, x_hat = (x - mean) * inv
@@ -309,6 +327,25 @@ void test_input_grads(const Shape& sh) {
     }
   }
   expect("layer_norm_backward dx" + sh.str(), tail(gx, off, n), ref, control);
+
+  // into the residual stream's gradient (another buffer): bf16(bf16(dx) + residual); control: one rounding
+  Dev dres = upload(res);
+  kernels::layer_norm_backward_bf16(x, dmean.as<float>(), dinvc.as<float>(), dwl.as<uint16_t>(), dy, g_x, gw.as<uint16_t>(), gb.as<uint16_t>(), rows, dim,
+                                    false, dres.as<uint16_t>() + off);
+  std::vector<uint16_t> ref_r(n), control_r(n);
+  for (int64_t r = 0; r < rows; ++r) {
+    const auto G = [&](int64_t d) { return DY(r * dim + d) * wlf[d]; };
+    const auto XH = [&](int64_t d) { return (X(r * dim + d) - mean[r]) * inv_c[r]; };
+    const float sum_g = chunked(dim, [&](int64_t d, float acc) { return acc + G(d); });
+    const float sum_gx = chunked(dim, [&](int64_t d, float acc) { return std::fma(G(d), XH(d), acc); });
+    const float mean_g = sum_g / static_cast<float>(dim), mean_gx = sum_gx / static_cast<float>(dim);
+    for (int64_t d = 0; d < dim; ++d) {
+      const float dx = inv_c[r] * std::fma(-XH(d), mean_gx, G(d) - mean_g), rv = L(res[off + r * dim + d]);
+      ref_r[r * dim + d] = f32_to_bf16(L(f32_to_bf16(dx)) + rv);
+      control_r[r * dim + d] = f32_to_bf16(dx + rv);
+    }
+  }
+  expect("layer_norm_backward dx + residual" + sh.str(), tail(gx, off, n), ref_r, control_r);
 }
 
 }  // namespace

@@ -140,6 +140,20 @@ inline bool padded_key_extent_setting() {
   return padded;
 }
 
+// The backward of a SigLIP LayerNorm or a language-model RMS norm on bf16 streams writes its input gradient into the
+// residual stream's gradient in the same pass, bf16(bf16(dx) + residual) (the norms' `residual` argument), or writes
+// it out for a separate add_bf16 (FRT_TRAIN_NORM_RESIDUAL=fused|separate). The same bits.
+inline bool norm_backward_residual_setting() {
+  static const bool fused = [] {
+    const char* env = std::getenv("FRT_TRAIN_NORM_RESIDUAL");
+    if (!env) return bundle::kNormBackwardResidual;
+    if (std::strcmp(env, "fused") == 0) return true;
+    if (std::strcmp(env, "separate") == 0) return false;
+    throw std::runtime_error("FRT_TRAIN_NORM_RESIDUAL must be fused or separate");
+  }();
+  return fused;
+}
+
 inline uint16_t* u16(const DTensor& t) { return t.as<uint16_t>(); }
 inline float* f32(const DTensor& t) { return t.as<float>(); }
 
