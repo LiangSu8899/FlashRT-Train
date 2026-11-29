@@ -133,6 +133,7 @@ struct Launch {
   bool view = false;  // the w, l, t, M, l_j and A_j outputs
   int spread = 0, block_rows = 0;
   bool pairs = false;
+  int padded = 0;  // 64: the kernels instantiated for 64 columns
 };
 
 Result run(const Case& c, const std::vector<uint16_t>& q, const std::vector<uint16_t>& k, const std::vector<uint16_t>& v, const Launch& how) {
@@ -148,7 +149,7 @@ Result run(const Case& c, const std::vector<uint16_t>& q, const std::vector<uint
   kernels::attention_stated_bf16_view(dq.ptr(), dk.ptr(), dv.ptr(), out.ptr(), dc.ptr(), how.view ? w.ptr() : nullptr, how.view ? l.ptr() : nullptr,
                                       how.view ? t.ptr() : nullptr, how.view ? m.ptr() : nullptr, how.view ? l_seg.ptr() : nullptr,
                                       how.view ? a_seg.ptr() : nullptr, w_pitch, sp, scale, c.groups, c.minor, c.rows, c.head_dim, q_group, kv_group, how.pairs,
-                                      how.spread, how.block_rows);
+                                      how.spread, how.block_rows, how.padded);
   Result r;
   r.out = out.download();
   if (how.view) r.w = w.download(), r.l = l.download(), r.t = t.download(), r.m = m.download(), r.l_seg = l_seg.download(), r.a_seg = a_seg.download();
@@ -301,6 +302,54 @@ void check(const Case& c, uint64_t seed, const std::string& name, Launch view = 
   }
 }
 
+// The walk keeps its first walk's scores in a slot of its multiprocessor only when no two walk blocks can share one:
+// a walk whose blocks could (the kernels of 64 columns: a small footprint) takes the products again, counted, the same
+// bits; the walk of 256 columns keeps them (nothing counted). Two walks on two streams at once give the bits they give
+// one after the other.
+void walk_stash_checks() {
+  {
+    const Case c{2, 1, 200, 64, 600, {600, 333}};
+    const auto q = normal_bf16(c.groups * c.rows * 64, 1.0f, 81), k = normal_bf16(c.groups * c.keys * 64, 1.0f, 82), v = normal_bf16(c.groups * c.keys * 64, 1.0f, 83);
+    const Result staged = run(c, q, k, v, Launch{false, 0, 32, false, 64});
+    const int64_t before = kernels::attention_stated_walk_recomputed();
+    const Result walk = run(c, q, k, v, Launch{false, 1, 64, false, 64});
+    const int64_t counted = kernels::attention_stated_walk_recomputed() - before;
+    expect(walk.out == staged.out && counted == 1,
+           "the walk of 64 columns (its blocks could share a multiprocessor) takes its products again: the same bits, " + std::to_string(counted) +
+               " launch counted");
+  }
+  const Case c{8, 1, 400, 256, 866, {866, 801, 700, 650, 866, 512, 300, 129}};
+  const size_t qn = c.groups * c.rows * 256, kn = c.groups * c.keys * 256;
+  const auto qa = normal_bf16(qn, 1.0f, 91), ka = normal_bf16(kn, 1.0f, 92), va = normal_bf16(kn, 1.0f, 93);
+  const auto qb = normal_bf16(qn, 1.0f, 94), kb = normal_bf16(kn, 1.0f, 95), vb = normal_bf16(kn, 1.0f, 96);
+  const int64_t before = kernels::attention_stated_walk_recomputed();
+  const Result alone_a = run(c, qa, ka, va, Launch{false, 1, 64}), alone_b = run(c, qb, kb, vb, Launch{false, 1, 64});
+  expect(kernels::attention_stated_walk_recomputed() == before, "the walk of 256 columns is alone on its multiprocessor: it keeps its scores (nothing counted)");
+  // both at once, each on its own stream
+  const Dev<uint16_t> dqa(qa), dka(ka), dva(va), dqb(qb), dkb(kb), dvb(vb);
+  const Dev<int32_t> dc(c.counts);
+  Dev<uint16_t> oa(qn), ob(qn);
+  void* const was = compute_stream();
+  void* const sa = stream_create_nonblocking();
+  void* const sb = stream_create_nonblocking();
+  const float scale = 1.0f / 16.0f;
+  const int64_t q_group = c.rows * 256, kv_group = c.keys * 256;
+  for (int rep = 0; rep < 4; ++rep) {
+    set_compute_stream(sa);
+    kernels::attention_stated_bf16_view(dqa.ptr(), dka.ptr(), dva.ptr(), oa.ptr(), dc.ptr(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, scale, c.groups, 1,
+                                        c.rows, 256, q_group, kv_group, false, 1, 64);
+    set_compute_stream(sb);
+    kernels::attention_stated_bf16_view(dqb.ptr(), dkb.ptr(), dvb.ptr(), ob.ptr(), dc.ptr(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, scale, c.groups, 1,
+                                        c.rows, 256, q_group, kv_group, false, 1, 64);
+  }
+  set_compute_stream(was);
+  cuda_synchronize();
+  expect(oa.download() == alone_a.out && ob.download() == alone_b.out,
+         "two walks on two streams at once give the bits they give one after the other (8 groups x 400 rows each, four times)");
+  stream_destroy(sa);
+  stream_destroy(sb);
+}
+
 }  // namespace
 
 int main() {
@@ -315,6 +364,7 @@ int main() {
   // the walk of one block a tile (the launch's choice for large launches), its own view: scores kept between its two
   // walks (700 keys, 6 segments) and taken again (1025 keys, more segments than it keeps)
   check(Case{2, 1, 200, 256, 1100, {1025, 700}}, 71, "the walk: 200 rows over 1025 and 700 keys", Launch{true, 1, 64});
+  walk_stash_checks();
   std::printf("controls over %zu rows (%zu with more than two segments): l as one chain over every chunk differs in %zu, with segments of 64 keys in %zu, "
               "the segments added pairwise in %zu, descending in %zu; bf16(e / l) differs in %zu weights; out from the A_j added pairwise differs in %zu "
               "elements, descending in %zu\n",

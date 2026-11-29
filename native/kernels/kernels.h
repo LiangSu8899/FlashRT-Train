@@ -92,10 +92,15 @@ void attention_stated_bf16(const uint16_t* q, const uint16_t* k, const uint16_t*
 // sums l_j (l_seg, fp32 [groups, minor, rows, seg_pitch]) and their products with the values A_j (a_seg, fp32 [groups,
 // minor, rows, seg_pitch, head_dim]), each optional; spread (the blocks a row tile's segments are spread over, 1 .. 8)
 // and block_rows (32 or 64) are the launch's choices, 0 to let it pick. out's bits are the same with any of them.
+// padded_head_dim 64 takes the kernels instantiated for 64 columns (head_dim <= 64; a test's small walk), 0 the usual.
 void attention_stated_bf16_view(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out, const int32_t* counts, uint16_t* w_out,
                                 float* l_out, float* t_out, float* m_out, float* l_seg, float* a_seg, int64_t w_pitch, int64_t seg_pitch, float scale,
                                 int64_t groups, int64_t minor, int64_t rows, int64_t head_dim, int64_t q_group, int64_t kv_group, bool pairs, int spread,
-                                int block_rows);
+                                int block_rows, int padded_head_dim = 0);
+// Launches of the stated attention's walk (one block a row tile) that took their scores' products again because the
+// scores could not be kept for the second walk (the kernel could share a multiprocessor, no device memory, a capture
+// before the memory exists); each cause is printed once on stderr. The same bits either way.
+int64_t attention_stated_walk_recomputed();
 // The probabilities p = w / l of that attention in a layout whose key columns are not compact: p32 fp32 [batch,
 // dst_rows, p32_pitch] (and probs bf16 [batch, dst_rows, k_pitch], optional, its rounding), the `rows` query rows of a
 // sample at rows dst_row0 .. . A compact key below counts[b] is its own column; the `tail` keys behind it are the
