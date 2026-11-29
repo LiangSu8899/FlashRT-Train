@@ -566,8 +566,8 @@ void Step::policy_velocity(PolicyState& ps, const DTensor& x, const DTensor& tim
 }
 
 bool Step::policy_fused() const {
-  // the fused boundary computes the norm in the chunk order: with the tree form the evaluations run call by call
-  return policy_fused_ && !ada_norm_tree_ && kernels::policy_fused_fits(1, kExpertDim, kHeadDim) &&
+  // the fused boundary computes the norm in the chunk order, or in the tree form's (policy_ada_norm_tree_bf16)
+  return policy_fused_ && kernels::policy_fused_fits(1, kExpertDim, kHeadDim) &&
          compute_dtype(layer_name(kExpert, 0, "input_layernorm.dense")) == compute_dtype(kExpertNorm);
 }
 
@@ -623,6 +623,16 @@ void Step::policy_velocity(PolicyState& ps, const DTensor& x, const PolicyCondit
   // waits with the stream it adds to (`base`) and its gate for the next norm's launch, which writes the sum
   DTensor stream = alloc(DType::BF16, {B, S, DE}), r1 = alloc(DType::BF16, {B, S, DE}), down = alloc(DType::BF16, {B, S, DE});
   DTensor hn = alloc(DType::BF16, {B, S, DE}), att_s = alloc(DType::BF16, {B, S, DV});
+  // a boundary: the gated residual (y not null) and the adaptive norm in one launch, in the form of the unfused calls
+  // (the tree form: runs of 4 for the norm right behind the action projection, as ada_norm_rows reads it; else pairs)
+  const auto boundary = [&](const uint16_t* bx, const uint16_t* by, const DTensor* gate, uint16_t* res, const DTensor& mod, uint16_t* out,
+                            bool after_projection) {
+    if (ada_norm_tree_) {
+      kernels::policy_ada_norm_tree_bf16(bx, by, gate, res, mod, out, kEps, B, S, DE, gated_residual_one_rounding_, after_projection ? 4 : 2);
+    } else {
+      kernels::policy_ada_norm_bf16(bx, by, gate, res, mod, out, kEps, B, S, DE, gated_residual_one_rounding_);
+    }
+  };
   const DType logits_dtype = fp32_attention_logits_ ? DType::F32 : DType::BF16;
   const float att_scale = 1.0f / std::sqrt(static_cast<float>(HD));
   for (int64_t layer = 0; layer < kLayers; ++layer) {
@@ -631,10 +641,10 @@ void Step::policy_velocity(PolicyState& ps, const DTensor& x, const PolicyCondit
     const uint16_t* in = u16(embedded);
     if (layer > 0) {  // the layer's input = the previous layer's r1 + its MLP output, gated by its post-attention modulation
       const DTensor gate_mod = modulation(static_cast<size_t>(2 * layer - 1));
-      kernels::policy_ada_norm_bf16(u16(r1), u16(down), &gate_mod, u16(stream), mod_in, u16(hn), kEps, B, S, DE, gated_residual_one_rounding_);
+      boundary(u16(r1), u16(down), &gate_mod, u16(stream), mod_in, u16(hn), false);
       in = u16(stream);
     } else {
-      kernels::policy_ada_norm_bf16(in, nullptr, nullptr, nullptr, mod_in, u16(hn), kEps, B, S, DE);
+      boundary(in, nullptr, nullptr, nullptr, mod_in, u16(hn), true);
     }
     {
       DTensor q = linear(hn, layer_name(kExpert, layer, "self_attn.q_proj"), false, H * HD);
@@ -658,7 +668,7 @@ void Step::policy_velocity(PolicyState& ps, const DTensor& x, const PolicyCondit
     }
     DTensor o = linear(att_s, layer_name(kExpert, layer, "self_attn.o_proj"), false, DE);
     DTensor hn2 = alloc(DType::BF16, {B, S, DE});
-    kernels::policy_ada_norm_bf16(in, u16(o), &mod_in, u16(r1), mod_post, u16(hn2), kEps, B, S, DE, gated_residual_one_rounding_);
+    boundary(in, u16(o), &mod_in, u16(r1), mod_post, u16(hn2), false);
     DTensor g_pre = linear(hn2, layer_name(kExpert, layer, "mlp.gate_proj"), false, kExpertMlp);
     DTensor up = linear(hn2, layer_name(kExpert, layer, "mlp.up_proj"), false, kExpertMlp);
     DTensor prod = alloc(DType::BF16, g_pre.shape);
@@ -668,8 +678,7 @@ void Step::policy_velocity(PolicyState& ps, const DTensor& x, const PolicyCondit
   }
   // the last layer's output and the final adaptive norm in one launch; the action head (in its weights' dtype), v in fp32
   const DTensor gate_mod = modulation(static_cast<size_t>(2 * kLayers - 1));
-  kernels::policy_ada_norm_bf16(u16(r1), u16(down), &gate_mod, u16(stream), modulation(static_cast<size_t>(2 * kLayers)), u16(hn), kEps, B, S, DE,
-                                gated_residual_one_rounding_);
+  boundary(u16(r1), u16(down), &gate_mod, u16(stream), modulation(static_cast<size_t>(2 * kLayers)), u16(hn), false);
   const DType head_dtype = compute_dtype("model.action_out_proj");
   DTensor pi = alloc(head_dtype, {B, S, A});
   action_head(hn, pi);

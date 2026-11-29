@@ -217,6 +217,10 @@ bool policy_fused_fits(int64_t rows, int64_t dim, int64_t head_dim);
 // residual_one_rounding: the residual as gated_residual_fma_bf16 forms it.
 void policy_ada_norm_bf16(const uint16_t* x, const uint16_t* y, const DTensor* gate_modulation, uint16_t* res, const DTensor& modulation,
                           uint16_t* out, float eps, int64_t batch, int64_t len, int64_t dim, bool residual_one_rounding = false);
+// The same boundary in the tree form (row_inv_rms_tree with runs of `run`, then ada_rms_norm_fma_from_inv_bf16): the
+// bits of gated_residual_bf16 (or its fma form), row_inv_rms_tree and ada_rms_norm_fma_from_inv_bf16 in one launch.
+void policy_ada_norm_tree_bf16(const uint16_t* x, const uint16_t* y, const DTensor* gate_modulation, uint16_t* res, const DTensor& modulation,
+                               uint16_t* out, float eps, int64_t batch, int64_t len, int64_t dim, bool residual_one_rounding, int run);
 // q [batch, len, heads, head_dim] rotated into q_rot; k and v [batch, len, head_dim] into rows key_pos.. of k_all and
 // v_all [batch, key_rows, head_dim], the key rotated; cos/sin [batch, len, head_dim].
 void policy_rope_keys_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v, const uint16_t* cos, const uint16_t* sin, uint16_t* q_rot,

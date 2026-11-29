@@ -1,6 +1,8 @@
 // Normalization, forward and backward: RMSNorm, AdaRMS, LayerNorm, their row statistics and column reductions.
 #include "kernels/common.cuh"
 
+#include <type_traits>
+
 namespace flashrt_train::kernels {
 
 namespace {
@@ -1328,6 +1330,55 @@ void launch_tree_warp(const char* name, Kernel kernel, int64_t rows, int64_t dim
   check_launch(name);
 }
 
+// The policy schedule's fused boundary in the tree form: one block of 256 lanes a token row. The gated residual
+// x + bf16(y * gate) into `res` as k_policy_ada_norm forms it (y null: the row is x as it is), 1 / rms of that row as
+// k_row_inv_rms_tree computes it (runs of `run`, a lane's runs ascending, the lanes' tree), and the row's adaptive norm
+// into `out` as k_ada_rms_norm_fma_from_inv forms it. The same bits as those three launches.
+template <typename M, typename G, bool kOneRounding>
+__global__ void k_policy_ada_norm_tree(const uint16_t* x, const uint16_t* y, const G* gate_mod, uint16_t* res, const M* mod, uint16_t* out, float eps,
+                                       int64_t rows, int64_t len, int64_t dim, int run) {
+  __shared__ float shared[kTreeWarps + 1];
+  const int64_t r = tree_row();
+  if (r >= rows) return;
+  const int64_t b = r / len;
+  const uint16_t* row = (y ? res : x) + r * dim;  // the row the statistic and the norm read
+  const int runs = static_cast<int>(dim / run);
+  if (y) {  // the residual first: a lane forms the elements of its own runs (it reads them back below)
+    const G* g = gate_mod + b * 3 * dim + 2 * dim;
+    for (int i = threadIdx.x; i < runs; i += kTreeLanes)
+      for (int k = 0; k < run; ++k) {
+        const int64_t e = static_cast<int64_t>(i) * run + k;
+        const float xv = bf16_load(x[r * dim + e]), yv = bf16_load(y[r * dim + e]), gv = bf16_load(bf16_store(load_f32(g[e])));
+        float v;
+        if constexpr (kOneRounding) {
+          v = bf16_load(bf16_store(std::fma(yv, gv, xv)));
+        } else {
+          v = bf16_load(bf16_store(xv + bf16_load(bf16_store(yv * gv))));
+        }
+        res[r * dim + e] = bf16_store(v);
+      }
+  }
+  float partial = 0.0f;
+  for (int i = threadIdx.x; i < runs; i += kTreeLanes) {
+    const float first = bf16_load(row[static_cast<int64_t>(i) * run]);
+    float term = mul_ftz(first, first);
+    for (int k = 1; k < run; ++k) {
+      const float e = bf16_load(row[static_cast<int64_t>(i) * run + k]);
+      term = fma_ftz(e, e, term);
+    }
+    partial = add_ftz(partial, term);
+  }
+  const float sum = tree_sum(partial, shared);
+  const float rcp = rcp_approx_ftz(mul_ftz(static_cast<float>(dim), 0.25f));
+  const float inv = rsqrt_approx_ftz(fma_ftz(rcp, mul_ftz(sum, 0.25f), eps));
+  const M* m = mod + b * 3 * dim;
+  for (int i = threadIdx.x; i < runs; i += kTreeLanes)
+    for (int k = 0; k < run; ++k) {
+      const int64_t d = static_cast<int64_t>(i) * run + k;
+      out[r * dim + d] = bf16_store(fma_ftz(mul_ftz(bf16_load(row[d]), inv), add_ftz(1.0f, load_f32(m[d])), load_f32(m[dim + d])));
+    }
+}
+
 template <typename Kernel, typename... Args>
 void launch_tree(const char* name, Kernel kernel, int64_t rows, int64_t dim, int run, Args... args) {
   if (rows <= 0) return;
@@ -1360,6 +1411,32 @@ void layer_norm_fma_from_stats_bf16(const uint16_t* x, const float* mean, const 
     return;
   }
   FRT_LAUNCH(k_layer_norm_fma_from_stats, rows * dim, x, mean, inv, weight, bias, out, dim);
+}
+
+void policy_ada_norm_tree_bf16(const uint16_t* x, const uint16_t* y, const DTensor* gate_modulation, uint16_t* res, const DTensor& modulation,
+                               uint16_t* out, float eps, int64_t batch, int64_t len, int64_t dim, bool residual_one_rounding, int run) {
+  require_param_dtype(modulation, "policy_ada_norm_tree modulation");
+  const int64_t rows = batch * len;
+  if (y && (!gate_modulation || !res)) throw std::runtime_error("policy_ada_norm_tree_bf16: a residual needs its gate and its output");
+  if (y) require_param_dtype(*gate_modulation, "policy_ada_norm_tree gate modulation");
+  const bool mod_f32 = modulation.dtype == DType::F32, gate_f32 = y && gate_modulation->dtype == DType::F32;
+  if (y && mod_f32 != gate_f32) throw std::runtime_error("policy_ada_norm_tree_bf16: the two modulations must share a dtype");
+  const auto launch = [&](auto mod_ptr, auto gate_ptr) {
+    if (residual_one_rounding) {
+      launch_tree("policy_ada_norm_tree", k_policy_ada_norm_tree<std::remove_cv_t<std::remove_pointer_t<decltype(mod_ptr)>>,
+                                                                 std::remove_cv_t<std::remove_pointer_t<decltype(gate_ptr)>>, true>,
+                  rows, dim, run, x, y, gate_ptr, res, mod_ptr, out, eps, rows, len, dim, run);
+    } else {
+      launch_tree("policy_ada_norm_tree", k_policy_ada_norm_tree<std::remove_cv_t<std::remove_pointer_t<decltype(mod_ptr)>>,
+                                                                 std::remove_cv_t<std::remove_pointer_t<decltype(gate_ptr)>>, false>,
+                  rows, dim, run, x, y, gate_ptr, res, mod_ptr, out, eps, rows, len, dim, run);
+    }
+  };
+  if (mod_f32) {
+    launch(modulation.as<float>(), y ? gate_modulation->as<float>() : static_cast<const float*>(nullptr));
+  } else {
+    launch(modulation.as<uint16_t>(), y ? gate_modulation->as<uint16_t>() : static_cast<const uint16_t*>(nullptr));
+  }
 }
 
 void ada_rms_norm_fma_from_inv_bf16(const uint16_t* x, const float* inv, const DTensor& modulation, uint16_t* out, uint16_t* gate_out, int64_t batch,
