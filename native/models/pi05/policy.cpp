@@ -133,7 +133,7 @@ void Step::policy_expert_layer(const DTensor& suffix_in, DTensor& suffix_out, in
   }
   DTensor o = linear(att_s, layer_name(kExpert, layer, "self_attn.o_proj"), false, DE);
   DTensor r1 = alloc(DType::BF16, {B, S, DE});
-  kernels::gated_residual_bf16(u16(suffix_in), u16(o), u16(gate_in), u16(r1), B, S, DE);
+  gated_residual(u16(suffix_in), u16(o), u16(gate_in), u16(r1), B, S, DE);
   DTensor mod2 = linear(dense_condition, layer_name(kExpert, layer, "post_attention_layernorm.dense"), true, 3 * DE);
   DTensor inv2 = alloc(DType::F32, {B * S}), hn2 = alloc(DType::BF16, {B, S, DE}), gate_post = alloc(DType::BF16, {B, DE});
   kernels::row_inv_rms(u16(r1), f32(inv2), kEps, B * S, DE);
@@ -143,7 +143,7 @@ void Step::policy_expert_layer(const DTensor& suffix_in, DTensor& suffix_out, in
   DTensor prod = alloc(DType::BF16, g_pre.shape);
   geglu(u16(g_pre), u16(up), u16(prod), prod.numel());
   DTensor down = linear(prod, layer_name(kExpert, layer, "mlp.down_proj"), false, DE);
-  kernels::gated_residual_bf16(u16(r1), u16(down), u16(gate_post), u16(suffix_out), B, S, DE);
+  gated_residual(u16(r1), u16(down), u16(gate_post), u16(suffix_out), B, S, DE);
   if (keep) {  // the layer's internals as joint_layer leaves them for joint_layer_backward (the frozen-prefix path reads these)
     keep->blocks.resize(1);
     ExpertBlockCache& e = keep->blocks[0];
@@ -567,7 +567,7 @@ void Step::policy_velocity(PolicyState& ps, const DTensor& x, const PolicyCondit
     const uint16_t* in = u16(embedded);
     if (layer > 0) {  // the layer's input = the previous layer's r1 + its MLP output, gated by its post-attention modulation
       const DTensor gate_mod = modulation(static_cast<size_t>(2 * layer - 1));
-      kernels::policy_ada_norm_bf16(u16(r1), u16(down), &gate_mod, u16(stream), mod_in, u16(hn), kEps, B, S, DE);
+      kernels::policy_ada_norm_bf16(u16(r1), u16(down), &gate_mod, u16(stream), mod_in, u16(hn), kEps, B, S, DE, gated_residual_one_rounding_);
       in = u16(stream);
     } else {
       kernels::policy_ada_norm_bf16(in, nullptr, nullptr, nullptr, mod_in, u16(hn), kEps, B, S, DE);
@@ -588,7 +588,7 @@ void Step::policy_velocity(PolicyState& ps, const DTensor& x, const PolicyCondit
     }
     DTensor o = linear(att_s, layer_name(kExpert, layer, "self_attn.o_proj"), false, DE);
     DTensor hn2 = alloc(DType::BF16, {B, S, DE});
-    kernels::policy_ada_norm_bf16(in, u16(o), &mod_in, u16(r1), mod_post, u16(hn2), kEps, B, S, DE);
+    kernels::policy_ada_norm_bf16(in, u16(o), &mod_in, u16(r1), mod_post, u16(hn2), kEps, B, S, DE, gated_residual_one_rounding_);
     DTensor g_pre = linear(hn2, layer_name(kExpert, layer, "mlp.gate_proj"), false, kExpertMlp);
     DTensor up = linear(hn2, layer_name(kExpert, layer, "mlp.up_proj"), false, kExpertMlp);
     DTensor prod = alloc(DType::BF16, g_pre.shape);
@@ -598,7 +598,8 @@ void Step::policy_velocity(PolicyState& ps, const DTensor& x, const PolicyCondit
   }
   // the last layer's output and the final adaptive norm in one launch; the action head (in its weights' dtype), v in fp32
   const DTensor gate_mod = modulation(static_cast<size_t>(2 * kLayers - 1));
-  kernels::policy_ada_norm_bf16(u16(r1), u16(down), &gate_mod, u16(stream), modulation(static_cast<size_t>(2 * kLayers)), u16(hn), kEps, B, S, DE);
+  kernels::policy_ada_norm_bf16(u16(r1), u16(down), &gate_mod, u16(stream), modulation(static_cast<size_t>(2 * kLayers)), u16(hn), kEps, B, S, DE,
+                                gated_residual_one_rounding_);
   const DType head_dtype = compute_dtype("model.action_out_proj");
   DTensor pi = alloc(head_dtype, {B, S, A});
   linear_into(as_dtype(hn, head_dtype), "model.action_out_proj", true, pi);

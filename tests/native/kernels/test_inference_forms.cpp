@@ -247,6 +247,34 @@ void test_geglu_logistic_backward() {
          "in place over its inputs and over strided rows: the same codes");
 }
 
+// The gated residual with one rounding against fma(y, gate, x) on the host, bit for bit; the control is the form with
+// two roundings, which this is not.
+void test_gated_residual_fma() {
+  const size_t batch = 3, len = 50, dim = 1024, n = batch * len * dim;
+  // a residual stream with massive channels (values in the hundreds), where the two forms part most often
+  auto x = activations(n, 3.0f, 31);
+  for (size_t i = 0; i < n; i += 97) x[i] = f32_to_bf16(bf16_to_f32(x[i]) * 150.0f);
+  const auto y = activations(n, 1.0f, 32), gate = activations(batch * dim, 0.5f, 33);
+  std::vector<uint16_t> one(n), two(n);
+  for (size_t i = 0; i < n; ++i) {
+    const float xv = bf16_to_f32(x[i]), yv = bf16_to_f32(y[i]), g = bf16_to_f32(gate[(i / (len * dim)) * dim + i % dim]);
+    one[i] = f32_to_bf16(std::fma(yv, g, xv));
+    two[i] = f32_to_bf16(xv + bf16_to_f32(f32_to_bf16(yv * g)));
+  }
+  const Dev<uint16_t> dx(x), dy(y), dg(gate);
+  Dev<uint16_t> out(n), host_form(n);
+  kernels::gated_residual_fma_bf16(dx.ptr(), dy.ptr(), dg.ptr(), out.ptr(), static_cast<int64_t>(batch), static_cast<int64_t>(len), static_cast<int64_t>(dim));
+  kernels::gated_residual_bf16(dx.ptr(), dy.ptr(), dg.ptr(), host_form.ptr(), static_cast<int64_t>(batch), static_cast<int64_t>(len), static_cast<int64_t>(dim));
+  const auto got = out.download(), got_two = host_form.download();
+  size_t differ = 0, apart = 0;
+  for (size_t i = 0; i < n; ++i) {
+    differ += got[i] != one[i];
+    apart += got[i] != two[i];
+  }
+  expect(differ == 0, "gated_residual_fma_bf16 against fma(y, gate, x): " + std::to_string(differ) + " of " + std::to_string(n) + " differ");
+  expect(apart > 0 && got_two == two, "control: the form with two roundings is another arithmetic, " + std::to_string(apart) + " codes apart");
+}
+
 }  // namespace
 
 int main() {
@@ -254,6 +282,7 @@ int main() {
   test_f64_to_bf16();
   test_geglu_logistic();
   test_geglu_logistic_backward();
+  test_gated_residual_fma();
   std::printf("%s\n", failures == 0 ? "INFERENCE_FORMS PASS" : "INFERENCE_FORMS FAIL");
   return failures == 0 ? 0 : 1;
 }

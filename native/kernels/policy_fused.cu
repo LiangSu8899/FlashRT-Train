@@ -10,7 +10,7 @@ namespace {
 // of k_row_reduce_coop): the gated residual x + bf16(y * gate) into `res` (y null: the row is x as it is), 1 / rms of
 // that row, and its adaptive norm into `out`. The gate is the third part of `gate_mod`'s rows, in bf16 as the
 // unfused form stores it.
-template <typename M, typename G>
+template <typename M, typename G, bool kOneRounding>
 __global__ void k_policy_ada_norm(const uint16_t* x, const uint16_t* y, const G* gate_mod, uint16_t* res, const M* mod, uint16_t* out, float eps,
                                   int64_t len, int64_t dim) {
   extern __shared__ float parts[];
@@ -25,8 +25,12 @@ __global__ void k_policy_ada_norm(const uint16_t* x, const uint16_t* y, const G*
     const G* g = gate_mod + b * 3 * dim + 2 * dim + k0;
 #pragma unroll
     for (int i = 0; i < kRowRun; ++i) {
-      const float gated = bf16_load(bf16_store(yv[i] * bf16_load(bf16_store(load_f32(g[i])))));
-      v[i] = bf16_load(bf16_store(v[i] + gated));
+      if constexpr (kOneRounding) {  // gated_residual_fma_bf16's sum
+        v[i] = bf16_load(bf16_store(std::fma(yv[i], bf16_load(bf16_store(load_f32(g[i]))), v[i])));
+      } else {
+        const float gated = bf16_load(bf16_store(yv[i] * bf16_load(bf16_store(load_f32(g[i])))));
+        v[i] = bf16_load(bf16_store(v[i] + gated));
+      }
     }
     Vec16<uint16_t>::store(res + r * dim + k0, v);
   }
@@ -86,11 +90,16 @@ __global__ void k_policy_rope_keys(const uint16_t* q, const uint16_t* k, const u
 
 template <typename M, typename G>
 void launch_policy_ada_norm(const uint16_t* x, const uint16_t* y, const G* gate_mod, uint16_t* res, const M* mod, uint16_t* out, float eps,
-                            int64_t rows, int64_t len, int64_t dim) {
+                            int64_t rows, int64_t len, int64_t dim, bool one_rounding) {
   const ::flashrt_train::profile::Scope scope("op:", "k_policy_ada_norm", rows * dim);
-  k_policy_ada_norm<M, G><<<static_cast<unsigned>(rows), static_cast<unsigned>(dim / kRowRun),
-                            static_cast<size_t>(dim / kReduceChunk + 1) * sizeof(float),
-                            static_cast<cudaStream_t>(::flashrt_train::compute_stream())>>>(x, y, gate_mod, res, mod, out, eps, len, dim);
+  const unsigned threads = static_cast<unsigned>(dim / kRowRun);
+  const size_t shared = static_cast<size_t>(dim / kReduceChunk + 1) * sizeof(float);
+  const auto stream = static_cast<cudaStream_t>(::flashrt_train::compute_stream());
+  if (one_rounding) {
+    k_policy_ada_norm<M, G, true><<<static_cast<unsigned>(rows), threads, shared, stream>>>(x, y, gate_mod, res, mod, out, eps, len, dim);
+  } else {
+    k_policy_ada_norm<M, G, false><<<static_cast<unsigned>(rows), threads, shared, stream>>>(x, y, gate_mod, res, mod, out, eps, len, dim);
+  }
   check_launch("k_policy_ada_norm");
 }
 
@@ -102,7 +111,7 @@ bool policy_fused_fits(int64_t rows, int64_t dim, int64_t head_dim) {
 }
 
 void policy_ada_norm_bf16(const uint16_t* x, const uint16_t* y, const DTensor* gate_modulation, uint16_t* res, const DTensor& modulation,
-                          uint16_t* out, float eps, int64_t batch, int64_t len, int64_t dim) {
+                          uint16_t* out, float eps, int64_t batch, int64_t len, int64_t dim, bool residual_one_rounding) {
   require_param_dtype(modulation, "policy_ada_norm modulation");
   const int64_t rows = batch * len;
   if (!policy_fused_fits(rows, dim, 16) || !aligned_to(x, 16) || !aligned_to(out, 16) || !aligned_to(modulation.data, 16) ||
@@ -112,9 +121,9 @@ void policy_ada_norm_bf16(const uint16_t* x, const uint16_t* y, const DTensor* g
   if (y) require_param_dtype(*gate_modulation, "policy_ada_norm gate modulation");
   const bool mod_f32 = modulation.dtype == DType::F32, gate_f32 = y && gate_modulation->dtype == DType::F32;
   if (mod_f32 && (!y || gate_f32)) {
-    launch_policy_ada_norm(x, y, y ? gate_modulation->as<float>() : nullptr, res, modulation.as<float>(), out, eps, rows, len, dim);
+    launch_policy_ada_norm(x, y, y ? gate_modulation->as<float>() : nullptr, res, modulation.as<float>(), out, eps, rows, len, dim, residual_one_rounding);
   } else if (!mod_f32 && (!y || !gate_f32)) {
-    launch_policy_ada_norm(x, y, y ? gate_modulation->as<uint16_t>() : nullptr, res, modulation.as<uint16_t>(), out, eps, rows, len, dim);
+    launch_policy_ada_norm(x, y, y ? gate_modulation->as<uint16_t>() : nullptr, res, modulation.as<uint16_t>(), out, eps, rows, len, dim, residual_one_rounding);
   } else {
     throw std::runtime_error("policy_ada_norm_bf16: the two modulations must share a dtype");
   }

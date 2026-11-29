@@ -84,6 +84,9 @@ void cast_ranges_f32_to_bf16(const float* src, uint16_t* dst, const int64_t* beg
 // out = x + bf16(y * gate) (the host's two rounding points), x/y [batch, len, dim], gate [batch, dim]; out may alias x.
 void gated_residual_bf16(const uint16_t* x, const uint16_t* y, const uint16_t* gate, uint16_t* out, int64_t batch,
                          int64_t len, int64_t dim);
+// out = bf16(fma(y, gate, x)): the same sum with one rounding, the product unrounded. Same shapes and aliasing. Its
+// backward is gated_residual_backward_bf16 (the derivative does not depend on where the forward rounds).
+void gated_residual_fma_bf16(const uint16_t* x, const uint16_t* y, const uint16_t* gate, uint16_t* out, int64_t batch, int64_t len, int64_t dim);
 
 // ---- normalization -------------------------------------------------------------------------------
 // Activations are bf16 with fp32 statistics. The norm parameters (RMSNorm weight) and the AdaRMS modulation enter the
@@ -126,8 +129,9 @@ void layer_norm_rows_bf16(const uint16_t* x, const uint16_t* weight, const uint1
 bool policy_fused_fits(int64_t rows, int64_t dim, int64_t head_dim);
 // res = x + bf16(y * gate) with gate the third part of gate_modulation's rows (y null: no residual, the row is x);
 // out = the adaptive norm of that row by `modulation` [batch, 3 * dim]. x/y/res/out [batch, len, dim].
+// residual_one_rounding: the residual as gated_residual_fma_bf16 forms it.
 void policy_ada_norm_bf16(const uint16_t* x, const uint16_t* y, const DTensor* gate_modulation, uint16_t* res, const DTensor& modulation,
-                          uint16_t* out, float eps, int64_t batch, int64_t len, int64_t dim);
+                          uint16_t* out, float eps, int64_t batch, int64_t len, int64_t dim, bool residual_one_rounding = false);
 // q [batch, len, heads, head_dim] rotated into q_rot; k and v [batch, len, head_dim] into rows key_pos.. of k_all and
 // v_all [batch, key_rows, head_dim], the key rotated; cos/sin [batch, len, head_dim].
 void policy_rope_keys_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v, const uint16_t* cos, const uint16_t* sin, uint16_t* q_rot,

@@ -324,6 +324,12 @@ checked against a host evaluation of the stated arithmetic
   expert alike. The approximate division is the pipeline's: a host does not
   reproduce that quotient bit for bit, so the kernel's test bounds it by a
   code and checks the cases a host does reproduce.
+- **The action expert's gated residual** (`FRT_TRAIN_GATED_RESIDUAL=one`;
+  `two`, the default, is the host's: the product `y * gate` rounded to bf16,
+  then the sum). The product enters the sum unrounded and `x + y * gate` is
+  rounded once (`kernels::gated_residual_fma_bf16`, and the same sum inside
+  the policy schedule's fused boundary). The backward is unchanged: the
+  derivative does not depend on where the forward rounds.
 
 ## Partial-parameter forms
 

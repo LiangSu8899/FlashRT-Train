@@ -195,6 +195,19 @@ inline bool geglu_logistic_setting() {
   return on;
 }
 
+// The action expert's gated residual with one rounding, bf16(x + y * gate) (FRT_TRAIN_GATED_RESIDUAL=one;
+// kernels::gated_residual_fma_bf16); two: the host's, the product rounded to bf16 before the sum.
+inline bool gated_residual_one_rounding_setting() {
+  static const bool on = [] {
+    const char* env = std::getenv("FRT_TRAIN_GATED_RESIDUAL");
+    if (!env) return bundle::kGatedResidualOneRounding;
+    if (std::strcmp(env, "two") == 0) return false;
+    if (std::strcmp(env, "one") == 0) return true;
+    throw std::runtime_error("FRT_TRAIN_GATED_RESIDUAL must be two or one");
+  }();
+  return on;
+}
+
 // Row pitch of the kept fp32 attention probabilities: the bf16 logits and probabilities keep the packed key pitch the
 // GEMMs read, the fp32 copy (read by the softmax backward alone) a multiple of 8 so its rows take 16-byte stores.
 inline int64_t probs_pitch(int64_t key_pitch) { return (key_pitch + 7) / 8 * 8; }

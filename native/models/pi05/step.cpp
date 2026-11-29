@@ -152,6 +152,15 @@ bool Step::default_fused_vision_attention() { return fused_vision_attention_sett
 bool Step::default_padded_key_extent() { return padded_key_extent_setting(); }
 bool Step::default_rope_phase_f64() { return rope_phase_f64_setting(); }
 bool Step::default_geglu_logistic() { return geglu_logistic_setting(); }
+bool Step::default_gated_residual_one_rounding() { return gated_residual_one_rounding_setting(); }
+
+void Step::gated_residual(const uint16_t* x, const uint16_t* y, const uint16_t* gate, uint16_t* out, int64_t batch, int64_t len, int64_t dim) {
+  if (gated_residual_one_rounding_) {
+    kernels::gated_residual_fma_bf16(x, y, gate, out, batch, len, dim);
+  } else {
+    kernels::gated_residual_bf16(x, y, gate, out, batch, len, dim);
+  }
+}
 
 void Step::geglu(const uint16_t* gate, const uint16_t* up, uint16_t* out, int64_t n) {
   if (geglu_logistic_) {
@@ -970,7 +979,7 @@ void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTens
     copy_tokens(e.att_s, S, 0, c.att, J, P + blk * S, S, DV, B);
     e.o = linear(e.att_s, layer_name(kExpert, layer, "self_attn.o_proj"), false, DE);
     e.r1 = alloc(DType::BF16, {B, S, DE});
-    kernels::gated_residual_bf16(u16(e.x_in), u16(e.o), u16(e.gate_in), u16(e.r1), B, S, DE);
+    gated_residual(u16(e.x_in), u16(e.o), u16(e.gate_in), u16(e.r1), B, S, DE);
     e.mod2 = linear(st.dense_conditions[blk], layer_name(kExpert, layer, "post_attention_layernorm.dense"), true, 3 * DE);
     e.inv2 = alloc(DType::F32, {B * S});
     kernels::row_inv_rms(u16(e.r1), f32(e.inv2), kEps, B * S, DE);
@@ -985,7 +994,7 @@ void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTens
     if (!outputs) continue;
     const size_t mark = arena_.mark();
     DTensor out = alloc(DType::BF16, {B, S, DE});
-    kernels::gated_residual_bf16(u16(e.r1), u16(e.down), u16(e.gate_post), u16(out), B, S, DE);
+    gated_residual(u16(e.r1), u16(e.down), u16(e.gate_post), u16(out), B, S, DE);
     copy_tokens(suffix_out, blocks_ * S, blk * S, out, S, 0, S, DE, B);
     arena_.release(mark);
   }
