@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <string>
 #include <vector>
@@ -27,6 +28,17 @@ inline bool enabled() {
   static const bool on = std::getenv("FRT_TRAIN_SYNC_PROFILE") != nullptr;
   return on;
 }
+
+// FRT_TRAIN_NVTX_OPS=1: every leaf op (the label the synchronized profiler keys on, a launch's item count with it) also
+// as an NVTX range, without synchronizing, so an Nsight Systems timeline names each kernel's op and
+// shape. A timeline reading, not a timing: the ranges' host cost is in it.
+inline bool nvtx_ops() {
+  static const bool on = std::getenv("FRT_TRAIN_NVTX_OPS") != nullptr;
+  return on;
+}
+
+// Whether an op's label is formatted at all.
+inline bool labels() { return enabled() || nvtx_ops(); }
 
 struct Stat {
   double ms = 0.0;
@@ -67,6 +79,14 @@ inline void report(double steps) {
 class Scope {
  public:
   Scope(const char* group, const char* name, int64_t items = 0) {
+#if PI05_HAVE_NVTX
+    if (nvtx_ops() && name[0] != '\0' && std::strcmp(group, "op:") == 0) {  // ranges have their own NVTX range
+      char text[160];
+      std::snprintf(text, sizeof(text), "%s%s items=%lld", group, name, static_cast<long long>(items));
+      nvtxRangePushA(text);
+      pushed_ = true;
+    }
+#endif
     if (!enabled()) return;
     key_ = std::string(group) + name;
     items_ = items;
@@ -74,6 +94,9 @@ class Scope {
     start_ = std::chrono::steady_clock::now();
   }
   ~Scope() {
+#if PI05_HAVE_NVTX
+    if (pushed_) nvtxRangePop();
+#endif
     if (key_.empty()) return;
     cuda_synchronize();
     Stat& s = stats()[key_];
@@ -87,6 +110,7 @@ class Scope {
  private:
   std::string key_;
   int64_t items_ = 0;
+  bool pushed_ = false;
   std::chrono::steady_clock::time_point start_;
 };
 

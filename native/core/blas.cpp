@@ -519,7 +519,7 @@ void Blas::linear(DType dtype, const void* x, const void* weight, const void* bi
                   int64_t out_features) {
   // Column-major view: W_cm = W^T (in x out), X_cm = x^T (in x n), Y_cm = y^T (out x n) = W_cm^T * X_cm.
   char label[96] = "";
-  if (profile::enabled()) {
+  if (profile::labels()) {
     std::snprintf(label, sizeof(label), "gemm.linear %lldx%lld rows=%lld%s%s", static_cast<long long>(in_features),
                   static_cast<long long>(out_features), static_cast<long long>(n), bias ? " bias" : "", dtype == DType::F32 ? " f32" : "");
   }
@@ -570,7 +570,7 @@ void Blas::product(int kind, DType dtype, DType out_dtype, bool transpose_a, con
   if (a_pitch < a_cols || b_pitch < b_cols || c_pitch < n) throw std::runtime_error("matmul pitch smaller than the row");
   const bool pitched = a_pitch != a_cols || b_pitch != b_cols || c_pitch != n;
   char label[96] = "";
-  if (profile::enabled()) {
+  if (profile::labels()) {
     std::snprintf(label, sizeof(label), "%s %lldx%lldx%lld batch=%lld%s%s%s", kind == kLinearInputGrad ? "gemm.linear_dx" : "gemm.matmul", static_cast<long long>(m),
                   static_cast<long long>(k), static_cast<long long>(n), static_cast<long long>(batch), beta != 0.0f ? " acc" : "",
                   dtype == DType::F32 ? " f32" : out_dtype == DType::F32 ? " f32out" : "", pitched ? " pitched" : "");
