@@ -460,6 +460,23 @@ inline bool joint_rows_direct_setting() {
   return on;
 }
 
+// SigLIP's MLP backward under a lean cache (a kept one, or the backward's recompute, which is then lean with the fused
+// attention kernels): fc2's input gradient first, then one pass over fc1's output and that gradient writes the GELU
+// output (for fc2's weight gradient) and the GELU gradient (kernels::gelu_tanh_backward_with_act_bf16;
+// FRT_TRAIN_GELU_BACKWARD=one_pass); recompute: the GELU output in a pass of its own before fc2's backward (in the
+// recompute, or the backward's own for a kept lean cache), fc1's output read again by the GELU backward. Speed only,
+// the same bits; not taken for an fc2 with a LoRA pair (its input gradient adds the pair's before the GELU backward).
+inline bool gelu_backward_one_pass_setting() {
+  static const bool on = [] {
+    const char* env = std::getenv("FRT_TRAIN_GELU_BACKWARD");
+    if (!env) return bundle::kGeluBackwardOnePass;
+    if (std::strcmp(env, "one_pass") == 0) return true;
+    if (std::strcmp(env, "recompute") == 0) return false;
+    throw std::runtime_error("FRT_TRAIN_GELU_BACKWARD must be one_pass or recompute");
+  }();
+  return on;
+}
+
 // Row pitch of the kept fp32 attention probabilities: the bf16 logits and probabilities keep the packed key pitch the
 // GEMMs read, the fp32 copy (read by the softmax backward alone) a multiple of 8 so its rows take 16-byte stores.
 inline int64_t probs_pitch(int64_t key_pitch) { return (key_pitch + 7) / 8 * 8; }

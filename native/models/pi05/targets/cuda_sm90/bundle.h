@@ -55,5 +55,6 @@ inline constexpr bool kKeptLogitsLast = true;             // the plan keeps the 
 inline constexpr bool kJointStreamsHandOff = true;        // the joint layers' streams become their kept inputs (FRT_TRAIN_JOINT_STREAMS=hand_off|copy)
 inline constexpr bool kStatedProbsFromRecompute = true;   // the stated attention's recompute writes the probabilities its backward reads (FRT_TRAIN_STATED_BACKWARD=reuse|again)
 inline constexpr bool kJointRowsDirect = true;            // the joint layer's RoPE rows and gradients without copies (FRT_TRAIN_JOINT_ROWS=direct|copies)
+inline constexpr bool kGeluBackwardOnePass = true;        // SigLIP's GELU output and gradient in one backward pass (FRT_TRAIN_GELU_BACKWARD=one_pass|recompute)
 
 }  // namespace flashrt_train::pi05::bundle

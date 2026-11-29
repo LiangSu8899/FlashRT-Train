@@ -832,9 +832,12 @@ void Step::siglip_layer_backward(const DTensor& h_in_layer, const SiglipCache& c
   const bool temporal = temporal_layer(layer);
   const DTensor& h_in = temporal ? c.t_out : h_in_layer;
   DTensor d_in = temporal ? alloc(h_in.dtype, {B, T, D}) : d_in_layer;
-  // A lean cache rebuilds the GELU output and the softmax probabilities with the forward's kernels.
+  // A lean cache rebuilds the GELU output and the softmax probabilities with the forward's kernels; or
+  // (gelu_backward_one_pass_setting, fc2 without a LoRA pair) the GELU output comes from the GELU backward's pass below.
+  const std::string fc2_w = base + "mlp.fc2.weight";
+  const bool gelu_one_pass = !c.fc1_act.data && gelu_backward_one_pass_setting() && lora(weights_.get(fc2_w).name) == nullptr;
   DTensor fc1_act = c.fc1_act, probs = c.probs;
-  if (!fc1_act.data) {
+  if (!fc1_act.data && !gelu_one_pass) {
     fc1_act = alloc(DType::BF16, c.fc1_pre.shape);
     kernels::gelu_tanh_bf16(u16(c.fc1_pre), u16(fc1_act), c.fc1_pre.numel());
   }
@@ -844,9 +847,18 @@ void Step::siglip_layer_backward(const DTensor& h_in_layer, const SiglipCache& c
   }
   // h_out = h_mid + fc2(gelu(fc1(ln2(h_mid))))
   DTensor d_h_mid = copy_of(d_out);
-  DTensor d_fc1 = alloc(DType::BF16, fc1_act.shape);
-  linear_backward(fc1_act, base + "mlp.fc2", true, as_dtype(d_out, DType::BF16), &d_fc1, false);
-  kernels::gelu_tanh_backward_bf16(u16(c.fc1_pre), u16(d_fc1), u16(d_fc1), d_fc1.numel());
+  DTensor d_fc1 = alloc(DType::BF16, c.fc1_pre.shape);
+  if (gelu_one_pass) {  // fc2's input gradient first, then the GELU output and its gradient in one pass, then fc2's dW
+    const DTensor dy = as_dtype(d_out, DType::BF16);
+    const int64_t rows = c.fc1_pre.numel() / kVisionMlp;
+    blas_.linear_input_grad(compute_dtype(base + "mlp.fc2"), dy.data, operand_ptr(fc2_w), d_fc1.data, rows, kVisionMlp, D, 0.0f);
+    fc1_act = alloc(DType::BF16, c.fc1_pre.shape);
+    kernels::gelu_tanh_backward_with_act_bf16(u16(c.fc1_pre), u16(d_fc1), u16(fc1_act), u16(d_fc1), d_fc1.numel());
+    linear_backward(fc1_act, base + "mlp.fc2", true, dy, nullptr, false);
+  } else {
+    linear_backward(fc1_act, base + "mlp.fc2", true, as_dtype(d_out, DType::BF16), &d_fc1, false);
+    kernels::gelu_tanh_backward_bf16(u16(c.fc1_pre), u16(d_fc1), u16(d_fc1), d_fc1.numel());
+  }
   DTensor d_norm2 = alloc(h_in.dtype, {B, T, D});
   if (f32s) {
     DTensor d_ln2 = alloc(DType::F32, {B, T, D});
@@ -2433,7 +2445,10 @@ void Step::backward(const StepInputs& in, const StepState& st, DeviceBuffer& gra
       const SiglipCache* cache = saved && saved->siglip[layer].ln1.data ? &saved->siglip[layer] : nullptr;
       if (!cache) {
         DTensor h_out;  // not written by the recompute
-        siglip_layer(st.siglip_inputs[layer], h_out, BVl, layer, recomputed, false);
+        // lean where the GELU backward writes the GELU output (gelu_backward_one_pass_setting) and the attention keeps no
+        // probabilities either way (the fused kernels): the recompute leaves the GELU pass to the backward
+        const bool lean = gelu_backward_one_pass_setting() && fused_vision_attention_ && fused_temporal_attention_;
+        siglip_layer(st.siglip_inputs[layer], h_out, BVl, layer, recomputed, false, lean);
         cache = &recomputed;
       }
       DTensor d_in = alloc(sd, {BVl, T, VD});
