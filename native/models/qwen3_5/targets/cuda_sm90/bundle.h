@@ -1,7 +1,11 @@
 // The language-model policy on cuda_sm90 (H100 / H800): what this card class decides for the model.
 //
-// Not run on this class yet. The values are cuda_sm80's so that the build is whole: the kernels' tests pass here, the
-// pipeline's checks (docs/LM.md) have not run, and none of the candidates below has been timed on this class.
+// Timed on an H100 PCIe 80 GB (114 SMs, 310 W), one card: the kernels' tests and the small models' checks pass; the
+// seven configurations of tools/lm/lm_step_check.py give the same bits twice and with the form switches flipped. The
+// forms were timed there one against another in one process on a random model of the checkpoint's shapes (an update of
+// 12,000 rows, its scores and squares the same bits as the base's for each form of the same sums; decode steps of one
+// to six sessions): cuda_sm80's values are the fastest on this class as well, or within the run-to-run spread of a card
+// at its power limit (about 1.5%), so they stand. The readings: benchmarks/h100/lm.json.
 //
 // Every value is the default of a setting; the environment variable named beside it overrides it. The settings are
 // read where they are used (rollout, update, optimizer); this file is the one place their values for a target are

@@ -22,7 +22,7 @@ from nothing by `tools/sandbox/make_lm_models.py`, and `tools/sandbox/gates.py` 
 | Roles in the C ABI (`native/api/flashrt_lm.h`) | version: `frt_lm_abi_version`. Load: `frt_lm_create`, `frt_lm_vision_create`. Sampling: `frt_lm_step`, `frt_lm_propose`, `frt_lm_fork`. Scoring again: `frt_lm_score`, `frt_lm_score_at`, `frt_lm_update_forward`. Update: `frt_lm_update_backward`, `frt_lm_vision_backward`, `frt_lm_optimizer_step`. State: `frt_lm_optimizer_save`. Weights to the next rollout: written back by the optimizer's step. Devices: a model cut in shares |
 | Stages | update step, rollout, loop: native. Simulators and the tasks' protocol: the environment family's. No data path: the trajectories are the loop's own |
 | The loop's imports | numpy and `tokenizers`; `safetensors` to read a draft list. torch and PIL only with `--vision host`, a comparison |
-| Targets | `cuda_sm80`: every check of this page. `cuda_sm90`: builds and the kernels' tests pass on an H100; the pipeline's checks have not run there (its bundle holds `cuda_sm80`'s values) |
+| Targets | `cuda_sm80`: every check of this page. `cuda_sm90`: the kernels' tests and the small models' checks pass on one H100, its forms timed there on a random model of the checkpoint's shapes (`benchmarks/h100/lm.json`); a run of the checkpoint itself has not been made there |
 | Not built | the last section |
 
 ```
@@ -234,8 +234,36 @@ beside it ([LAYOUT.md](LAYOUT.md), Targets).
 - **Across classes** a run's results are compared at the noise floor
   ([EQUIVALENCE.md](EQUIVALENCE.md)), not as bits.
 
+### One H100
+
+An H100 PCIe 80 GB (114 SMs, 310 W, CUDA 13.2, cuBLASLt 13.3), one card, the
+readings in `benchmarks/h100/lm.json`:
+
+- The checks above pass on the small models; `tools/lm/lm_step_check.py`'s seven
+  configurations give the same bits twice and with each form switch of the
+  bundle and the kernels flipped (the list in the readings; the small tiles
+  apart: another sum order, kept for the tests).
+- The pinned algorithms at 64 rows are other than the A800's and slower on this
+  card at long calls; same sums takes the faster ones (every ranked candidate
+  of the model's products gives the pinned bits here; the small models' steps
+  with same sums from one row take 564 plans and refuse none), so the update's
+  calls run near the unpinned speed.
+- The forms the A800 chose are the fastest here as well, or within the noise:
+  the fused attention kernels' loop forms, the staged Gated DeltaNet backward,
+  the scan's blocks by SM count, and the bundle's forms timed one against
+  another in one process on the whole model. The paged kernel's block shapes and
+  chunk order were checked for their bits here, not timed.
+- The card runs the update and the decode at its power limit (SM clock about
+  1425 MHz in the update, about 1300 MHz in the decode).
+- One card holds the whole model (52.5 GiB on the device as loaded) and its update
+  arrays up to about 38,000 rows at stride 2 (the kept boundaries in host
+  memory); 24,000 rows need stride 4, and 70,000 rows do not fit at stride 2.
+  Longer ones take stride 1, the smallest spans, whose kept boundaries are
+  185 GB at 70,000 rows on a disk or in host memory (not run here), or the
+  model in two shares on two cards.
+
 ## Not built
 
 - Several trajectories through a layer together (the layer's gradients summed on
   the device before they go to the host).
-- More than two shares; a target bundle for another hardware class.
+- More than two shares; a target bundle for a class other than `cuda_sm80` and `cuda_sm90`.

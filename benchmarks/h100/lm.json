@@ -1,0 +1,621 @@
+{
+ "title": "The language-model pipeline on one H100 PCIe 80 GB (cuda_sm90): its checks, its forms timed, the kernels, a decode step and an update",
+ "receipt": "2026-11-29; engine at 7ca80d1 (cuda_sm90, fp32_stream); H100 PCIe 80 GB, 114 SMs, 310 W limit, driver 595.112, CUDA 13.2, cuBLASLt 13.3; one card shared with other work, every timed segment alone on it; the small models of tools/sandbox/make_lm_models.py for the checks; for the timings a random model of the checkpoint's shapes (64 layers, a full attention layer every fourth, hidden 5120, intermediate 17408, vocabulary 248320, the draft head), no checkpoint and no data; medians, a second of warm-up before the kernels' timings",
+ "card": {
+  "sm_clock_mhz_median_update": 1425,
+  "sm_clock_mhz_median_decode": 1300,
+  "power_w_mean_update": 293,
+  "throttle": "software power cap through the update and the decode"
+ },
+ "checks": {
+  "note": "every check passes; lm_step_check's seven configurations: the same bits run twice and with every switch below flipped",
+  "tests": [
+   "test_paged_attention",
+   "test_causal_attention (large tiles, small tiles)",
+   "test_same_sums",
+   "test_gated_delta",
+   "test_gated_delta_backward",
+   "test_stream_linear",
+   "test_lm_forward",
+   "test_lm_decode",
+   "test_lm_draft",
+   "test_lm_vision",
+   "test_lm_shares (two shares on the one card)",
+   "test_lm_optimizer",
+   "test_lm_update (one share, two shares)"
+  ],
+  "update_against_host_fp32_rel_l2": {
+   "one_share": 0.0162,
+   "two_shares": 0.0164,
+   "host_bf16_stream_profile": 0.0167
+  },
+  "vision_merged_rows_against_fp64_rel_l2": 9.99e-07,
+  "step_bits_same_with": [
+   "FRT_TRAIN_ATTENTION_FWD_UNROLL=4",
+   "FRT_TRAIN_ATTENTION_FWD_UNROLL=16",
+   "FRT_TRAIN_ATTENTION_KV_AHEAD=0",
+   "FRT_TRAIN_ATTENTION_KV_AHEAD=1",
+   "FRT_TRAIN_ATTENTION_Q_UNROLL=2",
+   "FRT_TRAIN_ATTENTION_Q_UNROLL=4",
+   "FRT_TRAIN_LM_DELTA_STAGED=0",
+   "FRT_TRAIN_LM_DELTA_STAGED_ROWS=16",
+   "FRT_TRAIN_LM_SAME_SUMS_FROM=0",
+   "FRT_TRAIN_LM_SAME_SUMS_FROM=1",
+   "FRT_TRAIN_LM_GRAPH=0",
+   "FRT_PAGED_ORDER=2",
+   "FRT_PAGED_BUFFERS=1",
+   "FRT_PAGED_ROWS=64",
+   "FRT_TRAIN_LM_ATTENTION_SOFTMAX=split",
+   "FRT_TRAIN_LM_NORM=apart",
+   "FRT_TRAIN_LM_DELTA_OVERLAP=0",
+   "FRT_TRAIN_LM_DELTA_KEEP_ROWS=0",
+   "FRT_TRAIN_LM_SPAN_TAKE=0"
+  ],
+  "step_bits_other_with": {
+   "FRT_TRAIN_ATTENTION_TILES=small": "the small tiles: other keys a block, another order of the online softmax's sums (a form for the tests)"
+  },
+  "same_sums_plans": {
+   "taken": 564,
+   "refused": 0,
+   "note": "FRT_TRAIN_GEMM_ALGO_LOG=1 over the seven configurations, same sums from 1 row"
+  }
+ },
+ "pinned_products_ms_per_1024_rows": {
+  "note": "bench_lm_reference at the checkpoint's shapes (one share = the whole model): the forward's products and the input gradients per 1024 rows of a trajectory, by the call's rows; every call by the algorithm pinned at 64, 256 or 2048 rows, or cuBLASLt's own choice. probe_lm_reference_bits: every ranked candidate of these products gives the bits of the one pinned at 64 rows on this card, so same sums runs a long call near the unpinned speed",
+  "call_rows": [
+   256,
+   1024,
+   2048,
+   4096
+  ],
+  "forward": {
+   "pinned_64": [
+    217.4,
+    170.1,
+    230.4,
+    231.9
+   ],
+   "pinned_256": [
+    166.3,
+    124.6,
+    117.9,
+    117.7
+   ],
+   "pinned_2048": [
+    189.7,
+    141.3,
+    139.0,
+    141.7
+   ],
+   "unpinned": [
+    144.6,
+    113.3,
+    123.2,
+    120.7
+   ]
+  },
+  "input_gradients": {
+   "pinned_64": [
+    215.6,
+    203.5,
+    241.2,
+    244.3
+   ],
+   "pinned_256": [
+    142.3,
+    131.5,
+    120.1,
+    134.2
+   ],
+   "pinned_2048": [
+    201.7,
+    139.3,
+    131.6,
+    125.1
+   ],
+   "unpinned": [
+    142.6,
+    116.4,
+    126.4,
+    120.5
+   ]
+  }
+ },
+ "paged_attention_ms": {
+  "note": "test_paged_attention bench: sequences x keys, query rows a launch, the chunk 1024; shared: the sequences share a prefix; two rounds",
+  "points": [
+   {
+    "sequences": 6,
+    "keys": 68000,
+    "rows": 96,
+    "shared": false,
+    "ms": [
+     0.924,
+     0.929
+    ]
+   },
+   {
+    "sequences": 6,
+    "keys": 68000,
+    "rows": 96,
+    "shared": true,
+    "ms": [
+     0.903,
+     0.9
+    ]
+   },
+   {
+    "sequences": 6,
+    "keys": 68000,
+    "rows": 126,
+    "shared": false,
+    "ms": [
+     1.065,
+     1.063
+    ]
+   },
+   {
+    "sequences": 49,
+    "keys": 38000,
+    "rows": 126,
+    "shared": true,
+    "ms": [
+     4.378,
+     4.422
+    ]
+   },
+   {
+    "sequences": 49,
+    "keys": 161000,
+    "rows": 126,
+    "shared": true,
+    "ms": [
+     18.737,
+     18.721
+    ],
+    "kv_gb_per_s": 860
+   }
+  ],
+  "forms_same_bits": "FRT_PAGED_ORDER, FRT_PAGED_BUFFERS, FRT_PAGED_ROWS: the launch's own choice kept"
+ },
+ "causal_attention_ms": {
+  "note": "test_causal_attention bench, a share of 12 query heads on 2, large tiles; every loop form gives the same bits",
+  "rows": [
+   12196,
+   38283,
+   65536
+  ],
+  "forward_unroll": {
+   "4": [
+    5.88,
+    57.61,
+    168.04
+   ],
+   "8 (default)": [
+    5.86,
+    57.94,
+    166.61
+   ],
+   "16": [
+    5.91,
+    58.06,
+    168.06
+   ]
+  },
+  "kv_backward_ahead": {
+   "0": [
+    12.94,
+    121.18,
+    333.29
+   ],
+   "1": [
+    12.69,
+    114.43,
+    335.29
+   ],
+   "2 (default)": [
+    12.38,
+    114.45,
+    330.08
+   ]
+  },
+  "q_backward_unroll": {
+   "2": [
+    8.79,
+    86.31,
+    253.3
+   ],
+   "4": [
+    8.7,
+    85.85,
+    252.06
+   ],
+   "16 (default)": [
+    8.69,
+    84.97,
+    251.12
+   ]
+  },
+  "small_tiles_forward_unroll_8": [
+   7.63,
+   76.84,
+   221.97
+  ]
+ },
+ "gated_deltanet_us": {
+  "note": "test_gated_delta and test_gated_delta_backward: the scan of one session (blocks a head x rows prepared together x a column's threads; the launch picks the blocks by SM count) and the backward of a call of 256 rows (8 key, 24 value heads)",
+  "scan_1024_rows_48_heads": {
+   "1x4x4": 1591.7,
+   "2x32x8 (picked)": 824.4,
+   "4x32x8": 891.7
+  },
+  "scan_1024_rows_24_heads": {
+   "1x4x4": 1414.0,
+   "2x32x8": 736.5,
+   "4x32x8 (picked)": 621.9
+  },
+  "backward_256_rows": {
+   "plain": 24723,
+   "columns": 1200,
+   "staged_every_1": 746,
+   "staged_every_2": 557,
+   "staged_every_4 (default)": 537
+  }
+ },
+ "decode_step_ms": {
+  "note": "bench of the decoder on the random model of the checkpoint's shapes: sessions of a 4096-row prompt, a step of every session; drafts: the draft head's 3 guesses verified the next step (on a random model they are rarely taken: tokens a step below)",
+  "sessions": [
+   1,
+   2,
+   4,
+   6
+  ],
+  "drafts_0": [
+   31.43,
+   31.74,
+   32.5,
+   33.52
+  ],
+  "drafts_3": [
+   38.26,
+   38.96,
+   40.12,
+   41.77
+  ],
+  "drafts_3_tokens_a_step": [
+   1.6,
+   3.15,
+   6.44,
+   9.58
+  ],
+  "prefill_rows_per_s": 3300,
+  "device_memory_gib": 61.4,
+  "forms": {
+   "sessions": [
+    1,
+    6
+   ],
+   "base_drafts_0": [
+    31.44,
+    33.52
+   ],
+   "base_drafts_3": [
+    38.24,
+    41.66
+   ],
+   "FRT_TRAIN_LM_GRAPH=0": {
+    "drafts_0": [
+     32.58,
+     34.6
+    ],
+    "drafts_3": [
+     39.44,
+     42.88
+    ]
+   },
+   "FRT_TRAIN_LM_NORM=apart": {
+    "drafts_0": [
+     31.49,
+     33.55
+    ],
+    "drafts_3": [
+     38.26,
+     41.73
+    ]
+   },
+   "FRT_TRAIN_LM_DRAFT_LINEAR=blas": {
+    "drafts_0": [
+     31.48,
+     33.54
+    ],
+    "drafts_3": [
+     38.17,
+     41.58
+    ]
+   }
+  }
+ },
+ "update_s": {
+  "note": "one trajectory's forward and backward (fp32_stream, chunks of 256 rows, the first tenth the prompt); the kept boundaries in host memory; twice: the scores and the squares the same bits",
+  "trajectories": [
+   {
+    "rows": 12000,
+    "stride": 8,
+    "forward": 4.84,
+    "backward": 13.95,
+    "twice_same_bits": true,
+    "device_gib_after_backward": 62.72
+   },
+   {
+    "rows": 24000,
+    "stride": 4,
+    "forward": 11.79,
+    "backward": 29.88,
+    "device_gib_after_backward": 65.06
+   },
+   {
+    "rows": 38000,
+    "stride": 2,
+    "forward": 25.94,
+    "backward": 50.35,
+    "device_gib_after_backward": 67.76
+   }
+  ],
+  "do_not_fit": [
+   "24000 rows at stride 8",
+   "38000 rows at stride 8",
+   "70000 rows at stride 2"
+  ],
+  "fails_at": "the head's half of the backward: a call of 2048 rows over the whole vocabulary asks 3.1 GiB"
+ },
+ "update_forms": {
+  "note": "one process, the decoder loaded once, an Update made per arm (its settings read when it is made), 12000 rows at stride 8; a base beside every arm, the process's first run (about 2% slower) not counted; runs: each run's forward and backward over the median of its process's bases; bits: the squares and the scores against the first base's",
+  "base_s_median_of_processes": [
+   4.711,
+   14.119
+  ],
+  "spread": "the bases of one process differ by up to 1.5% on the forward (the card at its power limit); a form with the same bits is taken only past that, in one direction over its runs",
+  "arms": {
+   "FRT_TRAIN_LM_DELTA_STAGED=0": {
+    "runs": [
+     [
+      0.994,
+      1.097
+     ]
+    ],
+    "bits": "same"
+   },
+   "FRT_TRAIN_LM_DELTA_EVERY=2": {
+    "runs": [
+     [
+      0.989,
+      1.018
+     ]
+    ],
+    "bits": "same"
+   },
+   "FRT_TRAIN_LM_ATTENTION_SOFTMAX=split": {
+    "runs": [
+     [
+      0.984,
+      0.992
+     ],
+     [
+      0.985,
+      0.995
+     ],
+     [
+      1.015,
+      0.992
+     ],
+     [
+      1.035,
+      1.026
+     ],
+     [
+      0.999,
+      1.013
+     ]
+    ],
+    "bits": "same"
+   },
+   "FRT_TRAIN_LM_ATTENTION_FUSED=0": {
+    "runs": [
+     [
+      0.998,
+      1.013
+     ]
+    ],
+    "bits": "other: the products' path rounds elsewhere"
+   },
+   "FRT_TRAIN_LM_DELTA_KEEP_ROWS=0": {
+    "runs": [
+     [
+      0.995,
+      0.999
+     ]
+    ],
+    "bits": "same"
+   },
+   "FRT_TRAIN_LM_DELTA_OVERLAP=0": {
+    "runs": [
+     [
+      0.989,
+      0.991
+     ],
+     [
+      0.994,
+      0.999
+     ],
+     [
+      1.011,
+      0.991
+     ],
+     [
+      0.995,
+      0.997
+     ],
+     [
+      1.024,
+      1.014
+     ]
+    ],
+    "bits": "same"
+   },
+   "FRT_TRAIN_LM_SPAN_TAKE=0": {
+    "runs": [
+     [
+      0.992,
+      1.067
+     ]
+    ],
+    "bits": "same"
+   },
+   "FRT_TRAIN_LM_SPAN_MIXER_LAST=0": {
+    "runs": [
+     [
+      0.999,
+      1.019
+     ]
+    ],
+    "bits": "same"
+   },
+   "FRT_TRAIN_LM_SPAN_ATTENTION_MIX=0": {
+    "runs": [
+     [
+      0.997,
+      0.993
+     ],
+     [
+      0.993,
+      1.001
+     ]
+    ],
+    "bits": "same"
+   },
+   "FRT_TRAIN_LM_SPAN_FROM_MIX=1": {
+    "runs": [
+     [
+      1.006,
+      0.999
+     ]
+    ],
+    "bits": "same"
+   },
+   "FRT_TRAIN_LM_DELTA_AHEAD=1": {
+    "runs": [
+     [
+      0.996,
+      1.074
+     ]
+    ],
+    "bits": "same"
+   },
+   "FRT_TRAIN_LM_CONV_WINDOW=0": {
+    "runs": [
+     [
+      1.0,
+      1.012
+     ]
+    ],
+    "bits": "same"
+   },
+   "FRT_TRAIN_LM_WIDE_CHUNK=1024": {
+    "runs": [
+     [
+      1.001,
+      1.036
+     ]
+    ],
+    "bits": "other: the wide gradients' groups"
+   },
+   "FRT_TRAIN_LM_WIDE_CHUNK=4096": {
+    "runs": [
+     [
+      1.004,
+      0.986
+     ]
+    ],
+    "bits": "other: the wide gradients' groups"
+   },
+   "FRT_TRAIN_LM_FORWARD_ROWS=0": {
+    "runs": [
+     [
+      1.103,
+      0.994
+     ]
+    ],
+    "bits": "same"
+   },
+   "FRT_TRAIN_LM_FORWARD_ROWS=2048": {
+    "runs": [
+     [
+      0.997,
+      1.0
+     ],
+     [
+      1.087,
+      1.032
+     ]
+    ],
+    "bits": "same"
+   },
+   "FRT_TRAIN_LM_HANDOVER_SIDE=0": {
+    "runs": [
+     [
+      1.0,
+      1.0
+     ]
+    ],
+    "bits": "same"
+   },
+   "FRT_TRAIN_LM_SPAN_ASYNC=0": {
+    "runs": [
+     [
+      0.994,
+      0.997
+     ]
+    ],
+    "bits": "same"
+   },
+   "FRT_TRAIN_LM_SPAN_INPUT_ASYNC=1": {
+    "runs": [
+     [
+      1.017,
+      1.013
+     ]
+    ],
+    "bits": "same"
+   },
+   "FRT_TRAIN_LM_FORWARD_MEASURE=0": {
+    "runs": [
+     [
+      1.011,
+      1.001
+     ]
+    ],
+    "bits": "same"
+   },
+   "FRT_TRAIN_LM_WIDE_GRADS=0": {
+    "runs": [
+     [
+      1.001,
+      1.094
+     ]
+    ],
+    "bits": "other: the wide gradients' sum order (sigma level)"
+   },
+   "FRT_TRAIN_LM_WIDE_PIECES=0": {
+    "runs": [
+     [
+      0.995,
+      1.001
+     ]
+    ],
+    "bits": "same"
+   }
+  },
+  "kept": "every default of cuda_sm80",
+  "not_a_form": "FRT_TRAIN_LM_DELTA_EVERY=8: the staged backward keeps every 1, 2 or 4 rows' state"
+ }
+}
