@@ -494,6 +494,21 @@ void geglu_backward_rows_bf16(const uint16_t* gate, const uint16_t* up, int64_t 
 // Outputs may alias inputs elementwise: grad_up may be `up`, grad_gate may be `gate` or `grad_out`.
 void geglu_backward_bf16(const uint16_t* gate, const uint16_t* up, const uint16_t* grad_out, uint16_t* grad_up, uint16_t* grad_gate,
                          int64_t n);
+// GeGLU in the logistic form: out = bf16(gelu(gate) * up), gelu(x) = x / (1 + exp(-2 beta x (1 + kappa x^2))), the tanh
+// approximation written as a logistic, with one bf16 rounding (of the product). In fp32, flush-to-zero: the exponent's
+// inner sum is fma(kappa x, x, 1), the exponent (-2 beta x) times it, the quotient the device's full-range approximate
+// division (within two units in the last place, not rounded to nearest: the form a native inference pipeline computes;
+// a host cannot evaluate that quotient bit for bit). The aliasing and the strides are geglu_bf16's and geglu_rows_bf16's.
+void geglu_logistic_bf16(const uint16_t* gate, const uint16_t* up, uint16_t* out, int64_t n);
+void geglu_logistic_rows_bf16(const uint16_t* gate, const uint16_t* up, int64_t in_stride, uint16_t* out, int64_t out_stride, int64_t rows,
+                              int64_t width);
+// Its backward: grad_up = bf16(grad_out * gelu(gate)) with the forward's gelu, grad_gate = bf16((grad_out * up) * gelu'(gate)),
+// gelu'(x) = s + (x s (1 - s)) * 2 beta (1 + 3 kappa x^2) with s = 1 / (1 + e) of the forward's exponent (s by a division
+// rounded to nearest, the last sum and the inner sum of the slope as fmas, every other product on its own).
+void geglu_logistic_backward_bf16(const uint16_t* gate, const uint16_t* up, const uint16_t* grad_out, uint16_t* grad_up, uint16_t* grad_gate,
+                                  int64_t n);
+void geglu_logistic_backward_rows_bf16(const uint16_t* gate, const uint16_t* up, int64_t in_stride, const uint16_t* grad_out, int64_t grad_out_stride,
+                                       uint16_t* grad_up, uint16_t* grad_gate, int64_t grad_stride, int64_t rows, int64_t width);
 
 // Per-row 1 / sqrt(mean(x^2) + eps) in fp32, identical to the forward.
 void row_inv_rms(const uint16_t* x, float* inv, float eps, int64_t rows, int64_t dim);

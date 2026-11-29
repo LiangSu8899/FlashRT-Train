@@ -182,6 +182,19 @@ inline bool rope_phase_f64_setting() {
   return on;
 }
 
+// GeGLU in the logistic form with one rounding (FRT_TRAIN_GEGLU=logistic; kernels::geglu_logistic_bf16), in the language
+// model and the action expert, forward and backward; tanh: the host's, the activation rounded before the product.
+inline bool geglu_logistic_setting() {
+  static const bool on = [] {
+    const char* env = std::getenv("FRT_TRAIN_GEGLU");
+    if (!env) return bundle::kGegluLogistic;
+    if (std::strcmp(env, "tanh") == 0) return false;
+    if (std::strcmp(env, "logistic") == 0) return true;
+    throw std::runtime_error("FRT_TRAIN_GEGLU must be tanh or logistic");
+  }();
+  return on;
+}
+
 // Row pitch of the kept fp32 attention probabilities: the bf16 logits and probabilities keep the packed key pitch the
 // GEMMs read, the fp32 copy (read by the softmax backward alone) a multiple of 8 so its rows take 16-byte stores.
 inline int64_t probs_pitch(int64_t key_pitch) { return (key_pitch + 7) / 8 * 8; }

@@ -188,6 +188,7 @@ class Step {
   static bool default_fused_vision_attention();
   static bool default_padded_key_extent();
   static bool default_rope_phase_f64();
+  static bool default_geglu_logistic();
 
   // Host part of a step: resets `state`, reads the token ids (synchronizes) and fills the inputs derived on the host (time
   // embeddings, text-embedding backward indices and, with `tables`, attention masks and RoPE tables) through queued
@@ -281,6 +282,13 @@ class Step {
   bool fused_vision_attention_ = default_fused_vision_attention();      // SigLIP attention as fused kernels on token-major rows
   bool padded_key_extent_ = default_padded_key_extent();  // joint attention GEMMs over the key pitch (zero padding keys), not K_A
   bool rope_phase_f64_ = default_rope_phase_f64();        // the rotary tables from a float64 phase (FRT_TRAIN_ROPE_TABLES=f64)
+  bool geglu_logistic_ = default_geglu_logistic();        // GeGLU in the logistic form, one rounding (FRT_TRAIN_GEGLU=logistic)
+  // GeGLU and its backward in the step's form: the kernels' packed and strided-row signatures.
+  void geglu(const uint16_t* gate, const uint16_t* up, uint16_t* out, int64_t n);
+  void geglu_rows(const uint16_t* gate, const uint16_t* up, int64_t in_stride, uint16_t* out, int64_t out_stride, int64_t rows, int64_t width);
+  void geglu_backward(const uint16_t* gate, const uint16_t* up, const uint16_t* grad_out, uint16_t* grad_up, uint16_t* grad_gate, int64_t n);
+  void geglu_backward_rows(const uint16_t* gate, const uint16_t* up, int64_t in_stride, const uint16_t* grad_out, int64_t grad_out_stride,
+                           uint16_t* grad_up, uint16_t* grad_gate, int64_t grad_stride, int64_t rows, int64_t width);
   uint16_t* grads_ = nullptr;
   std::unordered_set<std::string> grads_written_;  // stored names of the parameters whose gradient this backward has written
   std::vector<std::string> grads_unproduced_;      // in-graph parameters no producer wrote this step (their gradient is zeroed)

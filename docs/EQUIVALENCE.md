@@ -314,6 +314,16 @@ checked against a host evaluation of the stated arithmetic
   is the host's: frequencies rounded to bf16, the angle in fp32). The
   frequency and the angle are float64, the cosine and the sine are taken in
   float64 and rounded to bf16 once.
+- **GeGLU** (`FRT_TRAIN_GEGLU=logistic`; `tanh`, the default, is the host's:
+  the activation rounded to bf16, then the product). The activation is the
+  tanh approximation written as a logistic, `x / (1 + exp(-2β x (1 + κ x²)))`,
+  evaluated in fp32 with flush-to-zero and the device's approximate division,
+  and the product with the up projection is rounded once
+  (`kernels::geglu_logistic_bf16`). The backward differentiates that formula
+  (`geglu_logistic_backward_bf16`), in the language model and the action
+  expert alike. The approximate division is the pipeline's: a host does not
+  reproduce that quotient bit for bit, so the kernel's test bounds it by a
+  code and checks the cases a host does reproduce.
 
 ## Partial-parameter forms
 

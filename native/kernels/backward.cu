@@ -240,6 +240,107 @@ __global__ void k_gated_residual_bwd_y(const uint16_t* grad_out, const uint16_t*
   grad_y[i] = bf16_store(bf16_load(grad_out[i]) * bf16_load(gate[b * dim + d]));
 }
 
+// ---- GeGLU in the logistic form ------------------------------------------------------------------------------
+// fp32 operations in flush-to-zero mode, written as the instructions they are: a subnormal operand or result is a zero
+// of its sign.
+__device__ __forceinline__ float mul_ftz(float a, float b) {
+  float r;
+  asm("mul.rn.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+  return r;
+}
+__device__ __forceinline__ float add_ftz(float a, float b) {
+  float r;
+  asm("add.rn.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+  return r;
+}
+__device__ __forceinline__ float fma_ftz(float a, float b, float c) {
+  float r;
+  asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(r) : "f"(a), "f"(b), "f"(c));
+  return r;
+}
+// The device's full-range approximate division: within two units in the last place of the quotient, not rounded to
+// nearest. It is part of this form's definition, so the quotient is the device's, not a host's.
+__device__ __forceinline__ float div_full_ftz(float a, float b) {
+  float r;
+  asm("div.full.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+  return r;
+}
+
+constexpr float kGeluTwoBeta = 1.5957691216057308f;  // 2 sqrt(2 / pi)
+constexpr float kGeluThreeKappa = 3.0f * kGeluKappa;
+
+// 1 + exp(-2 beta x (1 + kappa x^2)): the denominator of the logistic, the exponent's inner sum as one fma.
+__device__ __forceinline__ float gelu_logistic_denominator(float x) {
+  const float inner = fma_ftz(mul_ftz(kGeluKappa, x), x, 1.0f);
+  return add_ftz(1.0f, std::exp(mul_ftz(mul_ftz(-kGeluTwoBeta, x), inner)));
+}
+
+// gelu(x) * u with gelu(x) = x / (1 + exp(-2 beta x (1 + kappa x^2))), the tanh approximation written as a logistic:
+// the quotient by the approximate division, the product not rounded to bf16 before it is multiplied (one rounding, at
+// the store).
+__device__ __forceinline__ float geglu_logistic_elem(float x, float u) { return mul_ftz(div_full_ftz(x, gelu_logistic_denominator(x)), u); }
+
+// grad_up = d * gelu(x), the forward's gelu; grad_gate = (d * u) * gelu'(x) with
+// gelu'(x) = s + (x s (1 - s)) * 2 beta (1 + 3 kappa x^2), s = 1 / (1 + e) the logistic of the forward's exponent.
+// Every product and sum is rounded on its own where it is not written as an fma; each gradient is rounded to bf16 once.
+__device__ __forceinline__ void geglu_logistic_bwd_elem(float x, float u, float d, float& g_up, float& g_gate) {
+  const float den = gelu_logistic_denominator(x);
+  g_up = __fmul_rn(d, div_full_ftz(x, den));
+  const float s = __fdiv_rn(1.0f, den);
+  const float slope = __fmul_rn(kGeluTwoBeta, std::fma(__fmul_rn(kGeluThreeKappa, x), x, 1.0f));
+  const float derivative = std::fma(__fmul_rn(__fmul_rn(x, s), __fsub_rn(1.0f, s)), slope, s);
+  g_gate = __fmul_rn(__fmul_rn(d, u), derivative);
+}
+
+// Rows of `width` elements with their own strides; the packed form is one row.
+__global__ void k_geglu_logistic_rows(const uint16_t* gate, const uint16_t* up, int64_t in_stride, uint16_t* out, int64_t out_stride, int64_t width,
+                                      int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t r = i / width, c = i % width, at = r * in_stride + c;
+  out[r * out_stride + c] = bf16_store(geglu_logistic_elem(bf16_load(gate[at]), bf16_load(up[at])));
+}
+
+__global__ void k_geglu_logistic_rows_vec(const uint16_t* gate, const uint16_t* up, int64_t in_stride, uint16_t* out, int64_t out_stride,
+                                          int64_t vec_width, int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  const int64_t r = j / vec_width, c = (j % vec_width) * 8, at = r * in_stride + c;
+  float x[8], u[8];
+  Vec16<uint16_t>::load(gate + at, x);
+  Vec16<uint16_t>::load(up + at, u);
+  for (int i = 0; i < 8; ++i) x[i] = geglu_logistic_elem(x[i], u[i]);
+  Vec16<uint16_t>::store(out + r * out_stride + c, x);
+}
+
+__global__ void k_geglu_logistic_bwd_rows(const uint16_t* gate, const uint16_t* up, int64_t in_stride, const uint16_t* grad_out,
+                                          int64_t grad_out_stride, uint16_t* grad_up, uint16_t* grad_gate, int64_t grad_stride, int64_t width,
+                                          int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t r = i / width, c = i % width, at = r * in_stride + c;
+  // every input is read before an output is written: grad_up may be `up`, grad_gate may be `gate` or `grad_out`
+  float g_up, g_gate;
+  geglu_logistic_bwd_elem(bf16_load(gate[at]), bf16_load(up[at]), bf16_load(grad_out[r * grad_out_stride + c]), g_up, g_gate);
+  grad_up[r * grad_stride + c] = bf16_store(g_up);
+  grad_gate[r * grad_stride + c] = bf16_store(g_gate);
+}
+
+__global__ void k_geglu_logistic_bwd_rows_vec(const uint16_t* gate, const uint16_t* up, int64_t in_stride, const uint16_t* grad_out,
+                                              int64_t grad_out_stride, uint16_t* grad_up, uint16_t* grad_gate, int64_t grad_stride, int64_t vec_width,
+                                              int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  const int64_t r = j / vec_width, c = (j % vec_width) * 8, at = r * in_stride + c;
+  float x[8], u[8], d[8], g_up[8], g_gate[8];
+  Vec16<uint16_t>::load(gate + at, x);
+  Vec16<uint16_t>::load(up + at, u);
+  Vec16<uint16_t>::load(grad_out + r * grad_out_stride + c, d);
+  for (int i = 0; i < 8; ++i) geglu_logistic_bwd_elem(x[i], u[i], d[i], g_up[i], g_gate[i]);
+  Vec16<uint16_t>::store(grad_up + r * grad_stride + c, g_up);
+  Vec16<uint16_t>::store(grad_gate + r * grad_stride + c, g_gate);
+}
+
 }  // namespace
 
 void gelu_tanh_backward_bf16(const uint16_t* x, const uint16_t* grad_out, uint16_t* grad_in, int64_t n) {
@@ -283,6 +384,33 @@ void geglu_backward_bf16(const uint16_t* gate, const uint16_t* up, const uint16_
   } else {
     FRT_LAUNCH(k_geglu_bwd, n, gate, up, grad_out, grad_up, grad_gate);
   }
+}
+
+void geglu_logistic_rows_bf16(const uint16_t* gate, const uint16_t* up, int64_t in_stride, uint16_t* out, int64_t out_stride, int64_t rows,
+                              int64_t width) {
+  if (width % 8 == 0 && in_stride % 8 == 0 && out_stride % 8 == 0 && aligned_to(gate, 16) && aligned_to(up, 16) && aligned_to(out, 16)) {
+    FRT_LAUNCH(k_geglu_logistic_rows_vec, rows * (width / 8), gate, up, in_stride, out, out_stride, width / 8);
+  } else {
+    FRT_LAUNCH(k_geglu_logistic_rows, rows * width, gate, up, in_stride, out, out_stride, width);
+  }
+}
+
+void geglu_logistic_bf16(const uint16_t* gate, const uint16_t* up, uint16_t* out, int64_t n) { geglu_logistic_rows_bf16(gate, up, n, out, n, 1, n); }
+
+void geglu_logistic_backward_rows_bf16(const uint16_t* gate, const uint16_t* up, int64_t in_stride, const uint16_t* grad_out, int64_t grad_out_stride,
+                                       uint16_t* grad_up, uint16_t* grad_gate, int64_t grad_stride, int64_t rows, int64_t width) {
+  if (width % 8 == 0 && in_stride % 8 == 0 && grad_out_stride % 8 == 0 && grad_stride % 8 == 0 && aligned_to(gate, 16) && aligned_to(up, 16) &&
+      aligned_to(grad_out, 16) && aligned_to(grad_up, 16) && aligned_to(grad_gate, 16)) {
+    FRT_LAUNCH(k_geglu_logistic_bwd_rows_vec, rows * (width / 8), gate, up, in_stride, grad_out, grad_out_stride, grad_up, grad_gate, grad_stride,
+               width / 8);
+  } else {
+    FRT_LAUNCH(k_geglu_logistic_bwd_rows, rows * width, gate, up, in_stride, grad_out, grad_out_stride, grad_up, grad_gate, grad_stride, width);
+  }
+}
+
+void geglu_logistic_backward_bf16(const uint16_t* gate, const uint16_t* up, const uint16_t* grad_out, uint16_t* grad_up, uint16_t* grad_gate,
+                                  int64_t n) {
+  geglu_logistic_backward_rows_bf16(gate, up, n, grad_out, n, grad_up, grad_gate, n, 1, n);
 }
 
 void silu_backward_bf16(const uint16_t* x, const uint16_t* grad_out, uint16_t* grad_in, int64_t n) {

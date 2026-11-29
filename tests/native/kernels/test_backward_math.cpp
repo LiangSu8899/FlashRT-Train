@@ -72,6 +72,23 @@ void test_activations() {
     g[i] = dy[i] * sg * (1 + x[i] * (1 - sg));
   }
   check("silu", x, g, silu);
+
+  // GeGLU in the logistic form: gelu(x) = x / (1 + exp(-2 beta x (1 + kappa x^2))) times u; the gate's gradient is
+  // (dy u) (s + x s (1 - s) 2 beta (1 + 3 kappa x^2)) with s the logistic, the up's is dy gelu(x).
+  Vec u = randn(n, 1.5);
+  auto geglu_logistic = [&]() {
+    double s = 0;
+    for (size_t i = 0; i < n; ++i) s += dy[i] * u[i] * x[i] / (1 + std::exp(-2 * kBeta * x[i] * (1 + kKappa * x[i] * x[i])));
+    return s;
+  };
+  Vec gu(n);
+  for (size_t i = 0; i < n; ++i) {
+    const double sg = 1 / (1 + std::exp(-2 * kBeta * x[i] * (1 + kKappa * x[i] * x[i])));
+    g[i] = dy[i] * u[i] * (sg + x[i] * sg * (1 - sg) * 2 * kBeta * (1 + 3 * kKappa * x[i] * x[i]));
+    gu[i] = dy[i] * x[i] * sg;
+  }
+  check("geglu_logistic gate", x, g, geglu_logistic);
+  check("geglu_logistic up", u, gu, geglu_logistic);
 }
 
 void test_rms_norms() {

@@ -151,6 +151,40 @@ bool Step::default_fused_temporal_attention() { return fused_temporal_attention_
 bool Step::default_fused_vision_attention() { return fused_vision_attention_setting(); }
 bool Step::default_padded_key_extent() { return padded_key_extent_setting(); }
 bool Step::default_rope_phase_f64() { return rope_phase_f64_setting(); }
+bool Step::default_geglu_logistic() { return geglu_logistic_setting(); }
+
+void Step::geglu(const uint16_t* gate, const uint16_t* up, uint16_t* out, int64_t n) {
+  if (geglu_logistic_) {
+    kernels::geglu_logistic_bf16(gate, up, out, n);
+  } else {
+    kernels::geglu_bf16(gate, up, out, n);
+  }
+}
+
+void Step::geglu_rows(const uint16_t* gate, const uint16_t* up, int64_t in_stride, uint16_t* out, int64_t out_stride, int64_t rows, int64_t width) {
+  if (geglu_logistic_) {
+    kernels::geglu_logistic_rows_bf16(gate, up, in_stride, out, out_stride, rows, width);
+  } else {
+    kernels::geglu_rows_bf16(gate, up, in_stride, out, out_stride, rows, width);
+  }
+}
+
+void Step::geglu_backward(const uint16_t* gate, const uint16_t* up, const uint16_t* grad_out, uint16_t* grad_up, uint16_t* grad_gate, int64_t n) {
+  if (geglu_logistic_) {
+    kernels::geglu_logistic_backward_bf16(gate, up, grad_out, grad_up, grad_gate, n);
+  } else {
+    kernels::geglu_backward_bf16(gate, up, grad_out, grad_up, grad_gate, n);
+  }
+}
+
+void Step::geglu_backward_rows(const uint16_t* gate, const uint16_t* up, int64_t in_stride, const uint16_t* grad_out, int64_t grad_out_stride,
+                               uint16_t* grad_up, uint16_t* grad_gate, int64_t grad_stride, int64_t rows, int64_t width) {
+  if (geglu_logistic_) {
+    kernels::geglu_logistic_backward_rows_bf16(gate, up, in_stride, grad_out, grad_out_stride, grad_up, grad_gate, grad_stride, rows, width);
+  } else {
+    kernels::geglu_backward_rows_bf16(gate, up, in_stride, grad_out, grad_out_stride, grad_up, grad_gate, grad_stride, rows, width);
+  }
+}
 
 // Whether gate and up can run as one GEMM: both bf16 weights in the graph, adjacent and unpadded in the parameter and
 // the gradient layouts (one [2F, D] matrix each way).
@@ -907,14 +941,14 @@ void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTens
         DTensor gu = save_mlp && keep_vlm ? view(c.gu_p, s0 * P * 2 * kVlmMlp, {n, P, 2 * kVlmMlp}) : alloc(DType::BF16, {n, P, 2 * kVlmMlp});
         blas_.linear_bf16(x.data, operand_ptr(gate_w.name), nullptr, gu.data, n * P, DV, 2 * kVlmMlp);
         prod = alloc(DType::BF16, {n, P, kVlmMlp});
-        kernels::geglu_rows_bf16(u16(gu), u16(gu) + kVlmMlp, 2 * kVlmMlp, u16(prod), kVlmMlp, n * P, kVlmMlp);
+        geglu_rows(u16(gu), u16(gu) + kVlmMlp, 2 * kVlmMlp, u16(prod), kVlmMlp, n * P, kVlmMlp);
       } else {
         DTensor g_pre = save_mlp && keep_vlm ? view(c.g_pre_p, s0 * P * kVlmMlp, {n, P, kVlmMlp}) : alloc(DType::BF16, {n, P, kVlmMlp});
         DTensor up = save_mlp && keep_vlm ? view(c.up_p, s0 * P * kVlmMlp, {n, P, kVlmMlp}) : alloc(DType::BF16, {n, P, kVlmMlp});
         blas_.linear_bf16(x.data, operand_ptr(gate_w.name), nullptr, g_pre.data, n * P, DV, kVlmMlp);
         blas_.linear_bf16(x.data, operand_ptr(up_w.name), nullptr, up.data, n * P, DV, kVlmMlp);
         prod = save_mlp && keep_vlm ? alloc(DType::BF16, g_pre.shape) : g_pre;  // without saving, the product goes in place
-        kernels::geglu_bf16(u16(g_pre), u16(up), u16(prod), prod.numel());
+        geglu(u16(g_pre), u16(up), u16(prod), prod.numel());
       }
       DTensor down = linear(prod, layer_name(kVlm, layer, "mlp.down_proj"), false, DV);
       if (f32_stream_) {
@@ -946,7 +980,7 @@ void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTens
     e.g_pre = linear(e.hn2, layer_name(kExpert, layer, "mlp.gate_proj"), false, kExpertMlp);
     e.up = linear(e.hn2, layer_name(kExpert, layer, "mlp.up_proj"), false, kExpertMlp);
     e.prod = alloc(DType::BF16, e.g_pre.shape);
-    kernels::geglu_bf16(u16(e.g_pre), u16(e.up), u16(e.prod), e.prod.numel());
+    geglu(u16(e.g_pre), u16(e.up), u16(e.prod), e.prod.numel());
     e.down = linear(e.prod, layer_name(kExpert, layer, "mlp.down_proj"), false, DE);  // the gate's grad needs it
     if (!outputs) continue;
     const size_t mark = arena_.mark();
@@ -983,7 +1017,7 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
     DTensor d_prod = alloc(DType::BF16, e.prod.shape);
     linear_backward(e.prod, layer_name(kExpert, layer, "mlp.down_proj"), false, d_down, &d_prod, false);
     DTensor d_up = alloc(DType::BF16, e.up.shape);
-    kernels::geglu_backward_bf16(u16(e.g_pre), u16(e.up), u16(d_prod), u16(d_up), u16(d_prod), d_prod.numel());  // d_prod: d(g_pre)
+    geglu_backward(u16(e.g_pre), u16(e.up), u16(d_prod), u16(d_up), u16(d_prod), d_prod.numel());  // d_prod: d(g_pre)
     DTensor d_hn2 = alloc(DType::BF16, {B, S, DE});
     linear_backward(e.hn2, layer_name(kExpert, layer, "mlp.up_proj"), false, d_up, &d_hn2, false);
     linear_backward(e.hn2, layer_name(kExpert, layer, "mlp.gate_proj"), false, d_prod, &d_hn2, true);
@@ -1032,13 +1066,13 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
         {
           const size_t prod_mark = arena_.mark();
           DTensor prod = alloc(DType::BF16, {n, P, kVlmMlp});
-          kernels::geglu_rows_bf16(gate, up, 2 * kVlmMlp, u16(prod), kVlmMlp, n * P, kVlmMlp);
+          geglu_rows(gate, up, 2 * kVlmMlp, u16(prod), kVlmMlp, n * P, kVlmMlp);
           linear_backward(prod, layer_name(kVlm, layer, "mlp.down_proj"), false, dy, nullptr, false);
           arena_.release(prod_mark);
         }
         DTensor d_prod = alloc(DType::BF16, {n, P, kVlmMlp});
         blas_.matmul_bf16(false, dy.data, n * P, DV, false, operand_ptr(down_w), DV, kVlmMlp, d_prod.data, 1);
-        kernels::geglu_backward_rows_bf16(gate, up, 2 * kVlmMlp, u16(d_prod), kVlmMlp, up, gate, 2 * kVlmMlp, n * P, kVlmMlp);
+        geglu_backward_rows(gate, up, 2 * kVlmMlp, u16(d_prod), kVlmMlp, up, gate, 2 * kVlmMlp, n * P, kVlmMlp);
         const bool acc_gate = touch(gate_w.name), acc_up = touch(up_w.name);
         if (acc_gate != acc_up) throw std::runtime_error("fused gate/up gradients produced out of step");
         blas_.matmul_bf16(true, gu.data, n * P, 2 * kVlmMlp, false, x.data, n * P, DV, grad(gate_w.name), 1, 1.0f, acc_gate ? 1.0f : 0.0f);
@@ -1052,13 +1086,13 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
       {
         const size_t prod_mark = arena_.mark();
         DTensor prod = alloc(DType::BF16, g_pre.shape);
-        kernels::geglu_bf16(u16(g_pre), u16(up), u16(prod), prod.numel());
+        geglu(u16(g_pre), u16(up), u16(prod), prod.numel());
         linear_backward(prod, layer_name(kVlm, layer, "mlp.down_proj"), false, dy, nullptr, false);
         arena_.release(prod_mark);
       }
       DTensor d_prod = alloc(DType::BF16, g_pre.shape);
       blas_.matmul_bf16(false, dy.data, n * P, DV, false, operand_ptr(down_w), DV, kVlmMlp, d_prod.data, 1);
-      kernels::geglu_backward_bf16(u16(g_pre), u16(up), u16(d_prod), u16(up), u16(g_pre), d_prod.numel());
+      geglu_backward(u16(g_pre), u16(up), u16(d_prod), u16(up), u16(g_pre), d_prod.numel());
       if (sd == DType::F32) {
         linear_backward_f32_input(x, layer_name(kVlm, layer, "mlp.up_proj"), false, up, d_x, false);
         linear_backward_f32_input(x, layer_name(kVlm, layer, "mlp.gate_proj"), false, g_pre, d_x, true);

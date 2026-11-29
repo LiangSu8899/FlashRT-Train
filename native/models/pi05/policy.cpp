@@ -84,13 +84,13 @@ void Step::policy_vlm_layer(const DTensor& prefix_in, DTensor& prefix_out, int64
       DTensor gu = alloc(DType::BF16, {n, R, 2 * kVlmMlp});
       blas_.linear_bf16(x.data, operand_ptr(gate_w.name), nullptr, gu.data, n * R, DV, 2 * kVlmMlp);
       prod = alloc(DType::BF16, {n, R, kVlmMlp});
-      kernels::geglu_rows_bf16(u16(gu), u16(gu) + kVlmMlp, 2 * kVlmMlp, u16(prod), kVlmMlp, n * R, kVlmMlp);
+      geglu_rows(u16(gu), u16(gu) + kVlmMlp, 2 * kVlmMlp, u16(prod), kVlmMlp, n * R, kVlmMlp);
     } else {
       DTensor g_pre = alloc(DType::BF16, {n, R, kVlmMlp}), up = alloc(DType::BF16, {n, R, kVlmMlp});
       blas_.linear_bf16(x.data, operand_ptr(gate_w.name), nullptr, g_pre.data, n * R, DV, kVlmMlp);
       blas_.linear_bf16(x.data, operand_ptr(up_w.name), nullptr, up.data, n * R, DV, kVlmMlp);
       prod = g_pre;
-      kernels::geglu_bf16(u16(g_pre), u16(up), u16(prod), prod.numel());
+      geglu(u16(g_pre), u16(up), u16(prod), prod.numel());
     }
     DTensor down = linear(prod, layer_name(kVlm, layer, "mlp.down_proj"), false, DV);
     kernels::add_bf16(u16(view(r1, s0 * R * DV, {n, R, DV})), u16(down), u16(view(prefix_out, s0 * R * DV, {n, R, DV})), n * R * DV);
@@ -141,7 +141,7 @@ void Step::policy_expert_layer(const DTensor& suffix_in, DTensor& suffix_out, in
   DTensor g_pre = linear(hn2, layer_name(kExpert, layer, "mlp.gate_proj"), false, kExpertMlp);
   DTensor up = linear(hn2, layer_name(kExpert, layer, "mlp.up_proj"), false, kExpertMlp);
   DTensor prod = alloc(DType::BF16, g_pre.shape);
-  kernels::geglu_bf16(u16(g_pre), u16(up), u16(prod), prod.numel());
+  geglu(u16(g_pre), u16(up), u16(prod), prod.numel());
   DTensor down = linear(prod, layer_name(kExpert, layer, "mlp.down_proj"), false, DE);
   kernels::gated_residual_bf16(u16(r1), u16(down), u16(gate_post), u16(suffix_out), B, S, DE);
   if (keep) {  // the layer's internals as joint_layer leaves them for joint_layer_backward (the frozen-prefix path reads these)
@@ -592,7 +592,7 @@ void Step::policy_velocity(PolicyState& ps, const DTensor& x, const PolicyCondit
     DTensor g_pre = linear(hn2, layer_name(kExpert, layer, "mlp.gate_proj"), false, kExpertMlp);
     DTensor up = linear(hn2, layer_name(kExpert, layer, "mlp.up_proj"), false, kExpertMlp);
     DTensor prod = alloc(DType::BF16, g_pre.shape);
-    kernels::geglu_bf16(u16(g_pre), u16(up), u16(prod), prod.numel());
+    geglu(u16(g_pre), u16(up), u16(prod), prod.numel());
     linear_into(prod, layer_name(kExpert, layer, "mlp.down_proj"), false, down);
     arena_.release(layer_mark);
   }
