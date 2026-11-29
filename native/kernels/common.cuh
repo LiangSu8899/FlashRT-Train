@@ -252,6 +252,52 @@ __global__ void k_row_reduce_coop(Fn fn, bool vec) {
   if (threadIdx.x == 0) fn.finish(r, parts);
 }
 
+// The lane form of k_row_reduce_coop (target::kRowReduceLane): a lane per chunk loads the chunk's kRowLanes runs of
+// kRowRun elements (16-byte vectors where vec) and applies Fn::step to all of them in element order, the arithmetic the
+// cooperative form passes through four lanes, without the hand-overs. lane_load and lane_steps are a lane's two halves.
+template <typename Fn>
+__device__ __forceinline__ void lane_load(const Fn& fn, int64_t r, int64_t c, bool vec, float (&in)[kRowLanes][Fn::kIn][kRowRun], int (&n)[kRowLanes]) {
+#pragma unroll
+  for (int q = 0; q < kRowLanes; ++q) {
+    const int64_t k0 = c * kReduceChunk + q * kRowRun;
+    const int64_t left = c < fn.chunks ? fn.dim - k0 : 0;
+    n[q] = left <= 0 ? 0 : (left < kRowRun ? static_cast<int>(left) : kRowRun);
+    fn.run(r, k0, n[q], vec, in[q]);
+  }
+}
+
+template <typename Fn>
+__device__ __forceinline__ void lane_steps(const Fn& fn, int64_t r, int64_t c, const float (&in)[kRowLanes][Fn::kIn][kRowRun], const int (&n)[kRowLanes],
+                                           float* acc) {
+#pragma unroll
+  for (int q = 0; q < kRowLanes; ++q) {
+    const int64_t k0 = c * kReduceChunk + q * kRowRun;
+    if (n[q] == kRowRun) {
+#pragma unroll
+      for (int i = 0; i < kRowRun; ++i) fn.step(r, k0 + i, in[q], i, acc);
+    } else {
+      for (int i = 0; i < n[q]; ++i) fn.step(r, k0 + i, in[q], i, acc);
+    }
+  }
+}
+
+template <typename Fn>
+__global__ void k_row_reduce_lane(Fn fn, bool vec) {
+  extern __shared__ float parts[];
+  const int64_t r = blockIdx.x;
+  for (int64_t c = threadIdx.x; c < fn.chunks; c += blockDim.x) {
+    float in[kRowLanes][Fn::kIn][kRowRun];
+    int n[kRowLanes];
+    lane_load(fn, r, c, vec, in, n);
+    float acc[Fn::kOut];
+    for (int o = 0; o < Fn::kOut; ++o) acc[o] = 0.0f;
+    lane_steps(fn, r, c, in, n, acc);
+    for (int o = 0; o < Fn::kOut; ++o) parts[o * fn.chunks + c] = acc[o];
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) fn.finish(r, parts);
+}
+
 // Sum of the partials of output o in chunk order (the order the chunk buffers were summed in).
 template <typename Fn>
 __device__ __forceinline__ float ordered_sum(const Fn& fn, const float* parts, int o) {
@@ -275,6 +321,19 @@ inline bool target_setting(const char* variable, bool fallback, const char* on, 
 // The normalizations' elementwise halves 8 elements a thread where the shapes allow (FRT_TRAIN_NORM_VECTORS=8|1).
 inline bool norm_vectors_setting() {
   static const bool on = target_setting("FRT_TRAIN_NORM_VECTORS", target::kNormVectors, "8", "1");
+  return on;
+}
+
+// The cooperative row reductions a lane per chunk (k_row_reduce_lane; FRT_TRAIN_ROW_REDUCE=lane|coop).
+inline bool row_reduce_lane_setting() {
+  static const bool on = target_setting("FRT_TRAIN_ROW_REDUCE", target::kRowReduceLane, "lane", "coop");
+  return on;
+}
+
+// A row normalization's statistics and apply in one launch, or the statistics' launch and the apply's
+// (FRT_TRAIN_ROW_NORM=one|two).
+inline bool row_norm_one_launch_setting() {
+  static const bool on = target_setting("FRT_TRAIN_ROW_NORM", target::kRowNormOneLaunch, "one", "two");
   return on;
 }
 
@@ -314,6 +373,15 @@ void row_reduce(const char* name, int64_t rows, const Fn& fn) {
     }
   };
   if constexpr (Fn::kCoop) {
+    if (row_reduce_lane_setting()) {
+      const int64_t threads = std::min<int64_t>(1024, (fn.chunks + 31) / 32 * 32);
+      const bool vec = fn.dim % kRowRun == 0 && fn.aligned();
+      allow_shared(reinterpret_cast<const void*>(&k_row_reduce_lane<Fn>), k_row_reduce_lane<Fn>);
+      const ::flashrt_train::profile::Scope scope("op:", name, rows * fn.chunks);
+      k_row_reduce_lane<Fn><<<static_cast<unsigned>(rows), static_cast<unsigned>(threads), shared, static_cast<cudaStream_t>(::flashrt_train::compute_stream())>>>(fn, vec);
+      check_launch(name);
+      return;
+    }
     if (fn.chunks * kRowLanes <= 1024) {
       const int64_t threads = (fn.chunks * kRowLanes + 31) / 32 * 32;
       const bool vec = fn.dim % kRowRun == 0 && fn.aligned();

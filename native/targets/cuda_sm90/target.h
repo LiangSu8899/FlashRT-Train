@@ -38,5 +38,7 @@ inline constexpr int64_t kGemmReferenceBatch = 8;            // and its batch, f
 // Speed only, the same bits: each value is another schedule of the same operations in the same order.
 inline constexpr bool kNormVectors = true;      // the normalizations' elementwise halves (applies from the statistics, input gradients) 8 elements a thread where the shapes allow (FRT_TRAIN_NORM_VECTORS=8|1)
 inline constexpr bool kColCombineBlock = true;  // a column reduction's chunk partials combined by a block per 32 columns from shared memory, or a thread per column (FRT_TRAIN_COL_COMBINE=block|thread)
+inline constexpr bool kRowReduceLane = true;     // the cooperative row reductions a lane per chunk, or four lanes a chunk (FRT_TRAIN_ROW_REDUCE=lane|coop)
+inline constexpr bool kRowNormOneLaunch = false;   // a row normalization's statistics and apply in one launch, or in two (FRT_TRAIN_ROW_NORM=one|two; with kRowReduceLane: on an H100 at batch 32 lane and two launches was the fastest of the four combinations, by ~1%)
 
 }  // namespace flashrt_train::target

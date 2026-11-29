@@ -239,7 +239,8 @@ __global__ void k_rms_norm_rows(RowInvRms<uint16_t> fn, const W* weight, uint16_
 
 // out = (x - mean) * inv * weight + bias with the row's mean and inv = 1 / sqrt(mean((x - mean)^2) + eps):
 // row_mean_inv_std's two reductions and k_layer_norm_from_stats in one launch.
-template <typename W>
+// kApply false: the two statistics alone (the statistics' launch of two, target::kRowNormOneLaunch off).
+template <typename W, bool kApply = true>
 __global__ void k_layer_norm_rows(RowMean<uint16_t> mean_fn, RowCenteredInvStd<uint16_t> std_fn, const W* weight, const W* bias, uint16_t* out,
                                   bool vec) {
   extern __shared__ float parts[];
@@ -253,6 +254,7 @@ __global__ void k_layer_norm_rows(RowMean<uint16_t> mean_fn, RowCenteredInvStd<u
   lane_reduce(std_fn, l, in, parts);
   __syncthreads();
   if (threadIdx.x == 0) std_fn.finish(l.r, parts);
+  if constexpr (!kApply) return;
   __syncthreads();
   if (l.n == 0) return;
   const float mean = mean_fn.mean[l.r], inv = std_fn.inv[l.r];
@@ -261,6 +263,27 @@ __global__ void k_layer_norm_rows(RowMean<uint16_t> mean_fn, RowCenteredInvStd<u
   for (int i = 0; i < kRowRun; ++i)
     o[i] = i < l.n ? layer_norm_element(in[0][i], mean, inv, load_f32(weight[l.k0 + i]), load_f32(bias[l.k0 + i])) : 0.0f;
   store_run8(out + l.r * mean_fn.dim + l.k0, l.n, vec, o);
+}
+
+// The same two statistics in the lane form (k_row_reduce_lane's arithmetic, one trip): a lane per chunk, which keeps
+// its chunk's elements for the centered pass.
+__global__ void k_row_mean_inv_std_lane(RowMean<uint16_t> mean_fn, RowCenteredInvStd<uint16_t> std_fn, bool vec) {
+  extern __shared__ float parts[];
+  const int64_t r = blockIdx.x, c = threadIdx.x;
+  float in[kRowLanes][1][kRowRun];
+  int n[kRowLanes];
+  lane_load(mean_fn, r, c, vec, in, n);
+  float acc[1] = {0.0f};
+  lane_steps(mean_fn, r, c, in, n, acc);
+  if (c < mean_fn.chunks) parts[c] = acc[0];
+  __syncthreads();
+  if (threadIdx.x == 0) mean_fn.finish(r, parts);
+  __syncthreads();
+  acc[0] = 0.0f;
+  lane_steps(std_fn, r, c, in, n, acc);
+  if (c < std_fn.chunks) parts[c] = acc[0];
+  __syncthreads();
+  if (threadIdx.x == 0) std_fn.finish(r, parts);
 }
 
 // sum over d of g * x with g = dy * (1 + s): s = weight[d] (RMSNorm, len = 0) or the row's AdaRMS scale (len > 0).
@@ -976,7 +999,7 @@ void launch_row_norm(const char* name, Kernel kernel, int64_t rows, int64_t dim,
 void rms_norm_rows_bf16(const uint16_t* x, const DTensor& weight, uint16_t* out, float* inv, float eps, int64_t rows, int64_t dim) {
   require_param_dtype(weight, "rms_norm weight");
   if (rows <= 0) return;
-  if (!row_norm_fits(dim)) {  // the two launches
+  if (!row_norm_fits(dim) || !row_norm_one_launch_setting()) {  // the two launches
     row_inv_rms(x, inv, eps, rows, dim);
     rms_norm_from_inv_bf16(x, inv, weight, out, rows, dim);
     return;
@@ -1001,6 +1024,21 @@ void layer_norm_rows_bf16(const uint16_t* x, const uint16_t* weight, const uint1
   const int64_t chunks = reduce_chunks(dim);
   const RowMean<uint16_t> mean_fn{chunks, dim, x, mean};
   const RowCenteredInvStd<uint16_t> std_fn{chunks, dim, x, mean, inv, eps};
+  if (!row_norm_one_launch_setting()) {  // the statistics' launch, then the apply's
+    const bool vec = dim % kRowRun == 0 && aligned_to(x, 16);
+    if (row_reduce_lane_setting()) {
+      const unsigned threads = static_cast<unsigned>((chunks + 31) / 32 * 32);
+      const ::flashrt_train::profile::Scope scope("op:", "row_mean_inv_std_lane", rows * chunks);
+      k_row_mean_inv_std_lane<<<static_cast<unsigned>(rows), threads, static_cast<size_t>(chunks) * sizeof(float),
+                                static_cast<cudaStream_t>(::flashrt_train::compute_stream())>>>(mean_fn, std_fn, vec);
+      check_launch("row_mean_inv_std_lane");
+    } else {
+      launch_row_norm("row_mean_inv_std_rows", k_layer_norm_rows<uint16_t, false>, rows, dim, mean_fn, std_fn, static_cast<const uint16_t*>(nullptr),
+                      static_cast<const uint16_t*>(nullptr), static_cast<uint16_t*>(nullptr), vec);
+    }
+    layer_norm_from_stats_bf16(x, mean, inv, weight, bias, out, rows, dim);
+    return;
+  }
   const bool vec = dim % kRowRun == 0 && aligned_to(x, 16) && aligned_to(out, 16);
   launch_row_norm("layer_norm_rows", k_layer_norm_rows<uint16_t>, rows, dim, mean_fn, std_fn, weight, bias, out, vec);
 }

@@ -167,7 +167,8 @@ void layer_norm_from_stats_bf16(const uint16_t* x, const float* mean, const floa
 // A row's norm in one launch: the statistics and the outputs together, the same operations in the same order as the
 // statistic kernels followed by the elementwise one (the same bits), without the second pass over the rows. inv (and
 // mean) receive the rows' statistics as those kernels write them. Rows too long for one block (row_norm_fits false)
-// take the separate launches.
+// take the separate launches, and with target::kRowNormOneLaunch off every row takes two: the statistics' launch (both
+// of LayerNorm's in one), then the apply's.
 bool row_norm_fits(int64_t dim);
 void rms_norm_rows_bf16(const uint16_t* x, const DTensor& weight, uint16_t* out, float* inv, float eps, int64_t rows, int64_t dim);
 
