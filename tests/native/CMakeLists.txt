@@ -35,6 +35,7 @@ frt_train_test(test_partial_forms pi05/test_partial_forms.cpp)
 frt_train_test(step_digest pi05/step_digest.cpp)
 frt_train_test(test_width_invariance pi05/test_width_invariance.cpp)
 frt_train_test(test_policy_rollout pi05/test_policy_rollout.cpp)
+frt_train_test(test_absent_camera pi05/test_absent_camera.cpp)
 # The C ABI against the engine's own interface (links the shared library).
 add_executable(test_c_abi pi05/test_c_abi.cpp)
 target_link_libraries(test_c_abi PRIVATE flashrt_train flashrt_train_native)

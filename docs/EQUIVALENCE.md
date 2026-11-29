@@ -401,8 +401,15 @@ checked against a host evaluation of the stated arithmetic
   `kernels::attention_stated_bf16`), so that a row's result depends on that
   row and on its sample's valid keys and values alone: not on the batch, the
   launch grid or what lies behind the valid keys. A sample's keys are
-  compact (the valid prefix rows, then the action rows right behind them;
-  the prefix rows see the first, the action rows both). Per query row: the
+  compact: its valid prefix rows (present cameras, valid text) gathered in
+  their order, then the action rows right behind them; the prefix rows see
+  the first, the action rows both (`kernels::compact_keys_u8` takes the
+  valid columns from the mask, `gather_rows_index` the rows;
+  `tests/native/kernels/test_compact_keys.cpp`). Every query
+  row is computed in its own row, so a sample with an absent camera gives,
+  for every valid row, the bits of the same sample with that camera's
+  tokens left out of the layout (`tests/native/pi05/test_absent_camera`,
+  under one GEMM reference for both layouts). Per query row: the
   fp32 dot products with the keys by tensor-core products over the head
   dimension in ascending steps of 16 columns; `t = s * c` with
   `c = scale * log2 e`; `n` = `t` rounded to the nearest integer, `f = t - n`;
@@ -422,13 +429,14 @@ checked against a host evaluation of the stated arithmetic
   the device library's. The backward is unchanged in form and reads the
   forward's probabilities: the kernel's `w` and `l` give `p = w / l` in fp32
   and its bf16 rounding in the step's key layout
-  (`kernels::attention_stated_probs`), which
+  (`kernels::attention_probs_by_rank`: a prefix column holds the compact key
+  of its rank, an absent camera's columns are zero), which
   `masked_softmax_backward_from_probs_bf16` and the products with the keys,
   queries and values take as before; the kernel's output is the same bits
-  with and without that output. A sample whose real tokens do not lead its
-  prefix (an absent camera) is refused: its keys are not compact without a
-  gather the step does not do yet. SigLIP's attention is unchanged (the fused
-  vision kernels).
+  with and without that output. The backward's products run over the step's
+  layout, so its gradients against the layout without the camera are an
+  accumulation-order difference (Tier 2). SigLIP's attention is unchanged
+  (the fused vision kernels).
 - **The patch embedding** (`FRT_TRAIN_PATCH_EMBED=bf16`; `f32`, the default,
   is the host's: the product with its bias and the position in fp32, one
   rounding). The product runs in bf16 over the pixels and the fp32 weight

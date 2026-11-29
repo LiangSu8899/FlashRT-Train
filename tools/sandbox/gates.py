@@ -101,7 +101,7 @@ class Gates:
         digest = re.findall(r"(?:grads|params|exp_avg|exp_avg_sq) ([0-9a-f]{16})", out)
         if a.anchor:
             self.record("pi05", "step digest against the anchor", "PASS" if digest == a.anchor.split() else "FAIL", " ".join(digest))
-        for name in ("test_c_abi", "test_width_invariance", "test_policy_rollout"):
+        for name in ("test_c_abi", "test_width_invariance", "test_policy_rollout", "test_absent_camera"):
             self.run("pi05", name, [tests / name, a.checkpoint], expect=lambda o: "FAIL" not in o)
         if importlib.util.find_spec("torch") is not None:
             self.run("pi05", "the update's arithmetic against torch", [sys.executable, "tools/pi05/policy_update_check.py", "--checkpoint", a.checkpoint],

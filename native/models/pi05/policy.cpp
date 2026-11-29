@@ -41,9 +41,9 @@ void Step::policy_vlm_layer(const DTensor& prefix_in, DTensor& prefix_out, int64
     }
     arena_.release(mark);
   }
-  if (attention_stated_) {  // the compact layout's prefix rows are the same rows (the valid ones lead)
-    copy_tokens(ps.kc[layer], K_A, 0, ps.k[layer], K_A, 0, R, HD, B);
-    copy_tokens(ps.vc[layer], K_A, 0, ps.v[layer], K_A, 0, R, HD, B);
+  if (attention_stated_) {  // the compact layout's prefix rows: a sample's valid rows in their order
+    kernels::gather_rows_index(ps.kc[layer].data, K_A, ps.k[layer].data, K_A, ps.key_index.as<int32_t>(), P, ps.key_count.as<int32_t>(), P, HD * 2, B);
+    kernels::gather_rows_index(ps.vc[layer].data, K_A, ps.v[layer].data, K_A, ps.key_index.as<int32_t>(), P, ps.key_count.as<int32_t>(), P, HD * 2, B);
   }
   if (layer == kLayers - 1) return;  // the last layer's prefix output has no reader: only its keys and values are needed
 
@@ -54,7 +54,7 @@ void Step::policy_vlm_layer(const DTensor& prefix_in, DTensor& prefix_out, int64
     DTensor q_rot = alloc(DType::BF16, {B, R, H, HD});
     kernels::rope_bf16(u16(q_p), u16(cos_p), u16(sin_p), u16(q_rot), B, R, H, HD);
     if (attention_stated_) {  // every row over its sample's valid prefix keys
-      attention_stated(q_rot.data, ps.k[layer].data, ps.v[layer].data, att_p.data, ps.key_count, B, R * H, R * H * HD, K_A * HD);
+      attention_stated(q_rot.data, ps.kc[layer].data, ps.vc[layer].data, att_p.data, ps.key_count, B, R * H, R * H * HD, K_A * HD);
     } else {
       const DType logits_dtype = fp32_attention_logits_ ? DType::F32 : DType::BF16;
       const float att_scale = 1.0f / std::sqrt(static_cast<float>(HD));
@@ -217,7 +217,16 @@ void Step::policy_allocate(int64_t B, PolicyState& ps, bool zero_keys) {
     }
     ps.key_count = alloc(DType::I32, {B});
     ps.key_count_s = alloc(DType::I32, {B});
+    ps.key_index = alloc(DType::I32, {B, P});
+    ps.key_rank = alloc(DType::I32, {B, P});
   }
+}
+
+// The stated attention's compact keys of a kept prefix: a sample's valid prefix columns, from the action tokens' mask.
+void Step::policy_compact_keys(PolicyState& ps) {
+  const int64_t B = ps.batch, P = prefix_len(), S = config_.suffix_len, K_P = key_pitch();
+  kernels::compact_keys_u8(ps.mask_s.as<uint8_t>(), S * K_P, P, ps.key_index.as<int32_t>(), ps.key_rank.as<int32_t>(), P, ps.key_count.as<int32_t>(), B);
+  kernels::add_to_counts(ps.key_count.as<int32_t>(), ps.key_count_s.as<int32_t>(), static_cast<int32_t>(S), B);
 }
 
 // A record: every layer's keys then values ([prefix + suffix, 256] bf16 each, the action rows as the last evaluation
@@ -275,13 +284,11 @@ void Step::policy_import(int64_t B, const void* records, PolicyState& ps, const 
   part(ps.rope_sin, at_byte + kv, kv);
   copy_tokens(ps.rope_cos_s, S, 0, ps.rope_cos, K_A, P, S, HD, B);
   copy_tokens(ps.rope_sin_s, S, 0, ps.rope_sin, K_A, P, S, HD, B);
-  if (attention_stated_) {
-    // the keys' counts from the action tokens' mask (the valid prefix columns lead), and the compact layout's prefix rows
-    kernels::leading_count_u8(ps.mask_s.as<uint8_t>(), S * K_P, P, ps.key_count.as<int32_t>(), B);
-    kernels::add_to_counts(ps.key_count.as<int32_t>(), ps.key_count_s.as<int32_t>(), static_cast<int32_t>(S), B);
+  if (attention_stated_) {  // the compact keys from the action tokens' mask, and the compact layout's prefix rows gathered by them
+    policy_compact_keys(ps);
     for (int64_t layer = 0; layer < kLayers; ++layer) {
-      copy_tokens(ps.kc[layer], K_A, 0, ps.k[layer], K_A, 0, P, HD, B);
-      copy_tokens(ps.vc[layer], K_A, 0, ps.v[layer], K_A, 0, P, HD, B);
+      kernels::gather_rows_index(ps.kc[layer].data, K_A, ps.k[layer].data, K_A, ps.key_index.as<int32_t>(), P, ps.key_count.as<int32_t>(), P, HD * 2, B);
+      kernels::gather_rows_index(ps.vc[layer].data, K_A, ps.v[layer].data, K_A, ps.key_index.as<int32_t>(), P, ps.key_count.as<int32_t>(), P, HD * 2, B);
     }
   }
 }
@@ -349,17 +356,8 @@ void Step::policy_prefix(const StepInputs& in, PolicyState& ps, PolicyTables* ta
     for (int64_t b = 0; b < B; ++b) {
       const uint8_t* rows = allowed.data() + b * K_A * K_A;
       for (int64_t q = 0; q < R; ++q) host_valid[static_cast<size_t>(b * R + q)] = rows[q * K_A + q];  // a real token attends itself
-      if (attention_stated_) {  // compact keys: the real tokens first (padded text is behind them; an absent camera is not)
-        bool ended = false;
-        for (int64_t q = 0; q < R; ++q) {
-          const bool real = host_valid[static_cast<size_t>(b * R + q)] != 0;
-          if (real && ended) {
-            throw std::runtime_error("policy schedule: the stated attention takes a sample's keys compact; a sample whose real tokens do not "
-                                     "lead its prefix (an absent camera) is not supported");
-          }
-          ended = ended || !real;
-        }
-        if (!host_valid[static_cast<size_t>(b * R)]) throw std::runtime_error("policy schedule: a sample without a real prefix token");
+      if (attention_stated_ && std::none_of(host_valid.begin() + b * R, host_valid.begin() + (b + 1) * R, [](uint8_t v) { return v != 0; })) {
+        throw std::runtime_error("policy schedule: a sample without a real prefix token");
       }
       for (int64_t q = 0; q < R; ++q) std::copy_n(rows + q * K_A, K_A, host_p.data() + (b * R + q) * K_P);
       for (int64_t q = 0; q < S; ++q) std::copy_n(rows + (P + q) * K_A, K_A, host_s.data() + (b * S + q) * K_P);
@@ -420,10 +418,7 @@ void Step::policy_prefix(const StepInputs& in, PolicyState& ps, PolicyTables* ta
     copy_tokens(sin_p, R, 0, ps.rope_sin, K_A, 0, R, HD, B);
     copy_tokens(ps.rope_cos_s, S, 0, ps.rope_cos, K_A, P, S, HD, B);
     copy_tokens(ps.rope_sin_s, S, 0, ps.rope_sin, K_A, P, S, HD, B);
-    if (attention_stated_) {  // a sample's valid prefix rows lead: their number is its keys' count
-      kernels::leading_count_u8(valid_p.as<uint8_t>(), R, R, ps.key_count.as<int32_t>(), B);
-      kernels::add_to_counts(ps.key_count.as<int32_t>(), ps.key_count_s.as<int32_t>(), static_cast<int32_t>(S), B);
-    }
+    if (attention_stated_) policy_compact_keys(ps);  // a sample's valid prefix columns, gathered compact by every layer
   }
   DTensor other = alloc(DType::BF16, {B, R, DV});
   // The layers' linears are declared at the whole layout's rows per sample: the algorithms pinned for it, whatever
@@ -506,6 +501,8 @@ void Step::policy_velocity(PolicyState& ps, const DTensor& x, const DTensor& tim
     tape->mask_s = ps.mask_s;
     tape->key_count = ps.key_count;
     tape->key_count_s = ps.key_count_s;
+    tape->key_index = ps.key_index;
+    tape->key_rank = ps.key_rank;
     tape->rope_cos = ps.rope_cos;
     tape->rope_sin = ps.rope_sin;
     saved = std::make_shared<SavedActivations>();

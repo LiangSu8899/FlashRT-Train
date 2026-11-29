@@ -164,7 +164,8 @@ bool Step::default_action_tail_ordered() { return action_tail_ordered_setting();
 bool Step::default_joint_attention_stated() { return joint_attention_stated_setting(); }
 
 void Step::attention_stated(const void* q, const void* k, const void* v, void* out, const DTensor& counts, int64_t batch, int64_t rows, int64_t q_group,
-                            int64_t kv_group, const DTensor* p32, const DTensor* probs, int64_t tail, int64_t dst_rows, int64_t dst_row0) {
+                            int64_t kv_group, const DTensor* p32, const DTensor* probs, int64_t tail, int64_t dst_rows, int64_t dst_row0,
+                            const DTensor* rank) {
   if (!counts.data) throw std::runtime_error("the stated attention needs the samples' key counts");
   const float scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
   const int32_t* n = counts.as<int32_t>();
@@ -179,29 +180,30 @@ void Step::attention_stated(const void* q, const void* k, const void* v, void* o
   DTensor w = zeros(DType::BF16, {batch, rows, K_P}), l = alloc(DType::F32, {batch, rows});
   kernels::attention_stated_bf16(static_cast<const uint16_t*>(q), static_cast<const uint16_t*>(k), static_cast<const uint16_t*>(v),
                                  static_cast<uint16_t*>(out), n, u16(w), f32(l), nullptr, K_P, scale, batch, 1, rows, kHeadDim, q_group, kv_group);
-  kernels::attention_stated_probs(u16(w), f32(l), n, f32(*p32), probs ? u16(*probs) : nullptr, batch, rows, K_P, K_P32, K_P, tail, prefix_len(),
-                                  dst_rows > 0 ? dst_rows : rows, dst_row0);
+  if (!rank || !rank->data || rank->numel() != batch * prefix_len()) throw std::runtime_error("the stated attention's probabilities need the key ranks");
+  kernels::attention_probs_by_rank(u16(w), f32(l), n, rank->as<int32_t>(), f32(*p32), probs ? u16(*probs) : nullptr, batch, rows, K_P, K_P32, K_P, tail,
+                                   prefix_len(), dst_rows > 0 ? dst_rows : rows, dst_row0);
   arena_.release(mark);
 }
 
 void Step::joint_attention_stated(const StepState& st, const DTensor& q_rot, const DTensor& k_rot, const DTensor& v_all, const DTensor& out, int group,
                                   const DTensor* p32, const DTensor* probs, int64_t dst_rows, int64_t dst_row0) {
   const int64_t B = st.batch, P = prefix_len(), S = config_.suffix_len, K_A = P + S, H = kHeads, HD = kHeadDim, DV = kVlmDim;
-  const int64_t J = q_rot.numel() / (B * H * HD), q_stride = J * H * HD, kv_stride = J * HD;
-  if (group == 0) {
-    attention_stated(q_rot.data, k_rot.data, v_all.data, out.data, st.key_count, B, P * H, q_stride, kv_stride, p32, probs, 0, dst_rows, dst_row0);
-    return;
-  }
-  // the group's keys compact: the prefix rows as they are, the block's own rows right behind a sample's valid ones
-  const int64_t row0 = group == 1 ? P : K_A;
+  const int64_t J = q_rot.numel() / (B * H * HD), q_stride = J * H * HD;
+  // the group's keys compact: a sample's valid prefix rows in their order, the block's own rows right behind them
+  const int64_t row0 = group == 0 ? 0 : group == 1 ? P : K_A;
   const size_t mark = arena_.mark();
   DTensor kc = alloc(DType::BF16, {B, K_A, HD}), vc = alloc(DType::BF16, {B, K_A, HD});
   for (const auto& [dst, src] : {std::pair<const DTensor*, const DTensor*>{&kc, &k_rot}, {&vc, &v_all}}) {
-    kernels::copy_rows(dst->data, K_A * HD * 2, src->data, kv_stride * 2, P * HD * 2, B);
-    kernels::copy_rows_at(dst->data, K_A, at(*src, row0 * HD), J, st.key_count.as<int32_t>(), S, HD * 2, B);
+    kernels::gather_rows_index(dst->data, K_A, src->data, J, st.key_index.as<int32_t>(), P, st.key_count.as<int32_t>(), P, HD * 2, B);
+    if (group > 0) kernels::copy_rows_at(dst->data, K_A, at(*src, row0 * HD), J, st.key_count.as<int32_t>(), S, HD * 2, B);
   }
-  attention_stated(at(q_rot, row0 * H * HD), kc.data, vc.data, at(out, row0 * DV), st.key_count_s, B, S * H, q_stride, K_A * HD, p32, probs, S, dst_rows,
-                   dst_row0);
+  if (group == 0) {
+    attention_stated(q_rot.data, kc.data, vc.data, out.data, st.key_count, B, P * H, q_stride, K_A * HD, p32, probs, 0, dst_rows, dst_row0, &st.key_rank);
+  } else {
+    attention_stated(at(q_rot, row0 * H * HD), kc.data, vc.data, at(out, row0 * DV), st.key_count_s, B, S * H, q_stride, K_A * HD, p32, probs, S,
+                     dst_rows, dst_row0, &st.key_rank);
+  }
   arena_.release(mark);
 }
 
@@ -1519,6 +1521,8 @@ void Step::prepare(const StepInputs& in, StepState& st, bool tables) {
   if (attention_stated_) {
     st.key_count = alloc(DType::I32, {B});
     st.key_count_s = alloc(DType::I32, {B});
+    st.key_index = alloc(DType::I32, {B, P});
+    st.key_rank = alloc(DType::I32, {B, P});
   }
   if (blocks_ == 2) st.mask_b = alloc(DType::U8, {B, S, key_pitch()});
   if (restricted_attention_) st.mask_s = alloc(DType::U8, {B, S, key_pitch()});
@@ -1638,21 +1642,14 @@ void Step::upload_tables(const StepInputs& in, StepState& st) {
   if (blocks_ == 2) copy_host_to_device_async(st.mask_b.data, allowed_b, st.mask_b.nbytes());
   if (allowed_s) copy_host_to_device_async(st.mask_s.data, allowed_s, st.mask_s.nbytes());
   if (attention_stated_) {
-    // Compact keys: a sample's valid prefix keys lead (padded text is behind them; an absent camera is not). Their
-    // number, from the first action token's row of the mask.
+    // Compact keys: a sample's valid prefix columns (present cameras, valid text) in their order, from the first action
+    // token's row of the mask; the attention gathers them (an absent camera or padded text in between leaves a gap).
     for (int64_t b = 0; b < B; ++b) {
       const uint8_t* row = allowed.data() + b * J * J + P * J;
-      bool ended = false;
-      for (int64_t k = 0; k < P; ++k) {
-        if (row[k] && ended) {
-          throw std::runtime_error("the stated attention takes a sample's keys compact; a sample whose real tokens do not lead its prefix (an "
-                                   "absent camera) is not supported");
-        }
-        ended = ended || !row[k];
-      }
-      if (!row[0]) throw std::runtime_error("the stated attention: a sample without a real prefix token");
+      if (std::none_of(row, row + P, [](uint8_t v) { return v != 0; })) throw std::runtime_error("the stated attention: a sample without a real prefix token");
     }
-    kernels::leading_count_u8(st.mask_a.as<uint8_t>() + P * K_P, K_A * K_P, P, st.key_count.as<int32_t>(), B);
+    kernels::compact_keys_u8(st.mask_a.as<uint8_t>() + P * K_P, K_A * K_P, P, st.key_index.as<int32_t>(), st.key_rank.as<int32_t>(), P,
+                             st.key_count.as<int32_t>(), B);
     kernels::add_to_counts(st.key_count.as<int32_t>(), st.key_count_s.as<int32_t>(), static_cast<int32_t>(S), B);
   }
   auto* const cos_host = static_cast<uint16_t*>(staging(kStageCos, st.rope_cos.nbytes()));
