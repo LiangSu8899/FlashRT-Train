@@ -8,8 +8,11 @@
 //                silently: it is a change of what the engine computes, read at the sigma level (docs/EQUIVALENCE.md).
 //   speed        the same bits whatever the value. Another target times the alternatives and states its own.
 //
-// The arithmetic values are cuda_sm80's, so a step here is the same computation as there (the bits differ with the
-// library's algorithms of this class). A speed value marked `sm80's` has not been timed on this class yet.
+// The arithmetic is the native inference pipeline's for this class: the twelve settings from kRopePhaseF64 to
+// kJointAttentionStated are on, so the training forward, the policy schedule and the sampler compute the operations
+// of the pipeline's train_isomorphic arithmetic, bit for bit given the same inputs (docs/EQUIVALENCE.md, "The aligned
+// arithmetic of cuda_sm90"); against the openpi PyTorch host the step is a sigma-level reading there. The other
+// arithmetic values are cuda_sm80's. A speed value marked `sm80's` has not been timed on this class yet.
 #pragma once
 
 #include <cstdint>
@@ -22,18 +25,18 @@ inline constexpr bool kAlignedKeyPitch = true;       // the attention rows' key 
 inline constexpr bool kPaddedKeyExtent = true;       // the joint attention's products over the padded pitch (FRT_TRAIN_KEY_EXTENT=padded|exact)
 inline constexpr bool kFp32AttentionLogits = false;  // the joint attention's scores rounded to bf16 before the softmax (FRT_TRAIN_ATTENTION_LOGITS=bf16|fp32)
 inline constexpr int64_t kMlpChunkSamples = 8;       // samples a call of the language model's MLP: its products' shapes (FRT_TRAIN_MLP_CHUNK_SAMPLES)
-inline constexpr bool kRopePhaseF64 = false;         // the rotary tables from a float64 phase, rounded once (FRT_TRAIN_ROPE_TABLES=bf16_freq|f64)
-inline constexpr bool kGegluLogistic = false;        // GeGLU in the logistic form with one rounding of the product (FRT_TRAIN_GEGLU=tanh|logistic)
-inline constexpr bool kGatedResidualOneRounding = false;  // the action expert's gated residual bf16(x + y * gate), one rounding (FRT_TRAIN_GATED_RESIDUAL=two|one)
-inline constexpr bool kBiasAfterRounding = false;    // SigLIP's and the projector's biases added to the rounded product (FRT_TRAIN_LINEAR_BIAS=epilogue|rounded)
-inline constexpr bool kActionInRounded = false;      // the action projection rounded to bf16, then its bias, rounded again (FRT_TRAIN_ACTION_IN=epilogue|rounded)
-inline constexpr bool kLayerNormTree = false;        // SigLIP's LayerNorm: the row sums as a 256-lane tree, approximate reciprocals (FRT_TRAIN_LAYER_NORM=chunks|tree)
-inline constexpr bool kRmsNormTree = false;          // the language model's RMS norm in that form (FRT_TRAIN_RMS_NORM=chunks|tree)
-inline constexpr bool kAdaNormTree = false;          // the action expert's adaptive RMS norm in that form (FRT_TRAIN_ADA_NORM=chunks|tree)
-inline constexpr bool kPatchEmbedBf16 = false;       // the patch embedding as a bf16 product, then (product + position) + bias (FRT_TRAIN_PATCH_EMBED=f32|bf16)
-inline constexpr bool kTimePathOrdered = false;      // the time MLP and the adaptive norms' dense layers as ordered fma chains (FRT_TRAIN_TIME_PATH=library|ordered)
-inline constexpr bool kActionTailOrdered = false;    // the action head as an ordered fma chain (FRT_TRAIN_ACTION_TAIL=library|ordered)
-inline constexpr bool kJointAttentionStated = false; // the joint attention by the kernel of stated arithmetic (FRT_TRAIN_JOINT_ATTENTION=products|stated)
+inline constexpr bool kRopePhaseF64 = true;         // the rotary tables from a float64 phase, rounded once (FRT_TRAIN_ROPE_TABLES=bf16_freq|f64)
+inline constexpr bool kGegluLogistic = true;        // GeGLU in the logistic form with one rounding of the product (FRT_TRAIN_GEGLU=tanh|logistic)
+inline constexpr bool kGatedResidualOneRounding = true;  // the action expert's gated residual bf16(x + y * gate), one rounding (FRT_TRAIN_GATED_RESIDUAL=two|one)
+inline constexpr bool kBiasAfterRounding = true;    // SigLIP's and the projector's biases added to the rounded product (FRT_TRAIN_LINEAR_BIAS=epilogue|rounded)
+inline constexpr bool kActionInRounded = true;      // the action projection rounded to bf16, then its bias, rounded again (FRT_TRAIN_ACTION_IN=epilogue|rounded)
+inline constexpr bool kLayerNormTree = true;        // SigLIP's LayerNorm: the row sums as a 256-lane tree, approximate reciprocals (FRT_TRAIN_LAYER_NORM=chunks|tree)
+inline constexpr bool kRmsNormTree = true;          // the language model's RMS norm in that form (FRT_TRAIN_RMS_NORM=chunks|tree)
+inline constexpr bool kAdaNormTree = true;          // the action expert's adaptive RMS norm in that form (FRT_TRAIN_ADA_NORM=chunks|tree)
+inline constexpr bool kPatchEmbedBf16 = true;       // the patch embedding as a bf16 product, then (product + position) + bias (FRT_TRAIN_PATCH_EMBED=f32|bf16)
+inline constexpr bool kTimePathOrdered = true;      // the time MLP and the adaptive norms' dense layers as ordered fma chains (FRT_TRAIN_TIME_PATH=library|ordered)
+inline constexpr bool kActionTailOrdered = true;    // the action head as an ordered fma chain (FRT_TRAIN_ACTION_TAIL=library|ordered)
+inline constexpr bool kJointAttentionStated = true; // the joint attention by the kernel of stated arithmetic (FRT_TRAIN_JOINT_ATTENTION=products|stated)
 
 // ---- speed ----
 inline constexpr bool kFusedVisionAttention = true;    // SigLIP's attention as fused kernels (FRT_TRAIN_VISION_ATTENTION=fused|split; sm80's)

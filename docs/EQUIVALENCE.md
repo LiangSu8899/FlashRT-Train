@@ -456,6 +456,35 @@ checked against a host evaluation of the stated arithmetic
   host's training form) are rounded to bf16, to nearest even, before the
   product.
 
+### The aligned arithmetic of `cuda_sm90`
+
+`cuda_sm90`'s bundle turns every setting above on: on that class the
+training step, the policy schedule and the sampler are the native inference
+pipeline's arithmetic (its `train_isomorphic` mode), so a rollout served by
+the pipeline is the one the trainer recomputes, and the step is trained on
+the arithmetic it is served on. `cuda_sm80` keeps them off.
+
+On an H100, given the same checkpoint, observation, prompt, noise and
+schedule, every operation of the forward (SigLIP, the projector, the prefix,
+the kept keys and values, the time conditioning, the action expert, the
+output projection and the step) is the pipeline's to the bit, and so are a
+ten-step rollout of eight observations, the stochastic sampler's actions and
+its trace (every step's input and velocity), and the log-probabilities the
+on-policy update computes from that trace.
+
+Against the openpi PyTorch host (`tools/sigma_assess.py`, two batches, the
+host's own one-code draws beside the engine; sigma as defined above):
+
+| batch | gradients, engine median / p99 / max | host draws, median | step-1 update, engine median | host draws, median | leads |
+|---|---|---|---|---|---|
+| seed 1234, every setting off | 0.47 / 0.89 / 1.30 | 0.95 | 0.63 | 1.01 | 0 |
+| seed 1234, the aligned arithmetic | 0.54 / 0.91 / 1.19 | 0.70 | 0.80 | 0.99 | 0 |
+| seed 2025, every setting off | 0.46 / 0.84 / 1.50 | 0.93 | 0.74 | 1.01 | 0 |
+| seed 2025, the aligned arithmetic | 0.35 / 0.83 / 1.23 | 0.68 | 0.79 | 0.99 | 0 |
+
+The aligned arithmetic sits within the host's own perturbation, as the
+host's arithmetic does: a step-level difference of the same class.
+
 ## Partial-parameter forms
 
 A host that freezes parameters (`requires_grad=False`) or trains a PEFT LoRA
