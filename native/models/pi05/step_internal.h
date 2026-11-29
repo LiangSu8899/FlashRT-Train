@@ -222,6 +222,19 @@ inline bool bias_after_rounding_setting() {
   return on;
 }
 
+// The action projection as product, rounding, bias, rounding (FRT_TRAIN_ACTION_IN=rounded; see Step::action_in);
+// epilogue: the host's, the bias inside the product's accumulation and one rounding to the expert's bf16 stream.
+inline bool action_in_rounded_setting() {
+  static const bool on = [] {
+    const char* env = std::getenv("FRT_TRAIN_ACTION_IN");
+    if (!env) return bundle::kActionInRounded;
+    if (std::strcmp(env, "epilogue") == 0) return false;
+    if (std::strcmp(env, "rounded") == 0) return true;
+    throw std::runtime_error("FRT_TRAIN_ACTION_IN must be epilogue or rounded");
+  }();
+  return on;
+}
+
 // Row pitch of the kept fp32 attention probabilities: the bf16 logits and probabilities keep the packed key pitch the
 // GEMMs read, the fp32 copy (read by the softmax backward alone) a multiple of 8 so its rows take 16-byte stores.
 inline int64_t probs_pitch(int64_t key_pitch) { return (key_pitch + 7) / 8 * 8; }

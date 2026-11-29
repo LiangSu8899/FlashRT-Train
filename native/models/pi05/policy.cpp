@@ -437,7 +437,7 @@ void Step::policy_velocity(PolicyState& ps, const DTensor& x, const DTensor& tim
   const size_t mark = arena_.mark();
   // the time MLP and the action projection: the training forward's calls and cast points
   const DTensor x_in = as_dtype(x, compute_dtype("model.action_in_proj"));
-  DTensor suffix = as_dtype(linear(x_in, "model.action_in_proj", true, DE), DType::BF16);
+  DTensor suffix = action_in(x_in);
   DTensor h1 = linear(time_embedding, "model.time_mlp_in", true, DE);
   silu(h1, h1);
   DTensor condition = linear(h1, "model.time_mlp_out", true, DE);
@@ -554,7 +554,7 @@ void Step::policy_velocity(PolicyState& ps, const DTensor& x, const PolicyCondit
                    all.dtype};
   };
   const DTensor x_in = as_dtype(x, compute_dtype("model.action_in_proj"));
-  const DTensor embedded = as_dtype(linear(x_in, "model.action_in_proj", true, DE), DType::BF16);
+  const DTensor embedded = action_in(x_in);
   // the residual stream between two sublayers is never materialized by a launch of its own: a sublayer's output `y`
   // waits with the stream it adds to (`base`) and its gate for the next norm's launch, which writes the sum
   DTensor stream = alloc(DType::BF16, {B, S, DE}), r1 = alloc(DType::BF16, {B, S, DE}), down = alloc(DType::BF16, {B, S, DE});

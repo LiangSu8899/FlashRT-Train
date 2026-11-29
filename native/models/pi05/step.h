@@ -191,6 +191,7 @@ class Step {
   static bool default_geglu_logistic();
   static bool default_gated_residual_one_rounding();
   static bool default_bias_after_rounding();
+  static bool default_action_in_rounded();
 
   // Host part of a step: resets `state`, reads the token ids (synchronizes) and fills the inputs derived on the host (time
   // embeddings, text-embedding backward indices and, with `tables`, attention masks and RoPE tables) through queued
@@ -287,6 +288,9 @@ class Step {
   bool geglu_logistic_ = default_geglu_logistic();        // GeGLU in the logistic form, one rounding (FRT_TRAIN_GEGLU=logistic)
   bool gated_residual_one_rounding_ = default_gated_residual_one_rounding();  // bf16(x + y * gate), one rounding (FRT_TRAIN_GATED_RESIDUAL=one)
   bool bias_after_rounding_ = default_bias_after_rounding();  // SigLIP's and the projector's biases after the product's rounding (FRT_TRAIN_LINEAR_BIAS=rounded)
+  bool action_in_rounded_ = default_action_in_rounded();  // the action projection: product, rounding, bias, rounding (FRT_TRAIN_ACTION_IN=rounded)
+  // The action projection of x (in the layer's dtype) into the expert's bf16 stream, in the step's form.
+  DTensor action_in(const DTensor& x);
   // A bf16 linear with its bias: in the product's epilogue, or (bias_late) added to the product rounded to bf16.
   DTensor linear_bias(const DTensor& x, const std::string& prefix, int64_t out_features, bool bias_late);
   const uint16_t* bias_bf16(const std::string& prefix) const;  // the bias of a linear that computes in bf16

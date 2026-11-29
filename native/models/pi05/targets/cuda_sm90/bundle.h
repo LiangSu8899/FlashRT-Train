@@ -26,6 +26,7 @@ inline constexpr bool kRopePhaseF64 = false;         // the rotary tables from a
 inline constexpr bool kGegluLogistic = false;        // GeGLU in the logistic form with one rounding of the product (FRT_TRAIN_GEGLU=tanh|logistic)
 inline constexpr bool kGatedResidualOneRounding = false;  // the action expert's gated residual bf16(x + y * gate), one rounding (FRT_TRAIN_GATED_RESIDUAL=two|one)
 inline constexpr bool kBiasAfterRounding = false;    // SigLIP's and the projector's biases added to the rounded product (FRT_TRAIN_LINEAR_BIAS=epilogue|rounded)
+inline constexpr bool kActionInRounded = false;      // the action projection rounded to bf16, then its bias, rounded again (FRT_TRAIN_ACTION_IN=epilogue|rounded)
 
 // ---- speed ----
 inline constexpr bool kFusedVisionAttention = true;    // SigLIP's attention as fused kernels (FRT_TRAIN_VISION_ATTENTION=fused|split; sm80's)

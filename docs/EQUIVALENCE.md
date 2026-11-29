@@ -341,6 +341,12 @@ checked against a host evaluation of the stated arithmetic
   backward is unchanged (a bias's gradient is the sum of its output's). The
   setting covers the tower's spatial layers on bf16 streams; the frame
   attention of an image history keeps the epilogue.
+- **The action projection** (`FRT_TRAIN_ACTION_IN=rounded`; `epilogue`, the
+  default, is the host's: the bias inside the product's accumulation and one
+  rounding into the expert's bf16 stream). The product of the actions and
+  the weight is rounded to bf16, the bias is added in fp32 and the sum is
+  rounded to bf16 again, in the layer's own dtype (fp32 under the openpi
+  profiles). The backward is unchanged.
 
 ## Partial-parameter forms
 

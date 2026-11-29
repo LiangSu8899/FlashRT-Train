@@ -154,6 +154,22 @@ bool Step::default_rope_phase_f64() { return rope_phase_f64_setting(); }
 bool Step::default_geglu_logistic() { return geglu_logistic_setting(); }
 bool Step::default_gated_residual_one_rounding() { return gated_residual_one_rounding_setting(); }
 bool Step::default_bias_after_rounding() { return bias_after_rounding_setting(); }
+bool Step::default_action_in_rounded() { return action_in_rounded_setting(); }
+
+DTensor Step::action_in(const DTensor& x) {
+  const std::string prefix = "model.action_in_proj";
+  if (!action_in_rounded_) return as_dtype(linear(x, prefix, true, kExpertDim), DType::BF16);
+  // the product alone, rounded to bf16; then the bias in fp32, rounded to bf16 again
+  DTensor y = as_dtype(linear(x, prefix, false, kExpertDim), DType::BF16);
+  const int64_t rows = y.numel() / kExpertDim;
+  if (compute_dtype(prefix) == DType::BF16) {
+    kernels::add_broadcast_rows_bf16(u16(y), bias_bf16(prefix), u16(y), rows, 1, kExpertDim);
+    return y;
+  }
+  DTensor sum = alloc(DType::F32, y.shape);
+  kernels::add_broadcast_rows_bf16_f32(u16(y), static_cast<const float*>(operand_ptr(prefix + ".bias")), f32(sum), rows, 1, kExpertDim);
+  return as_dtype(sum, DType::BF16);
+}
 
 const uint16_t* Step::bias_bf16(const std::string& prefix) const {
   if (compute_dtype(prefix) != DType::BF16 || weights_.get(prefix + ".bias").dtype != DType::BF16) {
@@ -1669,7 +1685,7 @@ StepOutputs Step::forward(const StepInputs& in, StepState& st, const CaptureFn& 
   DTensor suffix = alloc(DType::BF16, {B, blocks_ * S, DE});
   for (int blk = 0; blk < blocks_; ++blk) {
     const size_t mark = arena_.mark();
-    DTensor emb = as_dtype(linear(st.x[blk], "model.action_in_proj", true, DE), DType::BF16);
+    DTensor emb = action_in(st.x[blk]);
     copy_tokens(suffix, blocks_ * S, blk * S, emb, S, 0, S, DE, B);
     arena_.release(mark);
   }
