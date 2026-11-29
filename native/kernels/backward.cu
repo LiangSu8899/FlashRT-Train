@@ -35,6 +35,35 @@ __global__ void k_gelu_tanh_bwd_vec(const uint16_t* x, const uint16_t* grad_out,
   Vec16<uint16_t>::store(grad_in + j * 8, v);
 }
 
+// gelu_tanh_bf16's element (kernels/elementwise.cu, the same expression) and the backward writing it in its pass:
+// act = bf16(gelu(x)) for the product that follows it, grad_in = gelu_tanh_bwd_elem's value, from one read of x.
+__device__ __forceinline__ float gelu_tanh_act_elem(float x) {
+  const float inner = 0.7978845608028654f * (x + 0.044715f * (x * x * x));
+  return 0.5f * x * (1.0f + std::tanh(inner));
+}
+
+__global__ void k_gelu_tanh_bwd_act_vec(const uint16_t* x, const uint16_t* grad_out, uint16_t* act, uint16_t* grad_in, int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  float v[8], d[8], a[8];
+  Vec16<uint16_t>::load(x + j * 8, v);
+  Vec16<uint16_t>::load(grad_out + j * 8, d);
+  for (int i = 0; i < 8; ++i) {
+    a[i] = gelu_tanh_act_elem(v[i]);
+    v[i] = gelu_tanh_bwd_elem(v[i], d[i]);
+  }
+  Vec16<uint16_t>::store(act + j * 8, a);
+  Vec16<uint16_t>::store(grad_in + j * 8, v);
+}
+
+__global__ void k_gelu_tanh_bwd_act(const uint16_t* x, const uint16_t* grad_out, uint16_t* act, uint16_t* grad_in, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const float v = bf16_load(x[i]), d = bf16_load(grad_out[i]);
+  act[i] = bf16_store(gelu_tanh_act_elem(v));
+  grad_in[i] = bf16_store(gelu_tanh_bwd_elem(v, d));
+}
+
 // GeGLU product gelu_tanh(gate) * up and its backward in one pass each, with exactly the per-element arithmetic and
 // bf16 rounding points of gelu_tanh_bf16 -> mul_bf16 (forward) and mul_bf16, mul_bf16 -> gelu_tanh_backward_bf16
 // (backward), so no gelu output tensor is kept.
@@ -431,6 +460,14 @@ void gelu_tanh_backward_bf16(const uint16_t* x, const uint16_t* grad_out, uint16
     return;
   }
   FRT_LAUNCH(k_gelu_tanh_bwd, n, x, grad_out, grad_in);
+}
+
+void gelu_tanh_backward_with_act_bf16(const uint16_t* x, const uint16_t* grad_out, uint16_t* act, uint16_t* grad_in, int64_t n) {
+  if (vectorizable<uint16_t>(n, x, grad_out, act, grad_in)) {
+    FRT_LAUNCH(k_gelu_tanh_bwd_act_vec, n / 8, x, grad_out, act, grad_in);
+    return;
+  }
+  FRT_LAUNCH(k_gelu_tanh_bwd_act, n, x, grad_out, act, grad_in);
 }
 
 void geglu_bf16(const uint16_t* gate, const uint16_t* up, uint16_t* out, int64_t n) {

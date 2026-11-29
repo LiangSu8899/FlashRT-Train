@@ -600,6 +600,9 @@ void loss_mask_count(const DTensor& weights, float* count);
 // Gradients are bf16 unless noted. "accumulate" adds into an existing bf16 gradient buffer (PyTorch .grad += ...).
 // grad_in may alias grad_out.
 void gelu_tanh_backward_bf16(const uint16_t* x, const uint16_t* grad_out, uint16_t* grad_in, int64_t n);
+// The same backward writing, in its pass, the activation gelu_tanh_bf16 writes from x (bit for bit): act =
+// bf16(gelu(x)), grad_in as above (it may alias grad_out; act is its own tensor).
+void gelu_tanh_backward_with_act_bf16(const uint16_t* x, const uint16_t* grad_out, uint16_t* act, uint16_t* grad_in, int64_t n);
 void silu_backward_bf16(const uint16_t* x, const uint16_t* grad_out, uint16_t* grad_in, int64_t n);
 void silu_backward_f32(const float* x, const float* grad_out, float* grad_in, int64_t n);
 // GeGLU out = bf16(gelu_tanh(gate)) * up, identical to gelu_tanh_bf16 followed by mul_bf16. out may alias gate or up.

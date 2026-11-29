@@ -3,7 +3,9 @@
 //     a host evaluation (z rounded as the logits' type says, exp from the device, the sums in the softmax order) and the
 //     two kernels they stand for (masked_softmax_* and masked_softmax_backward_*);
 //   geglu_{,logistic_}backward_with_product_rows_bf16: the product and both gradients, bit for bit the forward and
-//     backward kernels of the form (the logistic form's division a host cannot evaluate bit for bit).
+//     backward kernels of the form (the logistic form's division a host cannot evaluate bit for bit);
+//   gelu_tanh_backward_with_act_bf16: the activation and the gradient, bit for bit gelu_tanh_bf16 and
+//     gelu_tanh_backward_bf16 over every bf16 input.
 // Every case has a control: the same comparison of an output from moved inputs (one element's sign turned), or of the
 // other GeGLU form, must differ.
 #include <algorithm>
@@ -285,6 +287,31 @@ void test_geglu_backward_with_product(bool logistic, int64_t rows, int64_t width
   expect_differs("geglu product, a gate moved: " + f, p3, p2);
 }
 
+// ---- GELU backward writing the activation ----
+// Every bf16 value of x (offset elements off 16-byte alignment: the element path), against gelu_tanh_bf16 and
+// gelu_tanh_backward_bf16; the control is the same comparison with grad_out's codes shifted by one element.
+void test_gelu_backward_with_act(int64_t offset) {
+  const int64_t n = 65536 * 2;
+  std::vector<uint16_t> x(n + offset), d = random_bf16(n + offset, 0.05f);
+  for (int64_t i = 0; i < n; ++i) x[offset + i] = static_cast<uint16_t>(i & 0xffff);
+  Dev dx = upload(x), dd = upload(d), dd2 = upload(d), act((n + offset) * 2), act_ref((n + offset) * 2), g((n + offset) * 2);
+  kernels::gelu_tanh_backward_with_act_bf16(dx.as<uint16_t>() + offset, dd.as<uint16_t>() + offset, act.as<uint16_t>() + offset, dd.as<uint16_t>() + offset, n);
+  kernels::gelu_tanh_bf16(dx.as<uint16_t>() + offset, act_ref.as<uint16_t>() + offset, n);
+  kernels::gelu_tanh_backward_bf16(dx.as<uint16_t>() + offset, dd2.as<uint16_t>() + offset, g.as<uint16_t>() + offset, n);
+  const auto keep_codes = [&](std::vector<uint16_t> v) {  // NaN outputs compared as NaN, whatever their payload
+    for (auto& c : v) c = (c & 0x7fffu) > 0x7f80u ? 0x7fc0u : c;
+    return v;
+  };
+  const std::string f = offset ? " (element path)" : " (16-byte path)";
+  expect_same("gelu act, every bf16 x" + f, keep_codes(download<uint16_t>(act, n, offset)), keep_codes(download<uint16_t>(act_ref, n, offset)));
+  expect_same("gelu grad, every bf16 x" + f, keep_codes(download<uint16_t>(dd, n, offset)), keep_codes(download<uint16_t>(g, n, offset)));
+  auto moved = d;
+  std::rotate(moved.begin() + offset, moved.begin() + offset + 1, moved.end());
+  Dev dm = upload(moved), act2((n + offset) * 2);
+  kernels::gelu_tanh_backward_with_act_bf16(dx.as<uint16_t>() + offset, dm.as<uint16_t>() + offset, act2.as<uint16_t>() + offset, dm.as<uint16_t>() + offset, n);
+  expect_differs("gelu grad, grad_out shifted" + f, keep_codes(download<uint16_t>(dm, n, offset)), keep_codes(download<uint16_t>(g, n, offset)));
+}
+
 }  // namespace
 
 int main() {
@@ -308,6 +335,8 @@ int main() {
     test_geglu_backward_with_product(logistic, 64, 1024, false, 0);
     test_geglu_backward_with_product(logistic, 33, 1000, false, 3);
   }
+  test_gelu_backward_with_act(0);
+  test_gelu_backward_with_act(3);
   std::printf("backward one-pass kernels %s (%d failures)\n", failures == 0 ? "OK" : "FAILED", failures);
   return failures == 0 ? 0 : 1;
 }
