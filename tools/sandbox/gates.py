@@ -34,7 +34,7 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 KERNELS = ("test_backward_math", "test_kernels_forward", "test_kernels_backward", "test_attention", "test_reduction_order", "test_policy_update",
            "test_paged_attention", "test_causal_attention", "test_same_sums", "test_gated_delta", "test_gated_delta_backward", "test_stream_linear",
-           "test_inference_forms")
+           "test_inference_forms", "test_stated_attention")
 # lm_step_check's configurations whose step must be the same bits under two libraries (or one library and a switch)
 LM_STEP = ("--model {m}/tiny4v --shares 1 --tower", "--model {m}/tiny4v --shares 2 --tower",
            "--model {m}/tiny4v --shares 2 --tower --file --state-dir {s} --grad-host-bytes 1",

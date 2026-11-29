@@ -506,6 +506,89 @@ void test_patch_operands() {
   expect(rounded_first > 0, "control: with x + table rounded first it is " + std::to_string(rounded_first) + " codes apart");
 }
 
+// linear_ordered_f32 against the host's evaluation, bit for bit: a lane is the chain p = fmaf(x[k], w[k], p) from +0
+// over its columns (every column, or k = c, c + 32, ... for lane c of 32); 32 lanes are added pairwise in index order,
+// five levels; then the bias. The controls are the other lane count, the single descending chain and the lanes' sum
+// with the product and the sum rounded apart, which are other arithmetics. A row alone is the row in a batch (9 rows
+// cross the kernel's row groups).
+float host_ordered(const float* x, const float* w, size_t in, int lanes, const float* bias, bool fused) {
+  volatile float p[32];
+  for (int c = 0; c < 32; ++c) p[c] = 0.0f;
+  for (size_t k = 0; k < in; ++k) {
+    const size_t c = k % static_cast<size_t>(lanes);
+    if (fused) {
+      p[c] = std::fmaf(x[k], w[k], p[c]);
+    } else {
+      volatile float product = x[k] * w[k];
+      p[c] = p[c] + product;
+    }
+  }
+  for (int width = lanes; width > 1; width /= 2)
+    for (int c = 0; c < width / 2; ++c) p[c] = p[2 * c] + p[2 * c + 1];
+  volatile float sum = p[0];
+  if (bias) sum = sum + *bias;
+  return sum;
+}
+
+void test_linear_ordered() {
+  std::mt19937_64 rng(91);
+  std::normal_distribution<float> normal(0.0f, 1.0f);
+  struct Shape {
+    size_t rows, in, out;
+    bool bias, bf16;
+    int lanes;
+  };
+  for (const Shape sh : {Shape{9, 1024, 1024, true, false, 32}, Shape{37, 1024, 3072, true, false, 32}, Shape{50, 1024, 32, true, true, 32},
+                         Shape{50, 32, 1024, false, true, 1}, Shape{1, 1024, 3072, true, false, 32}, Shape{5, 1001, 7, true, false, 32},
+                         Shape{3, 1024, 16, true, false, 1}}) {
+    std::vector<float> x(sh.rows * sh.in), w(sh.out * sh.in), bias(sh.out);
+    for (auto& v : x) v = normal(rng);
+    for (auto& v : w) v = normal(rng) * 0.03f;
+    for (auto& v : bias) v = normal(rng) * 0.1f;
+    std::vector<uint16_t> xb(x.size());
+    for (size_t i = 0; i < x.size(); ++i) {
+      xb[i] = f32_to_bf16(x[i]);
+      if (sh.bf16) x[i] = bf16_to_f32(xb[i]);
+    }
+    const Dev<float> dx(x), dw(w), db(bias);
+    const Dev<uint16_t> dxb(xb);
+    Dev<float> out(sh.rows * sh.out), alone(sh.out);
+    const DTensor xt{sh.bf16 ? static_cast<void*>(dxb.ptr()) : static_cast<void*>(dx.ptr()), {static_cast<int64_t>(sh.rows), static_cast<int64_t>(sh.in)},
+                     sh.bf16 ? DType::BF16 : DType::F32};
+    kernels::linear_ordered_f32(xt, dw.ptr(), sh.bias ? db.ptr() : nullptr, out.ptr(), sh.rows, sh.in, sh.out, sh.lanes);
+    const auto got = out.download();
+    size_t differ = 0, other_lanes = 0, descending = 0, unfused = 0;
+    std::vector<float> xr(sh.in), wr(sh.in);
+    for (size_t r = 0; r < sh.rows; ++r)
+      for (size_t o = 0; o < sh.out; ++o) {
+        const float* b = sh.bias ? &bias[o] : nullptr;
+        const float want = host_ordered(&x[r * sh.in], &w[o * sh.in], sh.in, sh.lanes, b, true);
+        const float lanes_other = host_ordered(&x[r * sh.in], &w[o * sh.in], sh.in, sh.lanes == 32 ? 1 : 32, b, true);
+        const float apart = host_ordered(&x[r * sh.in], &w[o * sh.in], sh.in, sh.lanes, b, false);
+        for (size_t k = 0; k < sh.in; ++k) xr[k] = x[r * sh.in + sh.in - 1 - k], wr[k] = w[o * sh.in + sh.in - 1 - k];
+        const float back = host_ordered(xr.data(), wr.data(), sh.in, 1, b, true);
+        differ += std::memcmp(&got[r * sh.out + o], &want, 4) != 0;
+        other_lanes += std::memcmp(&got[r * sh.out + o], &lanes_other, 4) != 0;
+        descending += std::memcmp(&got[r * sh.out + o], &back, 4) != 0;
+        unfused += std::memcmp(&got[r * sh.out + o], &apart, 4) != 0;
+      }
+    const std::string shape = std::to_string(sh.rows) + " x " + std::to_string(sh.in) + " -> " + std::to_string(sh.out) + ", " +
+                              std::to_string(sh.lanes) + (sh.lanes == 1 ? " lane" : " lanes") + (sh.bf16 ? ", bf16 x" : ", fp32 x") +
+                              (sh.bias ? "" : ", no bias");
+    expect(differ == 0, "linear_ordered_f32 against the host's lanes of fma chains (" + shape + "): " + std::to_string(differ) + " of " +
+                            std::to_string(sh.rows * sh.out) + " differ");
+    expect(other_lanes > 0 && descending > 0, "control: another lane count and the descending chain are other sums (" + std::to_string(other_lanes) +
+                                                  " and " + std::to_string(descending) + " elements)");
+    if (!sh.bf16) expect(unfused > 0, "control: the product and the sum rounded apart differ for " + std::to_string(unfused) + " elements");
+    const size_t r = sh.rows - 1;
+    const DTensor one{sh.bf16 ? static_cast<void*>(dxb.ptr() + r * sh.in) : static_cast<void*>(dx.ptr() + r * sh.in), {1, static_cast<int64_t>(sh.in)},
+                      sh.bf16 ? DType::BF16 : DType::F32};
+    kernels::linear_ordered_f32(one, dw.ptr(), sh.bias ? db.ptr() : nullptr, alone.ptr(), 1, sh.in, sh.out, sh.lanes);
+    const auto row = alone.download();
+    expect(std::memcmp(row.data(), got.data() + r * sh.out, sh.out * sizeof(float)) == 0, "a row alone is the same bits as in the batch");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -519,6 +602,7 @@ int main() {
   test_layer_norm_tree();
   test_ada_rms_norm_fma();
   test_patch_operands();
+  test_linear_ordered();
   std::printf("%s\n", failures == 0 ? "INFERENCE_FORMS PASS" : "INFERENCE_FORMS FAIL");
   return failures == 0 ? 0 : 1;
 }

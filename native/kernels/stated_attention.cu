@@ -1,0 +1,98 @@
+// The softmax attention of stated arithmetic (kernels/shared_arith/attention.cuh) behind the engine's launch
+// conventions, and what the step needs around it: the probabilities in the step's key layout from the kernel's
+// weights, and rows copied to per-sample positions (a sample's keys kept compact).
+#include "kernels/common.cuh"
+
+#include "kernels/shared_arith/attention.cuh"
+
+namespace flashrt_train::kernels {
+
+namespace {
+
+// p = w / l (the quotient rounded to nearest) of every query row, laid out over the step's key columns: a compact key
+// index below the sample's `count` is its own column; the `tail` keys behind it are the columns tail_col .. (a
+// sample's action rows behind its valid prefix keys); every other column is zero. p32 gets the fp32 quotient, probs
+// (optional) its bf16 rounding; a sample's rows land at rows dst_row0 .. of its dst_rows in both.
+__global__ void k_stated_probs(const uint16_t* w, const float* l, const int32_t* counts, float* p32, uint16_t* probs, int64_t rows, int64_t w_pitch,
+                               int64_t p32_pitch, int64_t k_pitch, int64_t tail, int64_t tail_col, int64_t dst_rows, int64_t dst_row0, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t col = i % p32_pitch, r = i / p32_pitch, b = r / rows;
+  const int64_t dst = b * dst_rows + dst_row0 + r % rows;  // the row in the destination tensors
+  const int64_t count = counts[b];
+  int64_t key = -1;
+  if (col < count) {
+    key = col;
+  } else if (col >= tail_col && col < tail_col + tail) {
+    key = count + (col - tail_col);
+  }
+  float p = 0.0f;
+  if (key >= 0 && key < w_pitch) p = shared_arith::div_rn(bf16_load(w[r * w_pitch + key]), l[r]);
+  p32[dst * p32_pitch + col] = p;
+  if (probs && col < k_pitch) probs[dst * k_pitch + col] = shared_arith::bf16_round(p);
+}
+
+// dst[b, at[b] + t, :] = src[b, t, :] for t < len: rows of `width` bytes (a multiple of 16) to a per-sample position.
+__global__ void k_copy_rows_at(char* dst, int64_t dst_len, const char* src, int64_t src_len, const int32_t* at, int64_t len, int64_t width, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t pieces = width / 16, piece = i % pieces, t = (i / pieces) % len, b = i / (pieces * len);
+  const uint4 v = *reinterpret_cast<const uint4*>(src + (b * src_len + t) * width + piece * 16);
+  *reinterpret_cast<uint4*>(dst + (b * dst_len + at[b] + t) * width + piece * 16) = v;
+}
+
+// out[b] = the number of leading nonzero bytes among the first `limit` of row b.
+__global__ void k_leading_count(const uint8_t* rows, int64_t pitch, int64_t limit, int32_t* out, int64_t n) {
+  const int64_t b = FRT_INDEX();
+  if (b >= n) return;
+  int32_t count = 0;
+  while (count < limit && rows[b * pitch + count]) ++count;
+  out[b] = count;
+}
+
+__global__ void k_add_to_counts(const int32_t* in, int32_t* out, int32_t add, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i < n) out[i] = in[i] + add;
+}
+
+}  // namespace
+
+void attention_stated_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out, const int32_t* counts, uint16_t* w_out,
+                           float* l_out, float* t_out, int64_t w_pitch, float scale, int64_t groups, int64_t minor, int64_t rows, int64_t head_dim,
+                           int64_t q_group, int64_t kv_group, bool pairs) {
+  if (groups <= 0 || rows <= 0) return;
+  shared_arith::AttentionArgs a;
+  a.pairs = pairs ? 1 : 0;
+  a.q = q, a.k = k, a.v = v, a.out = out, a.counts = counts, a.w_out = w_out, a.l_out = l_out, a.t_out = t_out;
+  a.q_group = q_group, a.kv_group = kv_group;
+  a.groups = static_cast<int>(groups), a.minor = static_cast<int>(minor), a.rows = static_cast<int>(rows), a.head_dim = static_cast<int>(head_dim);
+  a.w_pitch = static_cast<int>(w_pitch);
+  a.c = shared_arith::scale_log2e(scale);
+  const ::flashrt_train::profile::Scope scope("op:", w_out ? "attention_stated_w" : "attention_stated", groups * minor * rows);
+  const cudaStream_t stream = static_cast<cudaStream_t>(::flashrt_train::compute_stream());
+  cudaError_t err = cudaErrorInvalidValue;
+  if (head_dim > 80 && head_dim <= 256) {
+    err = shared_arith::attention<256>(a, stream);
+  } else if (head_dim <= 80) {
+    err = shared_arith::attention<80>(a, stream);
+  }
+  if (err != cudaSuccess) throw std::runtime_error(std::string("attention_stated_bf16: ") + cudaGetErrorName(err));
+}
+
+void attention_stated_probs(const uint16_t* w, const float* l, const int32_t* counts, float* p32, uint16_t* probs, int64_t batch, int64_t rows,
+                            int64_t w_pitch, int64_t p32_pitch, int64_t k_pitch, int64_t tail, int64_t tail_col, int64_t dst_rows, int64_t dst_row0) {
+  FRT_LAUNCH(k_stated_probs, batch * rows * p32_pitch, w, l, counts, p32, probs, rows, w_pitch, p32_pitch, k_pitch, tail, tail_col, dst_rows, dst_row0);
+}
+
+void copy_rows_at(void* dst, int64_t dst_len, const void* src, int64_t src_len, const int32_t* at, int64_t len, int64_t width, int64_t batch) {
+  if (width % 16 != 0) throw std::runtime_error("copy_rows_at: the row width must be a multiple of 16 bytes");
+  FRT_LAUNCH(k_copy_rows_at, batch * len * (width / 16), static_cast<char*>(dst), dst_len, static_cast<const char*>(src), src_len, at, len, width);
+}
+
+void add_to_counts(const int32_t* in, int32_t* out, int32_t add, int64_t n) { FRT_LAUNCH(k_add_to_counts, n, in, out, add); }
+
+void leading_count_u8(const uint8_t* rows, int64_t pitch, int64_t limit, int32_t* out, int64_t batch) {
+  FRT_LAUNCH(k_leading_count, batch, rows, pitch, limit, out);
+}
+
+}  // namespace flashrt_train::kernels

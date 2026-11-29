@@ -66,6 +66,39 @@ void add_bf16_into_f32(const uint16_t* src, float* dst, int64_t n, bool accumula
 void add_scaled_f32_into_bf16(const float* src, float scale, uint16_t* dst, int64_t n);  // dst = bf16(float(dst) + src * scale)
 void add_scaled_f32(const float* src, float scale, float* dst, int64_t n);               // dst = dst + src * scale
 void add_rounded_f32_into_bf16(const float* src, uint16_t* dst, int64_t n);               // dst = bf16(float(dst) + float(bf16(src)))
+// ---- a linear of stated order (kernels/shared_arith/linear.cuh) ----
+// out f32 [rows, out_features]: for every output element the sum over the inner index k of x[r, k] * weight[o, k] in
+// `lanes` lanes, 1 or 32. A lane is the chain p = fma(x[r, k], weight[o, k], p) from +0 over its columns in ascending
+// order (every column, or k = c, c + 32, ... for lane c); 32 lanes are added pairwise in index order, five levels;
+// then the bias, when given. x f32 or bf16 (widened exactly) [rows, in_features], weight f32 [out_features,
+// in_features]. One such sum per element: a row does not depend on the batch, and a host evaluates it bit for bit
+// with fmaf. The library's fp32 product splits the inner dimension by the row count for these shapes; this one has
+// one order. (One lane over 1024 columns takes tens of microseconds a launch whatever its size; 32 lanes a few.)
+void linear_ordered_f32(const DTensor& x, const float* weight, const float* bias, float* out, int64_t rows, int64_t in_features, int64_t out_features,
+                        int lanes);
+// ---- softmax attention of stated arithmetic (kernels/shared_arith/attention.cuh) ----
+// out = the attention of every query row over its group's first `counts[group]` keys and values, by the definition at
+// the head of that file: a row's bits depend on the row and on those keys and values alone. q, out [groups, rows,
+// minor, head_dim] (q_group elements a group), k, v [groups, keys, minor, head_dim] (kv_group elements a group), all
+// bf16; counts int32 [groups] on the device. With w_out (bf16 [groups, minor, rows, w_pitch]) and l_out (fp32 [groups,
+// minor, rows]) the weights and their sums are written too (the columns of the 32-key tiles the kernel walks, below
+// w_pitch: the caller zeroes the rest), and with t_out (fp32, w's layout) the scaled scores; out's bits are the same.
+// pairs: q and k are stored with their rotary pairs adjacent (stored column 2 j is column j, 2 j + 1 is head_dim / 2 +
+// j); the result is that of the rows in the model's column order.
+void attention_stated_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out, const int32_t* counts, uint16_t* w_out,
+                           float* l_out, float* t_out, int64_t w_pitch, float scale, int64_t groups, int64_t minor, int64_t rows, int64_t head_dim,
+                           int64_t q_group, int64_t kv_group, bool pairs = false);
+// The probabilities p = w / l of that attention in a layout whose key columns are not compact: p32 fp32 [batch,
+// dst_rows, p32_pitch] (and probs bf16 [batch, dst_rows, k_pitch], optional, its rounding), the `rows` query rows of a
+// sample at rows dst_row0 .. . A compact key below counts[b] is its own column; the `tail` keys behind it are the
+// columns tail_col ..; every other column is zero.
+void attention_stated_probs(const uint16_t* w, const float* l, const int32_t* counts, float* p32, uint16_t* probs, int64_t batch, int64_t rows,
+                            int64_t w_pitch, int64_t p32_pitch, int64_t k_pitch, int64_t tail, int64_t tail_col, int64_t dst_rows, int64_t dst_row0);
+// dst[b, at[b] + t] = src[b, t] for t < len: rows of `width` bytes (a multiple of 16) to a per-sample position.
+void copy_rows_at(void* dst, int64_t dst_len, const void* src, int64_t src_len, const int32_t* at, int64_t len, int64_t width, int64_t batch);
+void add_to_counts(const int32_t* in, int32_t* out, int32_t add, int64_t n);  // out = in + add
+// out[b] = the number of leading nonzero bytes among the first `limit` of row b of rows [batch, pitch].
+void leading_count_u8(const uint8_t* rows, int64_t pitch, int64_t limit, int32_t* out, int64_t batch);
 // ---- rollout sampler ----
 // out = (x + dt * v) [+ sigma * eps]: the Euler step of a flow rollout and, with `eps`, its flow-SDE form (a Gaussian
 // transition of mean x + dt * v). Every product and sum is rounded on its own (no fused multiply-add), as the host's
