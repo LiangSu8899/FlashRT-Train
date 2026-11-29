@@ -381,6 +381,22 @@ inline bool geglu_backward_one_pass_setting() {
   return on;
 }
 
+// The activation plan takes a joint layer's kept attention logits as an item of their own, after the SigLIP layers
+// (FRT_TRAIN_KEPT_LOGITS=last): they are the core's largest tensor and the cheapest part to recompute (one Q K^T product
+// from the kept q and k), so a budget that cannot hold everything keeps more of what costs more to recompute; with_core:
+// the logits are part of the layer's core, ahead of every other item. Speed only: what is kept, not what is computed.
+// The stated attention keeps no logits, and the item does not exist there.
+inline bool kept_logits_last_setting() {
+  static const bool on = [] {
+    const char* env = std::getenv("FRT_TRAIN_KEPT_LOGITS");
+    if (!env) return bundle::kKeptLogitsLast;
+    if (std::strcmp(env, "last") == 0) return true;
+    if (std::strcmp(env, "with_core") == 0) return false;
+    throw std::runtime_error("FRT_TRAIN_KEPT_LOGITS must be last or with_core");
+  }();
+  return on;
+}
+
 // Row pitch of the kept fp32 attention probabilities: the bf16 logits and probabilities keep the packed key pitch the
 // GEMMs read, the fp32 copy (read by the softmax backward alone) a multiple of 8 so its rows take 16-byte stores.
 inline int64_t probs_pitch(int64_t key_pitch) { return (key_pitch + 7) / 8 * 8; }

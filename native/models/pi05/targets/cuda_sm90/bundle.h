@@ -50,5 +50,6 @@ inline constexpr int64_t kPolicyMlpChunkSamples = 32;  // samples a call of the 
 inline constexpr bool kNormBackwardResidual = true;  // a norm's input gradient written into the residual stream's in its backward pass (FRT_TRAIN_NORM_RESIDUAL=fused|separate)
 inline constexpr bool kSoftmaxBackwardProbsOut = true;    // the joint softmax backward writes the probabilities dV reads (FRT_TRAIN_SOFTMAX_BACKWARD=probs_out|separate)
 inline constexpr bool kGegluBackwardOnePass = true;       // the VLM MLP backward's GeGLU product and gradients in one pass (FRT_TRAIN_GEGLU_BACKWARD=one_pass|recompute)
+inline constexpr bool kKeptLogitsLast = true;             // the plan keeps the joint attention logits last, after SigLIP (FRT_TRAIN_KEPT_LOGITS=last|with_core)
 
 }  // namespace flashrt_train::pi05::bundle

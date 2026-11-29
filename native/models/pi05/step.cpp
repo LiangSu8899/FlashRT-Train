@@ -103,6 +103,7 @@ Step::ActivationPlan Step::plan_activations(int64_t B) const {
   ActivationPlan plan;
   plan.joint_core.assign(kLayers, false);
   plan.joint_mlp.assign(kLayers, false);
+  plan.joint_logits.assign(kLayers, false);
   plan.siglip.assign(kVisionLayers, false);
   const size_t budget = activation_budget_for(B);
   if (budget == 0) return plan;
@@ -117,9 +118,16 @@ Step::ActivationPlan Step::plan_activations(int64_t B) const {
   }
   size_t core = static_cast<size_t>(blocks_) * expert_block;
   const int64_t logits_elem = fp32_attention_logits_ ? 4 : 2;  // the kept attention logits' element size
-  for (int64_t n : {B * P * 4, B * P * DV * 2, B * J * H * HD * 2, B * J * HD * 2, B * J * HD * 2, B * J * DV * 2,
-                    B * K_A * H * K_A * logits_elem, B * S * H * K_A * logits_elem}) {
-    core += arena_bytes(n);
+  for (int64_t n : {B * P * 4, B * P * DV * 2, B * J * H * HD * 2, B * J * HD * 2, B * J * HD * 2, B * J * DV * 2}) core += arena_bytes(n);
+  // The attention logits: part of the core, or an item of their own taken last (kept_logits_last_setting), sized as
+  // joint_layer allocates them; the stated attention keeps none.
+  const bool logits_last = kept_logits_last_setting();
+  size_t logits = 0;
+  if (!logits_last) {
+    for (int64_t n : {B * K_A * H * K_A * logits_elem, B * S * H * K_A * logits_elem}) core += arena_bytes(n);
+  } else if (!attention_stated_) {
+    const int64_t K_P = key_pitch();
+    logits = arena_bytes(B * K_A * H * K_P * logits_elem) + (blocks_ == 2 ? arena_bytes(B * S * H * K_P * logits_elem) : 0);
   }
   const size_t vlm_post = 3 * arena_bytes(B * P * DV * 2) + arena_bytes(B * P * 4);  // att_p, r1_p, hn2_p, inv2_p
   const size_t mlp = 2 * arena_bytes(B * P * kVlmMlp * 2);
@@ -142,7 +150,8 @@ Step::ActivationPlan Step::plan_activations(int64_t B) const {
     return bytes;
   };
 
-  // Greedy by recompute time saved per byte (B=16 profile: joint cores ~14-21 ms/GB, VLM MLP ~9, SigLIP ~7).
+  // Greedy by recompute time saved per byte (B=16 profile: joint cores ~14-21 ms/GB, VLM MLP ~9, SigLIP ~7); the
+  // attention logits, one product from the kept q and k, last when they are an item of their own.
   auto take = [&](size_t bytes) {
     if (bytes > budget - plan.bytes) return false;
     plan.bytes += bytes;
@@ -153,6 +162,7 @@ Step::ActivationPlan Step::plan_activations(int64_t B) const {
   for (int64_t l = 0; l < kLayers; ++l) plan.joint_core[l] = take(core + (l == kLayers - 1 || !vlm_backward_[l] ? 0 : vlm_post));
   for (int64_t l = 0; l < kLayers - 1; ++l) plan.joint_mlp[l] = vlm_backward_[l] && plan.joint_core[l] && take(mlp);
   for (int64_t l = tower_backward_ ? tower_backward_from_ : kVisionLayers; l < kVisionLayers; ++l) plan.siglip[l] = take(siglip_bytes(l));
+  for (int64_t l = 0; l < kLayers; ++l) plan.joint_logits[l] = plan.joint_core[l] && (!logits_last || (logits > 0 && take(logits)));
   return plan;
 }
 
@@ -994,7 +1004,7 @@ void Step::gather_block_b_kv(const JointCache& c, const DTensor& k_b, const DTen
 }
 
 void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTensor& prefix_out, DTensor& suffix_out,
-                              int64_t layer, const StepState& st, JointCache& c, bool outputs, bool save, bool save_mlp) {
+                              int64_t layer, const StepState& st, JointCache& c, bool outputs, bool save, bool save_mlp, bool save_logits) {
   const int64_t B = prefix_in.shape[0], P = prefix_len(), S = config_.suffix_len, J = joint_len(), H = kHeads, HD = kHeadDim;
   const int64_t DV = kVlmDim, DE = kExpertDim, K_A = P + S;
   const bool last = layer == kLayers - 1;
@@ -1053,10 +1063,10 @@ void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTens
   // A recompute keeps the bf16 logits for the backward (which redoes the softmax from them: the same bits as from kept
   // fp32 probabilities, at half the bytes and without writing them here) if they fit next to the rest of this layer's
   // backward peak: ~8 joint-state-sized grads per sample, one MLP chunk's three 16384-wide activations and one sample's
-  // attention buffers. A saving forward keeps them regardless.
+  // attention buffers. A saving forward keeps them where the plan does (save_logits).
   const DType logits_dtype = fp32_attention_logits_ ? DType::F32 : DType::BF16;
   const size_t logits_elem = dtype_size(logits_dtype);
-  bool keep_logits = save;
+  bool keep_logits = save && save_logits;
   if (!outputs && !save) {
     const size_t logits_bytes = static_cast<size_t>(B * (probs_a_len + probs_b_len)) * logits_elem;
     const size_t headroom = static_cast<size_t>(B * J * DV) * 2 * 8 + static_cast<size_t>(std::min(B, kMlpChunkSamples) * P * kVlmMlp) * 2 * 3 +
@@ -1985,7 +1995,7 @@ StepOutputs Step::forward(const StepInputs& in, StepState& st, const CaptureFn& 
     JointCache cache;
     const bool keep = plan.joint_core[layer];
     joint_layer(st.joint_prefix_inputs.back(), st.joint_suffix_inputs.back(), prefix, suffix, layer, st, cache, true, keep,
-                keep && plan.joint_mlp[layer]);
+                keep && plan.joint_mlp[layer], plan.joint_logits[layer]);
     if (capture) {  // the layer's adaptive-norm modulations live in its cache: captured before the cache may be released
       for (int blk = 0; blk < blocks_; ++blk) {
         capture("adarms_mod." + std::to_string(layer) + ".input." + std::to_string(blk), cache.blocks[blk].mod_in);

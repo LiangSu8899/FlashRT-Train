@@ -114,8 +114,8 @@ class Step {
   int blocks() const { return blocks_; }
 
   // Activation memory budget. The forward keeps what the backward needs for as many layer parts as fit, in order of
-  // recompute time saved per byte: joint layer cores, then their VLM MLP activations, then SigLIP layers; the backward
-  // recomputes the rest. 0 recomputes everything (like eager with per-layer checkpointing). Gradients are bit-identical
+  // recompute time saved per byte: joint layer cores, then their VLM MLP activations, then SigLIP layers, then (with
+  // FRT_TRAIN_KEPT_LOGITS=last) the joint layers' attention logits; the backward recomputes the rest. 0 recomputes everything (like eager with per-layer checkpointing). Gradients are bit-identical
   // for every budget: the recompute repeats the forward's calls exactly.
   static constexpr size_t kSaveEverything = static_cast<size_t>(-1);
   // Automatic budget: the first step at a batch size recomputes everything and measures the arena's high-water mark;
@@ -133,6 +133,7 @@ class Step {
 
   struct ActivationPlan {
     std::vector<bool> joint_core, joint_mlp;  // [joint layer]
+    std::vector<bool> joint_logits;           // [joint layer] the core's attention logits kept (only with the core)
     std::vector<bool> siglip;                 // [vision layer], the three cameras as one batch
     size_t bytes = 0;                                     // what the kept parts hold
   };
@@ -489,7 +490,8 @@ class Step {
   // Block B's keys and values for every sample ([B, K_A, HD] each): the prefix rows, then the block's own rows.
   void gather_block_b_kv(const JointCache& cache, const DTensor& k_b, const DTensor& v_b, int64_t rows);  // rows: scratch rows per sample (>= K_A)
   void joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTensor& prefix_out, DTensor& suffix_out, int64_t layer,
-                   const StepState& state, JointCache& cache, bool outputs = true, bool save = false, bool save_mlp = false);
+                   const StepState& state, JointCache& cache, bool outputs = true, bool save = false, bool save_mlp = false,
+                   bool save_logits = true);
   void joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_in, const JointCache& cache, int64_t layer,
                             const StepState& state, DTensor& d_prefix, DTensor& d_suffix, std::vector<DTensor>& d_cond,
                             const CaptureFn& capture = {});
