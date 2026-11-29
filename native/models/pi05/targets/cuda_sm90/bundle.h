@@ -52,5 +52,6 @@ inline constexpr bool kSoftmaxBackwardProbsOut = true;    // the joint softmax b
 inline constexpr bool kGegluBackwardOnePass = true;       // the VLM MLP backward's GeGLU product and gradients in one pass (FRT_TRAIN_GEGLU_BACKWARD=one_pass|recompute)
 inline constexpr bool kKeptLogitsLast = true;             // the plan keeps the joint attention logits last, after SigLIP (FRT_TRAIN_KEPT_LOGITS=last|with_core)
 inline constexpr bool kJointStreamsHandOff = true;        // the joint layers' streams become their kept inputs (FRT_TRAIN_JOINT_STREAMS=hand_off|copy)
+inline constexpr bool kStatedProbsFromRecompute = true;   // the stated attention's recompute writes the probabilities its backward reads (FRT_TRAIN_STATED_BACKWARD=reuse|again)
 
 }  // namespace flashrt_train::pi05::bundle

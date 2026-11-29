@@ -414,6 +414,21 @@ inline bool joint_streams_hand_off_setting() {
   return on;
 }
 
+// The stated joint attention (FRT_TRAIN_JOINT_ATTENTION=stated) under a recompute: the recompute's calls of the kernel
+// also write the probabilities, which the backward reads instead of running the kernel again for them
+// (FRT_TRAIN_STATED_BACKWARD=reuse; the kernel's output is the same bits with and without them; they live from the
+// recompute through the layer's MLP backward, when that has room); again: the backward's own calls. Speed only.
+inline bool stated_probs_from_recompute_setting() {
+  static const bool on = [] {
+    const char* env = std::getenv("FRT_TRAIN_STATED_BACKWARD");
+    if (!env) return bundle::kStatedProbsFromRecompute;
+    if (std::strcmp(env, "reuse") == 0) return true;
+    if (std::strcmp(env, "again") == 0) return false;
+    throw std::runtime_error("FRT_TRAIN_STATED_BACKWARD must be reuse or again");
+  }();
+  return on;
+}
+
 // Row pitch of the kept fp32 attention probabilities: the bf16 logits and probabilities keep the packed key pitch the
 // GEMMs read, the fp32 copy (read by the softmax backward alone) a multiple of 8 so its rows take 16-byte stores.
 inline int64_t probs_pitch(int64_t key_pitch) { return (key_pitch + 7) / 8 * 8; }
@@ -584,6 +599,9 @@ struct Step::JointCache {
   DTensor logits_a, logits_b;   // attention logits [B, rows, K_A] (bf16, or fp32 with fp32 scores), kept by a saving forward (else empty)
   DTensor g_pre_p, up_p;        // VLM MLP gate/up outputs [B, P, 16384], kept by a saving forward (else empty)
   DTensor gu_p;                 // the same as one [B, P, 2 * 16384] tensor (gate | up) when the fused GEMM runs
+  // the stated attention's probabilities written by a recompute's calls for the backward (fp32 and bf16; block A's rows
+  // [B, K_A * heads] when the VLM half is walked, else its action rows [B, S * heads]; block B's), else empty
+  DTensor w32_a, w_a, w32_b, w_b;
 };
 
 struct Step::SavedActivations {

@@ -1078,6 +1078,24 @@ void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTens
     c.logits_a = alloc(logits_dtype, {B, K_A * H, K_P});
     if (blocks_ == 2) c.logits_b = alloc(logits_dtype, {B, S * H, K_P});
   }
+  // The stated attention under a recompute: its calls write the probabilities the backward reads (fp32 and bf16, the
+  // rows that backward walks: the prefix's and block A's action rows when the VLM half is walked, else the action rows
+  // alone; block B's) when they fit next to the backward's peak as the logits above; the kernel's output is the same
+  // bits with and without them (stated_probs_from_recompute_setting).
+  if (attention_stated_ && !outputs && !save && stated_probs_from_recompute_setting()) {
+    const int64_t rows_a = vlm_backward_[layer] ? K_A * H : S * H;
+    const size_t bytes = static_cast<size_t>(B * (rows_a + (blocks_ == 2 ? S * H : 0))) * static_cast<size_t>(K_P32 * 4 + K_P * 2);
+    const size_t headroom = static_cast<size_t>(B * J * DV) * 2 * 8 + static_cast<size_t>(std::min(B, kMlpChunkSamples) * P * kVlmMlp) * 2 * 3 +
+                            static_cast<size_t>(B * (probs_a_len + probs_b_len)) * 2 * 4 + (size_t{256} << 20);
+    if (arena_.capacity() - arena_.used() >= bytes + headroom) {
+      c.w32_a = alloc(DType::F32, {B, rows_a, K_P32});
+      c.w_a = alloc(DType::BF16, {B, rows_a, K_P});
+      if (blocks_ == 2) {
+        c.w32_b = alloc(DType::F32, {B, S * H, K_P32});
+        c.w_b = alloc(DType::BF16, {B, S * H, K_P});
+      }
+    }
+  }
   {
     // Every sample's attention is the same GEMM over the same strides, so the B samples run as one strided batch per
     // block: logits, softmax and the value product in one call each. Block A (rows and keys [0, K_A)) reads q/k/v in
@@ -1089,7 +1107,16 @@ void Step::joint_layer(const DTensor& prefix_in, const DTensor& suffix_in, DTens
     // K_E: the GEMMs' key extent (the pitch when padded, see key_extent): the logits' padding columns receive finite
     // products of block B's keys (ignored by the softmax); the probabilities' padding columns are zeroed before P V
     const int64_t K_E = key_extent();
-    if (attention_stated_) {  // the prefix rows, block A's action rows, block B's: each over its sample's compact keys
+    if (attention_stated_ && c.w_a.data) {  // with the backward's probabilities, in the layouts it reads them
+      if (vlm_backward_[layer]) {
+        joint_attention_stated(st, c.q_rot, c.k_rot, c.v_all, c.att, 0, &c.w32_a, &c.w_a, K_A * H, 0);
+        joint_attention_stated(st, c.q_rot, c.k_rot, c.v_all, c.att, 1, &c.w32_a, &c.w_a, K_A * H, P * H);
+      } else {
+        joint_attention_stated(st, c.q_rot, c.k_rot, c.v_all, c.att, 0);
+        joint_attention_stated(st, c.q_rot, c.k_rot, c.v_all, c.att, 1, &c.w32_a, &c.w_a);
+      }
+      if (blocks_ == 2) joint_attention_stated(st, c.q_rot, c.k_rot, c.v_all, c.att, 2, &c.w32_b, &c.w_b);
+    } else if (attention_stated_) {  // the prefix rows, block A's action rows, block B's: each over its sample's compact keys
       for (int group = 0; group < 1 + blocks_; ++group) joint_attention_stated(st, c.q_rot, c.k_rot, c.v_all, c.att, group);
     } else {
     DTensor logits = keep_logits ? c.logits_a : alloc(logits_dtype, {B, K_A * H, K_P});
@@ -1395,8 +1422,11 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
       const void* q_s = at(c.q_rot, P * H * HD);
       const void* d_out_s = at(d_att, P * DV);
       const int64_t probs_s_len = S * H * K_P;
-      DTensor logits_s, probs_s = alloc(DType::BF16, {B, S * H, K_P}), d_probs_s = alloc(DType::BF16, {B, S * H, K_P}), p32_s;
-      if (attention_stated_) {  // the forward's kernel again, for its probabilities
+      const bool reuse_s = attention_stated_ && c.w_a.data;  // the recompute's call wrote them
+      DTensor logits_s, probs_s = reuse_s ? c.w_a : alloc(DType::BF16, {B, S * H, K_P}), d_probs_s = alloc(DType::BF16, {B, S * H, K_P}), p32_s;
+      if (reuse_s) {
+        p32_s = c.w32_a;
+      } else if (attention_stated_) {  // the forward's kernel again, for its probabilities
         p32_s = alloc(DType::F32, {B, S * H, K_P32});
         DTensor again = alloc(DType::BF16, {B, J, DV});
         joint_attention_stated(st, c.q_rot, c.k_rot, c.v_all, again, 1, &p32_s, &probs_s);
@@ -1422,12 +1452,15 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
                    B);
     }
     DTensor probs, d_probs, logits;
+    const bool reuse_a = vlm && attention_stated_ && c.w_a.data;  // the recompute's calls wrote them
     if (vlm) {
-      probs = alloc(DType::BF16, {B, K_A * H, K_P});
+      probs = reuse_a ? c.w_a : alloc(DType::BF16, {B, K_A * H, K_P});
       d_probs = alloc(DType::BF16, {B, K_A * H, K_P});
     }
     DTensor p32_a = c.p32_a;
     if (!vlm) {
+    } else if (reuse_a) {
+      p32_a = c.w32_a;
     } else if (attention_stated_) {  // the forward's kernel again, for the probabilities of the prefix rows and of block A's action rows
       p32_a = alloc(DType::F32, {B, K_A * H, K_P32});
       DTensor again = alloc(DType::BF16, {B, J, DV});
@@ -1463,11 +1496,14 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
       const uint8_t* mask_b = st.mask_b.as<uint8_t>();
       DTensor k_b = alloc(DType::BF16, {B, K_E, HD}), v_b = alloc(DType::BF16, {B, K_E, HD});
       gather_block_b_kv(c, k_b, v_b, K_E);
-      DTensor probs_b = alloc(DType::BF16, {B, S * H, K_P}), d_probs_b = alloc(DType::BF16, {B, S * H, K_P}), logits_b;
+      const bool reuse_b = attention_stated_ && c.w_b.data;  // the recompute's call wrote them
+      DTensor probs_b = reuse_b ? c.w_b : alloc(DType::BF16, {B, S * H, K_P}), d_probs_b = alloc(DType::BF16, {B, S * H, K_P}), logits_b;
       const void* q_b = at(c.q_rot, K_A * H * HD);
       const void* d_out_b = at(d_att, K_A * H * HD);
       DTensor p32_b = c.p32_b;
-      if (attention_stated_) {
+      if (reuse_b) {
+        p32_b = c.w32_b;
+      } else if (attention_stated_) {
         p32_b = alloc(DType::F32, {B, S * H, K_P32});
         DTensor again = alloc(DType::BF16, {B, J, DV});
         joint_attention_stated(st, c.q_rot, c.k_rot, c.v_all, again, 2, &p32_b, &probs_b);
