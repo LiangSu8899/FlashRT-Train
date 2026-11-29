@@ -198,10 +198,11 @@ void Step::attention_stated(const void* q, const void* k, const void* v, void* o
                                    static_cast<uint16_t*>(out), n, nullptr, nullptr, nullptr, 0, scale, batch, 1, rows, kHeadDim, q_group, kv_group);
     return;
   }
-  // the kernel's weights and their sums, then the probabilities over the step's key columns
+  // the kernel's weights and their sums, then the probabilities over the step's key columns. w is not zeroed: the
+  // kernel writes every key below a sample's count (its segments' columns), and the probabilities read no other
   const size_t mark = arena_.mark();
   const int64_t K_P = key_pitch(), K_P32 = probs_pitch(K_P);
-  DTensor w = zeros(DType::BF16, {batch, rows, K_P}), l = alloc(DType::F32, {batch, rows});
+  DTensor w = alloc(DType::BF16, {batch, rows, K_P}), l = alloc(DType::F32, {batch, rows});
   kernels::attention_stated_bf16(static_cast<const uint16_t*>(q), static_cast<const uint16_t*>(k), static_cast<const uint16_t*>(v),
                                  static_cast<uint16_t*>(out), n, u16(w), f32(l), nullptr, K_P, scale, batch, 1, rows, kHeadDim, q_group, kv_group);
   if (!rank || !rank->data || rank->numel() != batch * prefix_len()) throw std::runtime_error("the stated attention's probabilities need the key ranks");
