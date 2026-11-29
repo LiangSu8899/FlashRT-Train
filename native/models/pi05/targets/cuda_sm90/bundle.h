@@ -48,6 +48,7 @@ inline constexpr bool kPolicyValidTextRows = true;     // the prefix pass over t
 inline constexpr int64_t kPolicyRowMultiple = 1;       // those rows rounded up to a multiple of this (FRT_TRAIN_POLICY_ROW_MULTIPLE; sm80's)
 inline constexpr int64_t kPolicyMlpChunkSamples = 32;  // samples a call of the prefix's MLP under pinned algorithms (FRT_TRAIN_POLICY_MLP_CHUNK_SAMPLES; sm80's)
 inline constexpr bool kNormBackwardResidual = true;  // a norm's input gradient written into the residual stream's in its backward pass (FRT_TRAIN_NORM_RESIDUAL=fused|separate)
+inline constexpr bool kBiasFold = true;  // with the rounded biases, each added by the pass that reads its product next (FRT_TRAIN_BIAS_FOLD=fused|separate)
 inline constexpr bool kSoftmaxBackwardProbsOut = true;    // the joint softmax backward writes the probabilities dV reads (FRT_TRAIN_SOFTMAX_BACKWARD=probs_out|separate)
 inline constexpr bool kGegluBackwardOnePass = true;       // the VLM MLP backward's GeGLU product and gradients in one pass (FRT_TRAIN_GEGLU_BACKWARD=one_pass|recompute)
 inline constexpr bool kKeptLogitsLast = true;             // the plan keeps the joint attention logits last, after SigLIP (FRT_TRAIN_KEPT_LOGITS=last|with_core)

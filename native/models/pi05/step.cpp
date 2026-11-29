@@ -651,6 +651,7 @@ void Step::siglip_layer(const DTensor& h_in_layer, DTensor& h_out, int64_t B, in
   const bool f32s = h_in_layer.dtype == DType::F32;  // fp32 residual stream (norms read fp32, hand the linears bf16)
   // the biases after the products' rounding, and a residual as (h + product) + bias (bf16 streams)
   const bool late_bias = bias_after_rounding_ && !f32s;
+  const bool fold_bias = late_bias && bias_fold_setting();  // those biases added by the passes that read the products next
   // image history: a temporal layer first attends over the frames of each token position; the spatial sub-layer reads
   // its output
   if (temporal_layer(layer)) siglip_temporal(h_in_layer, B / vision_frames_at(layer), vision_frames_at(layer), layer, c, lean);
@@ -749,17 +750,27 @@ void Step::siglip_layer(const DTensor& h_in_layer, DTensor& h_out, int64_t B, in
                                   static_cast<uint16_t*>(param(base + "layer_norm2.bias")), u16(c.ln2), f32(c.ln2_mean), f32(c.ln2_inv), kEps, B * T,
                                   D);
   }
-  c.fc1_pre = linear_bias(c.ln2, base + "mlp.fc1", kVisionMlp, late_bias);
+  // folded: fc1's bias by the GELU's pass (the biased product written back in place: the backward reads it)
+  c.fc1_pre = fold_bias ? linear(c.ln2, base + "mlp.fc1", false, kVisionMlp) : linear_bias(c.ln2, base + "mlp.fc1", kVisionMlp, late_bias);
+  const auto gelu_fc1 = [&](const DTensor& act) {
+    if (fold_bias) {
+      kernels::bias_gelu_tanh_bf16(u16(c.fc1_pre), bias_bf16(base + "mlp.fc1"), act.data ? u16(act) : nullptr, B * T, kVisionMlp);
+    } else {
+      kernels::gelu_tanh_bf16(u16(c.fc1_pre), u16(act), c.fc1_pre.numel());
+    }
+  };
   if (!lean) {
     c.fc1_act = alloc(DType::BF16, c.fc1_pre.shape);
-    kernels::gelu_tanh_bf16(u16(c.fc1_pre), u16(c.fc1_act), c.fc1_pre.numel());
+    gelu_fc1(c.fc1_act);
+  } else if (fold_bias && !outputs) {
+    gelu_fc1(DTensor{});  // the bias alone
   }
   if (!outputs) return;
   const size_t mark = arena_.mark();
   DTensor act = c.fc1_act;
   if (lean) {
     act = alloc(DType::BF16, c.fc1_pre.shape);
-    kernels::gelu_tanh_bf16(u16(c.fc1_pre), u16(act), c.fc1_pre.numel());
+    gelu_fc1(act);
   }
   DTensor fc2 = linear(act, base + "mlp.fc2", !late_bias, D);
   if (f32s) {
@@ -1923,13 +1934,22 @@ DTensor Step::embed_prefix(const StepInputs& in, StepState& st, const Activation
                                  static_cast<uint16_t*>(param(kVision + "post_layernorm.bias")), u16(post), kEps, BV * T, VD);
       }
     }
-    DTensor features = linear_bias(post, kProjector, DV, bias_after_rounding_ && !f32_stream_);
+    const bool late_bias = bias_after_rounding_ && !f32_stream_;
+    if (late_bias && bias_fold_setting() && !capture) {  // the projector's bias added by the copy into the prefix rows
+      DTensor features = linear(post, kProjector, false, DV);
+      for (int cam = 0; cam < config_.cameras; ++cam) {
+        kernels::add_bias_rows_to_bf16(u16(features) + cam * B * T * DV, bias_bf16(kProjector), u16(prefix) + cam * T * DV, B, T, DV, T * DV, P * DV);
+      }
+      arena_.release(mark);
+    } else {
+    DTensor features = linear_bias(post, kProjector, DV, late_bias);
     for (int cam = 0; cam < config_.cameras; ++cam) {
       const DTensor features_cam = view(features, cam * B * T * DV, {B, T, DV});
       if (capture) capture("image_features.cam" + std::to_string(cam), features_cam);
       copy_tokens(prefix, P, cam * T, as_dtype(features_cam, sd), T, 0, T, DV, B);  // bf16 features into the fp32 prefix
     }
     arena_.release(mark);
+    }
   }
   {
     const size_t mark = arena_.mark();

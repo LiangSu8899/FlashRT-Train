@@ -140,6 +140,20 @@ inline bool padded_key_extent_setting() {
   return padded;
 }
 
+// With FRT_TRAIN_LINEAR_BIAS=rounded, SigLIP's and the projector's biases added by the pass that reads the rounded
+// product next (FRT_TRAIN_BIAS_FOLD=fused|separate): fc1's by the GELU, the projector's by
+// the copy into the prefix rows; separate: a pass of its own after each product. The same bits.
+inline bool bias_fold_setting() {
+  static const bool fused = [] {
+    const char* env = std::getenv("FRT_TRAIN_BIAS_FOLD");
+    if (!env) return bundle::kBiasFold;
+    if (std::strcmp(env, "fused") == 0) return true;
+    if (std::strcmp(env, "separate") == 0) return false;
+    throw std::runtime_error("FRT_TRAIN_BIAS_FOLD must be fused or separate");
+  }();
+  return fused;
+}
+
 // The backward of a SigLIP LayerNorm or a language-model RMS norm on bf16 streams writes its input gradient into the
 // residual stream's gradient in the same pass, bf16(bf16(dx) + residual) (the norms' `residual` argument), or writes
 // it out for a separate add_bf16 (FRT_TRAIN_NORM_RESIDUAL=fused|separate). The same bits.

@@ -466,6 +466,52 @@ void test_bias_sums(int64_t rows, int64_t dim, int64_t off) {
          std::vector<float>(got_s.begin() + 1, got_s.end()), controlf);
 }
 
+// ---- a rounded product's bias folded into the next pass (FRT_TRAIN_BIAS_FOLD) ----
+// bias_gelu_tanh_bf16 against add_broadcast_rows_bf16 then gelu_tanh_bf16 (and the biased rows against the host's
+// bf16(y + b)); add_bias_rows_to_bf16 against the host's bf16(y + b). Controls: the GELU of the
+// unbiased product; the bias one element on.
+void test_bias_folds(int64_t rows, int64_t dim, int64_t off) {
+  const int64_t n = rows * dim;
+  const auto yb = random_bf16(n + off, 1.5f), bb = random_bf16(dim + off, 0.5f);
+  const std::string shape = " rows=" + std::to_string(rows) + " dim=" + std::to_string(dim) + (off ? " unaligned" : "");
+  const auto Y = [&](int64_t i) { return L(yb[off + i]); };
+  const auto Bv = [&](int64_t d) { return L(bb[off + d]); };
+  std::vector<uint16_t> ref(n), control(n);
+  for (int64_t i = 0; i < n; ++i) {
+    ref[i] = f32_to_bf16(Y(i) + Bv(i % dim));
+    control[i] = f32_to_bf16(Y(i) + Bv((i + 1) % dim));
+  }
+  {
+    Dev x = upload(yb), sep = upload(yb), bias = upload(bb), act((n + off) * 2), act_sep((n + off) * 2), act_plain((n + off) * 2);
+    uint16_t* xp = x.as<uint16_t>() + off;
+    kernels::bias_gelu_tanh_bf16(xp, bias.as<uint16_t>() + off, act.as<uint16_t>() + off, rows, dim);
+    kernels::add_broadcast_rows_bf16(sep.as<uint16_t>() + off, bias.as<uint16_t>() + off, sep.as<uint16_t>() + off, rows, 1, dim);
+    kernels::gelu_tanh_bf16(sep.as<uint16_t>() + off, act_sep.as<uint16_t>() + off, n);
+    Dev plain = upload(yb);
+    kernels::gelu_tanh_bf16(plain.as<uint16_t>() + off, act_plain.as<uint16_t>() + off, n);
+    expect("bias_gelu_tanh biased rows" + shape, tail(x, off, n), ref, control);
+    expect("bias_gelu_tanh = bias then gelu" + shape, tail(act, off, n), tail(act_sep, off, n), tail(act_plain, off, n));
+    Dev x2 = upload(yb);
+    kernels::bias_gelu_tanh_bf16(x2.as<uint16_t>() + off, bias.as<uint16_t>() + off, nullptr, rows, dim);
+    expect("bias_gelu_tanh bias alone" + shape, tail(x2, off, n), ref, control);
+  }
+  {  // into every other row block of a sequence twice as long: batch 2, count rows / 2
+    const int64_t count = rows / 2, m = 2 * count * dim;
+    Dev src = upload(yb), bias = upload(bb), dst((4 * count * dim + off) * 2);
+    kernels::add_bias_rows_to_bf16(src.as<uint16_t>() + off, bias.as<uint16_t>() + off, dst.as<uint16_t>() + off, 2, count, dim, count * dim,
+                                   2 * count * dim);
+    const auto all = tail(dst, off, 4 * count * dim);
+    std::vector<uint16_t> got(m), r(m), ctl(m);
+    for (int64_t b = 0; b < 2; ++b)
+      for (int64_t e = 0; e < count * dim; ++e) {
+        got[b * count * dim + e] = all[b * 2 * count * dim + e];
+        r[b * count * dim + e] = ref[b * count * dim + e];
+        ctl[b * count * dim + e] = control[b * count * dim + e];
+      }
+    expect("add_bias_rows_to" + shape, got, r, ctl);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -489,6 +535,10 @@ int main() {
   test_bias_sums(40, 1024, 0);
   test_bias_sums(512, 1152, 1);   // off alignment: the scalar kernels
   test_bias_sums(33, 1030, 0);    // a width that is not whole vectors
+  test_bias_folds(512, 4304, 0);  // SigLIP's fc1 rows: the vector kernels
+  test_bias_folds(256, 1152, 0);
+  test_bias_folds(64, 1152, 1);   // off alignment: the scalar kernels
+  test_bias_folds(30, 1030, 0);
   std::printf("%s\n", failures ? "FAILED" : "all passed");
   return failures ? 1 : 0;
 }

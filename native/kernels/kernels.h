@@ -48,6 +48,13 @@ void add_broadcast_rows_f32(const float* x, const float* table, float* out, int6
 // out[rows, dim] = bf16((a + b) + bias[dim]): a residual stream, a product rounded to bf16 and its bias, the two fp32
 // sums in that order and one rounding. out may alias a or b.
 void add_rows_bias_bf16(const uint16_t* a, const uint16_t* b, const uint16_t* bias, uint16_t* out, int64_t rows, int64_t dim);
+// A rounded product's bias folded into the pass that reads the product next, each biased value bf16(y + bias[d]) as
+// add_broadcast_rows_bf16 forms it: x [rows, dim] biased in place and act = gelu_tanh_bf16 of it (act null: none);
+// and src [batch, count, width] (per-sample stride src_stride elements) biased into dst (per-sample stride
+// dst_stride).
+void bias_gelu_tanh_bf16(uint16_t* x, const uint16_t* bias, uint16_t* act, int64_t rows, int64_t dim);
+void add_bias_rows_to_bf16(const uint16_t* src, const uint16_t* bias, uint16_t* dst, int64_t batch, int64_t count, int64_t width, int64_t src_stride,
+                           int64_t dst_stride);
 // The same with a table in b's place: out[rows, row_len, dim] = bf16((x + table[row_len, dim]) + bias[dim]).
 void add_table_bias_bf16(const uint16_t* x, const uint16_t* table, const uint16_t* bias, uint16_t* out, int64_t rows, int64_t row_len, int64_t dim);
 // ---- fp32 activation streams (a host with fp32 parameters under bf16 autocast keeps its residual streams in fp32;

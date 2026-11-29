@@ -83,9 +83,12 @@ __global__ void k_scale(const uint16_t* in, uint16_t* out, float scale, int64_t 
   if (i < n) out[i] = bf16_store(bf16_load(in[i]) * scale);
 }
 
+// 0.5 x (1 + tanh(sqrt(2 / pi) fma(x^3, 0.044715, x))): every rounding point written out (the contraction is the one the
+// compiler made of the plain expression before), so each kernel that calls it computes the same bits.
 __device__ __forceinline__ float gelu_tanh_elem(float x) {
-  const float inner = 0.7978845608028654f * (x + 0.044715f * (x * x * x));
-  return 0.5f * x * (1.0f + std::tanh(inner));
+  const float cube = __fmul_rn(__fmul_rn(x, x), x);
+  const float inner = __fmul_rn(__fmaf_rn(cube, 0.044715f, x), 0.7978845608028654f);
+  return __fmul_rn(__fmul_rn(x, 0.5f), __fadd_rn(1.0f, tanhf(inner)));
 }
 
 __global__ void k_gelu_tanh(const uint16_t* in, uint16_t* out, int64_t n) {
@@ -299,6 +302,56 @@ __global__ void k_add_rows_bias_vec(const uint16_t* a, const uint16_t* b, const 
   Vec16<uint16_t>::store(out + i, x);
 }
 
+// A rounded product's bias folded into its consumers (bf16 rows [rows, dim], bias [dim]): the biased value
+// bf16(y + bias) is broadcast_sum_element rounded, as add_broadcast_rows_bf16 writes it.
+// x = bf16(x + bias) in place and act = bf16(gelu_tanh(x)) of that value (act null: the bias alone).
+__global__ void k_bias_gelu_tanh(uint16_t* x, const uint16_t* bias, uint16_t* act, int64_t dim, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const uint16_t biased = bf16_store(broadcast_sum_element(bf16_load(x[i]), bf16_load(bias[i % dim])));
+  x[i] = biased;
+  if (act) act[i] = bf16_store(gelu_tanh_elem(bf16_load(biased)));
+}
+
+__global__ void k_bias_gelu_tanh_vec(uint16_t* x, const uint16_t* bias, uint16_t* act, int64_t dim, int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  const int64_t i = j * 8;
+  float v[8], b[8];
+  Vec16<uint16_t>::load(x + i, v);
+  Vec16<uint16_t>::load(bias + i % dim, b);
+#pragma unroll
+  for (int k = 0; k < 8; ++k) v[k] = bf16_load(bf16_store(broadcast_sum_element(v[k], b[k])));
+  Vec16<uint16_t>::store(x + i, v);  // exact: the values are bf16 already
+  if (!act) return;
+#pragma unroll
+  for (int k = 0; k < 8; ++k) v[k] = gelu_tanh_elem(v[k]);
+  Vec16<uint16_t>::store(act + i, v);
+}
+
+// dst[b, t, :] = bf16(src[b, t, :] + bias) for t < count: rows of `width` to rows with their own per-sample strides (a
+// projected feature row into its place in a sequence).
+__global__ void k_add_bias_rows_to(const uint16_t* src, const uint16_t* bias, uint16_t* dst, int64_t count, int64_t width, int64_t src_stride,
+                                   int64_t dst_stride, int64_t n) {
+  const int64_t i = FRT_INDEX();
+  if (i >= n) return;
+  const int64_t per = count * width, b = i / per, e = i - b * per, d = e % width;
+  dst[b * dst_stride + e] = bf16_store(broadcast_sum_element(bf16_load(src[b * src_stride + e]), bf16_load(bias[d])));
+}
+
+__global__ void k_add_bias_rows_to_vec(const uint16_t* src, const uint16_t* bias, uint16_t* dst, int64_t count, int64_t width, int64_t src_stride,
+                                       int64_t dst_stride, int64_t vectors) {
+  const int64_t j = FRT_INDEX();
+  if (j >= vectors) return;
+  const int64_t per = count * width, i = j * 8, b = i / per, e = i - b * per;
+  float v[8], t[8];
+  Vec16<uint16_t>::load(src + b * src_stride + e, v);
+  Vec16<uint16_t>::load(bias + e % width, t);
+#pragma unroll
+  for (int k = 0; k < 8; ++k) v[k] = broadcast_sum_element(v[k], t[k]);
+  Vec16<uint16_t>::store(dst + b * dst_stride + e, v);
+}
+
 // The same with a table of `period` elements in b's place, repeated over the rows: bf16((x + table) + bias).
 __global__ void k_add_table_bias(const uint16_t* x, const uint16_t* table, const uint16_t* bias, uint16_t* out, int64_t dim, int64_t period, int64_t n) {
   const int64_t i = FRT_INDEX();
@@ -502,6 +555,23 @@ void add_rows_bias_bf16(const uint16_t* a, const uint16_t* b, const uint16_t* bi
     return;
   }
   FRT_LAUNCH(k_add_rows_bias, rows * dim, a, b, bias, out, dim);
+}
+
+void bias_gelu_tanh_bf16(uint16_t* x, const uint16_t* bias, uint16_t* act, int64_t rows, int64_t dim) {
+  if (vectorizable<uint16_t>(dim, x, bias, act)) {
+    FRT_LAUNCH(k_bias_gelu_tanh_vec, rows * dim / 8, x, bias, act, dim);
+    return;
+  }
+  FRT_LAUNCH(k_bias_gelu_tanh, rows * dim, x, bias, act, dim);
+}
+
+void add_bias_rows_to_bf16(const uint16_t* src, const uint16_t* bias, uint16_t* dst, int64_t batch, int64_t count, int64_t width, int64_t src_stride,
+                           int64_t dst_stride) {
+  if (vectorizable<uint16_t>(width, src, bias, dst) && src_stride % 8 == 0 && dst_stride % 8 == 0) {
+    FRT_LAUNCH(k_add_bias_rows_to_vec, batch * count * width / 8, src, bias, dst, count, width, src_stride, dst_stride);
+    return;
+  }
+  FRT_LAUNCH(k_add_bias_rows_to, batch * count * width, src, bias, dst, count, width, src_stride, dst_stride);
 }
 
 void add_table_bias_bf16(const uint16_t* x, const uint16_t* table, const uint16_t* bias, uint16_t* out, int64_t rows, int64_t row_len, int64_t dim) {
