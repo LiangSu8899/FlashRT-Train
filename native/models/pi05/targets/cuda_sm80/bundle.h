@@ -45,5 +45,6 @@ inline constexpr bool kNormBackwardResidual = false;  // a norm's input gradient
 inline constexpr bool kSoftmaxBackwardProbsOut = false;   // the joint softmax backward writes the probabilities dV reads (FRT_TRAIN_SOFTMAX_BACKWARD=probs_out|separate; not timed on this class)
 inline constexpr bool kGegluBackwardOnePass = false;      // the VLM MLP backward's GeGLU product and gradients in one pass (FRT_TRAIN_GEGLU_BACKWARD=one_pass|recompute; not timed on this class)
 inline constexpr bool kKeptLogitsLast = false;            // the plan keeps the joint attention logits last, after SigLIP (FRT_TRAIN_KEPT_LOGITS=last|with_core; not timed on this class)
+inline constexpr bool kJointStreamsHandOff = false;       // the joint layers' streams become their kept inputs (FRT_TRAIN_JOINT_STREAMS=hand_off|copy; not timed on this class)
 
 }  // namespace flashrt_train::pi05::bundle

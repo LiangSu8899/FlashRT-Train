@@ -397,6 +397,23 @@ inline bool kept_logits_last_setting() {
   return on;
 }
 
+// The joint layers hand their streams over (FRT_TRAIN_JOINT_STREAMS=hand_off): the prefix and suffix streams' buffers
+// become the layer's kept inputs and the layer writes its outputs into fresh ones; below the last layer the backward
+// sums the prefix gradient in place (the stream's gradient is the post-attention residual's, then the input norm's is
+// added to it) instead of through a zeroed copy. copy: the streams copied into kept-input buffers and overwritten, the
+// gradient summed in a zeroed tensor. Speed only, the same bits: two full-stream copies forward, a zero fill and two
+// copies backward fewer per layer.
+inline bool joint_streams_hand_off_setting() {
+  static const bool on = [] {
+    const char* env = std::getenv("FRT_TRAIN_JOINT_STREAMS");
+    if (!env) return bundle::kJointStreamsHandOff;
+    if (std::strcmp(env, "hand_off") == 0) return true;
+    if (std::strcmp(env, "copy") == 0) return false;
+    throw std::runtime_error("FRT_TRAIN_JOINT_STREAMS must be hand_off or copy");
+  }();
+  return on;
+}
+
 // Row pitch of the kept fp32 attention probabilities: the bf16 logits and probabilities keep the packed key pitch the
 // GEMMs read, the fp32 copy (read by the softmax backward alone) a multiple of 8 so its rows take 16-byte stores.
 inline int64_t probs_pitch(int64_t key_pitch) { return (key_pitch + 7) / 8 * 8; }

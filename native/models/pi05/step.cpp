@@ -1264,7 +1264,10 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
   // ---- VLM post-attention ----
   const DType sd = d_prefix.dtype;  // the VLM's residual stream: fp32 under autocast, else bf16
   if (sd != prefix_in.dtype) throw std::runtime_error("joint_layer_backward: prefix stream dtype mismatch");
-  DTensor d_prefix_in = vlm ? zeros(sd, {B, P, DV}) : DTensor{};
+  // The prefix gradient below the input norm: zero above the last layer; below it the post-attention residual's,
+  // summed in d_prefix itself when the streams are handed over (the stream's own gradient is not read after it).
+  const bool in_place = joint_streams_hand_off_setting() && !last && vlm;
+  DTensor d_prefix_in = vlm && !in_place ? zeros(sd, {B, P, DV}) : DTensor{};
   if (!last && vlm) {
     // MLP: recompute and backpropagate per forward chunk; the GeGLU grads overwrite up and g_pre. One pass: d_prod
     // first, then the product and the GeGLU grads in one kernel, then down_proj's dW (prod and d_prod live together);
@@ -1344,7 +1347,7 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
       }
       arena_.release(mark);
     }
-    DTensor d_r1 = copy_of(d_prefix);
+    DTensor d_r1 = in_place ? d_prefix : copy_of(d_prefix);
     DTensor d_r1_norm = alloc(sd, {B, P, DV});
     const std::string post_norm_w = layer_name(kVlm, layer, "post_attention_layernorm.weight");
     if (sd == DType::F32) {
@@ -1360,7 +1363,11 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
     DTensor d_att_p = alloc(DType::BF16, {B, P, DV});
     linear_backward(c.att_p, layer_name(kVlm, layer, "self_attn.o_proj"), false, as_dtype(d_r1, DType::BF16), &d_att_p, false);
     copy_tokens(d_att, J, 0, d_att_p, P, 0, P, DV, B);
-    kernels::copy_rows(d_prefix_in.data, 0, d_r1.data, 0, static_cast<int64_t>(d_r1.nbytes()), 1);
+    if (in_place) {
+      d_prefix_in = d_r1;  // the final sum below adds into d_prefix in place (add_bf16 / add_f32 allow out == a)
+    } else {
+      kernels::copy_rows(d_prefix_in.data, 0, d_r1.data, 0, static_cast<int64_t>(d_r1.nbytes()), 1);
+    }
   }
 
   // ---- attention, all samples as one strided batch per block, the probabilities recomputed with the forward's calls ----
@@ -1987,10 +1994,18 @@ StepOutputs Step::forward(const StepInputs& in, StepState& st, const CaptureFn& 
   if (!st.tables_uploaded) upload_tables(in, st);
 
   // joint layers
+  const bool hand_off = joint_streams_hand_off_setting();
   for (int64_t layer = 0; layer < kLayers; ++layer) {
     NvtxRange layer_range("fwd.joint." + std::to_string(layer));
-    st.joint_prefix_inputs.push_back(copy_of(prefix));
-    st.joint_suffix_inputs.push_back(copy_of(suffix));
+    if (hand_off) {  // the streams become the layer's kept inputs; its outputs go to fresh buffers (the last writes no prefix)
+      st.joint_prefix_inputs.push_back(prefix);
+      st.joint_suffix_inputs.push_back(suffix);
+      if (layer != kLayers - 1) prefix = alloc(prefix.dtype, prefix.shape);
+      suffix = alloc(suffix.dtype, suffix.shape);
+    } else {
+      st.joint_prefix_inputs.push_back(copy_of(prefix));
+      st.joint_suffix_inputs.push_back(copy_of(suffix));
+    }
     const size_t mark = arena_.mark();
     JointCache cache;
     const bool keep = plan.joint_core[layer];
