@@ -100,6 +100,10 @@ def parse():
                          "leaving it), or in page-locked host memory when the device has no room for an iteration's records")
     ap.add_argument("--full-records", action="store_true", help="keep the absent camera's columns in the stored records")
     ap.add_argument("--replay-check", type=int, default=1024, help="transitions the update's forward re-reads before the first step")
+    ap.add_argument("--sampler", default="engine", choices=("engine", "flashrt"),
+                    help="what samples the rollout's chunks: the trainer's policy schedule, or FlashRT's Pi0.5 pipeline in its "
+                         "train_isomorphic arithmetic (the trainer then runs the aligned settings; the same bits, the trainer's weights "
+                         "handed to FlashRT after every update; flashrt_train.rl.flashrt_sampler)")
     ap.add_argument("--mismatch-gradient", action="store_true",
                     help="per iteration, the first global batch's gradient from the rollout's log-probabilities against the one "
                          "from the update forward's own (the reference a rescoring pass would give): their cosine and norms")
@@ -158,6 +162,12 @@ def run(args, link):
         raise SystemExit(f"{slots} rollout slots are not a multiple of the global batch {args.global_batch}")
     global_batches = slots // args.global_batch
     my_slots = len(mine) * args.rollouts * horizon_chunks
+    if args.sampler == "flashrt":  # the trainer computes FlashRT's train_isomorphic arithmetic
+        from flashrt_train.rl.flashrt_sampler import use_aligned_settings
+        use_aligned_settings()
+        if devices:
+            import torch
+            torch.cuda.set_device(devices[rank])
     # in a group every rank keeps the whole optimizer state: the checkpoint is then rank 0's, as on one device
     policy = Policy(args.checkpoint_dir, tokenizer=args.tokenizer, text_tokens=args.text_tokens, trainable=True, arena_gib=args.arena_gib,
                     cameras=args.cameras, **({"device": devices[rank]} if devices else {}),
@@ -189,10 +199,16 @@ def run(args, link):
 
     phases = Phases(trainer.synchronize) if args.phases else Phases()
     draws = Draws(args.seed)
+    sampler = None
+    if args.sampler == "flashrt":
+        from flashrt_train.rl.flashrt_sampler import FlashRTSampler
+        sampler = FlashRTSampler(args.checkpoint_dir, horizon=policy.horizon, steps=args.steps, cameras=args.cameras,
+                                 prefix_rows=policy.trainer.prefix_len())
+        say(f"the rollout's chunks: FlashRT's {sampler._cls.__name__} in train_isomorphic, the trainer in the aligned settings", flush=True)
     collector = Collector(policy, pool, prompts, action_dim=ACTION_DIM, steps=args.steps, noise_level=args.noise_level,
                           execute=args.execute, max_steps=args.max_steps, draws=draws, reward=args.reward, phases=phases,
                           sde_step=args.sde_step, bootstrap=args.bootstrap,
-                          scored_steps=scored)
+                          scored_steps=scored, sampler=sampler)
 
     def report_phases(title, per, unit):
         seconds = phases.take()
@@ -326,6 +342,8 @@ def run(args, link):
     first_iteration = 0
     if args.resume:
         first_iteration = checkpoint.load(args.resume, trainer, trained, value_head)["iteration"]
+        if sampler is not None:  # the resumed weights, to FlashRT
+            sampler.load_weights(trainer)
         say(f"resumed from {args.resume}: iteration {first_iteration}, {trainer.optimizer_steps} optimizer steps taken", flush=True)
     for iteration in range(first_iteration, args.iterations + 1):
         row = {"iteration": iteration, "cameras": args.cameras, **(checked if iteration == 0 else {}), "gemm_algo": args.gemm_algo, "adamw": args.adamw, "noise_level": args.noise_level, "tasks": which,
@@ -430,6 +448,7 @@ def run(args, link):
                            micro_batch=args.micro_batch,
                            clip=args.clip, value_clip=args.value_clip, huber_delta=args.huber_delta, ledger=ledger,
                            local_of=local_of if world > 1 else None, world=world)
+        t_sync = sampler.load_weights(trainer) if sampler is not None else 0.0  # the updated weights, to FlashRT
         sums = link.gather({name: stats[name] for name in ("loss", "clipped", "kl")})
         if not root:
             continue
@@ -441,7 +460,7 @@ def run(args, link):
             row.update(row_phases)
         residual = ret[:n].astype(np.float64) - values_of(ledger.feat[:n]).astype(np.float64)
         explained = 1.0 - float(residual.var(ddof=1) / max(float(ret[:n].astype(np.float64).var(ddof=1)), 1e-12))
-        row.update({"update_s": t_update, "check_s": t_check, "optimizer_steps": len(stats["loss"]), "lr": args.lr * lr_scale,
+        row.update({"update_s": t_update, "check_s": t_check, "sampler": args.sampler, "weight_sync_s": t_sync, "optimizer_steps": len(stats["loss"]), "lr": args.lr * lr_scale,
                     "loss": float(np.mean(stats["loss"])), "clip_fraction": float(np.mean(stats["clipped"])),
                     "approx_kl": float(np.mean(stats["kl"])), "approx_kl_last": stats["kl"][-1], "value_loss": float(np.mean(stats["vloss"])),
                     "grad_norm": float(np.mean(stats["grad_norm"])), "clip_coefficient": float(np.mean(stats["clip_coefficient"])),

@@ -8,6 +8,11 @@ The collector does not know the simulator. It needs
   * a policy adapter over a `Trainer`: `observation(observations, prompts)` (the engine's inputs for a batch, on the
     device), `prefix(inputs)` (the kept prefix), `env_actions(raw)` (the environment's actions from the model's), `horizon`, `trainer`.
 
+The chunk and its trace come from the trainer's policy schedule, or, given a `sampler`
+(`flashrt_sampler.FlashRTSampler`), from FlashRT's pipeline in the trainer's arithmetic: the same bits from the
+same observation, prompt and draws. The prefix the update reads (its records, the critic's features) is the trainer's
+either way.
+
 Every environment step is one prefix and one sampled chunk. In a stochastic rollout one denoising step, drawn for the
 round among the steps that have noise (or among `scored_steps` of them), is the flow-SDE transition and the others are
 deterministic; that transition,
@@ -35,8 +40,9 @@ from .phases import Phases
 class Collector:
     def __init__(self, policy, pool, prompts, *, action_dim: int, steps: int, noise_level: float, execute: int, max_steps: int,
                  draws: Draws, reward: float = 1.0, phases: Phases | None = None, sde_step: str = "euler-maruyama",
-                 bootstrap: bool = False, scored_steps=None):
+                 bootstrap: bool = False, scored_steps=None, sampler=None):
         self.policy, self.pool, self.prompts = policy, pool, prompts
+        self.sampler = sampler  # None: the trainer's policy schedule samples the chunks
         self.trainer = policy.trainer
         self.action_dim, self.steps, self.execute, self.max_steps, self.reward = action_dim, steps, execute, max_steps, reward
         self.draws = draws
@@ -101,16 +107,27 @@ class Collector:
         feat = held["feat"][:n] if feat is None else feat
         self._prefix(obs, active, feat)  # the observation's arrays are the policy's until its next observation
         t, a, b, s = schedule
-        noise = held["noise"].first(n, chunk).set(self._normals(NOISE, [keys[i] for i in active], decision))
-        eps = None
+        noise_host = self._normals(NOISE, [keys[i] for i in active], decision)
+        noise = held["noise"].first(n, chunk).set(noise_host)
+        eps = eps_host = None
         if s is not None:  # noise only where the schedule has a nonzero sigma
             eps = held["eps"].first(steps[0], steps).zero_()
-            eps[eps_step].set(self._normals(STEP_NOISE, [keys[i] for i in active], decision))
+            eps_host = np.zeros(steps, np.float32)
+            eps_host[eps_step] = self._normals(STEP_NOISE, [keys[i] for i in active], decision)
+            eps[eps_step].set(eps_host[eps_step])
         actions = held["actions"].first(n, chunk)
         tx = held["x"].first(steps[0], steps) if trace else None
         tv = held["v"].first(steps[0], steps) if trace else None
         phases.lap("noise")
-        trainer.policy_sample_schedule(noise, actions, times=t, a=a, b=b, sigma=s, step_noise=eps, trace_x=tx, trace_v=tv)
+        if self.sampler is None:
+            trainer.policy_sample_schedule(noise, actions, times=t, a=a, b=b, sigma=s, step_noise=eps, trace_x=tx, trace_v=tv)
+        else:  # FlashRT's chunk from the same observation, prompt and draws; the trainer's prefix stays for the update
+            trainer.synchronize()
+            got, x, v = self.sampler.sample([obs[i] for i in active], [self.prompts[i] for i in active], noise_host, schedule, eps_host)
+            actions.set(got)
+            if trace:
+                tx.set(x)
+                tv.set(v)
         trainer.synchronize()
         phases.lap("sampler")
         self.clock["policy"] += time.time() - t0
