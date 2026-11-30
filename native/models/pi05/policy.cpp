@@ -307,6 +307,49 @@ void Step::policy_import(int64_t B, const void* records, PolicyState& ps, const 
   }
 }
 
+// A batch's tables from its masks (the attention allowed, the positions), built on the host: the prefix rows' masks
+// over the keys and whether a row is a real token (its first R rows), the action rows' masks, every row's rotary
+// tables.
+void Step::policy_host_tables(const std::vector<uint8_t>& lang_masks, const std::vector<uint8_t>& image_masks, int64_t B, int64_t R,
+                              std::vector<uint8_t>& host_p, std::vector<uint8_t>& host_s, std::vector<uint8_t>& host_valid,
+                              std::vector<uint16_t>& cos_host, std::vector<uint16_t>& sin_host) {
+  const int64_t P = prefix_len(), S = config_.suffix_len, HD = kHeadDim, K_A = P + S, K_P = key_pitch();
+  const auto allowed = build_attention_allowed(lang_masks, B, config_, text_len_, 1, 0, image_masks);  // [B, K_A, K_A]
+  const auto positions = build_position_ids(lang_masks, B, config_, text_len_, 1, 0, image_masks);     // [B, K_A]
+  host_p.assign(static_cast<size_t>(B * R * K_P), 0);
+  host_s.assign(static_cast<size_t>(B * S * K_P), 0);
+  host_valid.assign(static_cast<size_t>(B * R), 0);
+  for (int64_t b = 0; b < B; ++b) {
+    const uint8_t* rows = allowed.data() + b * K_A * K_A;
+    for (int64_t q = 0; q < R; ++q) host_valid[static_cast<size_t>(b * R + q)] = rows[q * K_A + q];  // a real token attends itself
+    if (attention_stated_ && std::none_of(host_valid.begin() + b * R, host_valid.begin() + (b + 1) * R, [](uint8_t v) { return v != 0; })) {
+      throw std::runtime_error("policy schedule: a sample without a real prefix token");
+    }
+    for (int64_t q = 0; q < R; ++q) std::copy_n(rows + q * K_A, K_A, host_p.data() + (b * R + q) * K_P);
+    for (int64_t q = 0; q < S; ++q) std::copy_n(rows + (P + q) * K_A, K_A, host_s.data() + (b * S + q) * K_P);
+  }
+  // a token's table row depends on its position alone: one row per position, computed once, gathered per sample.
+  // The positions run from -1 (the padding before a sample's first real token, an absent first camera: the training
+  // forward's tables hold that position's row there too).
+  if (static_cast<int64_t>(policy_rope_cos_.size()) < (K_A + 1) * HD) {
+    std::vector<int64_t> every(K_A + 1);
+    std::iota(every.begin(), every.end(), int64_t{-1});
+    policy_rope_cos_.assign(static_cast<size_t>((K_A + 1) * HD), 0);
+    policy_rope_sin_.assign(static_cast<size_t>((K_A + 1) * HD), 0);
+    fill_rope_tables(every, 1, K_A + 1, 0, K_A + 1, policy_rope_cos_.data(), policy_rope_sin_.data(), rope_phase_f64_);
+  }
+  cos_host.assign(static_cast<size_t>(B * K_A * HD), 0);  // [B, prefix + suffix, HD]
+  sin_host.assign(cos_host.size(), 0);
+  for (int64_t b = 0; b < B; ++b) {
+    for (int64_t t = 0; t < K_A; ++t) {
+      const int64_t pos = positions[b * K_A + t];
+      if (pos < -1 || pos >= K_A) throw std::runtime_error("policy schedule: position id outside the table");
+      std::copy_n(policy_rope_cos_.data() + (pos + 1) * HD, HD, cos_host.data() + (b * K_A + t) * HD);
+      std::copy_n(policy_rope_sin_.data() + (pos + 1) * HD, HD, sin_host.data() + (b * K_A + t) * HD);
+    }
+  }
+}
+
 void Step::policy_prefix(const StepInputs& in, PolicyState& ps, PolicyTables* tables) {
   if (f32_stream_) throw std::runtime_error("policy schedule: bf16 streams only");
   if (frames() != 1 || soft_len() != 0) throw std::runtime_error("policy schedule: the plain tower without a soft prompt");
@@ -363,38 +406,9 @@ void Step::policy_prefix(const StepInputs& in, PolicyState& ps, PolicyTables* ta
   DTensor prefix = embed_prefix(in, st, nullptr, nullptr, false, {}, {});
   text_len_ = config_.text_tokens;
   if (!tables || !tables->ready) {
-    const auto allowed = build_attention_allowed(in.lang_masks, B, config_, text_len_, 1, 0, in.image_masks);  // [B, K_A, K_A]
-    const auto positions = build_position_ids(in.lang_masks, B, config_, text_len_, 1, 0, in.image_masks);     // [B, K_A]
-    std::vector<uint8_t> host_p(static_cast<size_t>(B * R * K_P), 0), host_s(static_cast<size_t>(B * S * K_P), 0);
-    std::vector<uint8_t> host_valid(static_cast<size_t>(B * R), 0);
-    for (int64_t b = 0; b < B; ++b) {
-      const uint8_t* rows = allowed.data() + b * K_A * K_A;
-      for (int64_t q = 0; q < R; ++q) host_valid[static_cast<size_t>(b * R + q)] = rows[q * K_A + q];  // a real token attends itself
-      if (attention_stated_ && std::none_of(host_valid.begin() + b * R, host_valid.begin() + (b + 1) * R, [](uint8_t v) { return v != 0; })) {
-        throw std::runtime_error("policy schedule: a sample without a real prefix token");
-      }
-      for (int64_t q = 0; q < R; ++q) std::copy_n(rows + q * K_A, K_A, host_p.data() + (b * R + q) * K_P);
-      for (int64_t q = 0; q < S; ++q) std::copy_n(rows + (P + q) * K_A, K_A, host_s.data() + (b * S + q) * K_P);
-    }
-    // a token's table row depends on its position alone: one row per position, computed once, gathered per sample.
-    // The positions run from -1 (the padding before a sample's first real token, an absent first camera: the training
-    // forward's tables hold that position's row there too).
-    if (static_cast<int64_t>(policy_rope_cos_.size()) < (K_A + 1) * HD) {
-      std::vector<int64_t> every(K_A + 1);
-      std::iota(every.begin(), every.end(), int64_t{-1});
-      policy_rope_cos_.assign(static_cast<size_t>((K_A + 1) * HD), 0);
-      policy_rope_sin_.assign(static_cast<size_t>((K_A + 1) * HD), 0);
-      fill_rope_tables(every, 1, K_A + 1, 0, K_A + 1, policy_rope_cos_.data(), policy_rope_sin_.data(), rope_phase_f64_);
-    }
-    std::vector<uint16_t> cos_host(static_cast<size_t>(B * K_A * HD)), sin_host(cos_host.size());  // [B, prefix + suffix, HD]
-    for (int64_t b = 0; b < B; ++b) {
-      for (int64_t t = 0; t < K_A; ++t) {
-        const int64_t pos = positions[b * K_A + t];
-        if (pos < -1 || pos >= K_A) throw std::runtime_error("policy schedule: position id outside the table");
-        std::copy_n(policy_rope_cos_.data() + (pos + 1) * HD, HD, cos_host.data() + (b * K_A + t) * HD);
-        std::copy_n(policy_rope_sin_.data() + (pos + 1) * HD, HD, sin_host.data() + (b * K_A + t) * HD);
-      }
-    }
+    std::vector<uint8_t> host_p, host_s, host_valid;
+    std::vector<uint16_t> cos_host, sin_host;
+    policy_host_tables(in.lang_masks, in.image_masks, B, R, host_p, host_s, host_valid, cos_host, sin_host);
     if (tables) {  // kept on the device for the calls that share these masks
       tables->mask_p = DeviceBuffer(host_p.size());
       tables->valid_p = DeviceBuffer(host_valid.size());
@@ -451,6 +465,54 @@ void Step::policy_prefix(const StepInputs& in, PolicyState& ps, PolicyTables* ta
     arena_.release(layer_mark);
     std::swap(prefix, other);
   }
+  arena_.release(mark);
+}
+
+// The kept prefix from keys, values and the last layer's input computed elsewhere (an inference engine computing this
+// schedule's arithmetic on the same layout): what policy_prefix leaves, its tables built from the masks as there.
+void Step::policy_prefix_given(int64_t B, const void* keys, const void* values, int64_t layer_stride, const void* hidden, int64_t hidden_rows,
+                               const std::vector<uint8_t>& lang_masks, const std::vector<uint8_t>& image_masks, PolicyState& ps) {
+  if (frames() != 1 || soft_len() != 0) throw std::runtime_error("policy schedule: the plain tower without a soft prompt");
+  if (B <= 0) throw std::runtime_error("policy schedule: batch must be positive");
+  if (!keys || !values || !hidden) throw std::runtime_error("policy schedule: keys, values and the hidden state are required");
+  if (static_cast<int64_t>(lang_masks.size()) != B * config_.text_tokens) throw std::runtime_error("policy schedule: lang_masks must be [batch, text_tokens]");
+  if (!image_masks.empty() && static_cast<int64_t>(image_masks.size()) != B * config_.cameras) {
+    throw std::runtime_error("policy schedule: image_masks must be [batch, cameras]");
+  }
+  NvtxRange range("policy.prefix_given");
+  policy_allocate(B, ps);
+  const size_t mark = arena_.mark();
+  text_len_ = config_.text_tokens;
+  const int64_t P = prefix_len(), S = config_.suffix_len, HD = kHeadDim, DV = kVlmDim, K_A = P + S;
+  const int64_t kv = B * K_A * HD * 2;
+  if (layer_stride < kv) throw std::runtime_error("policy schedule: a layer's keys take [batch, prefix + suffix, 256] bf16");
+  // the hidden state's rows a sample: the prefix's first rows, every real token among them (the rows behind are padding)
+  const int64_t R = hidden_rows;
+  if (R < 1 || R > P) throw std::runtime_error("policy schedule: hidden_rows must be 1 .. prefix rows");
+  std::vector<uint8_t> host_p, host_s, host_valid;
+  std::vector<uint16_t> cos_host, sin_host;
+  policy_host_tables(lang_masks, image_masks, B, P, host_p, host_s, host_valid, cos_host, sin_host);
+  for (int64_t b = 0; b < B; ++b) {
+    for (int64_t t = R; t < P; ++t) {
+      if (host_valid[static_cast<size_t>(b * P + t)]) throw std::runtime_error("policy schedule: a real token behind hidden_rows");
+    }
+    std::copy_n(host_valid.begin() + b * P, R, host_valid.begin() + b * R);  // [B, R]
+  }
+  host_valid.resize(static_cast<size_t>(B * R));
+  DTensor valid_p = alloc(DType::U8, {B, R});
+  copy_host_to_device(valid_p.data, host_valid.data(), host_valid.size());
+  copy_host_to_device(ps.mask_s.data, host_s.data(), host_s.size());
+  copy_host_to_device(ps.rope_cos.data, cos_host.data(), cos_host.size() * 2);
+  copy_host_to_device(ps.rope_sin.data, sin_host.data(), sin_host.size() * 2);
+  copy_tokens(ps.rope_cos_s, S, 0, ps.rope_cos, K_A, P, S, HD, B);
+  copy_tokens(ps.rope_sin_s, S, 0, ps.rope_sin, K_A, P, S, HD, B);
+  for (int64_t layer = 0; layer < kLayers; ++layer) {
+    kernels::copy_rows(ps.k[layer].data, kv, static_cast<const char*>(keys) + layer * layer_stride, kv, kv, 1);
+    kernels::copy_rows(ps.v[layer].data, kv, static_cast<const char*>(values) + layer * layer_stride, kv, kv, 1);
+  }
+  kernels::masked_mean_tokens_bf16(static_cast<const uint16_t*>(hidden), valid_p.as<uint8_t>(), f32(ps.feature), B, R, DV);
+  ps.has_feature = true;
+  if (attention_stated_) policy_compact_keys(ps);
   arena_.release(mark);
 }
 

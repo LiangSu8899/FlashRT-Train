@@ -16,7 +16,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
-ABI_VERSION = 21
+ABI_VERSION = 22
 BF16, F32, I64 = 0, 1, 2
 _DTYPE_NAMES = {BF16: "bf16", F32: "f32", I64: "i64"}
 
@@ -167,6 +167,8 @@ def _load():
     lib.frt_trainer_write_param.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p, ctypes.c_size_t]
     lib.frt_trainer_read_grad.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p, ctypes.c_size_t]
     lib.frt_policy_prefix.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Observation)]
+    lib.frt_policy_prefix_given.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64,
+                                            ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p, ctypes.c_void_p]
     lib.frt_policy_velocity.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
     lib.frt_policy_sample.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
                                       ctypes.c_void_p, ctypes.c_void_p]
@@ -199,6 +201,7 @@ def _load():
     lib.frt_host_free.argtypes = [vp]
     lib.frt_device_memory.argtypes = [vp, ctypes.POINTER(u64), ctypes.POINTER(u64)]
     lib.frt_copy.argtypes = [vp, vp, vp, u64]
+    lib.frt_trainer_arena.argtypes = [vp, ctypes.POINTER(u64), ctypes.POINTER(u64)]
     lib.frt_zero.argtypes = [vp, vp, u64]
     lib.frt_gather_rows.argtypes = [vp, vp, vp, vp, i64, u64]
     lib.frt_gather_rows_split.argtypes = [vp, vp, vp, vp, i64, vp, i64, u64]
@@ -553,6 +556,24 @@ class Trainer:
         self._policy_batch = batch
         return batch
 
+    def policy_prefix_given(self, batch: int, keys: Any, values: Any, layer_stride: int, hidden: Any, lang_masks: Any,
+                            image_masks: Any | None = None, *, hidden_rows: int | None = None) -> int:
+        """The kept prefix from what another engine computed on this layout (an inference engine computing this
+        schedule's arithmetic), in place of `policy_prefix`: `keys` / `values` device bf16, layer l at
+        `layer_stride` bytes from the first, [batch, prefix + suffix, 256] each in the model's column order (the
+        prefix rows are read); `hidden` device bf16 [batch, hidden_rows, 2048], the last layer's input on the
+        prefix's first `hidden_rows` rows (default: every prefix row; every real token among them), the feature's mean;
+        `lang_masks` host [batch, text_tokens], `image_masks` host [batch, cameras] or None. The tables of the masks are
+        built here, as `policy_prefix` builds them. Returns the batch."""
+        lang = np.ascontiguousarray(_host_array(lang_masks, np.uint8))
+        cams = None if image_masks is None else np.ascontiguousarray(_host_array(image_masks, np.uint8))
+        self._check(self._lib.frt_policy_prefix_given(self._h, int(batch), ctypes.c_void_p(_any_ptr(keys)), ctypes.c_void_p(_any_ptr(values)),
+                                                      int(layer_stride), ctypes.c_void_p(_any_ptr(hidden)),
+                                                      int(self.prefix_len() if hidden_rows is None else hidden_rows), lang.ctypes.data,
+                                                      None if cams is None else cams.ctypes.data))
+        self._policy_batch = int(batch)
+        return int(batch)
+
     def policy_velocity(self, x: Any, time: Any, out: Any) -> Any:
         """out (device f32 [batch, suffix_len, action_dim]) = the velocity at x (device f32, the same shape) and the
         per-sample times (host [batch]), against the kept prefix."""
@@ -780,6 +801,12 @@ class Trainer:
         free, total = ctypes.c_uint64(), ctypes.c_uint64()
         self._check(self._lib.frt_device_memory(self._h, ctypes.byref(free), ctypes.byref(total)))
         return int(free.value), int(total.value)
+
+    def arena(self) -> tuple[int, int]:
+        """(capacity, peak) bytes of the activation arena: the most of it in use since the trainer was made."""
+        capacity, peak = ctypes.c_uint64(), ctypes.c_uint64()
+        self._check(self._lib.frt_trainer_arena(self._h, ctypes.byref(capacity), ctypes.byref(peak)))
+        return int(capacity.value), int(peak.value)
 
     def copy(self, dst: Any, src: Any, nbytes: int) -> None:
         """`nbytes` from `src` to `dst`: either a device buffer, a host array or a raw address; complete on return."""

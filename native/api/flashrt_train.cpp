@@ -1347,6 +1347,32 @@ int frt_policy_prefix(frt_trainer* trainer, const frt_policy_observation* obs) {
   }
 }
 
+int frt_policy_prefix_given(frt_trainer* trainer, int64_t batch, const void* keys, const void* values, int64_t layer_stride,
+                            const void* hidden, int64_t hidden_rows, const uint8_t* lang_masks, const uint8_t* image_masks) {
+  if (!trainer || !keys || !values || !hidden || !lang_masks) return fail("trainer, keys, values, the hidden state and lang_masks are required");
+  try {
+    trainer->make_current();
+    if (batch <= 0) throw std::runtime_error("batch must be positive");
+    const int64_t T = trainer->model_config.text_tokens;
+    std::vector<uint8_t> lang(lang_masks, lang_masks + batch * T), cams;
+    if (image_masks) cams.assign(image_masks, image_masks + batch * trainer->model_config.cameras);
+    trainer->policy_release();
+    trainer->policy_mark = trainer->arena->mark();
+    try {
+      trainer->step->policy_prefix_given(batch, keys, values, layer_stride, hidden, hidden_rows, lang, cams, trainer->policy);
+    } catch (...) {
+      trainer->policy = PolicyState{};
+      trainer->arena->release(trainer->policy_mark);
+      throw;
+    }
+    trainer->policy_active = true;
+    trainer->finish();
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
 int frt_policy_velocity(frt_trainer* trainer, const float* x, const float* time, float* v) {
   if (!trainer || !x || !time || !v) return fail("trainer, x, time and v are required");
   try {
@@ -1683,6 +1709,13 @@ int frt_host_free(void* memory) {
   } catch (const std::exception& e) {
     return fail(e.what());
   }
+}
+
+int frt_trainer_arena(const frt_trainer* trainer, uint64_t* capacity, uint64_t* peak) {
+  if (!trainer || !trainer->arena || !capacity || !peak) return fail("trainer, capacity and peak are required");
+  *capacity = trainer->arena->capacity();
+  *peak = trainer->arena->peak();
+  return 0;
 }
 
 int frt_device_memory(frt_trainer* trainer, uint64_t* free_bytes, uint64_t* total_bytes) {

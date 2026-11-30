@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define FRT_TRAIN_ABI_VERSION 21
+#define FRT_TRAIN_ABI_VERSION 22
 
 typedef struct frt_trainer frt_trainer;
 
@@ -238,6 +238,15 @@ typedef struct frt_policy_observation {
 
 /* The observation's prefix, kept in the trainer until the next frt_policy_prefix or frt_policy_release. */
 int frt_policy_prefix(frt_trainer* trainer, const frt_policy_observation* observation);
+/* The kept prefix from keys, values and the last layer's input another engine computed on this layout (an inference
+   engine computing this schedule's arithmetic): keys / values device bf16, layer l at keys + l * layer_stride bytes,
+   [batch, prefix + suffix, 256] each in the model's column order (the prefix rows read, the action rows not); hidden
+   device bf16 [batch, hidden_rows, 2048], the last layer's input on the prefix's first hidden_rows rows (every real
+   token among them; the feature's mean); lang_masks host u8 [batch,
+   text_tokens], image_masks host u8 [batch, cameras] or null. Then as after frt_policy_prefix: features, export,
+   velocities, the sampler. */
+int frt_policy_prefix_given(frt_trainer* trainer, int64_t batch, const void* keys, const void* values, int64_t layer_stride,
+                            const void* hidden, int64_t hidden_rows, const uint8_t* lang_masks, const uint8_t* image_masks);
 /* v = the policy's velocity at x (device f32 [B, suffix_len, A]) and the per-sample times (HOST f32 [B]), into v
    (device f32 [B, suffix_len, A]), for the kept prefix. */
 int frt_policy_velocity(frt_trainer* trainer, const float* x, const float* time, float* v);
@@ -315,6 +324,8 @@ int frt_host_alloc(uint64_t nbytes, void** out);
 int frt_host_free(void* memory);
 /* Free and total bytes of the trainer's device, as the driver reports them now. */
 int frt_device_memory(frt_trainer* trainer, uint64_t* free_bytes, uint64_t* total_bytes);
+/* The activation arena's capacity and the most of it in use since the trainer was made, in bytes. */
+int frt_trainer_arena(const frt_trainer* trainer, uint64_t* capacity, uint64_t* peak);
 /* nbytes from src to dst, either of them device or host memory (the address says which), behind the work queued so
    far; complete on return. */
 int frt_copy(frt_trainer* trainer, void* dst, const void* src, uint64_t nbytes);

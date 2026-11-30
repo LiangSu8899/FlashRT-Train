@@ -240,6 +240,12 @@ class Step {
   // `tables`: filled by the first call (from the host, as without them) and read by the later ones; the caller keeps
   // one per set of masks.
   void policy_prefix(const StepInputs& in, PolicyState& policy, PolicyTables* tables = nullptr);
+  // The kept prefix from keys and values ([layer] at `layer_stride` bytes: bf16 [B, prefix + suffix, 256], the model's
+  // column order) and the last layer's input (bf16 [B, hidden_rows, 2048], the prefix's first rows with every real
+  // token, for the feature) another engine computed on this
+  // layout, the masks' tables built here as policy_prefix builds them.
+  void policy_prefix_given(int64_t batch, const void* keys, const void* values, int64_t layer_stride, const void* hidden, int64_t hidden_rows,
+                           const std::vector<uint8_t>& lang_masks, const std::vector<uint8_t>& image_masks, PolicyState& policy);
   // v (f32 [B, S, A]) = the action head's output at x (f32 or bf16 [B, S, A]) and the per-sample times (host).
   // With `tape` the evaluation keeps what its backward needs, laid out as the training forward's state: backward(in,
   // *tape, grads) then gives the gradients of a loss on v (the policy objective's cotangent) without the prefix being
@@ -429,7 +435,10 @@ class Step {
   void policy_velocity_rows(PolicyState& policy, const DTensor& x, const DTensor& time_embedding, const DTensor& distinct, const int64_t* index,
                             const DTensor& v, StepState* tape, const PolicyConditions* shared, int step);
   void policy_allocate(int64_t batch, PolicyState& policy, bool zero_keys = true);  // the state's tensors (keys and values zeroed)
-  void policy_compact_keys(PolicyState& policy);  // with the stated attention: the compact keys from the action tokens' mask
+  void policy_compact_keys(PolicyState& policy);
+  void policy_host_tables(const std::vector<uint8_t>& lang_masks, const std::vector<uint8_t>& image_masks, int64_t batch, int64_t rows,
+                          std::vector<uint8_t>& host_p, std::vector<uint8_t>& host_s, std::vector<uint8_t>& host_valid,
+                          std::vector<uint16_t>& cos_host, std::vector<uint16_t>& sin_host);  // with the stated attention: the compact keys from the action tokens' mask
   bool policy_fused_ = default_policy_fused();  // rollouts through the fused boundaries (FRT_TRAIN_POLICY_FUSED=0: the unfused calls)
   std::vector<uint16_t> policy_rope_cos_, policy_rope_sin_;  // host: the rotary table row of every position from -1 [positions + 1, 256]
   void* param(const std::string& name) const;
