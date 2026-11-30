@@ -245,6 +245,19 @@ need for a chunk: with too few environments a turn still waits for the
 simulators, and with more groups than that the batches get small and the
 policy slower per sample.
 
+`--sampler flashrt` takes a decision's chunks and traces from FlashRT's Pi0.5
+pipeline instead of the trainer's policy schedule
+(`flashrt_sampler.FlashRTSampler`): FlashRT's routed binding in its
+`train_isomorphic` arithmetic, the trainer in the aligned settings that compute
+it (`use_aligned_settings`). The same observation, prompt, noise and schedule
+give the same chunk and trace, bit for bit, so the contract below holds as it
+does with the trainer's own sampler; the prefix the update reads is the
+trainer's either way. After every update the trained parameters go to FlashRT
+through its in-place reload. `tools/pi05/flashrt_sampler_check.py` checks a
+device and a FlashRT build: the deterministic sampler, the stochastic schedule
+and a parameter moved and handed over, against the trainer's. FlashRT serves
+one observation a call for now, so a decision of n environments is n calls.
+
 The critic's values are set after a round (`buffer.RolloutBuffer.set_values`)
 from the stored features; the head computes a row the same way in any batch,
 so a value does not depend on the batch its decision was served in.
