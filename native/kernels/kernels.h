@@ -962,6 +962,8 @@ void causal_conv_silu_backward_bf16(const CausalConvBackward& p);
 void images_u8_to_bf16(const uint8_t* src, uint16_t* dst, int64_t batch, int64_t height, int64_t width);
 // Rows of `width` bytes by device indices: dst[r] = src[rows[r]] and dst[rows[r]] = src[r], r < n.
 void gather_rows(void* dst, const void* src, const int64_t* rows, int64_t n, int64_t width);
+// Rows of `width` bytes, each of src's n rows `repeat` times in turn: dst[r] = src[r / repeat], r < n * repeat.
+void repeat_rows(void* dst, const void* src, int64_t n, int64_t repeat, int64_t width);
 // dst[b, t] (rows of `width` bytes, dst_len a sample) = valid[b, t] ? src[b, t] (src_len a sample) : zeros, for the
 // first `count` tokens of every sample (valid: [batch, count])
 void copy_tokens_where(void* dst, int64_t dst_len, const void* src, int64_t src_len, const uint8_t* valid, int64_t count, int64_t width, int64_t batch);

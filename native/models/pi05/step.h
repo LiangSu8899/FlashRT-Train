@@ -265,7 +265,9 @@ class Step {
   // Whether a schedule's conditions in one call are each evaluation's bits for the calls above too: the hoisting rule
   // of policy_hoists, or the time path's ordered linears (a row's sums depend on that row alone).
   bool policy_shares_conditions() const;
-  PolicyConditions policy_conditions(const DTensor& time_embedding, int steps, int64_t batch);
+  // `shared`: every sample of an evaluation has the same time (the schedule's), so the conditioning may run once an
+  // evaluation where the time path allows it (time_rows_shared).
+  PolicyConditions policy_conditions(const DTensor& time_embedding, int steps, int64_t batch, bool shared = false);
   void policy_velocity(PolicyState& policy, const DTensor& x, const PolicyConditions& conditions, int step, const DTensor& v);
   // Whether nothing in the prefix trains (vision tower, projector, embeddings, every language-model layer): the forms
   // whose kept keys and values stay the model's across updates (the action expert alone, or adapters over it).
@@ -416,6 +418,14 @@ class Step {
                         const DTensor& sin_p, PolicyState& policy, const DTensor* valid = nullptr);
   void policy_expert_layer(const DTensor& suffix_in, DTensor& suffix_out, int64_t layer, const DTensor& mod_in, const DTensor& mod2, PolicyState& policy,
                            JointCache* keep = nullptr);
+  // The time path over an evaluation's distinct times: with the ordered time path a row's result depends on that row
+  // alone, so the conditioning of the distinct times, its rows then placed where the samples are (spread_rows: by
+  // `index`, device [rows], or `repeat` copies of each row in turn), is the per-sample call's bits; a schedule's samples
+  // share their time, an update's transitions come from a few of the schedule's steps.
+  bool time_rows_shared() const;  // the ordered time path with no adapter on its linears
+  DTensor spread_rows(const DTensor& distinct, const int64_t* index, int64_t repeat, int64_t rows);
+  void policy_velocity_rows(PolicyState& policy, const DTensor& x, const DTensor& time_embedding, const DTensor& distinct, const int64_t* index,
+                            const DTensor& v, StepState* tape, const PolicyConditions* shared, int step);
   void policy_allocate(int64_t batch, PolicyState& policy, bool zero_keys = true);  // the state's tensors (keys and values zeroed)
   void policy_compact_keys(PolicyState& policy);  // with the stated attention: the compact keys from the action tokens' mask
   bool policy_fused_ = default_policy_fused();  // rollouts through the fused boundaries (FRT_TRAIN_POLICY_FUSED=0: the unfused calls)

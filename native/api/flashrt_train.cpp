@@ -243,9 +243,10 @@ struct frt_trainer {
     step->policy_time_embedding(times, te.data);
     return te;
   }
-  PolicyConditions schedule_conditions(const DTensor& te, int steps) {
+  // uniform: every sample of an evaluation has the evaluation's time
+  PolicyConditions schedule_conditions(const DTensor& te, int steps, bool uniform) {
     const bool share = step->policy_fused() ? step->policy_hoists() : step->policy_shares_conditions();
-    return share ? step->policy_conditions(te, steps, policy.batch) : PolicyConditions{};
+    return share ? step->policy_conditions(te, steps, policy.batch, uniform) : PolicyConditions{};
   }
   void schedule_velocity(const DTensor& te, const PolicyConditions& shared, int s, const DTensor& x, const DTensor& v) {
     const int64_t B = policy.batch, DE = arch::kExpertDim;
@@ -275,7 +276,7 @@ struct frt_trainer {
       float time = 1.0f;
       for (int s = 0; s < steps; ++s, time += dt) std::fill_n(times.begin() + static_cast<int64_t>(s) * B, B, time);
       const DTensor te = schedule_embeddings(times, steps);
-      const PolicyConditions conditions = schedule_conditions(te, steps);
+      const PolicyConditions conditions = schedule_conditions(te, steps, true);
       for (int s = 0; s < steps; ++s) {
         schedule_velocity(te, conditions, s, x, v);
         if (trace_x) kernels::copy_rows(trace_x + static_cast<int64_t>(s) * n, nbytes, actions, nbytes, nbytes, 1);
@@ -344,7 +345,7 @@ struct frt_trainer {
           const DTensor x{gx, {B, S, A}, DType::F32};
           const DTensor v{arena->alloc(static_cast<size_t>(nbytes)), {B, S, A}, DType::F32};
           const DTensor te{g.time.data(), {static_cast<int64_t>(steps) * B, DE}, time_dtype};
-          const PolicyConditions conditions = schedule_conditions(te, steps);  // captured: a replay reads the weights of its time
+          const PolicyConditions conditions = schedule_conditions(te, steps, true);  // captured: a replay reads the weights of its time
           for (int k = 0; k < steps; ++k) {
             schedule_velocity(te, conditions, k, x, v);
             if (trace) {
@@ -1356,7 +1357,9 @@ int frt_policy_velocity(frt_trainer* trainer, const float* x, const float* time,
     const size_t mark = trainer->arena->mark();
     try {
       const DTensor te = trainer->schedule_embeddings(std::vector<float>(time, time + B), 1);
-      trainer->schedule_velocity(te, trainer->schedule_conditions(te, 1), 0, {const_cast<float*>(x), {B, S, A}, DType::F32}, {v, {B, S, A}, DType::F32});
+      const bool uniform = std::all_of(time, time + B, [&](float t) { return std::memcmp(&t, time, sizeof(float)) == 0; });
+      trainer->schedule_velocity(te, trainer->schedule_conditions(te, 1, uniform), 0, {const_cast<float*>(x), {B, S, A}, DType::F32},
+                                 {v, {B, S, A}, DType::F32});
     } catch (...) {
       trainer->arena->release(mark);
       throw;
@@ -1417,7 +1420,7 @@ int frt_policy_sample_schedule(frt_trainer* trainer, const float* noise, int ste
       std::vector<float> all_times(static_cast<size_t>(steps) * static_cast<size_t>(B));
       for (int s = 0; s < steps; ++s) std::fill_n(all_times.begin() + static_cast<int64_t>(s) * B, B, times[s]);
       const DTensor te = trainer->schedule_embeddings(all_times, steps);
-      const PolicyConditions conditions = trainer->schedule_conditions(te, steps);
+      const PolicyConditions conditions = trainer->schedule_conditions(te, steps, true);
       for (int s = 0; s < steps; ++s) {
         trainer->schedule_velocity(te, conditions, s, x, v);
         if (trace_x) kernels::copy_rows(trace_x + static_cast<int64_t>(s) * n, nbytes, actions, nbytes, nbytes, 1);

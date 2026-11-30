@@ -66,6 +66,14 @@ __global__ void gather_rows_kernel(Word* dst, const Word* src, const int64_t* ro
 }
 
 template <typename Word>
+__global__ void repeat_rows_kernel(Word* dst, const Word* src, int64_t repeat, int64_t width, int64_t count) {
+  const int64_t i = index_of();
+  if (i >= count) return;
+  const int64_t row = i / width;
+  dst[i] = src[(row / repeat) * width + (i - row * width)];
+}
+
+template <typename Word>
 __global__ void gather_row_spans_kernel(Word* dst, int64_t dst_pitch, const Word* src, int64_t src_pitch, const int64_t* rows, int64_t width,
                                         int64_t count) {
   const int64_t i = index_of();
@@ -245,6 +253,22 @@ void gather_rows(void* dst, const void* src, const int64_t* rows, int64_t n, int
                                                                                n * width);
   }
   check_launch("gather_rows");
+}
+
+void repeat_rows(void* dst, const void* src, int64_t n, int64_t repeat, int64_t width) {
+  if (n == 0 || repeat == 0 || width == 0) return;
+  const int64_t rows = n * repeat;
+  if (aligned(dst, width, 16) && aligned(src, width, 16)) {
+    repeat_rows_kernel<Word16><<<grid_for(rows * (width / 16)), kThreads, 0, stream()>>>(static_cast<Word16*>(dst), static_cast<const Word16*>(src), repeat,
+                                                                                       width / 16, rows * (width / 16));
+  } else if (aligned(dst, width, 4) && aligned(src, width, 4)) {
+    repeat_rows_kernel<uint32_t><<<grid_for(rows * (width / 4)), kThreads, 0, stream()>>>(static_cast<uint32_t*>(dst), static_cast<const uint32_t*>(src),
+                                                                                         repeat, width / 4, rows * (width / 4));
+  } else {
+    repeat_rows_kernel<uint8_t><<<grid_for(rows * width), kThreads, 0, stream()>>>(static_cast<uint8_t*>(dst), static_cast<const uint8_t*>(src), repeat, width,
+                                                                                  rows * width);
+  }
+  check_launch("repeat_rows");
 }
 
 void gather_row_spans(void* dst, int64_t dst_pitch, const void* src, int64_t src_pitch, const int64_t* rows, int64_t n, int64_t width) {

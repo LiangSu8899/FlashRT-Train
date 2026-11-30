@@ -456,12 +456,58 @@ void Step::policy_velocity(PolicyState& ps, const DTensor& x, const std::vector<
   const size_t mark = arena_.mark();
   DTensor time_embedding = alloc(policy_time_dtype(), {B, kExpertDim});
   policy_time_embedding(times, time_embedding.data);
-  policy_velocity(ps, x, time_embedding, v, tape);
+  // the distinct times in their first sample's order, and each sample's
+  std::vector<float> distinct;
+  std::vector<int64_t> index(static_cast<size_t>(B));
+  for (int64_t b = 0; b < B; ++b) {
+    const float t = times[static_cast<size_t>(b)];
+    size_t u = 0;
+    while (u < distinct.size() && std::memcmp(&distinct[u], &t, sizeof(float)) != 0) ++u;
+    if (u == distinct.size()) distinct.push_back(t);
+    index[static_cast<size_t>(b)] = static_cast<int64_t>(u);
+  }
+  if (time_rows_shared() && static_cast<int64_t>(distinct.size()) < B) {
+    DTensor rows = alloc(policy_time_dtype(), {static_cast<int64_t>(distinct.size()), kExpertDim});
+    policy_time_embedding(distinct, rows.data);
+    int64_t* index_dev = static_cast<int64_t*>(arena_.alloc(static_cast<size_t>(B) * sizeof(int64_t)));
+    copy_host_to_device(index_dev, index.data(), index.size() * sizeof(int64_t));
+    policy_velocity_rows(ps, x, time_embedding, rows, index_dev, v, tape, nullptr, 0);
+  } else {
+    policy_velocity_rows(ps, x, time_embedding, time_embedding, nullptr, v, tape, nullptr, 0);
+  }
   if (!tape) arena_.release(mark);  // a taped evaluation is freed by the caller's mark
+}
+
+bool Step::time_rows_shared() const {
+  if (!time_path_ordered_) return false;  // a library product's algorithm follows its row count
+  if (lora("model.time_mlp_in.weight") || lora("model.time_mlp_out.weight")) return false;
+  for (const auto& p : modulation_prefixes()) {
+    if (lora(p + ".weight")) return false;
+  }
+  return true;
+}
+
+DTensor Step::spread_rows(const DTensor& distinct, const int64_t* index, int64_t repeat, int64_t rows) {
+  if (!index && repeat == 1) return distinct;
+  const int64_t width = distinct.shape.back() * static_cast<int64_t>(dtype_size(distinct.dtype));
+  DTensor y = alloc(distinct.dtype, {rows, distinct.shape.back()});
+  if (index) {
+    kernels::gather_rows(y.data, distinct.data, index, rows, width);
+  } else {
+    kernels::repeat_rows(y.data, distinct.data, rows / repeat, repeat, width);
+  }
+  return y;
 }
 
 void Step::policy_velocity(PolicyState& ps, const DTensor& x, const DTensor& time_embedding, const DTensor& v, StepState* tape, const PolicyConditions* shared,
                            int step) {
+  policy_velocity_rows(ps, x, time_embedding, time_embedding, nullptr, v, tape, shared, step);
+}
+
+// time_embedding: every sample's row; distinct: the rows the time path runs over (time_embedding itself, or the distinct
+// times' rows with index placing them)
+void Step::policy_velocity_rows(PolicyState& ps, const DTensor& x, const DTensor& time_embedding, const DTensor& distinct, const int64_t* index,
+                                const DTensor& v, StepState* tape, const PolicyConditions* shared, int step) {
   const int64_t B = ps.batch, S = config_.suffix_len, DE = kExpertDim, DV = kVlmDim;
   if (B <= 0 || ps.k.size() != static_cast<size_t>(kLayers)) throw std::runtime_error("policy schedule: no prefix (policy_prefix first)");
   if (shared && (tape || shared->batch != B || step < 0 || step >= shared->steps || shared->modulation.size() != static_cast<size_t>(2 * kLayers + 1))) {
@@ -493,12 +539,17 @@ void Step::policy_velocity(PolicyState& ps, const DTensor& x, const DTensor& tim
                                    {B, 3 * DE}, all.dtype});
     }
   } else {
-    DTensor h1 = time_linear(time_embedding, "model.time_mlp_in", DE);
+    DTensor h1 = time_linear(distinct, "model.time_mlp_in", DE);
     silu(h1, h1);
-    condition = time_linear(h1, "model.time_mlp_out", DE);
-    silu(condition, condition);
-    dense_condition = as_dtype(condition, compute_dtype(kExpertNorm));
-    modulation = time_linears(dense_condition, modulation_prefixes(), 3 * DE);
+    DTensor distinct_condition = time_linear(h1, "model.time_mlp_out", DE);
+    silu(distinct_condition, distinct_condition);
+    const DTensor distinct_dense = as_dtype(distinct_condition, compute_dtype(kExpertNorm));
+    modulation = time_linears(distinct_dense, modulation_prefixes(), 3 * DE);
+    for (DTensor& m : modulation) m = spread_rows(m, index, 1, B);  // each sample's rows
+    if (tape) {  // every sample's rows where the tape keeps them (the backward reads them per sample)
+      condition = spread_rows(distinct_condition, index, 1, B);
+      dense_condition = distinct_dense.data == distinct_condition.data ? condition : spread_rows(distinct_dense, index, 1, B);
+    }
   }
   std::shared_ptr<SavedActivations> saved;
   if (tape) {
@@ -575,7 +626,7 @@ bool Step::policy_hoists() const { return blas_.invariant(); }
 
 bool Step::policy_shares_conditions() const { return policy_hoists() || time_path_ordered_; }
 
-PolicyConditions Step::policy_conditions(const DTensor& time_embedding, int steps, int64_t batch) {
+PolicyConditions Step::policy_conditions(const DTensor& time_embedding, int steps, int64_t batch, bool shared) {
   const int64_t DE = kExpertDim, rows = static_cast<int64_t>(steps) * batch;
   if (steps <= 0 || batch <= 0 || time_embedding.dtype != policy_time_dtype() || time_embedding.numel() != rows * DE) {
     throw std::runtime_error("policy schedule: the time embeddings must be [steps * batch, expert dim] in the time MLP's dtype");
@@ -583,7 +634,15 @@ PolicyConditions Step::policy_conditions(const DTensor& time_embedding, int step
   NvtxRange range("policy.conditions");
   // one row per sample whatever the number of evaluations: every linear here runs the algorithm of its per-evaluation call
   Blas::SampleScope scope(blas_, rows);
-  const DTensor te{time_embedding.data, {rows, DE}, time_embedding.dtype};
+  DTensor te{time_embedding.data, {rows, DE}, time_embedding.dtype};
+  int64_t repeat = 1;
+  if (shared && batch > 1 && time_rows_shared()) {  // an evaluation's first row, its samples' rows copies of it
+    const int64_t width = DE * static_cast<int64_t>(dtype_size(te.dtype));
+    DTensor first = alloc(te.dtype, {static_cast<int64_t>(steps), DE});
+    kernels::copy_rows(first.data, width, te.data, batch * width, width, steps);
+    te = first;
+    repeat = batch;
+  }
   DTensor h1 = time_linear(te, "model.time_mlp_in", DE);
   silu(h1, h1);
   DTensor condition = time_linear(h1, "model.time_mlp_out", DE);
@@ -593,6 +652,7 @@ PolicyConditions Step::policy_conditions(const DTensor& time_embedding, int step
   c.batch = batch;
   c.steps = steps;
   c.modulation = time_linears(dense_condition, modulation_prefixes(), 3 * DE);
+  for (DTensor& m : c.modulation) m = spread_rows(m, nullptr, repeat, rows);
   return c;
 }
 
