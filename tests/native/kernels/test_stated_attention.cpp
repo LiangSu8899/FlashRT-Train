@@ -354,6 +354,11 @@ void walk_stash_checks() {
 
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
+  std::string why;
+  if (!kernels::attention_stated_supported(&why)) {
+    std::printf("STATED_ATTENTION SKIPPED: %s\n", why.c_str());
+    return 0;
+  }
   check(Case{1, 1, 400, 256, 866, {866}}, 1, "the action rows: 400 rows over 866 keys (7 segments)");
   check(Case{2, 1, 70, 256, 150, {97, 131}}, 11, "2 groups x 70 rows, 256 wide, 97 and 131 of 150 keys");
   check(Case{3, 1, 70, 256, 1100, {1, 1025, 600}}, 21, "counts 1, 1025 (9 segments: more than a cluster's blocks) and 600");

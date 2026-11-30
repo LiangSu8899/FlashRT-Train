@@ -59,9 +59,36 @@ __global__ void k_add_to_counts(const int32_t* in, int32_t* out, int32_t add, in
 
 namespace {
 
+// Whether this device runs the stated attention's kernels: thread block clusters (compute capability 9.0 or newer) and
+// shared_arith's shared memory a block (attention_detail::kSmemLimit, an H100's). Asked once a device.
+bool stated_supported_on(int device, std::string* why) {
+  int major = 0, minor = 0, optin = 0;
+  cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
+  cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device);
+  cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+  const bool ok = major >= 9 && static_cast<size_t>(optin) >= shared_arith::attention_detail::kSmemLimit;
+  if (!ok && why) {
+    *why = "the stated attention needs thread block clusters (compute capability 9.0 or newer) and " +
+           std::to_string(shared_arith::attention_detail::kSmemLimit / 1024) + " KiB of shared memory a block; this device has compute capability " +
+           std::to_string(major) + "." + std::to_string(minor) + " and " + std::to_string(optin / 1024) + " KiB";
+  }
+  return ok;
+}
+
 void launch_stated(shared_arith::AttentionArgs& a, const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out, const int32_t* counts,
                    float scale, int64_t groups, int64_t minor, int64_t rows, int64_t head_dim, int64_t q_group, int64_t kv_group, bool pairs,
                    const char* name, int padded_head_dim = 0) {
+  {
+    static signed char known[64] = {};  // 0 not asked, 1 runs here, -1 does not
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) device = 0;
+    if (known[device] == 0) known[device] = stated_supported_on(device, nullptr) ? 1 : -1;
+    if (known[device] < 0) {
+      std::string why;
+      stated_supported_on(device, &why);
+      throw std::runtime_error(std::string(name) + ": " + why + " (FRT_TRAIN_JOINT_ATTENTION=products is the library's attention)");
+    }
+  }
   a.pairs = pairs ? 1 : 0;
   a.q = q, a.k = k, a.v = v, a.out = out, a.counts = counts;
   a.q_group = q_group, a.kv_group = kv_group;
@@ -102,6 +129,15 @@ void attention_stated_bf16_view(const uint16_t* q, const uint16_t* k, const uint
   a.w_pitch = static_cast<int>(w_pitch), a.seg_pitch = static_cast<int>(seg_pitch);
   a.spread = spread, a.block_rows = block_rows;
   launch_stated(a, q, k, v, out, counts, scale, groups, minor, rows, head_dim, q_group, kv_group, pairs, "attention_stated_bf16_view", padded_head_dim);
+}
+
+bool attention_stated_supported(std::string* why) {
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess) {
+    if (why) *why = "no CUDA device";
+    return false;
+  }
+  return stated_supported_on(device, why);
 }
 
 int64_t attention_stated_walk_recomputed() { return shared_arith::attention_walk_recomputed_launches(); }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 #include "core/tensor.h"
 
@@ -102,6 +103,9 @@ void linear_ordered_list_f32(const DTensor& x, const float* const* weight, const
 void attention_stated_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out, const int32_t* counts, uint16_t* w_out,
                            float* l_out, float* t_out, int64_t w_pitch, float scale, int64_t groups, int64_t minor, int64_t rows, int64_t head_dim,
                            int64_t q_group, int64_t kv_group, bool pairs = false);
+// Whether the current device runs the stated attention (thread block clusters and an H100's shared memory a block);
+// why, when not, says what the device lacks. On another device the attention's calls throw with the same reason.
+bool attention_stated_supported(std::string* why = nullptr);
 // A test's view of the same attention: with w_out and l_out also M (m_out, fp32 [groups, minor, rows]), the segments'
 // sums l_j (l_seg, fp32 [groups, minor, rows, seg_pitch]) and their products with the values A_j (a_seg, fp32 [groups,
 // minor, rows, seg_pitch, head_dim]), each optional; spread (the blocks a row tile's segments are spread over, 1 .. 8)

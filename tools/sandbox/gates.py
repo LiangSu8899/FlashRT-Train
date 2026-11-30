@@ -67,7 +67,8 @@ class Gates:
         lines = [line for line in out.strip().splitlines() if line.strip() and "Warning" not in line]
         last = lines[-1][:150] if lines else ""
         ok = code == 0 and (expect is None or expect(out))
-        self.record(tier, name, "PASS" if ok else "FAIL", last if ok else f"exit {code}; {last}", time.time() - t0)
+        skipped = ok and re.search(r"^\w+ SKIPPED: ", out, re.M) is not None  # the program could not run its checks on this device and says why
+        self.record(tier, name, "SKIP" if skipped else "PASS" if ok else "FAIL", last if ok else f"exit {code}; {last}", time.time() - t0)
         return out
 
     def skip(self, tier, name, why):

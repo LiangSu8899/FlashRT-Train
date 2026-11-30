@@ -158,6 +158,11 @@ void check_gaps() {
       std::memcpy(&vh[(b * K_A + j) * HD], &v_full[(b * K_A + from) * HD], HD * 2);
     }
   const Dev<uint16_t> dkh(kh), dvh(vh);
+  std::string why;
+  if (!kernels::attention_stated_supported(&why)) {  // the gathers above are every target's; the attention below is the stated one
+    std::printf("[SKIP] the attention over the gathered keys and its probabilities: %s\n", why.c_str());
+    return;
+  }
   const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
   const auto attend = [&](const Dev<uint16_t>& k, const Dev<uint16_t>& v, const Dev<int32_t>& n, Result* r) {
     Dev<uint16_t> out(B * rows * HD), w(B * rows * K_P);
