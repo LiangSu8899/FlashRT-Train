@@ -45,10 +45,12 @@ class RecordLayout:
 
 class Records:
     """`capacity` records for `trainer`: on its device (`placement="device"`), or in page-locked host memory
-    (`"host"`). With `trainer=None` the store is plain host memory (tests of the layout)."""
+    (`"host"`), there with as many of the first rows as `device_bytes` holds on the device (a store split where the device has room for
+    part of an iteration's records: a batch's rows are gathered from either part in one launch, the host part read by
+    the device through its mapping). With `trainer=None` the store is plain host memory (tests of the layout)."""
 
     def __init__(self, record_bytes: int, capacity: int, *, horizon: int, text_tokens: int, absent_cameras=(), trainer=None,
-                 placement: str = "device", full: bool = False, layout: RecordLayout = RecordLayout()):
+                 placement: str = "device", full: bool = False, layout: RecordLayout = RecordLayout(), device_bytes: int = 0):
         if placement not in ("device", "host"):
             raise ValueError(f"placement {placement!r}: device or host")
         self.bytes, self.layout, self.trainer = record_bytes, layout, trainer
@@ -73,23 +75,26 @@ class Records:
             self._source = np.concatenate([kept_units, tail]).astype(np.int64)
         self._maps = {}     # by batch: for every stored unit of the batch, the unit of the batch's whole records
         self._pinned = 0
+        self.device_rows = 0  # a split store: rows [0, device_rows) on the device, the rest in self.data (host)
+        self.head = None
         if self.on_device or trainer is None:
+            if device_bytes:
+                raise ValueError("device_bytes splits a host store")
             self.data = device.Array(trainer, (capacity, self.stored), np.uint8)
         else:
-            self._pinned = native.host_alloc(max(capacity * self.stored, 1))
-            flat = np.ctypeslib.as_array((ctypes.c_uint8 * (capacity * self.stored)).from_address(self._pinned))
-            self.data = flat.reshape(capacity, self.stored)
-            self._staging_address = 0
-            self._staging = None
+            self.device_rows = max(0, min(int(device_bytes) // self.stored, capacity))
+            if self.device_rows:
+                self.head = device.Array(trainer, (self.device_rows, self.stored), np.uint8)
+            host_rows = capacity - self.device_rows
+            self._pinned = native.host_alloc(max(host_rows * self.stored, 1))
+            flat = np.ctypeslib.as_array((ctypes.c_uint8 * max(host_rows * self.stored, 1)).from_address(self._pinned))
+            self.data = flat[:host_rows * self.stored].reshape(host_rows, self.stored)
 
     def close(self) -> None:
         if self._pinned:
-            self.data = None
-            self._staging = None
-            if self._staging_address:
-                native.host_free(self._staging_address)
+            self.data = self.head = None
             native.host_free(self._pinned)
-            self._pinned = self._staging_address = 0
+            self._pinned = 0
 
     def __del__(self):
         try:
@@ -124,7 +129,12 @@ class Records:
             self._units(rec, n, self.bytes).take(self._map(n), out=self._units(small, n, self.stored))
             rec = small
         if self._pinned:
-            self.trainer.copy(self._pinned + row0 * self.stored, rec, n * self.stored)
+            head = max(0, min(n, self.device_rows - row0))  # the batch's rows that fall in the device part
+            if head:
+                self.head[row0:row0 + head].copy_(rec[:head])
+            if head < n:
+                start = row0 + head - self.device_rows
+                self.trainer.copy(self._pinned + start * self.stored, rec[head:], (n - head) * self.stored)
         else:
             self.data[row0:row0 + n].copy_(rec)
 
@@ -136,11 +146,11 @@ class Records:
             out = device.Array(self.trainer, (n, self.bytes), np.uint8)
         if not self.compact:
             if self._pinned:
-                return self._from_host(idx.numpy(), out)
+                return self._from_host(idx, out)
             return self.data.take(idx, out=out)
         stored = device.Array(self.trainer, (n, self.stored), np.uint8)
         if self._pinned:
-            self._from_host(idx.numpy(), stored)
+            self._from_host(idx, stored)
         else:
             self.data.take(idx, out=stored)
         out.zero_()
@@ -155,14 +165,12 @@ class Records:
         else:
             self.trainer.policy_import(self.get(idx, scratch))
 
-    def _from_host(self, rows: np.ndarray, dst):
-        """Rows of a host store into a device array: gathered into page-locked staging, then one copy."""
-        n = len(rows)
-        if self._staging is None or self._staging.shape[0] < n:
-            if self._staging_address:
-                native.host_free(self._staging_address)
-            self._staging_address = native.host_alloc(n * self.stored)
-            self._staging = np.ctypeslib.as_array((ctypes.c_uint8 * (n * self.stored)).from_address(self._staging_address)).reshape(n, self.stored)
-        np.take(self.data, rows, axis=0, out=self._staging[:n])
-        self.trainer.copy(dst, self._staging_address, n * self.stored)
+    def _from_host(self, idx, dst):
+        """Rows `idx` (device int64 [n]) of a host store into a device array, read by the device itself from the
+        page-locked rows (mapped into its address space) in one gather: no host-side copy, the link's bandwidth. In a
+        split store the rows of the device part come from there."""
+        if self.head is not None:
+            self.trainer.gather_rows_split(dst, self.head, self._pinned, self.device_rows, idx, len(idx), self.stored)
+        else:
+            self.trainer.gather_rows(dst, self._pinned, idx, len(idx), self.stored)
         return dst

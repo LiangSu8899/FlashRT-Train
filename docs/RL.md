@@ -266,7 +266,12 @@ A decision's prefix records go from the engine straight into the store's rows
 on the device (`records.Records`, `--records device`), and a micro-batch of
 them is picked there by index. `--records host` keeps them in page-locked
 host memory instead, for a device that has no room for an iteration's
-records: the same bits, a copy each way.
+records: the same bits. The device reads a micro-batch's rows from there
+itself, through its mapping of the page-locked memory, in one gather at the
+link's bandwidth (no copy on the host). `--records-device-gib` keeps the
+store's first rows on the device and the rest on the host: a micro-batch is
+gathered from both parts in one launch, and only the host part's rows cross
+the link.
 
 ## Stopping and resuming
 
