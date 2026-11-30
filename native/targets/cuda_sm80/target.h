@@ -49,4 +49,5 @@ inline constexpr bool kOrderedSchedules = false;  // the ordered linears (kernel
 // not timed on this class (at sm_80 the backward's registers would spill).
 inline constexpr int kWarpSoftmaxShortBlocks = 2;
 inline constexpr int kWarpSoftmaxShortBackwardBlocks = 2;
+inline constexpr bool kSumVectors = false;  // the bias and table sums (add_broadcast_rows_bf16 / _f32, add_rows_bias_bf16) 8 bf16 or 4 fp32 elements a thread where the shapes and alignment allow, or one an element: a launch choice, the same bits (the form before the choice; the other not timed on this class)
 }  // namespace flashrt_train::target

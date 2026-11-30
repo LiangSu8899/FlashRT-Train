@@ -50,4 +50,5 @@ inline constexpr bool kOrderedSchedules = true;  // the ordered linears (kernels
 // kept probabilities read 1.36 / 1.55 / 1.23 TB/s at 2 / 3 / 4.
 inline constexpr int kWarpSoftmaxShortBlocks = 4;
 inline constexpr int kWarpSoftmaxShortBackwardBlocks = 3;
+inline constexpr bool kSumVectors = true;  // the bias and table sums (add_broadcast_rows_bf16 / _f32, add_rows_bias_bf16) 8 bf16 or 4 fp32 elements a thread where the shapes and alignment allow, or one an element: a launch choice, the same bits
 }  // namespace flashrt_train::target

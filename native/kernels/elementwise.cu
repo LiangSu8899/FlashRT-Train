@@ -1,5 +1,6 @@
 // Elementwise kernels: copies and strided row copies, casts, sums, activations, LoRA's joins, a sampler's step.
 #include "kernels/common.cuh"
+#include "targets/target.h"
 
 namespace flashrt_train::kernels {
 
@@ -478,7 +479,7 @@ void silu_f32(const float* in, float* out, int64_t n) { FRT_LAUNCH(k_silu<float>
 
 void add_broadcast_rows_bf16(const uint16_t* x, const uint16_t* table, uint16_t* out, int64_t rows, int64_t row_len,
                              int64_t dim) {
-  if (vectorizable<uint16_t>(row_len * dim, x, table, out)) {
+  if (target::kSumVectors && vectorizable<uint16_t>(row_len * dim, x, table, out)) {
     FRT_LAUNCH(k_add_broadcast_rows_vec<uint16_t>, rows * row_len * dim / 8, x, table, out, row_len * dim);
     return;
   }
@@ -488,7 +489,7 @@ void add_broadcast_rows_bf16(const uint16_t* x, const uint16_t* table, uint16_t*
 void exp_f32(const float* in, float* out, int64_t n) { FRT_LAUNCH(k_exp_f32, n, in, out); }
 
 void add_broadcast_rows_f32(const float* x, const float* table, float* out, int64_t rows, int64_t row_len, int64_t dim) {
-  if (vectorizable<float>(row_len * dim, x, table, out)) {
+  if (target::kSumVectors && vectorizable<float>(row_len * dim, x, table, out)) {
     FRT_LAUNCH(k_add_broadcast_rows_vec<float>, rows * row_len * dim / 4, x, table, out, row_len * dim);
     return;
   }
@@ -550,7 +551,7 @@ void gated_residual_bf16(const uint16_t* x, const uint16_t* y, const uint16_t* g
 }
 
 void add_rows_bias_bf16(const uint16_t* a, const uint16_t* b, const uint16_t* bias, uint16_t* out, int64_t rows, int64_t dim) {
-  if (vectorizable<uint16_t>(dim, a, b, bias, out)) {
+  if (target::kSumVectors && vectorizable<uint16_t>(dim, a, b, bias, out)) {
     FRT_LAUNCH(k_add_rows_bias_vec, rows * dim / 8, a, b, bias, out, dim);
     return;
   }
