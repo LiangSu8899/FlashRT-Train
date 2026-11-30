@@ -88,6 +88,7 @@ class FlashRTSampler:
         self._fe = self._cls(self.checkpoint_dir, num_views=self.cameras, chunk_size=self.horizon, num_steps=self.steps,
                              arithmetic="train_isomorphic", sde=True, denoise_trace=True,
                              isomorphic_prefix_rows=self.prefix_rows)
+        torch.cuda.empty_cache()  # the load's freed temporaries (about as much again as the weights) back to the device
         self._prompt = None  # the prompt the frontend holds
         self._calibrated = set()  # the prompts the frontend has run once (calibrate: buffers, graph)
         self._schedule = None  # the (times, a, b, sigma) the frontend holds
