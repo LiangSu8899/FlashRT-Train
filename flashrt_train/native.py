@@ -359,6 +359,8 @@ class Trainer:
         lib.frt_trainer_config_default(ctypes.byref(c))
         self._strings = [s.encode() for s in (model_path, profile, objective, adamw)]  # keep the bytes alive
         c.model_path, c.profile, c.objective, c.adamw = self._strings
+        if isinstance(frozen, str):
+            raise TypeError(f"frozen: a sequence of name fragments, not the string {frozen!r}")
         frozen_list = ",".join(frozen) if frozen else None
         for field, value in (("gemm_algo", gemm_algo), ("mlp_gate_up", mlp_gate_up), ("key_pitch", key_pitch),
                              ("attention_logits", attention_logits), ("frozen", frozen_list), ("adapter", adapter)):
