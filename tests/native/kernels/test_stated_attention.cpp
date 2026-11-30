@@ -260,9 +260,13 @@ void check(const Case& c, uint64_t seed, const std::string& name, Launch view = 
   };
   const auto q_pairs = HD == 256 ? interleave(q) : q, k_pairs = HD == 256 ? interleave(k) : k;
   size_t choices_differ = 0, pairs_differ = 0;
-  std::string choices;
+  std::string choices, unavailable;
   for (const Launch how : {Launch{false, 1, 32}, Launch{false, 1, 64}, Launch{false, 2, 0}, Launch{false, 3, 0}, Launch{false, 8, 0}, Launch{false, 0, 32},
                            Launch{false, 0, 64}, Launch{false, 2, 64}, Launch{false, 5, 64}}) {
+    if (!kernels::attention_stated_launch_available(HD, how.spread, how.block_rows, how.padded)) {  // clusters, or a block's shared memory
+      unavailable += " " + std::to_string(how.spread) + "x" + std::to_string(how.block_rows);
+      continue;
+    }
     choices_differ += run(c, q, k, v, how).out != got.out;
     if (HD == 256) {
       Launch paired = how;
@@ -271,7 +275,8 @@ void check(const Case& c, uint64_t seed, const std::string& name, Launch view = 
     }
     choices += " " + std::to_string(how.spread) + "x" + std::to_string(how.block_rows);
   }
-  expect(choices_differ == 0, name + ": the same bits for every launch choice (spread x block rows:" + choices + ")");
+  expect(choices_differ == 0, name + ": the same bits for every launch choice (spread x block rows:" + choices + ")" +
+                                (unavailable.empty() ? "" : "; not on this device:" + unavailable));
   if (HD == 256) expect(pairs_differ == 0, name + ": q and k stored as adjacent rotary pairs give the same bits, every launch choice");
   // what lies behind the valid keys does not matter
   auto k_dirty = k, v_dirty = v;
@@ -322,8 +327,10 @@ void walk_stash_checks() {
   const size_t qn = c.groups * c.rows * 256, kn = c.groups * c.keys * 256;
   const auto qa = normal_bf16(qn, 1.0f, 91), ka = normal_bf16(kn, 1.0f, 92), va = normal_bf16(kn, 1.0f, 93);
   const auto qb = normal_bf16(qn, 1.0f, 94), kb = normal_bf16(kn, 1.0f, 95), vb = normal_bf16(kn, 1.0f, 96);
+  // the walk of 64-row tiles, or where a block's shared memory is smaller the launch's own walk (32-row tiles)
+  const Launch walk256 = kernels::attention_stated_launch_available(256, 1, 64) ? Launch{false, 1, 64} : Launch{};
   const int64_t before = kernels::attention_stated_walk_recomputed();
-  const Result alone_a = run(c, qa, ka, va, Launch{false, 1, 64}), alone_b = run(c, qb, kb, vb, Launch{false, 1, 64});
+  const Result alone_a = run(c, qa, ka, va, walk256), alone_b = run(c, qb, kb, vb, walk256);
   expect(kernels::attention_stated_walk_recomputed() == before, "the walk of 256 columns is alone on its multiprocessor: it keeps its scores (nothing counted)");
   // both at once, each on its own stream
   const Dev<uint16_t> dqa(qa), dka(ka), dva(va), dqb(qb), dkb(kb), dvb(vb);
@@ -337,10 +344,10 @@ void walk_stash_checks() {
   for (int rep = 0; rep < 4; ++rep) {
     set_compute_stream(sa);
     kernels::attention_stated_bf16_view(dqa.ptr(), dka.ptr(), dva.ptr(), oa.ptr(), dc.ptr(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, scale, c.groups, 1,
-                                        c.rows, 256, q_group, kv_group, false, 1, 64);
+                                        c.rows, 256, q_group, kv_group, false, walk256.spread, walk256.block_rows);
     set_compute_stream(sb);
     kernels::attention_stated_bf16_view(dqb.ptr(), dkb.ptr(), dvb.ptr(), ob.ptr(), dc.ptr(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, scale, c.groups, 1,
-                                        c.rows, 256, q_group, kv_group, false, 1, 64);
+                                        c.rows, 256, q_group, kv_group, false, walk256.spread, walk256.block_rows);
   }
   set_compute_stream(was);
   cuda_synchronize();
@@ -368,7 +375,8 @@ int main() {
   check(Case{2, 4, 40, 72, 300, {300, 17}}, 61, "4 interleaved heads of 72, 40 rows");
   // the walk of one block a tile (the launch's choice for large launches), its own view: scores kept between its two
   // walks (700 keys, 6 segments) and taken again (1025 keys, more segments than it keeps)
-  check(Case{2, 1, 200, 256, 1100, {1025, 700}}, 71, "the walk: 200 rows over 1025 and 700 keys", Launch{true, 1, 64});
+  check(Case{2, 1, 200, 256, 1100, {1025, 700}}, 71, "the walk: 200 rows over 1025 and 700 keys",
+        kernels::attention_stated_launch_available(256, 1, 64) ? Launch{true, 1, 64} : Launch{true});
   walk_stash_checks();
   std::printf("controls over %zu rows (%zu with more than two segments): l as one chain over every chunk differs in %zu, with segments of 64 keys in %zu, "
               "the segments added pairwise in %zu, descending in %zu; bf16(e / l) differs in %zu weights; out from the A_j added pairwise differs in %zu "

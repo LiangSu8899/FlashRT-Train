@@ -59,18 +59,23 @@ __global__ void k_add_to_counts(const int32_t* in, int32_t* out, int32_t add, in
 
 namespace {
 
-// Whether this device runs the stated attention's kernels: thread block clusters (compute capability 9.0 or newer) and
-// shared_arith's shared memory a block (attention_detail::kSmemLimit, an H100's). Asked once a device.
+// Whether this device runs the stated attention's kernels: the launch's own choice at a head of 256 (a block a tile of
+// 32 rows where there are no thread block clusters) takes its shared memory a block. Asked once a device.
 bool stated_supported_on(int device, std::string* why) {
-  int major = 0, minor = 0, optin = 0;
-  cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
-  cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device);
-  cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
-  const bool ok = major >= 9 && static_cast<size_t>(optin) >= shared_arith::attention_detail::kSmemLimit;
+  int current = 0;
+  cudaGetDevice(&current);
+  if (current != device) cudaSetDevice(device);
+  const bool ok = shared_arith::attention_launch_available<256>(0, 0);
+  if (current != device) cudaSetDevice(current);
   if (!ok && why) {
-    *why = "the stated attention needs thread block clusters (compute capability 9.0 or newer) and " +
-           std::to_string(shared_arith::attention_detail::kSmemLimit / 1024) + " KiB of shared memory a block; this device has compute capability " +
-           std::to_string(major) + "." + std::to_string(minor) + " and " + std::to_string(optin / 1024) + " KiB";
+    int major = 0, minor = 0, optin = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device);
+    cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+    const size_t need = shared_arith::attention_detail::WalkPlan<256, shared_arith::kSegmentKeys, 2, 4, 1>::kBytes;
+    *why = "the stated attention needs " + std::to_string(need / 1024) + " KiB of shared memory a block (" +
+           std::to_string(shared_arith::kSegmentKeys) + " keys and values of 256 columns and 32 rows); this device (compute capability " +
+           std::to_string(major) + "." + std::to_string(minor) + ") has " + std::to_string(optin / 1024) + " KiB";
   }
   return ok;
 }
@@ -138,6 +143,13 @@ bool attention_stated_supported(std::string* why) {
     return false;
   }
   return stated_supported_on(device, why);
+}
+
+bool attention_stated_launch_available(int64_t head_dim, int spread, int block_rows, int padded_head_dim) {
+  // the kernels launch_stated takes for these columns
+  if (padded_head_dim == 64) return head_dim <= 64 && shared_arith::attention_launch_available<64>(spread, block_rows);
+  if (head_dim > 80) return head_dim <= 256 && shared_arith::attention_launch_available<256>(spread, block_rows);
+  return shared_arith::attention_launch_available<80>(spread, block_rows);
 }
 
 int64_t attention_stated_walk_recomputed() { return shared_arith::attention_walk_recomputed_launches(); }
