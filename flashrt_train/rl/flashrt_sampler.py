@@ -102,6 +102,7 @@ class FlashRTSampler:
             if prompt not in self._calibrated:
                 fe.calibrate([images])
                 self._calibrated.add(prompt)
+                torch.cuda.empty_cache()  # the calibration's temporaries, as after the load
         return fe
 
     def _images(self, observation):
