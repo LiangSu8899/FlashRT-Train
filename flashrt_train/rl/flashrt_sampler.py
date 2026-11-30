@@ -142,7 +142,8 @@ class FlashRTSampler:
     def load_weights(self, trainer) -> float:
         """The trainer's parameters as its forward reads them, into the frontend (FlashRT's in-place reload, which
         refuses to run on a failure part way). Frozen parameters are the checkpoint's; the trained ones are read from
-        the trainer. Returns the seconds the reloads took."""
+        the trainer. When they are all the action expert's, only the expert is reloaded (the rest is the checkpoint's
+        already). Returns the seconds the reloads took."""
         import torch
 
         current = {}
@@ -159,6 +160,14 @@ class FlashRTSampler:
         if foreign:
             raise NotImplementedError(f"FlashRT serves the checkpoint's parameters; the trainer trains {len(foreign)} that are not "
                                       f"in it (an adapter's: {foreign[:3]} ...)")
-        seconds = self._fe.reload_weights(weights)
+        # A policy training the action expert only (vision tower and language model frozen) hands FlashRT that
+        # expert, the frozen rest kept where it is; anything else takes the whole model.
+        expert = getattr(self._fe, "ACTION_EXPERT_NAMES", None)
+        wrap = "model." if any(k.startswith("model.paligemma_with_expert.") for k in weights) else ""
+        names = {wrap + name for name in expert} if expert is not None else None
+        if names is not None and set(current) <= names and names <= set(weights):
+            seconds = self._fe.reload_action_expert({name: weights[name] for name in names})
+        else:
+            seconds = self._fe.reload_weights(weights)
         self.weight_version += 1
         return seconds

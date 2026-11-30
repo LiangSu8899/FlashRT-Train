@@ -14,7 +14,7 @@ Checks (each prints PASS or FAIL; the last line is FLASHRT_SAMPLER PASS / FAIL):
     step), over observations with two prompts: every observation's actions and every step's state and velocity,
     FlashRT against the trainer; the critic's features from FlashRT's prefix; the trainer's schedule from FlashRT's
     prefix; the velocities at a trace state from each prefix's exported records (the update's replay);
-  * a trained parameter moved on the trainer and handed to FlashRT (load_weights): the chunks still equal, and differ
+  * every trained parameter moved on the trainer and handed to FlashRT (load_weights): the chunks still equal, and differ
     from the ones before the move (a control: the move reaches both sides).
 """
 
@@ -133,15 +133,17 @@ for k in sorted({0, S // 2, S - 1}):
 # a trained parameter moved, handed to FlashRT
 import torch  # noqa: E402
 
-target = next(p for p in trainer.params() if p.grad is not None and p.name.endswith("action_out_proj.weight"))
-dtype = {"f32": torch.float32, "bf16": torch.bfloat16}[target.dtype]
-value = torch.empty(target.shape, dtype=dtype, device="cuda")
-trainer.read_param(target.index, value)
-value.mul_(1.01)
-trainer.write_param(target.index, value)
+trained = [p for p in trainer.params() if p.grad is not None]
+for target in trained:
+    dtype = {"f32": torch.float32, "bf16": torch.bfloat16}[target.dtype]
+    value = torch.empty(target.shape, dtype=dtype, device="cuda")
+    trainer.read_param(target.index, value)
+    value.mul_(1.01)
+    trainer.write_param(target.index, value)
 trainer.synchronize()
 seconds = sampler.load_weights(trainer)
-after = decision(f"after {target.name} moved and was handed to FlashRT ({seconds:.2f} s)", one_stochastic_step(ode, sde, k), eps, noise)
+after = decision(f"after the {len(trained)} trained parameters moved and were handed to FlashRT ({seconds:.2f} s)",
+                 one_stochastic_step(ode, sde, k), eps, noise)
 expect(not np.array_equal(after, before), "control: the moved parameter changes the chunks on both sides")
 
 print("FLASHRT_SAMPLER " + ("PASS" if failures == 0 else "FAIL"), flush=True)

@@ -258,9 +258,12 @@ critic's features from it as from its own: during a rollout the trainer does
 not compute the prefix, and the records the update reads are what its own
 prefix would have left, so the contract below holds as with the trainer's own
 sampler. After every update the trained parameters go to FlashRT through its
-in-place reload. `tools/pi05/flashrt_sampler_check.py` checks a device and a
-FlashRT build: the chunks, the features, the trainer's schedule from FlashRT's
-prefix, the update's replay of the records, and all of it after a parameter
+in-place reload: when they are all the action expert's (the vision tower and
+the language model frozen) the expert alone is reloaded, a few tenths of a
+second on an A800 against about 2.4 s for the whole model.
+`tools/pi05/flashrt_sampler_check.py` checks a device and a FlashRT build: the
+chunks, the features, the trainer's schedule from FlashRT's prefix, the
+update's replay of the records, and all of it after every trained parameter
 moved and was handed over. FlashRT holds its own copy of the weights and a
 batch's buffers on the device (about 8 GB for a decision of 16 two-camera
 observations); each iteration's row reports the trainer's arena high-water
