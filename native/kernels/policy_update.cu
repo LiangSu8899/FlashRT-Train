@@ -65,6 +65,18 @@ __global__ void gather_rows_kernel(Word* dst, const Word* src, const int64_t* ro
   dst[i] = src[rows[row] * width + (i - row * width)];
 }
 
+// dst[r] = (rows[r] < split ? first[rows[r]] : second[rows[r] - split]), rows of `width` words.
+template <typename Word>
+__global__ void gather_rows_split_kernel(Word* dst, const Word* first, const Word* second, int64_t split, const int64_t* rows, int64_t width,
+                                         int64_t count) {
+  const int64_t i = index_of();
+  if (i >= count) return;
+  const int64_t row = i / width;
+  const int64_t r = rows[row];
+  const Word* src = r < split ? first + r * width : second + (r - split) * width;
+  dst[i] = src[i - row * width];
+}
+
 template <typename Word>
 __global__ void repeat_rows_kernel(Word* dst, const Word* src, int64_t repeat, int64_t width, int64_t count) {
   const int64_t i = index_of();
@@ -253,6 +265,21 @@ void gather_rows(void* dst, const void* src, const int64_t* rows, int64_t n, int
                                                                                n * width);
   }
   check_launch("gather_rows");
+}
+
+void gather_rows_split(void* dst, const void* first, const void* second, int64_t split, const int64_t* rows, int64_t n, int64_t width) {
+  if (n == 0 || width == 0) return;
+  if (aligned(dst, width, 16) && aligned(first, width, 16) && aligned(second, width, 16)) {
+    gather_rows_split_kernel<Word16><<<grid_for(n * (width / 16)), kThreads, 0, stream()>>>(
+        static_cast<Word16*>(dst), static_cast<const Word16*>(first), static_cast<const Word16*>(second), split, rows, width / 16, n * (width / 16));
+  } else if (aligned(dst, width, 4) && aligned(first, width, 4) && aligned(second, width, 4)) {
+    gather_rows_split_kernel<uint32_t><<<grid_for(n * (width / 4)), kThreads, 0, stream()>>>(
+        static_cast<uint32_t*>(dst), static_cast<const uint32_t*>(first), static_cast<const uint32_t*>(second), split, rows, width / 4, n * (width / 4));
+  } else {
+    gather_rows_split_kernel<uint8_t><<<grid_for(n * width), kThreads, 0, stream()>>>(
+        static_cast<uint8_t*>(dst), static_cast<const uint8_t*>(first), static_cast<const uint8_t*>(second), split, rows, width, n * width);
+  }
+  check_launch("gather_rows_split");
 }
 
 void repeat_rows(void* dst, const void* src, int64_t n, int64_t repeat, int64_t width) {

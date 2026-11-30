@@ -16,7 +16,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
-ABI_VERSION = 20
+ABI_VERSION = 21
 BF16, F32, I64 = 0, 1, 2
 _DTYPE_NAMES = {BF16: "bf16", F32: "f32", I64: "i64"}
 
@@ -201,6 +201,7 @@ def _load():
     lib.frt_copy.argtypes = [vp, vp, vp, u64]
     lib.frt_zero.argtypes = [vp, vp, u64]
     lib.frt_gather_rows.argtypes = [vp, vp, vp, vp, i64, u64]
+    lib.frt_gather_rows_split.argtypes = [vp, vp, vp, vp, i64, vp, i64, u64]
     lib.frt_scatter_rows.argtypes = [vp, vp, vp, vp, i64, u64]
     lib.frt_images_to_model.argtypes = [vp, vp, vp, i64, i64, i64]
     lib.frt_flow_log_prob.argtypes = [vp, vp, vp, vp, vp, vp, i64, i64, i64, vp, vp]
@@ -786,6 +787,12 @@ class Trainer:
 
     def zero(self, dst: Any, nbytes: int) -> None:
         self._check(self._lib.frt_zero(self._h, ctypes.c_void_p(_any_ptr(dst)), int(nbytes)))
+
+    def gather_rows_split(self, dst: Any, first: Any, second: Any, split: int, rows: Any, n: int, row_bytes: int) -> None:
+        """Rows of a store in two parts: dst[r] = rows[r] < split ? first[rows[r]] : second[rows[r] - split]; `rows`:
+        device int64 [n]; a part is device memory or page-locked host memory (read through the device's mapping)."""
+        self._check(self._lib.frt_gather_rows_split(self._h, _opt_ptr(dst), _opt_ptr(first), _opt_ptr(second), int(split), _opt_ptr(rows), int(n),
+                                                    int(row_bytes)))
 
     def gather_rows(self, dst: Any, src: Any, rows: Any, n: int, row_bytes: int) -> None:
         """dst[r] = src[rows[r]] for rows of `row_bytes` bytes; `rows`: device int64 [n]."""

@@ -1734,6 +1734,19 @@ int frt_gather_rows(frt_trainer* trainer, void* dst, const void* src, const int6
   }
 }
 
+int frt_gather_rows_split(frt_trainer* trainer, void* dst, const void* first, const void* second, int64_t split, const int64_t* rows, int64_t n,
+                          uint64_t row_bytes) {
+  if (!trainer || !dst || !first || !second || !rows || n < 0 || split < 0) return fail("trainer, dst, both parts and rows are required");
+  try {
+    trainer->make_current();
+    kernels::gather_rows_split(dst, first, second, split, rows, n, static_cast<int64_t>(row_bytes));
+    trainer->finish();
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
 int frt_scatter_rows(frt_trainer* trainer, void* dst, const void* src, const int64_t* rows, int64_t n, uint64_t row_bytes) {
   if (!trainer || !dst || !src || !rows || n < 0) return fail("trainer, dst, src and rows are required");
   try {

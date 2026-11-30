@@ -98,6 +98,8 @@ def parse():
     ap.add_argument("--records", default="device", choices=("device", "host"),
                     help="where the prefix records wait for the update: on the policy's device (a batch of them is picked without "
                          "leaving it), or in page-locked host memory when the device has no room for an iteration's records")
+    ap.add_argument("--records-device-gib", type=float, default=0.0,
+                    help="with --records host: this much of the records' store on the device (its first rows), the rest on the host")
     ap.add_argument("--full-records", action="store_true", help="keep the absent camera's columns in the stored records")
     ap.add_argument("--replay-check", type=int, default=1024, help="transitions the update's forward re-reads before the first step")
     ap.add_argument("--sampler", default="engine", choices=("engine", "flashrt"),
@@ -227,11 +229,13 @@ def run(args, link):
     values_of = value.values_of(value_head, trainer) if root else None
     records = Records(trainer.policy_record_bytes(), my_slots, horizon=policy.horizon, text_tokens=args.text_tokens,
                       absent_cameras=[2] if args.cameras == 3 else [], trainer=trainer, placement=args.records, full=args.full_records,
-                      layout=RecordLayout(cameras=args.cameras))
+                      layout=RecordLayout(cameras=args.cameras),
+                      device_bytes=int(args.records_device_gib * 2**30) if args.records == "host" else 0)
     if not args.full_records and not records.known_layout:
         say(f"records of {records.bytes} bytes are not the layout this package knows: stored whole", flush=True)
     say(f"prefix records: {records.bytes / 2**20:.1f} MiB each, {records.stored / 2**20:.1f} MiB stored"
-          f"{' (the absent camera left out)' if records.compact else ''}; room for {my_slots} on the {'device' if records.on_device else 'host'} "
+          f"{' (the absent camera left out)' if records.compact else ''}; room for {my_slots} on the "
+          f"{'device' if records.on_device else f'host ({records.device_rows} of them on the device)' if records.device_rows else 'host'} "
           f"({my_slots * records.stored / 2**30:.1f} GiB); simulators hold {resident_gib([p.pid for p in pool.procs]):.1f} GiB", flush=True)
     trained = [p for p in trainer.params() if p.grad is not None]
 

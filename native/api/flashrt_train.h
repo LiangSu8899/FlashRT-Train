@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define FRT_TRAIN_ABI_VERSION 20
+#define FRT_TRAIN_ABI_VERSION 21
 
 typedef struct frt_trainer frt_trainer;
 
@@ -322,6 +322,10 @@ int frt_zero(frt_trainer* trainer, void* dst, uint64_t nbytes);
 /* Rows of row_bytes bytes by index (rows: device int64 [n]): dst[r] = src[rows[r]], and dst[rows[r]] = src[r]. */
 int frt_gather_rows(frt_trainer* trainer, void* dst, const void* src, const int64_t* rows, int64_t n, uint64_t row_bytes);
 int frt_scatter_rows(frt_trainer* trainer, void* dst, const void* src, const int64_t* rows, int64_t n, uint64_t row_bytes);
+/* Rows of a store in two parts (rows [0, split) at first, the rest at second: device memory, or page-locked host memory the
+   device reads through its mapping): dst[r] = rows[r] < split ? first[rows[r]] : second[rows[r] - split]. */
+int frt_gather_rows_split(frt_trainer* trainer, void* dst, const void* first, const void* second, int64_t split, const int64_t* rows, int64_t n,
+                          uint64_t row_bytes);
 /* Camera views as the model's images: pixels uint8 [batch, height, width, 3] to bf16 [batch, 3, height, width],
    ((u * (1 / 255)) * 2) - 1 in fp32 (the reciprocal rounded to fp32 first), rounded to bf16. */
 int frt_images_to_model(frt_trainer* trainer, const uint8_t* pixels, void* images, int64_t batch, int64_t height, int64_t width);
