@@ -452,13 +452,13 @@ def run(args, link):
                            micro_batch=args.micro_batch,
                            clip=args.clip, value_clip=args.value_clip, huber_delta=args.huber_delta, ledger=ledger,
                            local_of=local_of if world > 1 else None, world=world)
-        t_sync = sampler.load_weights(trainer) if sampler is not None else 0.0  # the updated weights, to FlashRT
+        t_sync = sampler.load_weights(trainer) if sampler is not None else 0.0  # the updated weights, to FlashRT (reported apart)
         sums = link.gather({name: stats[name] for name in ("loss", "clipped", "kl")})
         if not root:
             continue
         for name in ("loss", "clipped", "kl"):  # sums over decisions: the ranks' parts added, step by step
             stats[name] = [sum(parts_of_step) for parts_of_step in zip(*(part[name] for part in sums))]
-        t_update = time.time() - t2
+        t_update = time.time() - t2 - t_sync
         if args.phases:
             row_phases["phases_update"] = report_phases(f"update phases, {len(stats['loss'])} optimizer steps", len(stats["loss"]), "step")
             row.update(row_phases)
