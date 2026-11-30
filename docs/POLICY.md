@@ -352,33 +352,33 @@ Reading:
 
 ### On an H100 (`cuda_sm90`)
 
-One H100 PCIe 80 GB, the engine at `5cf9830` built for `cuda_sm90` (the native pipeline's arithmetic, [EQUIVALENCE.md](EQUIVALENCE.md)), the same
-tools and settings as above, 2026-11-29; the machine and its caveats are in
+One H100 PCIe 80 GB, the engine at `e57af06` built for `cuda_sm90` (the native pipeline's arithmetic, [EQUIVALENCE.md](EQUIVALENCE.md)), the same
+tools and settings as above, 2026-11-30; the machine and its caveats are in
 [BENCHMARKS.md](BENCHMARKS.md) § 7. Data:
 [benchmarks/h100/policy.json](../benchmarks/h100/policy.json).
 
 | width | prefix | velocity step | rollout per sample | heuristic's algorithms | one fixed reference | update on the kept prefix, per transition |
 |---|---|---|---|---|---|---|
-| 1 | 21.6 ms | 3.07 ms | **52.3 ms** | 47.8 | 59.8 | |
-| 2 | 32.0 | 3.95 | **35.7** | 33.9 | 39.6 | |
-| 8 | 111.1 | 6.09 | **21.5** | 22.3 | 22.8 | 3.00 ms |
-| 32 | 457.7 | 11.99 | **18.1** | 18.5 | 18.2 | 1.62 |
-| 64 | 957.4 | 21.62 | **18.3** | 18.7 | 18.0 | 1.31 |
+| 1 | 20.9 ms | 2.66 ms | **47.4 ms** | 42.3 | 54.2 | |
+| 2 | 31.7 | 3.43 | **33.0** | 31.6 | 37.2 | |
+| 8 | 108.7 | 5.74 | **20.8** | 21.2 | 21.8 | 2.61 ms |
+| 32 | 452.8 | 10.72 | **17.5** | 17.6 | 17.2 | 1.30 |
+| 64 | 934.7 | 17.85 | **17.4** | 17.6 | 16.9 | 1.11 |
 
-With a LoRA adapter over the action expert: rollout 23.0 / 19.0 / 18.9 ms per
-sample at width 8 / 32 / 64, update 3.33 / 1.65 / 1.35 ms per transition. Ten
-velocity steps as a graph: 31.5 → 25.0 ms at width 1, 53.2 → 45.9 at 8,
-111.8 → 106.7 at 32.
+With a LoRA adapter over the action expert: rollout 22.0 / 18.1 / 18.1 ms per
+sample at width 8 / 32 / 64, update 2.90 / 1.58 / 1.19 ms per transition. Ten
+velocity steps as a graph: 20.7 → 17.1 ms at width 1, 40.3 → 35.5 at 8,
+84.6 → 80.8 at 32.
 
 The loop next to the host's (rollout per sample; one update on the kept
 prefix; one with the prefix recomputed):
 
 | width / minibatch | engine | openpi PyTorch | engine vs host |
 |---|---|---|---|
-| 8 / 4 | 21.9 ms; 23.1 ms; 93.1 ms | 47.4; 136.9; 242.1 | 2.16×; 5.93×; 2.60× |
-| 32 / 8 | 18.9; 27.1; 150.9 | 31.2; 136.3; 308.6 | 1.65×; 5.03×; 2.05× |
-| 32 / 32 | 18.6; 48.9; 548.1 | 31.1; 135.8; 785.9 | 1.67×; 2.78×; 1.43× |
-| 64 / 64 | 18.4; 84.0; 1123.5 | 30.3; 170.7; 1516.0 | 1.65×; 2.03×; 1.35× |
+| 8 / 4 | 20.0 ms; 21.9 ms; 89.7 ms | 47.4; 136.9; 242.1 | 2.37×; 6.25×; 2.70× |
+| 32 / 8 | 17.3; 25.3; 146.5 | 31.2; 136.3; 308.6 | 1.81×; 5.39×; 2.11× |
+| 32 / 32 | 17.5; 44.2; 531.2 | 31.1; 135.8; 785.9 | 1.77×; 3.07×; 1.48× |
+| 64 / 64 | 17.3; 73.4; 1085.9 | 30.3; 170.7; 1516.0 | 1.75×; 2.33×; 1.40× |
 
 The host's columns are the readings of the earlier window (the same tools,
 the same day); the engine's are one reading of this build.
@@ -392,16 +392,15 @@ training step at batch 64 inside the tool's 24 GiB arena, where the engine
 recomputes most of what it would keep; the kept-prefix update is the loop's.
 
 The loop's pieces as the LIBERO example runs them (`tools/pi05/policy_bench.py`,
-micro-batches of 64): a decision at width 32 is 316.7 ms, 9.9 ms per
-environment; a micro-batch is 30.4 ms, 0.48 ms per transition. At width 64 a
-decision is 615 ms, at width 8 92 ms. These are slower than in the arithmetic
-of `cuda_sm80` on this card (the update by about half): the stated attention's
-backward over the kept prefix keys is the cost, and it is the next work on
-this target.
+micro-batches of 64): a decision at width 32 is 293.1 ms, 9.2 ms per
+environment; a micro-batch is 24.5 ms, 0.38 ms per transition. At width 64 a
+decision is 578 ms, at width 8 85 ms. Against the arithmetic of `cuda_sm80` on
+the same build, interleaved in one session, a decision is 3% faster (292.5
+against 302.2 and 302.6 ms) and a micro-batch 3% slower (24.6 against 23.9).
 
 FlashRT's own H100 pipeline in its `train_isomorphic` arithmetic computes
 these rollouts bit for bit, the stochastic sampler's trace included: a call
-is 25.4 ms at three views and horizon 50 (23.7 ms in its
+is 25.7 ms at three views and horizon 50 (24.1 ms in its
 deploy arithmetic), so a rollout served at that speed is the one the update
 recomputes.
 

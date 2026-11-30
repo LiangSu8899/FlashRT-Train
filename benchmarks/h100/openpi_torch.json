@@ -1,7 +1,7 @@
 {
  "title": "π0.5 training step, H100 PCIe 80GB, one GPU: openpi PyTorch host vs FlashRT-Train",
  "subtitle": "same window, interleaved, two rounds, medians of 6 steps; host TF32 on, foreach AdamW; engine openpi_bf16 profile, auto activation budget, target cuda_sm90",
- "receipt": "H100 PCIe 80 GB (114 multiprocessors, 310 W power limit), driver 595.112.07, CUDA toolkit 13.2 (nvcc 13.2.86, cuBLAS 13.3), g++ 13.3; engine at 5cf9830 built for cuda_sm90 (the native pipeline's arithmetic, openpi_bf16, gemm_algo invariant);  openpi 215abfb, torch 2.7.1+cu126; 2026-11-29; the machine is shared: a container of about 15 cores on a 128-core host whose load average was 8 to 27 during the readings, which the host's small-batch steps follow (they are CPU-bound) and the engine's do not",
+ "receipt": "H100 PCIe 80 GB (114 multiprocessors, 310 W power limit), driver 595.112.07, CUDA toolkit 13.2 (nvcc 13.2.86, cuBLAS 13.3), g++ 13.3; engine at e57af06 built for cuda_sm90 (the native pipeline's arithmetic, openpi_bf16, gemm_algo invariant);  openpi 215abfb, torch 2.7.1+cu126; 2026-11-29; the machine is shared: a container of about 15 cores on a 128-core host whose load average was 8 to 27 during the readings, which the host's small-batch steps follow (they are CPU-bound) and the engine's do not",
  "labels": {
   "host_ckpt": "openpi PyTorch, gradient checkpointing on (its training form)",
   "host_nockpt": "openpi PyTorch, gradient checkpointing off",
@@ -43,20 +43,30 @@
   ],
   "engine": [
    [
-    106.6
+    105.9
    ],
    [
-    260.5
+    245.1
    ],
    [
-    470.8
+    434.0
    ]
   ],
   "engine_sm80_arithmetic": [
-   96.2,
-   243.7,
-   436.1
-  ]
+   [
+    96.5,
+    97.3
+   ],
+   [
+    244.1,
+    244.2
+   ],
+   [
+    437.5,
+    438.5
+   ]
+  ],
+  "engine_sm80_arithmetic_note": "the same build with every alignment setting off and the backward's keys exact, interleaved with the default (105.5 / 244.1 / 433.6 in that session)"
  },
  "engine_parts_ms": {
   "batch": [
@@ -65,33 +75,33 @@
    8
   ],
   "forward": [
-   27.4,
-   66.2,
-   126.8
+   28.0,
+   64.9,
+   122.2
   ],
   "backward": [
-   48.4,
-   162.9,
-   312.1
+   46.9,
+   147.9,
+   280.5
   ],
   "clip": [
    3.6,
-   3.6,
+   3.7,
    3.7
   ],
   "adamw": [
-   27.4,
-   27.8,
-   27.9
+   27.5,
+   28.2,
+   28.0
   ]
  },
  "engine_batch_32_ms": [
-  1746.7
+  1644.6
  ],
  "host_peak_gib": [
   32.19,
   32.19,
   32.21
  ],
- "note": "engine columns: one reading of 5cf9830 (cuda_sm90 with the native pipeline's arithmetic), 2026-11-29; host columns: the earlier window of the same day"
+ "note": "engine columns: one reading of e57af06 (cuda_sm90 with the native pipeline's arithmetic, the backward's keys padded), 2026-11-30; host columns: the earlier window of 2026-11-29"
 }

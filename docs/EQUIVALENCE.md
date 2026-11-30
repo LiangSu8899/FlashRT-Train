@@ -265,8 +265,8 @@ cuBLASLt's unaligned kernels. `FRT_TRAIN_BACKWARD_KEYS=padded` (the cuda_sm90
 default) copies a sample's keys and values into rows of the pitch with zero rows
 behind and takes the four products over the pitch, dK and dV copied back: the
 padding rows multiply exact zeros, but the products' algorithms are other ones,
-so the gradients' bits change and the forward's do not (Tier 2, assessed at the
-sigma level). `exact` restores the forward's extent and the earlier digests. On
+so the gradients' bits change and the forward's do not (Tier 2: on an H100 within
+the host's own perturbation, "The aligned arithmetic of `cuda_sm90`" below). `exact` restores the forward's extent and the earlier digests. On
 an H100 at batch 8 P^T dO and dS^T Q go from 891 to 122 us each and dO V^T with
 dS K from 658 to 271 us together: the step 470.4 -> 449.4 ms (1745.0 -> 1681.1 ms
 at batch 32).
@@ -491,11 +491,16 @@ host's own one-code draws beside the engine; sigma as defined above):
 |---|---|---|---|---|---|
 | seed 1234, every setting off | 0.47 / 0.89 / 1.30 | 0.95 | 0.63 | 1.01 | 0 |
 | seed 1234, the aligned arithmetic | 0.54 / 0.91 / 1.19 | 0.70 | 0.80 | 0.99 | 0 |
+| seed 1234, the `cuda_sm90` default (the aligned arithmetic, the backward's keys padded) | 0.54 / 0.90 / 1.39 | 0.70 | 0.81 | 0.99 | 0 |
 | seed 2025, every setting off | 0.46 / 0.84 / 1.50 | 0.93 | 0.74 | 1.01 | 0 |
 | seed 2025, the aligned arithmetic | 0.35 / 0.83 / 1.23 | 0.68 | 0.79 | 0.99 | 0 |
+| seed 2025, the `cuda_sm90` default (the aligned arithmetic, the backward's keys padded) | 0.35 / 0.80 / 1.17 | 0.69 | 0.79 | 0.99 | 0 |
 
 The aligned arithmetic sits within the host's own perturbation, as the
-host's arithmetic does: a step-level difference of the same class.
+host's arithmetic does: a step-level difference of the same class. The
+backward's padded keys (`FRT_TRAIN_BACKWARD_KEYS`, above) change the
+gradients' bits and not the forward's, so the rollout stays the pipeline's;
+with them the step reads the same against the host.
 
 The `openpi_jax` precision profile (the JAX host's arithmetic) keeps the
 adaptive norms' dense layers in bf16; the ordered time path is defined over

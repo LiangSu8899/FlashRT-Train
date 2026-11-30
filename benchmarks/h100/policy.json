@@ -1,6 +1,6 @@
 {
  "title": "On-policy improvement of π0.5 on an H100 PCIe 80GB: rollout, replay and update on one arithmetic",
- "receipt": "H100 PCIe 80 GB (114 multiprocessors, 310 W power limit), driver 595.112.07, CUDA toolkit 13.2 (nvcc 13.2.86, cuBLAS 13.3), g++ 13.3; the hosts read beside the engine of that day (a build since superseded; the engine's readings here are 5cf9830's, see note) built for cuda_sm90 (openpi_bf16, gemm_algo invariant, reference width 8 samples); openpi 215abfb, torch 2.7.1+cu126; 2026-11-29; the machine is shared: a container of about 15 cores on a 128-core host whose load average was 8 to 27 during the readings, which the host's small-batch steps follow (they are CPU-bound) and the engine's do not; synthetic observations, ten steps, sigma 0.1; the action expert training (frozen paligemma.) unless stated",
+ "receipt": "H100 PCIe 80 GB (114 multiprocessors, 310 W power limit), driver 595.112.07, CUDA toolkit 13.2 (nvcc 13.2.86, cuBLAS 13.3), g++ 13.3; the hosts read beside the engine of that day (a build since superseded; the engine's readings here are e57af06's, see note) built for cuda_sm90 (openpi_bf16, gemm_algo invariant, reference width 8 samples); openpi 215abfb, torch 2.7.1+cu126; 2026-11-29; the machine is shared: a container of about 15 cores on a 128-core host whose load average was 8 to 27 during the readings, which the host's small-batch steps follow (they are CPU-bound) and the engine's do not; synthetic observations, ten steps, sigma 0.1; the action expert training (frozen paligemma.) unless stated",
  "rollout_by_width": {
   "width": [
    1,
@@ -12,74 +12,74 @@
   "reference": "width 8 samples (rows floor 32); strided-batch products at 256 rows; the fixed reference 2048 rows, batch 8",
   "note": "three passes of the invariant form; the first is listed, the others under passes",
   "prefix_ms": [
-   21.6,
-   32.0,
-   111.1,
-   457.7,
-   957.4
+   20.9,
+   31.7,
+   108.7,
+   452.8,
+   934.7
   ],
   "velocity_ms_per_step": [
-   3.07,
-   3.95,
-   6.09,
-   11.99,
-   21.62
+   2.66,
+   3.43,
+   5.74,
+   10.72,
+   17.85
   ],
   "rollout_ms_per_sample": [
-   52.29,
-   35.73,
-   21.5,
-   18.05,
-   18.34
+   47.44,
+   33.01,
+   20.76,
+   17.5,
+   17.39
   ],
   "passes_rollout_ms_per_sample": {
    "1": [
-    52.29
+    47.44
    ],
    "2": [
-    35.73
+    33.01
    ],
    "8": [
-    21.5
+    20.76
    ],
    "32": [
-    18.05
+    17.5
    ],
    "64": [
-    18.34
+    17.39
    ]
   },
   "heuristic_rollout_ms_per_sample": [
-   47.82,
-   33.85,
-   22.31,
-   18.51,
-   18.71
+   42.28,
+   31.55,
+   21.19,
+   17.59,
+   17.55
   ],
   "fixed_reference_rollout_ms_per_sample": [
-   59.81,
-   39.56,
-   22.79,
-   18.2,
-   18.04
+   54.17,
+   37.24,
+   21.82,
+   17.18,
+   16.93
   ],
   "kept_prefix_update_ms_per_transition": {
-   "4": 4.52,
-   "8": 3.0,
-   "32": 1.62,
-   "64": 1.31
+   "4": 4.02,
+   "8": 2.61,
+   "32": 1.3,
+   "64": 1.11
   },
   "lora_rollout_ms_per_sample": {
-   "8": 22.97,
-   "32": 19.0,
-   "64": 18.85
+   "8": 21.98,
+   "32": 18.11,
+   "64": 18.06
   },
   "lora_kept_prefix_update_ms_per_transition": {
-   "8": 3.33,
-   "32": 1.65,
-   "64": 1.35
+   "8": 2.9,
+   "32": 1.58,
+   "64": 1.19
   },
-  "ten_training_forwards_over_rollout_width_8": 8.2
+  "ten_training_forwards_over_rollout_width_8": 7.5
  },
  "loop": [
   {
@@ -87,16 +87,16 @@
    "minibatch": 4,
    "engine": {
     "rollout_ms_per_sample": [
-     21.92,
-     21.75
+     20.02,
+     19.97
     ],
     "replay_differing": [
      0,
      0
     ],
     "elements": 115200,
-    "update_kept_ms": 23.1,
-    "update_recomputed_ms": 93.1
+    "update_kept_ms": 21.9,
+    "update_recomputed_ms": 89.7
    },
    "host": {
     "rollout_ms_per_sample": [
@@ -117,16 +117,16 @@
    "minibatch": 8,
    "engine": {
     "rollout_ms_per_sample": [
-     18.85,
-     18.88
+     17.3,
+     17.43
     ],
     "replay_differing": [
      0,
      0
     ],
     "elements": 460800,
-    "update_kept_ms": 27.1,
-    "update_recomputed_ms": 150.9
+    "update_kept_ms": 25.3,
+    "update_recomputed_ms": 146.5
    },
    "host": {
     "rollout_ms_per_sample": [
@@ -147,16 +147,16 @@
    "minibatch": 32,
    "engine": {
     "rollout_ms_per_sample": [
-     18.59,
-     18.67
+     17.53,
+     17.4
     ],
     "replay_differing": [
      0,
      0
     ],
     "elements": 460800,
-    "update_kept_ms": 48.9,
-    "update_recomputed_ms": 548.1
+    "update_kept_ms": 44.2,
+    "update_recomputed_ms": 531.2
    },
    "host": {
     "rollout_ms_per_sample": [
@@ -177,16 +177,16 @@
    "minibatch": 64,
    "engine": {
     "rollout_ms_per_sample": [
-     18.42,
-     18.48
+     17.3,
+     17.16
     ],
     "replay_differing": [
      0,
      0
     ],
     "elements": 921600,
-    "update_kept_ms": 84.0,
-    "update_recomputed_ms": 1123.5
+    "update_kept_ms": 73.4,
+    "update_recomputed_ms": 1085.9
    },
    "host": {
     "rollout_ms_per_sample": [
@@ -207,8 +207,13 @@
    "minibatch": 32,
    "form": "lora",
    "engine": {
-    "update_kept_ms": 46.4,
-    "update_recomputed_ms": 547.0
+    "update_kept_ms": 42.1,
+    "update_recomputed_ms": 529.3,
+    "replay_differing": [
+     0,
+     0
+    ],
+    "elements": 460800
    }
   }
  ],
@@ -244,16 +249,16 @@
    32
   ],
   "expert_eager_ms": [
-   31.5,
-   37.9,
-   53.2,
-   111.8
+   20.7,
+   27.4,
+   40.3,
+   84.6
   ],
   "expert_graph_ms": [
-   25.0,
-   31.5,
-   45.9,
-   106.7
+   17.1,
+   23.3,
+   35.5,
+   80.8
   ],
   "lora_width": [
    1,
@@ -261,14 +266,14 @@
    32
   ],
   "lora_eager_ms": [
-   39.8,
-   63.3,
-   127.3
+   32.0,
+   51.9,
+   109.3
   ],
   "lora_graph_ms": [
-   31.4,
-   53.6,
-   120.4
+   23.2,
+   44.6,
+   105.4
   ]
  },
  "loop_pieces": {
@@ -279,28 +284,44 @@
    64
   ],
   "decision_ms": [
-   91.67,
-   316.73,
-   615.06
+   84.7,
+   293.13,
+   577.67
   ],
   "micro_batch_64": {
    "total_ms": [
-    17.86,
-    30.4,
-    30.48
+    15.5,
+    24.51,
+    24.5
    ]
+  },
+  "sm80_arithmetic_width_32": {
+   "decision_ms": [
+    302.21,
+    302.59
+   ],
+   "micro_batch_ms": [
+    23.86,
+    23.95
+   ],
+   "default_between": {
+    "decision_ms": 292.47,
+    "micro_batch_ms": 24.57
+   },
+   "note": "the same build, every alignment setting off and the backward's keys exact, interleaved with the default in one session"
   }
  },
- "note": "engine columns: one reading of 5cf9830 (cuda_sm90 with the native pipeline's arithmetic), 2026-11-29; host columns: the earlier window of the same day",
+ "note": "engine columns: one reading of e57af06 (cuda_sm90 with the native pipeline's arithmetic, the backward's keys padded), 2026-11-30; host columns: the earlier window of 2026-11-29",
  "native_pipeline_train_isomorphic": {
-  "note": "FlashRT's SM90 binding in arithmetic train_isomorphic, three views, horizon 50 / two views, horizon 10: whole call p50 ms; its rollouts and the stochastic sampler's trace are this engine's bit for bit",
+  "note": "FlashRT's SM90 binding in arithmetic train_isomorphic, three views, horizon 50 / two views, horizon 10: whole call p50 ms; its rollouts and the stochastic sampler's trace are this engine's bit for bit (FlashRT 2961cec8, two rounds, the median of each)",
   "call_ms": [
-   25.4,
-   21.5
+   25.7,
+   20.8
   ],
   "deploy_call_ms": [
-   23.7,
-   19.0
+   24.1,
+   19.2
   ]
- }
+ },
+ "gradient_cosine_engine_vs_host_autograd_note": "read at 5cf9830 (the earlier window); not read again"
 }

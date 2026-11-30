@@ -1,6 +1,6 @@
 {
  "title": "π0.5 training step, H100 PCIe 80GB, one GPU: LeRobot host in its training forms vs FlashRT-Train",
- "receipt": "2026-11-29, the hosts read beside the engine of that day (a build since superseded; the engine's readings here are 5cf9830's, see note) built for cuda_sm90 (openpi_bf16, foreach, auto activation budget); LeRobot 3f797de, transformers 5.16.1, peft 0.21.2, torch 2.7.1+cu128; CUDA toolkit 13.2; order per round: engine -> bf16 -> bf16+checkpointing -> engine -> engine LoRA -> LeRobot LoRA -> engine frozen PaliGemma -> LeRobot train_expert_only -> engine frozen tower -> LeRobot freeze_vision_encoder, two rounds; then the other forms once; engine again at the end",
+ "receipt": "2026-11-29, the hosts read beside the engine of that day (a build since superseded; the engine's readings here are e57af06's, see note) built for cuda_sm90 (openpi_bf16, foreach, auto activation budget); LeRobot 3f797de, transformers 5.16.1, peft 0.21.2, torch 2.7.1+cu128; CUDA toolkit 13.2; order per round: engine -> bf16 -> bf16+checkpointing -> engine -> engine LoRA -> LeRobot LoRA -> engine frozen PaliGemma -> LeRobot train_expert_only -> engine frozen tower -> LeRobot freeze_vision_encoder, two rounds; then the other forms once; engine again at the end",
  "step_ms": {
   "batch": [
    1,
@@ -9,13 +9,13 @@
   ],
   "engine": [
    [
-    106.6
+    105.9
    ],
    [
-    260.5
+    245.1
    ],
    [
-    470.8
+    434.0
    ]
   ],
   "lerobot_bf16": [
@@ -105,35 +105,35 @@
   ],
   "engine_lora": [
    [
-    35.8
+    35.2
    ],
    [
-    80.3
+    78.8
    ],
    [
-    144.7
+    140.9
    ]
   ],
   "engine_frozen_paligemma": [
    [
-    39.3
+    40.0
    ],
    [
-    84.6
+    83.4
    ],
    [
-    147.3
+    142.4
    ]
   ],
   "engine_frozen_vision_tower": [
    [
-    91.4
+    90.6
    ],
    [
-    225.4
+    209.2
    ],
    [
-    405.3
+    382.6
    ]
   ]
  },
@@ -191,5 +191,5 @@
   "LeRobot's bf16 form keeps the SigLIP tower and the multi-modal projector in fp32 (533.6 M of 4143.4 M parameters); the engine is in the openpi form, bf16 there",
   "checkpoint: lerobot/pi05_base; 812 of 812 tensors placed after remapping the vision tower's key prefix, the tied embedding read through lm_head"
  ],
- "note": "engine columns: one reading of 5cf9830 (cuda_sm90 with the native pipeline's arithmetic), 2026-11-29; host columns: the earlier window of the same day"
+ "note": "engine columns: one reading of e57af06 (cuda_sm90 with the native pipeline's arithmetic, the backward's keys padded), 2026-11-30; host columns: the earlier window of 2026-11-29"
 }
