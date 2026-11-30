@@ -1,17 +1,17 @@
-"""The rollout's chunks from FlashRT's Pi0.5 pipeline, in the arithmetic the trainer computes.
+"""A decision's prefix and chunks from FlashRT's Pi0.5 pipeline, in the arithmetic the trainer computes.
 
 FlashRT (https://github.com/flashrt-project/FlashRT) serves Pi0.5 with an arithmetic option. In
-``arithmetic="train_isomorphic"`` it computes the arithmetic of FlashRT-Train's aligned settings, so a chunk it
-samples from an observation, a prompt, a noise and a schedule is the chunk the trainer's policy schedule samples from
-them, bit for bit, and so is its trace: every step's state and velocity. The collector takes the chunk and the trace
-from here and everything else from the trainer: the prefix the update reads (its records, the critic's features) is
-the trainer's own, computed from the same observation.
+``arithmetic="train_isomorphic"`` it computes the arithmetic of FlashRT-Train's aligned settings, and its batched pass
+(``infer_isomorphic_batch``) computes a decision's observations in the trainer's prefix layout: the chunk it samples
+from an observation, a prompt, a noise and a schedule is the chunk the trainer's policy schedule samples from them,
+bit for bit, and so is its trace (every step's state and velocity) and its prefix (every layer's keys and values, the
+last layer's input). The prefix is handed to the trainer (``Trainer.policy_prefix_given``), which builds the masks'
+tables and the critic's features from it as from its own: the trainer does not compute the prefix during a rollout,
+and what it keeps (the records the update reads, the features) is what its own prefix would have left.
 
 The trainer has to compute FlashRT's arithmetic: FlashRT-Train's ``cuda_sm90`` target does by default; on other
 targets the aligned settings are switched on (``ALIGNED_SETTINGS``, set in the environment before the trainer is
-made). ``flashrt_train.rl.flashrt_sampler.check`` (tools/pi05/flashrt_sampler_check.py) confirms it on a device.
-
-FlashRT's train_isomorphic mode serves one observation a call, so a decision of n environments is n calls.
+made). tools/pi05/flashrt_sampler_check.py confirms it on a device.
 """
 
 from __future__ import annotations
@@ -65,76 +65,79 @@ class _Weights(Mapping):
 
 
 class FlashRTSampler:
-    """Chunks and traces from FlashRT's routed Pi0.5 binding in its train_isomorphic arithmetic.
+    """A decision's chunks, traces and prefix from FlashRT's routed Pi0.5 binding, batched, in its train_isomorphic
+    arithmetic.
 
     `checkpoint_dir`: the checkpoint the trainer was made from (FlashRT reads it the same way). `cameras` views,
-    `horizon` actions a chunk, `steps` denoising steps, as the trainer's policy. `prefix_rows`: the trainer's prefix
-    rows a sample (Trainer.prefix_len(): its image rows and text token slots), where FlashRT picks the prefix GEMMs'
-    algorithms at the trainer's row counts. `view_keys`: an observation's images.
+    `horizon` actions a chunk, `steps` denoising steps, `text_tokens` text slots, as the trainer's policy (a camera
+    slot for each view). `prefix_rows`: the trainer's prefix rows a sample (Trainer.prefix_len()). `batch`: the most
+    observations a decision serves (FlashRT's graph is built for it; a decision of fewer fills it). `view_keys`: an
+    observation's images.
     """
 
-    def __init__(self, checkpoint_dir, *, horizon: int, steps: int, prefix_rows: int, cameras: int = 2,
-                 action_dim: int = 32, view_keys=("image", "wrist_image")):
+    def __init__(self, checkpoint_dir, *, horizon: int, steps: int, prefix_rows: int, text_tokens: int, batch: int,
+                 cameras: int = 2, action_dim: int = 32, view_keys=("image", "wrist_image")):
         from flash_rt.hardware import detect_arch, resolve_pipeline_class
 
+        if len(tuple(view_keys)) != cameras:
+            raise ValueError(f"{cameras} camera slots for {len(tuple(view_keys))} views: FlashRT's batched prefix takes a view "
+                             "in every slot")
+        if prefix_rows != cameras * 256 + text_tokens:
+            raise ValueError(f"prefix_rows {prefix_rows}: the trainer's layout is {cameras} cameras of 256 rows and {text_tokens} "
+                             "text slots")
         self.checkpoint_dir = pathlib.Path(checkpoint_dir)
         self.horizon, self.steps, self.cameras, self.action_dim = horizon, steps, cameras, action_dim
-        self.prefix_rows = int(prefix_rows)
-        self.view_keys = tuple(view_keys)[:cameras]
+        self.prefix_rows, self.text_tokens, self.batch = int(prefix_rows), int(text_tokens), int(batch)
+        self.view_keys = tuple(view_keys)
         self._cls = resolve_pipeline_class("pi05", "torch", detect_arch())
-        # One frontend, FlashRT's schedule sampler: every schedule is the trainer's (times, a, b, sigma), a deterministic
-        # one with sigma and the step noise zero, so the times are the schedule's own and not FlashRT's. Made here, so
-        # its weights are on the device before the caller sizes what else it keeps there.
+        # FlashRT's schedule sampler: every schedule is the trainer's (times, a, b, sigma), a deterministic one with sigma
+        # and the step noise zero. Made here, so its weights are on the device before the caller sizes what else it
+        # keeps there.
         self._fe = self._cls(self.checkpoint_dir, num_views=self.cameras, chunk_size=self.horizon, num_steps=self.steps,
                              arithmetic="train_isomorphic", sde=True, denoise_trace=True,
                              isomorphic_prefix_rows=self.prefix_rows)
+        self._fe.set_isomorphic_batch_size(self.batch)
         torch.cuda.empty_cache()  # the load's freed temporaries (about as much again as the weights) back to the device
-        self._prompt = None  # the prompt the frontend holds
-        self._calibrated = set()  # the prompts the frontend has run once (calibrate: buffers, graph)
         self._schedule = None  # the (times, a, b, sigma) the frontend holds
+        self._served = 0       # observations of the last call
         self.weight_version = 0
-
-    def _frontend(self, prompt: str, images):
-        fe = self._fe
-        if self._prompt != prompt:
-            fe.set_prompt(prompt)
-            self._prompt = prompt
-            if prompt not in self._calibrated:
-                fe.calibrate([images])
-                self._calibrated.add(prompt)
-                torch.cuda.empty_cache()  # the calibration's temporaries, as after the load
-        return fe
-
-    def _images(self, observation):
-        return {"images": [np.ascontiguousarray(observation[k], dtype=np.uint8) for k in self.view_keys]}
 
     def sample(self, observations, prompts, noise, schedule, step_noise=None):
         """One chunk per observation: (actions [n, horizon, action_dim], trace x [steps, n, horizon, action_dim],
-        trace v, same shape), FP32 on the host. `noise` [n, horizon, action_dim]; `schedule` (times, a, b, sigma), sigma
-        None for the deterministic sampler; `step_noise` [steps, n, horizon, action_dim] where sigma is given."""
+        trace v, same shape), FP32 host arrays valid until the next call. `noise` [n, horizon, action_dim]; `schedule`
+        (times, a, b, sigma), sigma None for the deterministic sampler; `step_noise` [steps, n, horizon, action_dim]
+        where sigma is given. The call's prefix is then `hand_over`'s."""
+        n = len(observations)
+        if n > self.batch:
+            raise ValueError(f"{n} observations: the sampler was made for at most {self.batch}")
         times, a, b, sigma = schedule
         if sigma is None:
             sigma = np.zeros(len(times), np.float32)
             step_noise = None
-        n = len(observations)
-        actions = np.empty((n, self.horizon, self.action_dim), np.float32)
-        tx = np.empty((self.steps, n, self.horizon, self.action_dim), np.float32)
-        tv = np.empty_like(tx)
-        zeros = np.zeros((self.steps, self.horizon, self.action_dim), np.float32)
-        for j, (observation, prompt) in enumerate(zip(observations, prompts)):
-            images = self._images(observation)
-            fe = self._frontend(prompt, images)
-            key = tuple(np.asarray(v, np.float32).tobytes() for v in (times, a, b, sigma))
-            if self._schedule != key:
-                fe.set_sampler_schedule(np.asarray(times, np.float32), np.asarray(a, np.float32), np.asarray(b, np.float32),
-                                        np.asarray(sigma, np.float32))
-                self._schedule = key
-            eps = zeros if step_noise is None else np.ascontiguousarray(step_noise[:, j], dtype=np.float32)
-            result = fe.infer(images, noise=np.ascontiguousarray(noise[j], dtype=np.float32), step_noise=eps)
-            actions[j] = fe.raw_actions()
-            tx[:, j] = result["denoise_trace"]["x"]
-            tv[:, j] = result["denoise_trace"]["v"]
+        key = tuple(np.asarray(v, np.float32).tobytes() for v in (times, a, b, sigma))
+        if self._schedule != key:
+            self._fe.set_sampler_schedule(np.asarray(times, np.float32), np.asarray(a, np.float32), np.asarray(b, np.float32),
+                                          np.asarray(sigma, np.float32))
+            self._schedule = key
+        eps = (np.zeros((self.steps, n, self.horizon, self.action_dim), np.float32) if step_noise is None
+               else np.ascontiguousarray(step_noise, dtype=np.float32))
+        images = [[np.ascontiguousarray(o[k], dtype=np.uint8) for k in self.view_keys] for o in observations]
+        actions, tx, tv = self._fe.infer_isomorphic_batch(images, list(prompts), np.ascontiguousarray(noise, dtype=np.float32), eps,
+                                                          text_tokens=self.text_tokens)
+        self._served = n
         return actions, tx, tv
+
+    def hand_over(self, trainer, lang_masks) -> None:
+        """The last call's prefix as the trainer's kept prefix (Trainer.policy_prefix_given): its records and the
+        critic's features are then what the trainer's own prefix of the same observations would have left.
+        `lang_masks`: host [n, text_tokens], the trainer's (Policy.tokens)."""
+        n = self._served
+        masks = np.asarray(lang_masks, dtype=np.uint8)
+        if n == 0 or masks.shape != (n, self.text_tokens):
+            raise ValueError(f"lang_masks [{n}, {self.text_tokens}] of the last call's observations")
+        pre = self._fe.isomorphic_batch_prefix()
+        trainer.policy_prefix_given(n, pre["keys"], pre["values"], pre["layer_stride"], pre["hidden"], masks,
+                                    np.ones((n, self.cameras), np.uint8), hidden_rows=pre["hidden_rows"])
 
     def load_weights(self, trainer) -> float:
         """The trainer's parameters as its forward reads them, into the frontend (FlashRT's in-place reload, which

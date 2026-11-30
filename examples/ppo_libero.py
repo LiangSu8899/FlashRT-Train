@@ -205,7 +205,7 @@ def run(args, link):
     if args.sampler == "flashrt":
         from flashrt_train.rl.flashrt_sampler import FlashRTSampler
         sampler = FlashRTSampler(args.checkpoint_dir, horizon=policy.horizon, steps=args.steps, cameras=args.cameras,
-                                 prefix_rows=policy.trainer.prefix_len())
+                                 prefix_rows=policy.trainer.prefix_len(), text_tokens=args.text_tokens, batch=len(mine))
         say(f"the rollout's chunks: FlashRT's {sampler._cls.__name__} in train_isomorphic, the trainer in the aligned settings", flush=True)
     collector = Collector(policy, pool, prompts, action_dim=ACTION_DIM, steps=args.steps, noise_level=args.noise_level,
                           execute=args.execute, max_steps=args.max_steps, draws=draws, reward=args.reward, phases=phases,
@@ -464,7 +464,8 @@ def run(args, link):
             row.update(row_phases)
         residual = ret[:n].astype(np.float64) - values_of(ledger.feat[:n]).astype(np.float64)
         explained = 1.0 - float(residual.var(ddof=1) / max(float(ret[:n].astype(np.float64).var(ddof=1)), 1e-12))
-        row.update({"update_s": t_update, "check_s": t_check, "sampler": args.sampler, "weight_sync_s": t_sync, "optimizer_steps": len(stats["loss"]), "lr": args.lr * lr_scale,
+        row.update({"update_s": t_update, "check_s": t_check, "sampler": args.sampler, "weight_sync_s": t_sync,
+                    "arena_peak_gib": trainer.arena()[1] / 2**30, "optimizer_steps": len(stats["loss"]), "lr": args.lr * lr_scale,
                     "loss": float(np.mean(stats["loss"])), "clip_fraction": float(np.mean(stats["clipped"])),
                     "approx_kl": float(np.mean(stats["kl"])), "approx_kl_last": stats["kl"][-1], "value_loss": float(np.mean(stats["vloss"])),
                     "grad_norm": float(np.mean(stats["grad_norm"])), "clip_coefficient": float(np.mean(stats["clip_coefficient"])),

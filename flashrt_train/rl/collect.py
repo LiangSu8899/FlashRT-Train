@@ -8,10 +8,10 @@ The collector does not know the simulator. It needs
   * a policy adapter over a `Trainer`: `observation(observations, prompts)` (the engine's inputs for a batch, on the
     device), `prefix(inputs)` (the kept prefix), `env_actions(raw)` (the environment's actions from the model's), `horizon`, `trainer`.
 
-The chunk and its trace come from the trainer's policy schedule, or, given a `sampler`
-(`flashrt_sampler.FlashRTSampler`), from FlashRT's pipeline in the trainer's arithmetic: the same bits from the
-same observation, prompt and draws. The prefix the update reads (its records, the critic's features) is the trainer's
-either way.
+The prefix, the chunk and its trace come from the trainer's policy schedule, or, given a `sampler`
+(`flashrt_sampler.FlashRTSampler`), from FlashRT's batched pipeline in the trainer's arithmetic: the same bits from
+the same observation, prompt and draws. FlashRT's prefix is handed to the trainer, which keeps it as its own: the
+records the update reads and the critic's features are what the trainer's own prefix would have left.
 
 Every environment step is one prefix and one sampled chunk. In a stochastic rollout one denoising step, drawn for the
 round among the steps that have noise (or among `scored_steps` of them), is the flow-SDE transition and the others are
@@ -105,7 +105,8 @@ class Collector:
         held = self._arrays(n)
         chunk, steps = (n, policy.horizon, self.action_dim), (len(schedule[0]), n, policy.horizon, self.action_dim)
         feat = held["feat"][:n] if feat is None else feat
-        self._prefix(obs, active, feat)  # the observation's arrays are the policy's until its next observation
+        if self.sampler is None:
+            self._prefix(obs, active, feat)  # the observation's arrays are the policy's until its next observation
         t, a, b, s = schedule
         noise_host = self._normals(NOISE, [keys[i] for i in active], decision)
         noise = held["noise"].first(n, chunk).set(noise_host)
@@ -121,9 +122,14 @@ class Collector:
         phases.lap("noise")
         if self.sampler is None:
             trainer.policy_sample_schedule(noise, actions, times=t, a=a, b=b, sigma=s, step_noise=eps, trace_x=tx, trace_v=tv)
-        else:  # FlashRT's chunk from the same observation, prompt and draws; the trainer's prefix stays for the update
+        else:  # FlashRT's prefix and chunk from the same observation, prompt and draws; its prefix becomes the trainer's
             trainer.synchronize()
-            got, x, v = self.sampler.sample([obs[i] for i in active], [self.prompts[i] for i in active], noise_host, schedule, eps_host)
+            prompts = [self.prompts[i] for i in active]
+            got, x, v = self.sampler.sample([obs[i] for i in active], prompts, noise_host, schedule, eps_host)
+            phases.lap("FlashRT")
+            self.sampler.hand_over(trainer, policy.tokens(prompts)[1])
+            trainer.policy_prefix_features(feat)
+            phases.lap("prefix hand-over")
             actions.set(got)
             if trace:
                 tx.set(x)

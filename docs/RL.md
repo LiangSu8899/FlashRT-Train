@@ -245,18 +245,27 @@ need for a chunk: with too few environments a turn still waits for the
 simulators, and with more groups than that the batches get small and the
 policy slower per sample.
 
-`--sampler flashrt` takes a decision's chunks and traces from FlashRT's Pi0.5
-pipeline instead of the trainer's policy schedule
+`--sampler flashrt` takes a decision's prefix, chunks and traces from FlashRT's
+Pi0.5 pipeline instead of the trainer's policy schedule
 (`flashrt_sampler.FlashRTSampler`): FlashRT's routed binding in its
-`train_isomorphic` arithmetic, the trainer in the aligned settings that compute
-it (`use_aligned_settings`). The same observation, prompt, noise and schedule
-give the same chunk and trace, bit for bit, so the contract below holds as it
-does with the trainer's own sampler; the prefix the update reads is the
-trainer's either way. After every update the trained parameters go to FlashRT
-through its in-place reload. `tools/pi05/flashrt_sampler_check.py` checks a
-device and a FlashRT build: the deterministic sampler, the stochastic schedule
-and a parameter moved and handed over, against the trainer's. FlashRT serves
-one observation a call for now, so a decision of n environments is n calls.
+`train_isomorphic` arithmetic, batched in the trainer's prefix layout (a sample's
+image rows, then its text slots), the trainer in the aligned settings that
+compute it (`use_aligned_settings`). The same observation, prompt, noise and
+schedule give the same chunk and trace, bit for bit. FlashRT's prefix (every
+layer's keys and values, the last layer's input) is handed to the trainer
+(`Trainer.policy_prefix_given`), which builds the masks' tables and the
+critic's features from it as from its own: during a rollout the trainer does
+not compute the prefix, and the records the update reads are what its own
+prefix would have left, so the contract below holds as with the trainer's own
+sampler. After every update the trained parameters go to FlashRT through its
+in-place reload. `tools/pi05/flashrt_sampler_check.py` checks a device and a
+FlashRT build: the chunks, the features, the trainer's schedule from FlashRT's
+prefix, the update's replay of the records, and all of it after a parameter
+moved and was handed over. FlashRT holds its own copy of the weights and a
+batch's buffers on the device (about 8 GB for a decision of 16 two-camera
+observations); each iteration's row reports the trainer's arena high-water
+mark (`arena_peak_gib`), so `--arena-gib` can be sized to it and the records
+kept on the device.
 
 The critic's values are set after a round (`buffer.RolloutBuffer.set_values`)
 from the stored features; the head computes a row the same way in any batch,
