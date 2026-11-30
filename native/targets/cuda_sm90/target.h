@@ -43,4 +43,11 @@ inline constexpr bool kRowNormOneLaunch = false;   // a row normalization's stat
 
 inline constexpr bool kTreeRowWarp = true;       // LayerNorm's tree-ordered row sums (the tree form) a warp per row in calls of 4096 rows or more, the block's 256 lanes held 8 a thread, or a block per row (FRT_TRAIN_TREE_ROWS=warp|block)
 inline constexpr bool kOrderedSchedules = true;  // the ordered linears (kernels::linear_ordered_f32) by the engine's tiled schedules where they take the shapes, or shared_arith's launches (FRT_TRAIN_ORDERED_SCHEDULE=own|shared)
+
+// ---- the warp softmax's register budget (kernels/softmax.cu) ----
+// A compile-time choice, the same instructions: the blocks per SM the warp softmax kernels are bounded for at rows of up
+// to four 256-key segments, forward and backward (rows of more segments: 2). On an H100 at batch 32 the backward from the
+// kept probabilities read 1.36 / 1.55 / 1.23 TB/s at 2 / 3 / 4.
+inline constexpr int kWarpSoftmaxShortBlocks = 4;
+inline constexpr int kWarpSoftmaxShortBackwardBlocks = 3;
 }  // namespace flashrt_train::target

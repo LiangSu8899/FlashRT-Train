@@ -1,6 +1,7 @@
 // Attention helpers: rotary embedding, the masked row softmax and its backward (by chunks, and by a warp per row),
 // the head permutations.
 #include "kernels/common.cuh"
+#include "targets/target.h"
 
 namespace flashrt_train::kernels {
 
@@ -491,13 +492,14 @@ __device__ __forceinline__ WarpRowStats warp_softmax_load(const TL* row, const u
 
 // Blocks per SM at least: two (16 warps) for rows of more than four segments, whose registers (up to 8 runs of 8 keys,
 // their mask bits and gradients) would otherwise leave an SM with one block of these latency-bound warps; for rows of up
-// to four segments four blocks of the forward and three of the backward, so more rows' loads are in flight. The bound
-// moves register allocation only: the instructions' arithmetic is the same.
+// to four segments the target's count (target::kWarpSoftmaxShortBlocks, kWarpSoftmaxShortBackwardBlocks), so more rows'
+// loads are in flight where the class has the registers. The bound moves register allocation only: the instructions'
+// arithmetic is the same.
 template <int kSeg>
-constexpr int kWarpSoftmaxBlocks = kSeg <= 4 ? 4 : 2;
+constexpr int kWarpSoftmaxBlocks = kSeg <= 4 ? target::kWarpSoftmaxShortBlocks : 2;
 
 template <int kSeg>
-constexpr int kWarpSoftmaxBackwardBlocks = kSeg <= 4 ? 3 : 2;
+constexpr int kWarpSoftmaxBackwardBlocks = kSeg <= 4 ? target::kWarpSoftmaxShortBackwardBlocks : 2;
 
 // AP: the fp32 probabilities' alignment (their rows have their own pitch p_pitch). TL: the logits' element type.
 template <int kSeg, Align A, Align AP, bool kProbs, typename TL>
