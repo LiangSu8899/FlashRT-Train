@@ -558,7 +558,7 @@ hosts as in § 1 (openpi `215abfb`, PyTorch 2.7.1+cu126). The hosts were read on
 2026-11-29 in one window, interleaved with the engine of that day, two rounds;
 the engine's columns are its build of `e57af06` (2026-11-30, one round), medians of 4
 steps, the hosts' columns as read then. Data:
-[benchmarks/h100/](../benchmarks/h100/) (`openpi_torch.json`, `openpi_jax.json`, `lerobot.json`, `data_path.json`, `policy.json`).
+[benchmarks/h100/](../benchmarks/h100/) (`openpi_torch.json`, `openpi_jax.json`, `lerobot.json`, `data_path.json`, `policy.json`; `hosts.json` for the figure below).
 
 The machine is a container of about 15 cores on a shared 128-core host whose
 load average ran from 8 to 27 during the readings. The hosts' small-batch
@@ -569,6 +569,11 @@ absolute times are this board's. The native pipeline's arithmetic costs the
 step 8.6 ms at batch 1 against `cuda_sm80`'s on the same build and nothing at batch 4 and 8 (below).
 
 ### 7.1 The whole step
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/h100/hosts_step_dark.svg">
+  <img alt="π0.5 training step time on one H100, the three hosts in their training forms vs FlashRT-Train, batch 1/4/8" src="assets/h100/hosts_step_light.svg" width="860">
+</picture>
 
 | batch | openpi PyTorch, checkpointing on | checkpointing off | engine | engine vs host (on / off) |
 |---|---|---|---|---|

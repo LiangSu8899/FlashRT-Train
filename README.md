@@ -4,39 +4,56 @@
 [FlashRT](https://github.com/flashrt-project/FlashRT), the same engine family
 that runs them at inference.**
 
-FlashRT-Train takes one model's training step — forward, backward, gradient
-path, optimizer — and executes it as a native, statically scheduled pipeline
-of kernels for one hardware target, behind a C ABI. The host keeps its model
-definition, its data pipeline, its checkpoint format and its training loop;
-one call, `loss = step(batch)`, replaces the step. The gain comes from two
-places and nothing else: **kernels** (fused, written to the model's shapes and
-rounding points) and **execution structure** (one static schedule instead of
-thousands of framework-dispatched ops, activation budgets decided by the
-engine, optimizer and collectives overlapped with the backward). No
-precision is traded for it: a step is accepted only when its loss and
-gradients are bit-identical to the host's, or within the host's own
-one-code noise ([docs/EQUIVALENCE.md](docs/EQUIVALENCE.md)).
+## Train on what you serve
 
-Three things set it apart:
+On an H100, FlashRT's inference pipeline and FlashRT-Train compute one
+arithmetic. A rollout the pipeline serves is the rollout the trainer
+recomputes, bit for bit, so an on-policy update starts from a ratio of exactly
+1 and the policy is trained on the numbers it is deployed with:
 
-- **Training and inference from one engine.** FlashRT runs the same models
-  for inference; FlashRT-Train trains them. The forward kernels are shared by
-  construction, and the roadmap closes the loop — one kernel set for the
-  training forward and the deployed pipeline, so that what is trained is what
-  runs ([docs/ROADMAP.md](docs/ROADMAP.md), M2.5 and M7). On-policy
-  improvement runs that way already: a policy's rollouts and its updates on
-  one arithmetic (below, and [docs/POLICY.md](docs/POLICY.md)).
-- **Framework-independent.** The engine does not know what a framework is: it
-  takes device pointers and returns a loss. The same library sits under a
-  PyTorch host, a JAX host or a native training loop, with the same numbers
-  and the same tests — the receipts below are against openpi's PyTorch and
-  JAX trainers and against LeRobot, all from one build.
-- **Embodied models, not one policy.** The first pipeline is π0.5 (a 3.6B
-  vision-language-action model: SigLIP, PaliGemma, an action expert, a flow
-  matching objective). The construction — a per-model contract, a per-target
-  kernel bundle, declared precision profiles, gates against the host — is
-  what the repository is; VLAs and world-action models follow the same path
-  ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)).
+| pipeline (FlashRT, `train_isomorphic`) vs trainer (FlashRT-Train, `cuda_sm90`), one H100 | elements that differ |
+|---|---|
+| every operation of the forward, given the same inputs: SigLIP, projector, prefix, kept keys and values, time conditioning, action expert, output projection, Euler step | **0** |
+| a ten-step rollout of eight observations | **0** of 12 800 |
+| the stochastic sampler (flow-SDE and hybrid schedules): actions; every step's state; every step's velocity | **0** of 12 800; **0** of 128 000; **0** of 128 000 |
+| the log-probabilities the update computes from the pipeline's trace | **0** of 80 |
+
+The step in this arithmetic is within the openpi PyTorch host's own one-code
+perturbation, on two batches, as the host's arithmetic is
+([docs/EQUIVALENCE.md](docs/EQUIVALENCE.md), "The aligned arithmetic of
+`cuda_sm90`"). It costs neither side its speed: the pipeline serves a call in
+25.7 ms (24.1 ms in its deploy arithmetic), and the trainer's step at batch 8
+is 434 ms, no slower than the same build with every alignment setting off
+(437.5–438.5 ms).
+
+## An independent pipeline
+
+- **One native pipeline per model and card class.** The training step —
+  forward, backward, gradient path, optimizer — and the policy's inference
+  schedule run as one static schedule of kernels written to the model's
+  shapes and rounding points, behind a C ABI. The host keeps its model
+  definition, data, checkpoints and loop; one call, `loss = step(batch)`,
+  replaces the step. The engine takes device pointers and returns a loss: the
+  same library sits under PyTorch, JAX or a native loop
+  ([docs/PIPELINES.md](docs/PIPELINES.md)).
+- **One arithmetic with inference.** Training and inference share the
+  arithmetic, not only the kernels: the operations both sides compute come
+  from the same source in both repositories, so the forward that is trained
+  is the forward that is served.
+- **Each card class a sandbox.** What a class of GPU decides — kernels, launch
+  shapes, arithmetic settings — lives in its target (`native/targets/<target>/`,
+  `native/models/<model>/targets/<target>/`). A new target changes no other
+  target's bits: `cuda_sm90` (H100) sits beside `cuda_sm80` (A100 / A800),
+  whose steps are what they were before it.
+- **No precision traded for speed.** A step is accepted only when its loss and
+  gradients are the host's bit for bit, or within the host's own one-code
+  perturbation ([docs/EQUIVALENCE.md](docs/EQUIVALENCE.md)). The gain comes
+  from kernels and execution structure alone.
+
+The first pipeline is π0.5 (a 3.6B vision-language-action model: SigLIP,
+PaliGemma, an action expert, a flow-matching objective); VLAs and
+world-action models follow the same construction
+([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)).
 
 ## Quick start
 
@@ -71,11 +88,45 @@ own loop, and what each must show: **[docs/PIPELINES.md](docs/PIPELINES.md)**,
 
 ## Speed
 
-Same GPU, same window, host and engine interleaved, medians over the timed
-steps; one A800 80 GB. Every host is measured in its own training form and the
-engine in the host's precision form where it has one (the openpi JAX form holds
-fp32 masters for every parameter); the engine's gradients are the host's,
-bitwise or within its one-code noise.
+Same GPU, same window, medians over the timed steps. Every host is measured in
+its own training form and the engine in the host's precision form where it has
+one (the openpi JAX form holds fp32 masters for every parameter); the engine's
+gradients are the host's, bitwise or within its one-code noise.
+
+### On an H100
+
+One H100 PCIe 80 GB; the engine in the `cuda_sm90` target, the inference
+pipeline's arithmetic above; the hosts' faster of two rounds:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/h100/hosts_step_dark.svg">
+  <img alt="π0.5 training step time, openpi PyTorch, openpi JAX and LeRobot hosts vs FlashRT-Train, batch 1/4/8 on one H100" src="docs/assets/h100/hosts_step_light.svg" width="860">
+</picture>
+
+Step-time multiples, host over engine, at batch 1 / 4 / 8 (engine: 105.9 /
+245.1 / 434.0 ms; 1644.6 ms at batch 32):
+
+| host, in its training form | 1 | 4 | 8 |
+|---|---|---|---|
+| **openpi PyTorch**, gradient checkpointing (its trainer's form) | **7.5×** | **3.3×** | **2.5×** |
+| openpi PyTorch, checkpointing off | 4.8× | 2.3× | 1.9× |
+| **openpi JAX**, engine in the JAX form (fp32 masters, fp32 scores) | **1.7×** | **1.7×** | **1.6×** |
+| openpi JAX, engine in the PyTorch form | 2.2× | 1.8× | 1.7× |
+| **LeRobot**, bf16 | **4.2×** | **2.1×** | **1.8×** |
+| LeRobot, bf16 + gradient checkpointing | 7.1× | 3.2× | 2.7× |
+| LeRobot, fp32 (its config default, TF32) | 4.4× | 2.9× | out of memory |
+| LeRobot, `torch.compile` max-autotune | 2.2× | 1.6× | 1.5× |
+| LeRobot, PEFT LoRA (r 8) → engine with the same adapter | **6.2×** | **3.2×** | **2.9×** |
+| LeRobot, `train_expert_only` → engine with PaliGemma frozen | 5.8× | 3.1× | 3.0× |
+| LeRobot, `freeze_vision_encoder` → engine with the tower frozen | 3.4× | 1.8× | 1.5× |
+
+The hosts' batch-1 steps are CPU-bound on this machine (a container of 15
+cores); batch 8 is the closer reading of the two programs on the card. The
+milliseconds, both rounds and the machine state: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) § 7.
+
+### On an A800
+
+One A800 80 GB, the `cuda_sm80` target, host and engine interleaved:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hosts_step_dark.svg">
@@ -177,9 +228,20 @@ choice by choice. Around the algorithm:
   to a framework's evaluation of the same expressions; the buffers live on the
   device through the C ABI; the rest is numpy.
 
-Next to the same loop over openpi's PyTorch model, in one process and
-window on one A800 (synthetic observations, ten sampler steps, the action
-expert training; [docs/POLICY.md](docs/POLICY.md) § 5):
+Next to the same loop over openpi's PyTorch model (synthetic observations,
+ten sampler steps, the action expert training; [docs/POLICY.md](docs/POLICY.md) § 5).
+On one H100, in the inference pipeline's arithmetic:
+
+| rollout width / minibatch | rollout, per sample | update on the kept prefix | update with the prefix recomputed |
+|---|---|---|---|
+| 8 / 4 | 20.0 ms, **2.4×** | 21.9 ms, **6.3×** | 89.7 ms, 2.7× |
+| 32 / 8 | 17.3 ms, **1.8×** | 25.3 ms, **5.4×** | 146.5 ms, 2.1× |
+| 32 / 32 | 17.5 ms, **1.8×** | 44.2 ms, **3.1×** | 531.2 ms, 1.5× |
+| 64 / 64 | 17.3 ms, **1.8×** | 73.4 ms, **2.3×** | 1085.9 ms, 1.4× |
+
+The engine's update reproduces every rollout (0 of 115 200 to 921 600
+velocity elements differ); so does the host's on this card and library. On
+one A800, in one process and window:
 
 | rollout width / minibatch | rollout, per sample | update on the kept prefix | elements of a fresh rollout the update's forward does not reproduce |
 |---|---|---|---|
@@ -188,8 +250,9 @@ expert training; [docs/POLICY.md](docs/POLICY.md) § 5):
 | 32 / 32 | 26.1 ms, **1.6×** | 57.2 ms, **2.3×** | engine 0; host 0 |
 | 64 / 64 | 25.9 ms, **1.6×** | 97.9 ms, **2.3×** | engine 0; host 0 |
 
-× = the host's time ÷ the engine's. The host reproduces its rollout only
-when the minibatch is the rollout's width; the engine at any width and order.
+× = the host's time ÷ the engine's. On the A800 the host reproduces its
+rollout only when the minibatch is the rollout's width; the engine at any
+width and order, on both cards.
 
 [examples/ppo_libero.py](examples/ppo_libero.py) is the loop on LIBERO;
 `tests/rl` holds the formula tests (CPU). Usage in
@@ -203,7 +266,8 @@ policy trained by the engine's supervised step in a data-parallel group.
 
 ## Status
 
-Pre-alpha. The native π0.5 training step (`native/`) runs on sm80 and is tested
+Pre-alpha. The native π0.5 training step (`native/`) runs on two targets,
+`cuda_sm80` (A100 / A800) and `cuda_sm90` (H100 / H800), and is tested
 against the openpi PyTorch host (`tools/hosts/openpi/dump_reference_openpi.py` produces the
 reference; `tests/native/` holds the kernel, forward, backward and step tests).
 Partial-parameter forms (frozen parameters by name fragment, PEFT LoRA
@@ -213,11 +277,10 @@ the openpi PyTorch profile (bf16 backbone with the host's fp32 parameters),
 the openpi JAX profile (the same points, the adaptive-norm dense layers in
 bf16, fp32 masters for every parameter), an all-bf16 profile, and an
 fp32-master profile trained under bf16 autocast. The policy schedule and the
-on-policy loop over it (`flashrt_train.rl`) run on sm80, on one device or a
-data-parallel group. On one H100 the `cuda_sm90` target computes FlashRT's
-H100 pipeline's arithmetic, so a rollout the pipeline serves is the one the
-trainer recomputes, bit for bit ([docs/BENCHMARKS.md](docs/BENCHMARKS.md) § 7);
-a group of H100s is not read yet. A run's state is saved and restored by parameter and byte
+on-policy loop over it (`flashrt_train.rl`) run on both targets, on one device
+or (read on A800s) a data-parallel group. On the H100 the `cuda_sm90` target
+computes FlashRT's H100 pipeline's arithmetic (above); a group of H100s is
+not read yet. A run's state is saved and restored by parameter and byte
 range (`flashrt_train.train_state`). Nothing here is released
 yet; see [docs/ROADMAP.md](docs/ROADMAP.md) for the order of work and
 [CONTRIBUTING.md](CONTRIBUTING.md) for the rules every change follows.

@@ -1,0 +1,51 @@
+{
+ "hosts": true,
+ "title": "π0.5 training step on one H100 PCIe 80GB: three hosts in their training forms vs FlashRT-Train",
+ "subtitle": "hosts: the faster of two rounds in one window; openpi PyTorch: gradient checkpointing; openpi JAX: jitted step, fp32 optimizer; LeRobot: bfloat16; engine: cuda_sm90 (the inference pipeline's arithmetic), openpi_bf16, foreach AdamW",
+ "receipts": "benchmarks/h100/openpi_torch.json, openpi_jax.json, lerobot.json",
+ "batch": [
+  1,
+  4,
+  8
+ ],
+ "series": {
+  "openpi_torch": {
+   "label": "openpi PyTorch",
+   "ms": [
+    796.0,
+    816.8,
+    1098.5
+   ]
+  },
+  "openpi_jax": {
+   "label": "openpi JAX",
+   "ms": [
+    227.8,
+    449.2,
+    727.0
+   ]
+  },
+  "lerobot": {
+   "label": "LeRobot",
+   "ms": [
+    443.1,
+    510.5,
+    767.6
+   ]
+  },
+  "engine": {
+   "label": "FlashRT-Train",
+   "ms": [
+    105.9,
+    245.1,
+    434.0
+   ]
+  }
+ },
+ "engine_jax_form_ms": [
+  131.5,
+  269.6,
+  463.8
+ ],
+ "footnote": "× = host ÷ engine. * openpi JAX against the engine in its own form (fp32 masters, fp32 scores): 132 / 270 / 464 ms.\nThe hosts' batch-1 steps are CPU-bound on this machine (15 cores)."
+}
