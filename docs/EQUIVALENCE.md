@@ -258,6 +258,18 @@ A800, 0.42 to 0.13 at batch 4), another accumulation order, so this too is
 Tier 2: the digests change and the step is assessed at the sigma level.
 `FRT_TRAIN_KEY_PITCH=packed` restores the packed
 rows and their digests. The step is about 2% faster at batch 4 per GPU.
+With one action block the forward's key extent stays the exact key count (the
+padding keys of a sample cannot be read in place), and the backward's four
+products of the language model's rows (dO V^T, P^T dO, dS K, dS^T Q) then run
+cuBLASLt's unaligned kernels. `FRT_TRAIN_BACKWARD_KEYS=padded` (the cuda_sm90
+default) copies a sample's keys and values into rows of the pitch with zero rows
+behind and takes the four products over the pitch, dK and dV copied back: the
+padding rows multiply exact zeros, but the products' algorithms are other ones,
+so the gradients' bits change and the forward's do not (Tier 2, assessed at the
+sigma level). `exact` restores the forward's extent and the earlier digests. On
+an H100 at batch 8 P^T dO and dS^T Q go from 891 to 122 us each and dO V^T with
+dS K from 658 to 271 us together: the step 470.4 -> 449.4 ms (1745.0 -> 1681.1 ms
+at batch 32).
 
 The joint attention's scores have two rounding points to choose from
 (`FRT_TRAIN_ATTENTION_LOGITS`, `attention_logits`). `bf16`, the default, is

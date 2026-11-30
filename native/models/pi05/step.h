@@ -198,6 +198,7 @@ class Step {
   static bool default_fused_temporal_attention();
   static bool default_fused_vision_attention();
   static bool default_padded_key_extent();
+  static bool default_backward_keys_padded();
   static bool default_rope_phase_f64();
   static bool default_geglu_logistic();
   static bool default_gated_residual_one_rounding();
@@ -310,6 +311,7 @@ class Step {
   bool fused_temporal_attention_ = default_fused_temporal_attention();  // image history: the frame attention as one kernel
   bool fused_vision_attention_ = default_fused_vision_attention();      // SigLIP attention as fused kernels on token-major rows
   bool padded_key_extent_ = default_padded_key_extent();  // joint attention GEMMs over the key pitch (zero padding keys), not K_A
+  bool backward_keys_padded_ = default_backward_keys_padded();  // the VLM rows' attention backward products over keys padded to the pitch
   bool rope_phase_f64_ = default_rope_phase_f64();        // the rotary tables from a float64 phase (FRT_TRAIN_ROPE_TABLES=f64)
   bool geglu_logistic_ = default_geglu_logistic();        // GeGLU in the logistic form, one rounding (FRT_TRAIN_GEGLU=logistic)
   bool gated_residual_one_rounding_ = default_gated_residual_one_rounding();  // bf16(x + y * gate), one rounding (FRT_TRAIN_GATED_RESIDUAL=one)

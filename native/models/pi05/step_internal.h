@@ -154,6 +154,22 @@ inline bool bias_fold_setting() {
   return fused;
 }
 
+// The joint attention backward's four products of block A when the language model's rows are walked (dO V^T, P^T dO,
+// dS K, dS^T Q) over a sample's keys padded with zero rows to the key pitch, where the forward's extent is the exact key
+// count because the padding keys cannot be read in place (FRT_TRAIN_BACKWARD_KEYS=padded; exact: the forward's extent).
+// A key extent that is a multiple of 8 runs the library's aligned kernels for the transposed probabilities; the padding
+// rows multiply exact zeros, but the products' algorithms are other ones: the gradients' bits change, not the forward's.
+inline bool backward_keys_padded_setting() {
+  static const bool padded = [] {
+    const char* env = std::getenv("FRT_TRAIN_BACKWARD_KEYS");
+    if (!env) return bundle::kBackwardKeysPadded;
+    if (std::strcmp(env, "padded") == 0) return true;
+    if (std::strcmp(env, "exact") == 0) return false;
+    throw std::runtime_error("FRT_TRAIN_BACKWARD_KEYS must be exact or padded");
+  }();
+  return padded;
+}
+
 // The backward of a SigLIP LayerNorm or a language-model RMS norm on bf16 streams writes its input gradient into the
 // residual stream's gradient in the same pass, bf16(bf16(dx) + residual) (the norms' `residual` argument), or writes
 // it out for a separate add_bf16 (FRT_TRAIN_NORM_RESIDUAL=fused|separate). The same bits.

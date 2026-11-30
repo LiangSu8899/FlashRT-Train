@@ -174,6 +174,7 @@ bool Step::default_fp32_attention_logits() { return fp32_attention_logits_settin
 bool Step::default_fused_temporal_attention() { return fused_temporal_attention_setting(); }
 bool Step::default_fused_vision_attention() { return fused_vision_attention_setting(); }
 bool Step::default_padded_key_extent() { return padded_key_extent_setting(); }
+bool Step::default_backward_keys_padded() { return backward_keys_padded_setting(); }
 bool Step::default_rope_phase_f64() { return rope_phase_f64_setting(); }
 bool Step::default_geglu_logistic() { return geglu_logistic_setting(); }
 bool Step::default_gated_residual_one_rounding() { return gated_residual_one_rounding_setting(); }
@@ -1568,18 +1569,34 @@ void Step::joint_layer_backward(const DTensor& prefix_in, const DTensor& suffix_
     }
     if (vlm) {
       const bool probs_out_a = probs_out && !cached;
-      blas_.matmul(DType::BF16, false, d_att.data, K_A * H, HD, HD, q_stride, true, c.v_all.data, K_E, HD, HD, kv_stride, d_probs.data, K_P, probs_a_len, B);
+      // the products' keys: in place over the forward's extent, or (backward_keys_padded_) a sample's K_A keys and values
+      // copied into rows of the pitch with zero rows behind, and dK, dV over the pitch, their K_A rows copied back
+      const bool padded = backward_keys_padded_ && K_E < K_P;
+      const int64_t K_X = padded ? K_P : K_E, kv_x = padded ? K_P * HD : kv_stride, kv_bytes = K_A * HD * 2;
+      DTensor k_x = c.k_rot, v_x = c.v_all, dk_x = d_k_rot, dv_x = d_v_all;
+      if (padded) {
+        k_x = zeros(DType::BF16, {B, K_P, HD}), v_x = zeros(DType::BF16, {B, K_P, HD});
+        dk_x = alloc(DType::BF16, {B, K_P, HD}), dv_x = alloc(DType::BF16, {B, K_P, HD});
+        kernels::copy_rows(k_x.data, kv_x * 2, c.k_rot.data, kv_stride * 2, kv_bytes, B);
+        kernels::copy_rows(v_x.data, kv_x * 2, c.v_all.data, kv_stride * 2, kv_bytes, B);
+      }
+      blas_.matmul(DType::BF16, false, d_att.data, K_A * H, HD, HD, q_stride, true, v_x.data, K_X, HD, HD, kv_x, d_probs.data, K_P, probs_a_len, B);
       if (probs_out_a) joint_softmax_backward_with_probs(logits, mask_a, d_probs, probs, attn_scale, B, K_A, H, K_A, K_P);
-      blas_.matmul(DType::BF16, true, probs.data, K_A * H, K_A, K_P, probs_a_len, false, d_att.data, K_A * H, HD, HD, q_stride, d_v_all.data, HD, kv_stride, B);
+      blas_.matmul(DType::BF16, true, probs.data, K_A * H, padded ? K_P : K_A, K_P, probs_a_len, false, d_att.data, K_A * H, HD, HD, q_stride, dv_x.data, HD,
+                   kv_x, B);
       if (cached || attention_stated_) {
         kernels::masked_softmax_backward_from_probs_bf16(f32(p32_a), mask_a, u16(d_probs), u16(d_probs), attn_scale, B, K_A, H, K_A, K_P, K_P32);
       } else if (!probs_out_a) {
         joint_softmax_backward(logits, mask_a, d_probs, attn_scale, B, K_A, H, K_A, K_P);
       }
-      if (K_E > K_A) kernels::zero_row_tail_bf16(u16(d_probs), B * K_A * H, K_A, K_P);
-      blas_.matmul(DType::BF16, false, d_probs.data, K_A * H, K_E, K_P, probs_a_len, false, c.k_rot.data, K_E, HD, HD, kv_stride, d_q_rot.data, HD, q_stride, B);
-      blas_.matmul(DType::BF16, true, d_probs.data, K_A * H, K_A, K_P, probs_a_len, false, c.q_rot.data, K_A * H, HD, HD, q_stride, d_k_rot.data, HD, kv_stride,
-                   B);
+      if (K_X > K_A) kernels::zero_row_tail_bf16(u16(d_probs), B * K_A * H, K_A, K_P);
+      blas_.matmul(DType::BF16, false, d_probs.data, K_A * H, K_X, K_P, probs_a_len, false, k_x.data, K_X, HD, HD, kv_x, d_q_rot.data, HD, q_stride, B);
+      blas_.matmul(DType::BF16, true, d_probs.data, K_A * H, padded ? K_P : K_A, K_P, probs_a_len, false, c.q_rot.data, K_A * H, HD, HD, q_stride, dk_x.data,
+                   HD, kv_x, B);
+      if (padded) {
+        kernels::copy_rows(d_k_rot.data, kv_stride * 2, dk_x.data, kv_x * 2, kv_bytes, B);
+        kernels::copy_rows(d_v_all.data, kv_stride * 2, dv_x.data, kv_x * 2, kv_bytes, B);
+      }
     }
     if (blocks_ == 2) {
       const uint8_t* mask_b = st.mask_b.as<uint8_t>();
