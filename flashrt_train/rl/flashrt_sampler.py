@@ -83,18 +83,17 @@ class FlashRTSampler:
         self.view_keys = tuple(view_keys)[:cameras]
         self._cls = resolve_pipeline_class("pi05", "torch", detect_arch())
         # One frontend, FlashRT's schedule sampler: every schedule is the trainer's (times, a, b, sigma), a deterministic
-        # one with sigma and the step noise zero, so the times are the schedule's own and not FlashRT's.
-        self._fe = None
+        # one with sigma and the step noise zero, so the times are the schedule's own and not FlashRT's. Made here, so
+        # its weights are on the device before the caller sizes what else it keeps there.
+        self._fe = self._cls(self.checkpoint_dir, num_views=self.cameras, chunk_size=self.horizon, num_steps=self.steps,
+                             arithmetic="train_isomorphic", sde=True, denoise_trace=True,
+                             isomorphic_prefix_rows=self.prefix_rows)
         self._prompt = None  # the prompt the frontend holds
         self._calibrated = set()  # the prompts the frontend has run once (calibrate: buffers, graph)
         self._schedule = None  # the (times, a, b, sigma) the frontend holds
         self.weight_version = 0
 
     def _frontend(self, prompt: str, images):
-        if self._fe is None:
-            self._fe = self._cls(self.checkpoint_dir, num_views=self.cameras, chunk_size=self.horizon, num_steps=self.steps,
-                                 arithmetic="train_isomorphic", sde=True, denoise_trace=True,
-                                 isomorphic_prefix_rows=self.prefix_rows)
         fe = self._fe
         if self._prompt != prompt:
             fe.set_prompt(prompt)
@@ -155,6 +154,6 @@ class FlashRTSampler:
         if foreign:
             raise NotImplementedError(f"FlashRT serves the checkpoint's parameters; the trainer trains {len(foreign)} that are not "
                                       f"in it (an adapter's: {foreign[:3]} ...)")
-        seconds = self._fe.reload_weights(weights) if self._fe is not None else 0.0
+        seconds = self._fe.reload_weights(weights)
         self.weight_version += 1
         return seconds
