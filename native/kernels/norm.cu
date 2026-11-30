@@ -1119,6 +1119,18 @@ constexpr int kTreeRowsPerBlock = 8;  // the warp form: a row a warp
 // Below this many rows a block a row fills the device better than a warp a row (the setting takes the warp form above).
 constexpr int64_t kTreeWarpMinRows = 4096;
 
+// Elements 2 i and 2 i + 1 of a row: one 4-byte load where the row is 4-byte aligned, else two (the same values).
+__device__ __forceinline__ void load_pair(const uint16_t* row, int i, bool word, float& a, float& b) {
+  if (word) {
+    const uint32_t w = reinterpret_cast<const uint32_t*>(row)[i];
+    a = bf16_load(static_cast<uint16_t>(w & 0xffffu));
+    b = bf16_load(static_cast<uint16_t>(w >> 16));
+  } else {
+    a = bf16_load(row[2 * i]);
+    b = bf16_load(row[2 * i + 1]);
+  }
+}
+
 __device__ __forceinline__ int64_t tree_row() { return static_cast<int64_t>(blockIdx.y) * gridDim.x + blockIdx.x; }
 
 // inv = rsqrt(mean(x^2) + eps). A run's term: the first element's square, then fma(e, e, term) for the others.
@@ -1129,14 +1141,23 @@ __global__ void k_row_inv_rms_tree(const uint16_t* x, float* inv, float* sums, f
   const uint16_t* row = x + r * dim;
   const int runs = static_cast<int>(dim / run);
   float partial = 0.0f;
-  for (int i = threadIdx.x; i < runs; i += kTreeLanes) {
-    const float first = bf16_load(row[static_cast<int64_t>(i) * run]);
-    float term = mul_ftz(first, first);
-    for (int k = 1; k < run; ++k) {
-      const float e = bf16_load(row[static_cast<int64_t>(i) * run + k]);
-      term = fma_ftz(e, e, term);
+  if (run == 2 && (reinterpret_cast<uintptr_t>(row) & 3u) == 0) {  // a run as one 4-byte load: the same two elements
+    const uint32_t* pairs = reinterpret_cast<const uint32_t*>(row);
+    for (int i = threadIdx.x; i < runs; i += kTreeLanes) {
+      const uint32_t w = pairs[i];
+      const float first = bf16_load(static_cast<uint16_t>(w & 0xffffu)), e = bf16_load(static_cast<uint16_t>(w >> 16));
+      partial = add_ftz(partial, fma_ftz(e, e, mul_ftz(first, first)));
     }
-    partial = add_ftz(partial, term);
+  } else {
+    for (int i = threadIdx.x; i < runs; i += kTreeLanes) {
+      const float first = bf16_load(row[static_cast<int64_t>(i) * run]);
+      float term = mul_ftz(first, first);
+      for (int k = 1; k < run; ++k) {
+        const float e = bf16_load(row[static_cast<int64_t>(i) * run + k]);
+        term = fma_ftz(e, e, term);
+      }
+      partial = add_ftz(partial, term);
+    }
   }
   const float sum = tree_sum(partial, shared);
   if (threadIdx.x == 0) {
@@ -1155,13 +1176,20 @@ __global__ void k_row_mean_inv_std_tree(const uint16_t* x, float* mean, float* i
   const uint16_t* row = x + r * dim;
   const int pairs = static_cast<int>(dim / 2);
   float partial = 0.0f;
-  for (int i = threadIdx.x; i < pairs; i += kTreeLanes) partial = add_ftz(partial, add_ftz(bf16_load(row[2 * i]), bf16_load(row[2 * i + 1])));
+  const bool word = (reinterpret_cast<uintptr_t>(row) & 3u) == 0;
+  for (int i = threadIdx.x; i < pairs; i += kTreeLanes) {
+    float a, b;
+    load_pair(row, i, word, a, b);
+    partial = add_ftz(partial, add_ftz(a, b));
+  }
   const float sum = tree_sum(partial, shared);
   const float rcp = rcp_approx_ftz(mul_ftz(static_cast<float>(dim), 0.25f));
   const float m = mul_ftz(rcp, mul_ftz(sum, 0.25f));
   float centered = 0.0f;
   for (int i = threadIdx.x; i < pairs; i += kTreeLanes) {
-    const float d0 = sub_ftz(bf16_load(row[2 * i]), m), d1 = sub_ftz(bf16_load(row[2 * i + 1]), m);
+    float a, b;
+    load_pair(row, i, word, a, b);
+    const float d0 = sub_ftz(a, m), d1 = sub_ftz(b, m);
     centered = add_ftz(centered, fma_ftz(d0, d0, mul_ftz(d1, d1)));
   }
   const float centered_sum = tree_sum(centered, shared);

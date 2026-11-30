@@ -642,6 +642,18 @@ void test_tree_forms(int64_t dim, int run) {
   const auto ia = download<float>(inv, rows), ib = download<float>(inv_h, rows);
   expect("row_inv_rms_tree inv, 5000 rows = 2 x 2500" + shape, ia, ib, shifted(ib));
   if (run != 2) return;
+  {  // the rows off 4-byte alignment (each element loaded alone) against the aligned rows (a pair a load)
+    std::vector<uint16_t> shifted_x(x.size() + 1, 0);
+    std::copy(x.begin(), x.end(), shifted_x.begin() + 1);
+    Dev dsx = upload(shifted_x), inv_u(rows * 4), mean_u(rows * 4), sums_u(rows * 8);
+    kernels::row_inv_rms_tree(dsx.as<uint16_t>() + 1, inv_u.as<float>(), 1e-6f, rows, dim, run, sums_u.as<float>());
+    const auto su = download<float>(sums_u, rows);
+    expect("row_inv_rms_tree sums, unaligned = aligned" + shape, su, a, shifted(a));
+    kernels::row_mean_inv_std_tree(dx.as<uint16_t>(), mean.as<float>(), inv.as<float>(), 1e-6f, rows, dim, sums.as<float>());
+    kernels::row_mean_inv_std_tree(dsx.as<uint16_t>() + 1, mean_u.as<float>(), inv_u.as<float>(), 1e-6f, rows, dim, sums_u.as<float>());
+    const auto s1 = download<float>(sums, 2 * rows), s2 = download<float>(sums_u, 2 * rows);
+    expect("row_mean_inv_std_tree sums, unaligned = aligned" + shape, s2, s1, shifted(s1));
+  }
   kernels::row_mean_inv_std_tree(dx.as<uint16_t>(), mean.as<float>(), inv.as<float>(), 1e-6f, rows, dim, sums.as<float>());
   for (int k = 0; k < 2; ++k)
     kernels::row_mean_inv_std_tree(dx.as<uint16_t>() + k * half * dim, mean_h.as<float>() + k * half, inv_h.as<float>() + k * half, 1e-6f, half, dim,
