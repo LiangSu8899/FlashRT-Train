@@ -496,9 +496,11 @@ void Step::policy_velocity(PolicyState& ps, const DTensor& x, const std::vector<
 
 bool Step::time_rows_shared() const {
   if (!time_path_ordered_) return false;  // a library product's algorithm follows its row count
-  if (lora("model.time_mlp_in.weight") || lora("model.time_mlp_out.weight")) return false;
+  // an adapter's product is a library product: the adapters are keyed by the stored weight name
+  const auto adapted = [&](const std::string& prefix) { return lora(weights_.get(prefix + ".weight").name) != nullptr; };
+  if (adapted("model.time_mlp_in") || adapted("model.time_mlp_out")) return false;
   for (const auto& p : modulation_prefixes()) {
-    if (lora(p + ".weight")) return false;
+    if (adapted(p)) return false;
   }
   return true;
 }
