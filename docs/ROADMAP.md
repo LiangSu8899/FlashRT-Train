@@ -22,3 +22,7 @@ Order of work. Each milestone is accepted by its gate, not by a demo.
 Out of scope: a trainer, a data framework (the frame cache serves the host's own dataset format; it does not define one), a sharding framework, TPU.
 
 Which layer the project owns as the stack around it changes, and why: [DIRECTION.md](DIRECTION.md).
+
+## Coverage priorities
+
+Expand training and rollout tests across the Qwen family, covering more checkpoints and workloads. Integrate GR00T and extend coverage to more language models (LMs), vision-language-action models (VLAs) and world-action models (WAMs). Validate each new pipeline against its host reference step. For AMD GPUs, establish a native target and document its training, replay and timing results. Extend the RL comparison to additional algorithms and environments under matched conditions.
