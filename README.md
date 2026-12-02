@@ -2,7 +2,7 @@
 
 **A Native C++ Engine for Fast Training and Bitwise-Consistent RL Replay**
 
-![FlashRT-Train architecture, from algorithm hosts and the optimization sandbox to shared inference and training arithmetic](https://raw.githubusercontent.com/flashrt-project/FlashRT-assets/26bd7659ca124147122aebeb64a9628dc66fdbd1/FlashRT-Train/readme/flashrt-ecosystem-on-policy.png)
+![FlashRT-Train architecture for the π0.5 and Qwen model families, from algorithm hosts and the optimization sandbox to shared inference and training arithmetic](https://raw.githubusercontent.com/flashrt-project/FlashRT-assets/5aaf949ec9c891bd25368f59f44170cf011bff92/FlashRT-Train/readme/flashrt-ecosystem-on-policy.png)
 
 FlashRT-Train is a native C++/CUDA execution engine for training and on-policy RL. Your algorithm runs in its usual host. FlashRT serves the rollout, and FlashRT-Train can replay it **bit for bit** before updating the policy. The native training library links to no tensor framework.
 
