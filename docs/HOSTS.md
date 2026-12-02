@@ -121,3 +121,24 @@ own the algorithm and the pipeline that executes it.
 4. The host's adapter changes only if the step's inputs did.
 
 The dump is the specification. A description of the change in prose is not.
+
+## Give a coding agent a sandbox task
+
+Give your coding agent a target GPU, model profile, representative batch and the command for the host reference. A useful first task is:
+
+> Tune one kernel or launch setting for this GPU and batch shape. Record the baseline digest and median step time. Keep the algorithm and inputs fixed. Return the patch, the numerical comparison and the same-GPU before/after timings.
+
+Capture the baseline before the agent edits the code. Run the CPU checks from the repository root.
+
+```bash
+python -m pip install -e '.[dev]'
+python tools/sandbox/gates.py --only cpu
+ANCHOR=$(build/tests/step_digest "$CKPT" | awk '$1=="summary" {print $5,$7,$9,$11}')
+```
+
+Rebuild the candidate and run the GPU gates with the saved anchor. The four digests cover gradients, parameters and both AdamW moments. Finish by replaying the host batch or the RL trace. For a deliberate change in arithmetic, compare against the host’s own numerical variability. [Agent instructions](../AGENTS.md) · [Equivalence criteria](EQUIVALENCE.md) · [Sandbox tiers](USAGE.md#9-every-check-in-one-command)
+
+```bash
+cmake --build build -j 2
+python tools/sandbox/gates.py --only kernels,pi05 --build build --checkpoint "$CKPT" --anchor "$ANCHOR"
+```
