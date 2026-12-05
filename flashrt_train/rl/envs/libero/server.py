@@ -13,6 +13,8 @@ position, axis-angle orientation, gripper joints).
                                                                                  also the two views after every step,
                                                                                  `steps.image` and `steps.wrist_image`)
     close
+
+A command that fails is answered with {error} and the process ends: the pool raises the reason.
 """
 
 import math
@@ -106,4 +108,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    pipe = sys.stdout.buffer  # before main() hands stdout to the simulator's prints
+    try:
+        main()
+    except Exception as error:  # the trainer's process reads the reason instead of a closed pipe
+        wire.send(pipe, {"error": f"{type(error).__name__}: {error}"})
+        raise

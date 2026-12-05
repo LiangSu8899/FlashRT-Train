@@ -78,10 +78,21 @@ class EnvPool:
         self.n = n
         self.first = first  # where this pool's environments start among a group's: an environment's seed goes with its name there
 
+    def _reply(self, i):
+        """An environment's reply. A simulator that failed says why before it ends (server.py); the reason is raised
+        here, with the environment's name among the group's."""
+        try:
+            head, arrays = wire.recv(self.procs[i].stdout)
+        except EOFError:
+            raise RuntimeError(f"environment {self.first + i}: its simulator ended without a reply") from None
+        if "error" in head:
+            raise RuntimeError(f"environment {self.first + i}: {head['error']}")
+        return head, arrays
+
     def _call(self, ids, headers, arrays=None):
         for k, i in enumerate(ids):
             wire.send(self.procs[i].stdin, headers[k], arrays[k] if arrays else None)
-        return [wire.recv(self.procs[i].stdout) for i in ids]
+        return [self._reply(i) for i in ids]
 
     def make(self, suite, task_name, seed=0, ids=None):
         ids = list(range(self.n)) if ids is None else ids
@@ -107,12 +118,20 @@ class EnvPool:
 
     def receive(self, ids):
         """The second half: the replies of environments a `send_step` went to, in the order asked (blocks until each is in)."""
-        return [wire.recv(self.procs[i].stdout) for i in ids]
+        return [self._reply(i) for i in ids]
 
     def close(self):
         for p in self.procs:
             try:
                 wire.send(p.stdin, {"cmd": "close"})
                 p.wait(timeout=20)
-            except Exception:
+            except Exception:  # one that already ended, or does not answer
                 p.kill()
+                p.wait()
+            for stream in (p.stdin, p.stdout):
+                try:
+                    stream.close()
+                except OSError:  # what a pipe to an ended process still held
+                    pass
+        if self._log is not subprocess.DEVNULL:
+            self._log.close()
