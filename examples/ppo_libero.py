@@ -222,8 +222,10 @@ def run(args, link):
     sampler = None
     if args.sampler == "flashrt":
         from flashrt_train.rl.flashrt_sampler import FlashRTSampler
+        # the widest decision the collection asks for: a group's, or every environment's in the batch check's one-group round
+        widest = len(mine) if args.batch_check else -(-len(mine) // max(args.groups, 1))
         sampler = FlashRTSampler(args.checkpoint_dir, horizon=policy.horizon, steps=args.steps, cameras=args.cameras,
-                                 prefix_rows=policy.trainer.prefix_len(), text_tokens=args.text_tokens, batch=len(mine))
+                                 prefix_rows=policy.trainer.prefix_len(), text_tokens=args.text_tokens, batch=widest)
         say(f"the rollout's chunks: FlashRT's {sampler._cls.__name__} in train_isomorphic, the trainer in the aligned settings", flush=True)
     collector = Collector(policy, pool, prompts, action_dim=ACTION_DIM, steps=args.steps, noise_level=args.noise_level,
                           execute=args.execute, max_steps=args.max_steps, draws=draws, reward=args.reward, phases=phases,
