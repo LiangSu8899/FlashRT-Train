@@ -15,7 +15,7 @@ import time
 
 from flashrt_train.rl.collect import Collector
 from flashrt_train.rl.draws import Draws
-from flashrt_train.rl.envs.libero import ACTION_DIM, MAX_STEPS, EnvPool, Policy, Tasks
+from flashrt_train.rl.envs.libero import ACTION_DIM, MAX_STEPS, EnvPool, Policy, Tasks, reset_check
 
 
 def parse():
@@ -39,6 +39,9 @@ def parse():
     ap.add_argument("--arena-gib", type=float, default=24.0)
     ap.add_argument("--groups", type=int, default=1, help="groups of environments that take turns (simulators and policy overlap)")
     ap.add_argument("--egl-device", type=int, default=0)
+    ap.add_argument("--keep-scene", action="store_true",
+                    help="an environment's resets after its first at a task keep the scene; the check of "
+                         "tools/pi05/libero_reset_check.py runs first, and a task that fails it stops the run")
     ap.add_argument("--sim-log", default=None, help="file for the simulator processes' own output (default: dropped)")
     ap.add_argument("--json", default=None)
     return ap.parse_args()
@@ -49,9 +52,12 @@ def main():
     tasks = Tasks(args.libero, args.suite)
     which = [int(t) for t in args.tasks.split(",")] if args.tasks else list(range(len(tasks.names)))
     max_steps = args.max_steps or MAX_STEPS[args.suite]
+    if args.keep_scene:  # no evaluation of a task whose kept scene is another episode
+        reset_check.require(args.suite, {t: (tasks.names[t], tasks.init_states(t)) for t in which}, args.sim_python, args.libero_config,
+                            egl_device=args.egl_device, seed=args.seed, log=args.sim_log)
     policy = Policy(args.checkpoint_dir, tokenizer=args.tokenizer, text_tokens=args.text_tokens, cameras=args.cameras, arena_gib=args.arena_gib,
                     trainer_kwargs={"gemm_algo": args.gemm_algo})
-    pool = EnvPool(args.envs, args.sim_python, args.libero_config, egl_device=args.egl_device, log=args.sim_log)
+    pool = EnvPool(args.envs, args.sim_python, args.libero_config, egl_device=args.egl_device, log=args.sim_log, keep_scene=args.keep_scene)
     collector = Collector(policy, pool, [None] * args.envs, action_dim=ACTION_DIM, steps=args.steps, noise_level=0.0,
                           execute=args.execute, max_steps=max_steps, draws=Draws(args.seed))
     rows, chunks = [], 0
