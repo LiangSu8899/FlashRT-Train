@@ -261,7 +261,9 @@ time (`policy_s`, `sim_s`, `reset_s` in the JSON). What they call for:
   else runs on it is paid for in decisions. Simulators that render on the
   policy's device are such a load: a decision takes longer beside them than
   alone, and they hold device memory the iteration's records then may not
-  have (`--records host`).
+  have (`--records host`). `--egl-device` names where they render, one
+  device for every rank or one per rank; by default a rank's simulators
+  render on its own device.
 
 `--sampler flashrt` takes a decision's prefix, chunks and traces from FlashRT's
 Pi0.5 pipeline instead of the trainer's policy schedule

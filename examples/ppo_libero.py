@@ -124,14 +124,32 @@ def parse():
     ap.add_argument("--checkpoint-every", type=int, default=10, help="iterations between checkpoints")
     ap.add_argument("--resume", default=None, help="a checkpoint to continue from: the run goes on as if it had not stopped")
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--egl-device", type=int, default=0)
+    ap.add_argument("--egl-device", default=None,
+                    help="where the simulators render: one device for every rank, or comma-separated, one per rank (default: "
+                         "device 0, in a group each rank's own). Rendering beside the policy takes device time from its decisions")
     ap.add_argument("--devices", default=None,
                     help="CUDA ordinals, one rank each: a data-parallel group, each rank with its share of the environments, "
-                         "rendering on its own device and keeping its records there")
+                         "keeping its records on its device")
     ap.add_argument("--arena-gib", type=float, default=16.0)
     ap.add_argument("--sim-log", default=None, help="file for the simulator processes' own output (default: dropped)")
     ap.add_argument("--json", default=None)
-    return ap.parse_args()
+    args = ap.parse_args()
+    args.render = render_devices(args.egl_device, [int(d) for d in args.devices.split(",")] if args.devices else None)
+    return args
+
+
+def render_devices(given, devices):
+    """The device each rank's simulators render on: `given` is --egl-device, `devices` the ranks' own (None: one rank)."""
+    world = len(devices) if devices else 1
+    if given is None:
+        return list(devices) if world > 1 else [0]
+    try:
+        chosen = [int(d) for d in str(given).split(",")]
+    except ValueError:
+        raise SystemExit(f"--egl-device {given}: device ordinals") from None
+    if len(chosen) not in (1, world) or min(chosen) < 0:
+        raise SystemExit(f"--egl-device {given}: one device, or one for each of the {world} ranks")
+    return chosen * world if len(chosen) == 1 else chosen
 
 
 def resident_gib(pids):
@@ -180,8 +198,7 @@ def run(args, link):
         trainer.set_comm(world, rank, link.broadcast(native.comm_unique_id() if root else None))
     trainer.set_gradient_accumulation(True)
 
-    pool = EnvPool(len(mine), args.sim_python, args.libero_config, egl_device=devices[rank] if world > 1 else args.egl_device,
-                   log=args.sim_log, first=mine[0])
+    pool = EnvPool(len(mine), args.sim_python, args.libero_config, egl_device=args.render[rank], log=args.sim_log, first=mine[0])
     env_task = [which[i % len(which)] for i in range(args.envs)]
     prompts, inits = [None] * len(mine), {}
     for task in which:
@@ -192,7 +209,8 @@ def run(args, link):
             for j in ids:
                 prompts[j] = language
     if world > 1 and root:
-        print(f"{world} ranks on devices {devices}, {len(mine)} environments each", flush=True)
+        print(f"{world} ranks on devices {devices}, {len(mine)} environments each"
+              + (f", their simulators rendering on {args.render}" if args.render != devices else ""), flush=True)
     say = print if root else (lambda *a, **k: None)
     say(f"{args.suite} tasks {which}: {args.envs} environments x {args.rollouts} episodes per iteration, up to {horizon_chunks} chunks each "
           f"({slots} slots); {args.cameras} camera slots, {args.steps} denoising steps, noise level {args.noise_level}{'' if args.sde_step == 'euler-maruyama' else ' (' + args.sde_step + ' step)'}{', scored steps ' + str(scored) if scored else ''}; GEMM algorithms: {args.gemm_algo}; "
