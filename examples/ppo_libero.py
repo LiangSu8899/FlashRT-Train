@@ -368,7 +368,7 @@ def run(args, link):
 
         # ---- rollouts ----
         t0 = time.time()
-        clock["policy"] = clock["sim"] = 0.0
+        clock["policy"] = clock["sim"] = clock["reset"] = 0.0
         phases.take()
         collector.calls = 0
         if args.phases and native.profile_enabled():
@@ -427,7 +427,7 @@ def run(args, link):
                              joint_logprob_gap_max=max(c["joint_logprob_gap_max"] for c in checks),
                              ratio_min=min(c["ratio_min"] for c in checks), ratio_max=max(c["ratio_max"] for c in checks))
             row.update({"transitions": n, "train_success": wins / episodes, "rollout_s": t_roll, "policy_s": clock["policy"],
-                        "sim_s": clock["sim"], "sde_step": args.sde_step, "scored_steps": collector.stochastic, "bootstrapped_episodes": len(ledger.after), "ranks": world})
+                        "sim_s": clock["sim"], "reset_s": clock["reset"], "sde_step": args.sde_step, "scored_steps": collector.stochastic, "bootstrapped_episodes": len(ledger.after), "ranks": world})
             row.update(check)
         t_check = time.time() - t1
         phases.take()
@@ -483,7 +483,8 @@ def run(args, link):
         print(f"[{iteration:3d}] train success {wins}/{episodes} = {wins / episodes:.2f}; {n} transitions; {replay}"
               f"update: {len(stats['loss'])} steps, kl {row['approx_kl']:+.2e} (last {row['approx_kl_last']:+.2e}), clip fraction "
               f"{row['clip_fraction']:.3f}, grad norm {row['grad_norm']:.3f} (critic {row['value_grad_norm']:.3f}), value loss {row['value_loss']:.4f}, explained variance "
-              f"{explained:+.2f}; rollout {t_roll:.0f} s (policy {clock['policy']:.0f}, simulators {clock['sim']:.0f}), update {t_update:.0f} s",
+              f"{explained:+.2f}; rollout {t_roll:.0f} s (policy {clock['policy']:.0f}, simulators {clock['sim']:.0f}, resets {clock['reset']:.0f} of them), "
+              f"update {t_update:.0f} s",
               flush=True)
         if args.json:
             with open(args.json, "a") as f:
