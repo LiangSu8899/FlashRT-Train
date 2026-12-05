@@ -245,6 +245,24 @@ need for a chunk: with too few environments a turn still waits for the
 simulators, and with more groups than that the batches get small and the
 policy slower per sample.
 
+An iteration's line in `examples/ppo_libero.py` says where its rollout went:
+`policy` (the decisions: the sampler, the prefix, the records), `simulators`
+(the loop waiting for the environments) and the resets among the simulators'
+time (`policy_s`, `sim_s`, `reset_s` in the JSON). What they call for:
+
+- the simulators' time without the resets is large against the policy's: the
+  device waits for chunks. The same number of episodes from more environments
+  with fewer episodes each (`--envs` × `--rollouts`) leaves the device no
+  idle turn, and a larger batch costs less per observation where the device
+  serves nothing else. An episode's key and start follow `--envs` and
+  `--rollouts`, so another split of the same count is another set of
+  episodes from the same distribution, not the same ones;
+- the policy's time is nearly all of it: the device is the limit, and what
+  else runs on it is paid for in decisions. Simulators that render on the
+  policy's device are such a load: a decision takes longer beside them than
+  alone, and they hold device memory the iteration's records then may not
+  have (`--records host`).
+
 `--sampler flashrt` takes a decision's prefix, chunks and traces from FlashRT's
 Pi0.5 pipeline instead of the trainer's policy schedule
 (`flashrt_sampler.FlashRTSampler`): FlashRT's routed binding in its

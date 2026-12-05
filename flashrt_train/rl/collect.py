@@ -51,7 +51,7 @@ class Collector:
         self.sde = flow_schedule(steps, noise_level, sde_step) if noise_level else None
         self.stochastic = stochastic_steps(self.sde, scored_steps) if noise_level else []  # what a round's step is drawn among
         self.feature_dim = self.trainer.policy_feature_dim()
-        self.clock = {"policy": 0.0, "sim": 0.0}
+        self.clock = {"policy": 0.0, "sim": 0.0, "reset": 0.0}  # seconds: the policy, the simulators, and the resets among the simulators'
         self.phases = phases or Phases()
         self.calls = 0  # batched decisions served
         self._held = None  # device arrays of a decision, sized for the widest batch served so far
@@ -154,7 +154,9 @@ class Collector:
         keys = dict(zip(ids, episode_keys))
         t0 = time.time()
         replies = self.pool.reset(ids, init_states, scene_seeds)
-        self.clock["sim"] += time.time() - t0
+        took = time.time() - t0
+        self.clock["sim"] += took
+        self.clock["reset"] += took
         obs = {i: r[1] for i, r in zip(ids, replies)}
         steps, success = {i: 0 for i in ids}, {i: False for i in ids}
         rows_of = {i: [] for i in ids}
