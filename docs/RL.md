@@ -183,6 +183,30 @@ first contacts. `envs/libero` therefore sends a scene seed with every reset
 scene, an evaluation episode is the same episode at every evaluation, and the
 simulator part of the check reads zero.
 
+Rebuilding the scene is also most of what a reset costs. With `keep_scene`
+(`EnvPool(keep_scene=True)`, `--keep-scene` in the examples; off by default)
+an environment rebuilds its scene at its first reset and afterwards sets only
+its state; the scene seed is sent as before and still decides the
+generator's draws. That is the same episode only where the scene is nothing
+but its state. Two things were seen to break it, and neither raises an error:
+a rebuild that does not place the scene the same way every time, so that the
+kept scene is not the one a rebuild would have made (the model differs from
+the first kept reset on, and what is seen with it, the simulator's state the
+same there); and views
+that differ while model and state are the same, by something a scene shows
+that is neither. So the option is not taken on trust.
+`envs/libero/reset_check.py` runs a rebuilding and a scene-keeping
+environment through the same initial states, seeds and random actions and
+compares what the policy sees, the simulator's whole state and a digest of
+its model after every reset and chunk; `tests/rl/test_env_pool.py` holds it
+to a toy scene of each kind. The examples run it for their tasks before they
+use the option and stop on a task that fails;
+`tools/pi05/libero_reset_check.py` prints it for a suite. It is a task's
+property: within one suite some tasks pass and others do not. Its actions are
+random, so the simulator part of `--batch-check` adds a round under the
+policy's own actions. Where both read zero, an iteration collects the
+transitions it collected before.
+
 Still open: the stochastic step's index is one per round and decision, shared
 by the batch (the sampler takes one schedule per call); one per episode needs
 per-sample coefficients in the engine.
@@ -257,6 +281,7 @@ time (`policy_s`, `sim_s`, `reset_s` in the JSON). What they call for:
   serves nothing else. An episode's key and start follow `--envs` and
   `--rollouts`, so another split of the same count is another set of
   episodes from the same distribution, not the same ones;
+- the resets are large: `--keep-scene`, where its check passes (above);
 - the policy's time is nearly all of it: the device is the limit, and what
   else runs on it is paid for in decisions. Simulators that render on the
   policy's device are such a load: a decision takes longer beside them than

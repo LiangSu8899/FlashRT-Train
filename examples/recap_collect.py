@@ -28,7 +28,7 @@ import numpy as np
 from flashrt_train.rl import recap, weights
 from flashrt_train.rl.collect import Collector
 from flashrt_train.rl.draws import Draws
-from flashrt_train.rl.envs.libero import ACTION_DIM, EnvPool, Policy, Tasks
+from flashrt_train.rl.envs.libero import ACTION_DIM, EnvPool, Policy, Tasks, reset_check
 from flashrt_train.rl.experience import Writer
 
 TRAINING, EVALUATION, STARTS = 0, 1, 3  # key spaces: episodes of each kind, and the rounds' initial states
@@ -58,6 +58,9 @@ def parse():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", type=int, default=0)
     ap.add_argument("--egl-device", type=int, default=0)
+    ap.add_argument("--keep-scene", action="store_true",
+                    help="an environment's resets after its first keep the scene; the check of "
+                         "tools/pi05/libero_reset_check.py runs first, and a task that fails it stops the run")
     ap.add_argument("--arena-gib", type=float, default=16.0)
     ap.add_argument("--sim-log", default=None)
     ap.add_argument("--json", default=None)
@@ -67,11 +70,14 @@ def parse():
 def run(args):
     tasks = Tasks(args.libero, args.suite)
     which = [int(t) for t in args.tasks.split(",")]
+    if args.keep_scene:  # no collection on a task whose kept scene is another episode
+        reset_check.require(args.suite, {t: (tasks.names[t], tasks.init_states(t)) for t in which}, args.sim_python, args.libero_config,
+                            egl_device=args.egl_device, seed=args.seed, log=args.sim_log)
     policy = Policy(args.checkpoint_dir, tokenizer=args.tokenizer, text_tokens=args.text_tokens, arena_gib=args.arena_gib, device=args.device,
                     trainer_kwargs={"gemm_algo": args.gemm_algo})
     if args.weights:
         weights.load(policy.trainer, args.weights)
-    pool = EnvPool(args.envs, args.sim_python, args.libero_config, egl_device=args.egl_device, log=args.sim_log)
+    pool = EnvPool(args.envs, args.sim_python, args.libero_config, egl_device=args.egl_device, log=args.sim_log, keep_scene=args.keep_scene)
     env_task = [which[i % len(which)] for i in range(args.envs)]
     envs_of = {task: [i for i in range(args.envs) if env_task[i] == task] for task in which}
     text, inits = {}, {}

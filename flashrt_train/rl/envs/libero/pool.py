@@ -64,9 +64,14 @@ class Tasks:
 
 
 class EnvPool:
-    """N simulator processes; commands go to all (or some) of them at once and the replies are gathered in order."""
+    """N simulator processes; commands go to all (or some) of them at once and the replies are gathered in order.
 
-    def __init__(self, n, python, libero_config, egl_device=0, server=None, log=None, first=0):
+    `keep_scene`: an environment's resets after its first keep the scene the first one built and set only its state
+    (server.py): a fraction of a reset's time, and the same episodes for the tasks that pass reset_check.py, which a
+    caller runs first (`reset_check.require`); the others are other episodes under it, without an error.
+    `egl_device`: the device the simulators render on."""
+
+    def __init__(self, n, python, libero_config, egl_device=0, server=None, log=None, first=0, keep_scene=False):
         server = server or str(pathlib.Path(__file__).with_name("server.py"))
         env = dict(os.environ, LIBERO_CONFIG_PATH=str(libero_config), MUJOCO_GL="egl", PYOPENGL_PLATFORM="egl",
                    MUJOCO_EGL_DEVICE_ID=str(egl_device), OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", NUMBA_NUM_THREADS="1")
@@ -77,6 +82,8 @@ class EnvPool:
                       for _ in range(n)]
         self.n = n
         self.first = first  # where this pool's environments start among a group's: an environment's seed goes with its name there
+        self.keep_scene = bool(keep_scene)
+        self._built = set()  # environments reset since their last make: their scene exists
 
     def _reply(self, i):
         """An environment's reply. A simulator that failed says why before it ends (server.py); the reason is raised
@@ -97,19 +104,33 @@ class EnvPool:
     def make(self, suite, task_name, seed=0, ids=None):
         ids = list(range(self.n)) if ids is None else ids
         replies = self._call(ids, [{"cmd": "make", "suite": suite, "task": task_name, "seed": seed + self.first + i} for i in ids])
+        self._built.difference_update(ids)
         return replies[0][0]["language"]
 
-    def reset(self, ids, init_states, scene_seeds=None):
+    def reset(self, ids, init_states, scene_seeds=None, sim_state=False):
         """Each environment to its initial state. With `scene_seeds`, the simulator's own draws while it rebuilds the
         scene are those seeds', so an initial state reset twice is the same scene twice; without, they follow the
-        simulator's generator from wherever earlier resets left it."""
+        simulator's generator from wherever earlier resets left it. A pool made with `keep_scene` rebuilds an
+        environment's scene at its first reset after a make and keeps it afterwards. With `sim_state` a reply also
+        carries the simulator's whole state (`sim_state`, f64) and, in its header, a digest of its model (`model`)."""
         heads = [{"cmd": "reset"} if scene_seeds is None else {"cmd": "reset", "scene_seed": int(seed)} for seed in (scene_seeds or ids)]
-        return self._call(ids, heads, [{"init_state": s} for s in init_states])
+        for head, i in zip(heads, ids):
+            if self.keep_scene and i in self._built:
+                head["keep_scene"] = True
+            if sim_state:
+                head["sim_state"] = True
+        replies = self._call(ids, heads, [{"init_state": s} for s in init_states])
+        self._built.update(ids)
+        return replies
 
-    def step(self, ids, actions, record=False):
+    def step(self, ids, actions, record=False, sim_state=False):
         """Each environment runs its chunk. With `record` a reply also carries the views after every step of the chunk
-        (`steps.image`, `steps.wrist_image`: uint8 [steps, H, W, 3]), for experience that keeps every frame."""
-        return self._call(ids, [{"cmd": "step", "record": bool(record)}] * len(ids), [{"actions": np.asarray(a, dtype=np.float32)} for a in actions])
+        (`steps.image`, `steps.wrist_image`: uint8 [steps, H, W, 3]), for experience that keeps every frame; with
+        `sim_state`, the simulator's whole state after the chunk (`sim_state`, f64) and its model's digest (`model`)."""
+        head = {"cmd": "step", "record": bool(record)}
+        if sim_state:
+            head["sim_state"] = True
+        return self._call(ids, [head] * len(ids), [{"actions": np.asarray(a, dtype=np.float32)} for a in actions])
 
     def send_step(self, ids, actions, record=False) -> None:
         """The first half of `step`: the environments start on their chunks and the call returns."""

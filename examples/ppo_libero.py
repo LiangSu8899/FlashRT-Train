@@ -40,7 +40,7 @@ from flashrt_train.rl import checkpoint, group, ppo, readings, returns, value, w
 from flashrt_train.rl.buffer import RolloutBuffer
 from flashrt_train.rl.collect import Collector
 from flashrt_train.rl.draws import Draws
-from flashrt_train.rl.envs.libero import ACTION_DIM, ENV_ACTION_DIM, EnvPool, Policy, Tasks
+from flashrt_train.rl.envs.libero import ACTION_DIM, ENV_ACTION_DIM, EnvPool, Policy, Tasks, reset_check
 from flashrt_train.rl.flow import SDE_STEPS
 from flashrt_train.rl.phases import Phases
 from flashrt_train.rl.records import RecordLayout, Records
@@ -115,6 +115,11 @@ def parse():
     ap.add_argument("--groups", type=int, default=2,
                     help="groups of environments that take turns: a group simulates its chunk while the policy serves the next "
                          "(1: every environment in one batch, the device idle while they simulate; the transitions are the same)")
+    ap.add_argument("--keep-scene", action="store_true",
+                    help="an environment's resets after its first keep the scene and set only its state, at a fraction of a "
+                         "reset's time. The same episodes only for some tasks: the check of tools/pi05/libero_reset_check.py "
+                         "runs first for the tasks given, and a task that fails it stops the run; with --batch-check the "
+                         "simulator part compares such a reset with the rebuilding one under the policy's actions")
     ap.add_argument("--batch-check", action="store_true",
                     help="before the first iteration, on one recorded stochastic round: the policy on every decision's batch "
                          "against its two halves, the simulator on the round's own actions again, and the round collected "
@@ -198,7 +203,8 @@ def run(args, link):
         trainer.set_comm(world, rank, link.broadcast(native.comm_unique_id() if root else None))
     trainer.set_gradient_accumulation(True)
 
-    pool = EnvPool(len(mine), args.sim_python, args.libero_config, egl_device=args.render[rank], log=args.sim_log, first=mine[0])
+    pool = EnvPool(len(mine), args.sim_python, args.libero_config, egl_device=args.render[rank], log=args.sim_log, first=mine[0],
+                   keep_scene=args.keep_scene)
     env_task = [which[i % len(which)] for i in range(args.envs)]
     prompts, inits = [None] * len(mine), {}
     for task in which:
@@ -519,6 +525,10 @@ def run(args, link):
 
 def main():
     args = parse()
+    if args.keep_scene:  # before anything is loaded: no run on a task whose kept scene is another episode
+        suite = Tasks(args.libero, args.suite)
+        reset_check.require(args.suite, {int(t): (suite.names[int(t)], suite.init_states(int(t))) for t in args.tasks.split(",")},
+                            args.sim_python, args.libero_config, egl_device=args.render[0], seed=args.seed, log=args.sim_log)
     world = len(args.devices.split(",")) if args.devices else 1
     if world == 1:
         run(args, group.Link())
