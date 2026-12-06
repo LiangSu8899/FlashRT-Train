@@ -149,7 +149,12 @@ class Collector:
         simulators run its chunk while the policy serves the next group, so the device and the simulators work at the
         same time. The groups advance decision by decision in turn, which leaves the buffer's rows in the order one
         group would have written them, and an episode is the same episode either way: its draws are addressed, and
-        the engine's result for it does not depend on the batch."""
+        the engine's result for it does not depend on the batch.
+
+        `round_key` may be a list, one key per environment: several rounds collected at the same time, each by
+        environments of its own. A batch shares its stochastic step, which goes by the round, so every round has its
+        own groups, and the rounds' groups take turns together. A round's episodes and rows are those it has alone;
+        only where its rows stand among the buffer's changes (they come interleaved with the other rounds')."""
         ids = list(env_ids)
         keys = dict(zip(ids, episode_keys))
         t0 = time.time()
@@ -160,8 +165,12 @@ class Collector:
         obs = {i: r[1] for i, r in zip(ids, replies)}
         steps, success = {i: 0 for i in ids}, {i: False for i in ids}
         rows_of = {i: [] for i in ids}
-        size = -(-len(ids) // max(groups, 1))
-        turns = [{"active": ids[lo:lo + size], "decision": 0, "sent": None} for lo in range(0, len(ids), size)]
+        rounds = round_key if isinstance(round_key, list) else [round_key] * len(ids)
+        turns = []
+        for key in dict.fromkeys(rounds):  # every round's environments in its own groups
+            members = [i for i, r in zip(ids, rounds) if r == key]
+            size = -(-len(members) // max(groups, 1))
+            turns += [{"active": members[lo:lo + size], "decision": 0, "sent": None, "round": key} for lo in range(0, len(members), size)]
         while any(g["active"] or g["sent"] for g in turns):
             for g in turns:
                 if g["sent"] is not None:  # the chunk this group was sent on its last turn
@@ -190,7 +199,7 @@ class Collector:
                 row0 = None
                 if buffer is not None:
                     n = len(active)
-                    k = self.stochastic[self.draws.index(round_key, decision, len(self.stochastic))]
+                    k = self.stochastic[self.draws.index(g["round"], decision, len(self.stochastic))]
                     raw, (tx, tv), _ = self.act(obs, active, keys, decision, one_stochastic_step(self.ode, self.sde, k), eps_step=k, trace=True,
                                                 feat=buffer.feat[buffer.next_rows(n)])
                     t0 = time.time()
