@@ -274,18 +274,30 @@ need for a chunk: with too few environments a turn still waits for the
 simulators, and with more groups than that the batches get small and the
 policy slower per sample.
 
+`--workers` sets how many simulators run, apart from which episodes are
+collected. `--envs` × `--rollouts` name an iteration's episodes (their keys,
+starts and tasks) and its rounds; with a multiple of `--envs` simulators that
+many rounds are collected at the same time, each round in its own groups (a
+batch shares its stochastic step, which goes by the round), the rounds'
+groups taking turns together. The ledger orders rows by round, decision and
+environment, and the update reads a rank's rows through their places in it,
+so the iteration is the one collected round after round
+(`tests/rl/test_group.py`): on tasks whose reset repeats (the check above)
+every reading of it is the same, and on the others the episodes differ as
+they do between any two runs. Fewer simulators than a round has episodes is
+not built.
+
 An iteration's line in `examples/ppo_libero.py` says where its rollout went:
 `policy` (the decisions: the sampler, the prefix, the records), `simulators`
 (the loop waiting for the environments) and the resets among the simulators'
 time (`policy_s`, `sim_s`, `reset_s` in the JSON). What they call for:
 
 - the simulators' time without the resets is large against the policy's: the
-  device waits for chunks. The same number of episodes from more environments
-  with fewer episodes each (`--envs` × `--rollouts`) leaves the device no
-  idle turn, and a larger batch costs less per observation where the device
-  serves nothing else. An episode's key and start follow `--envs` and
-  `--rollouts`, so another split of the same count is another set of
-  episodes from the same distribution, not the same ones;
+  device waits for chunks. More simulators leave it no idle turn:
+  `--workers` keeps the iteration's episodes, while another split of
+  `--envs` × `--rollouts` is another set of episodes from the same
+  distribution (an episode's key and start follow the two). A larger batch
+  also costs less per observation where the device serves nothing else;
 - the resets are large: `--keep-scene`, where its check passes (above);
 - the policy's time is nearly all of it: the device is the limit, and what
   else runs on it is paid for in decisions. Simulators that render on the

@@ -58,6 +58,10 @@ def parse():
     ap.add_argument("--tasks", default="0", help="comma-separated task indices; the environments are dealt round robin")
     ap.add_argument("--envs", type=int, default=32)
     ap.add_argument("--rollouts", type=int, default=2, help="episodes per environment per iteration")
+    ap.add_argument("--workers", type=int, default=0,
+                    help="simulator processes (default: --envs). A multiple of --envs collects that many of an iteration's "
+                         "rounds at the same time, each round in its own groups: the episodes, and where their tasks' resets "
+                         "repeat the iteration, are those of --envs x --rollouts, collected sooner")
     ap.add_argument("--iterations", type=int, default=100)
     ap.add_argument("--steps", type=int, default=5, help="denoising steps")
     ap.add_argument("--execute", type=int, default=10, help="actions executed per chunk")
@@ -139,6 +143,10 @@ def parse():
     ap.add_argument("--sim-log", default=None, help="file for the simulator processes' own output (default: dropped)")
     ap.add_argument("--json", default=None)
     args = ap.parse_args()
+    args.workers = args.workers or args.envs
+    if args.workers % args.envs or not 1 <= args.workers // args.envs <= args.rollouts:
+        raise SystemExit(f"--workers {args.workers}: a multiple of --envs ({args.envs}), at most --envs x --rollouts "
+                         "(fewer simulators than a round has episodes is not built)")
     args.render = render_devices(args.egl_device, [int(d) for d in args.devices.split(",")] if args.devices else None)
     return args
 
@@ -203,22 +211,26 @@ def run(args, link):
         trainer.set_comm(world, rank, link.broadcast(native.comm_unique_id() if root else None))
     trainer.set_gradient_accumulation(True)
 
-    pool = EnvPool(len(mine), args.sim_python, args.libero_config, egl_device=args.render[rank], log=args.sim_log, first=mine[0],
+    # this rank's simulators: one for each of its episodes of the rounds collected at the same time. Simulator w runs
+    # the episodes of environment mine[w % len(mine)], so it is made for that environment's task
+    at_once = args.workers // args.envs
+    simulators = at_once * len(mine)
+    pool = EnvPool(simulators, args.sim_python, args.libero_config, egl_device=args.render[rank], log=args.sim_log, first=mine[0],
                    keep_scene=args.keep_scene)
     env_task = [which[i % len(which)] for i in range(args.envs)]
-    prompts, inits = [None] * len(mine), {}
+    prompts, inits = [None] * simulators, {}
     for task in which:
-        ids = [j for j, i in enumerate(mine) if env_task[i] == task]
+        ids = [w for w in range(simulators) if env_task[mine[w % len(mine)]] == task]
         inits[task] = tasks.init_states(task)
         if ids:
             language = pool.make(args.suite, tasks.names[task], seed=args.seed, ids=ids)
             for j in ids:
                 prompts[j] = language
     if world > 1 and root:
-        print(f"{world} ranks on devices {devices}, {len(mine)} environments each"
+        print(f"{world} ranks on devices {devices}, {len(mine)} environments each" + (f" ({simulators} simulators)" if at_once > 1 else "")
               + (f", their simulators rendering on {args.render}" if args.render != devices else ""), flush=True)
     say = print if root else (lambda *a, **k: None)
-    say(f"{args.suite} tasks {which}: {args.envs} environments x {args.rollouts} episodes per iteration, up to {horizon_chunks} chunks each "
+    say(f"{args.suite} tasks {which}: {args.envs} environments x {args.rollouts} episodes per iteration{f' on {args.workers} simulators' if args.workers != args.envs else ''}, up to {horizon_chunks} chunks each "
           f"({slots} slots); {args.cameras} camera slots, {args.steps} denoising steps, noise level {args.noise_level}{'' if args.sde_step == 'euler-maruyama' else ' (' + args.sde_step + ' step)'}{', scored steps ' + str(scored) if scored else ''}; GEMM algorithms: {args.gemm_algo}; "
           f"{args.update_epochs} epochs x {global_batches} global batches of {args.global_batch} slots, micro-batch {args.micro_batch}, "
           f"lr {args.lr:g} / value {args.value_lr:g}, AdamW {args.adamw}", flush=True)
@@ -403,25 +415,41 @@ def run(args, link):
         buffer = RolloutBuffer(my_slots, policy.horizon, ACTION_DIM, feature_dim, trainer)
         ledger = RolloutBuffer(slots, 0, 0, feature_dim, trainer) if root else None
         wins = episodes = 0
-        places, placed = [], [[] for _ in range(world)]
-        for r in range(args.rollouts):
-            # where each episode starts is addressed like its noise: by the round and the environment
-            init_ids = [draws.index((STARTS, iteration * args.rollouts + r), i, len(inits[env_task[i]])) for i in range(args.envs)]
-            first = (iteration * args.rollouts + r) * args.envs
-            keys = [(TRAINING, first + i) for i in range(args.envs)]
+        # the ledger's row of each of this rank's rows, by the rank's row; on rank 0 the same for every rank
+        places, placed = np.full(my_slots, -1, dtype=np.int64), [np.full(my_slots, -1, dtype=np.int64) for _ in range(world)]
+        for r0 in range(0, args.rollouts, at_once):
+            together = range(r0, min(r0 + at_once, args.rollouts))  # the rounds collected at the same time
+            states, keys, scenes, round_keys = [], [], [], []
+            for r in together:
+                # where each episode starts is addressed like its noise: by the round and the environment
+                init_ids = [draws.index((STARTS, iteration * args.rollouts + r), i, len(inits[env_task[i]])) for i in range(args.envs)]
+                first = (iteration * args.rollouts + r) * args.envs
+                states += own(initial_states(init_ids))
+                keys += own([(TRAINING, first + i) for i in range(args.envs)])
+                scenes += own(scene_seeds(init_ids))
+                round_keys += [(TRAINING, iteration * args.rollouts + r)] * len(mine)
             round_start = buffer.n
-            success, rows_of, steps = collector.episodes(range(len(mine)), own(initial_states(init_ids)), own(keys),
-                                                         (TRAINING, iteration * args.rollouts + r), buffer, records,
-                                                         scene_seeds=own(scene_seeds(init_ids)), groups=args.groups)
-            reports = link.gather(group.round_report(buffer, round_start, rows_of, steps, success, mine))
-            if root:
-                wins, episodes = wins + sum(sum(rep["success"].values()) for rep in reports), episodes + args.envs
-                maps = group.merge_round(ledger, reports, values_of, gamma=args.gamma, lam=args.lam, max_steps=args.max_steps)
-                for k in range(world):
-                    placed[k].append(maps[k])
-            places.append(link.scatter(maps if root else None))
+            success, rows_of, steps = collector.episodes(range(len(together) * len(mine)), states, keys,
+                                                         round_keys if len(together) > 1 else round_keys[0], buffer, records,
+                                                         scene_seeds=scenes, groups=args.groups)
+            for q in range(len(together)):  # round by round, as when they are collected one after the other
+                of = {j: q * len(mine) + j for j in range(len(mine))}  # this rank's environment -> the simulator that ran its episode
+
+                def pick(per_simulator, of=of):
+                    return {j: per_simulator[w] for j, w in of.items()}
+
+                report = group.round_report(buffer, round_start if len(together) == 1 else None, pick(rows_of), pick(steps), pick(success), mine)
+                reports = link.gather(report)
+                if root:
+                    wins, episodes = wins + sum(sum(rep["success"].values()) for rep in reports), episodes + args.envs
+                    maps = group.merge_round(ledger, reports, values_of, gamma=args.gamma, lam=args.lam, max_steps=args.max_steps)
+                    for k in range(world):
+                        placed[k][reports[k]["rows"]] = maps[k]
+                places[report["rows"]] = link.scatter(maps if root else None)
         t_roll = time.time() - t0
-        places = np.concatenate(places)
+        places = places[:buffer.n]
+        if (places < 0).any():
+            raise RuntimeError("a collected row has no place in the ledger")
         shares = None
         if root:  # the advantages are normalized over the group's rows; every rank gets its own rows' back
             n = ledger.n
@@ -429,7 +457,7 @@ def run(args, link):
             adv_n = returns.normalize(adv[:n])
             shares = []
             for k in range(world):
-                at = np.concatenate(placed[k])
+                at = placed[k][placed[k] >= 0]  # a rank's rows are its buffer's first ones
                 shares.append({"n": n, "advantage": adv_n[at], "weight": ledger.weight[at]})
         mine_of = link.scatter(shares)
         n = mine_of["n"]
@@ -453,7 +481,7 @@ def run(args, link):
                              joint_logprob_gap_max=max(c["joint_logprob_gap_max"] for c in checks),
                              ratio_min=min(c["ratio_min"] for c in checks), ratio_max=max(c["ratio_max"] for c in checks))
             row.update({"transitions": n, "train_success": wins / episodes, "rollout_s": t_roll, "policy_s": clock["policy"],
-                        "sim_s": clock["sim"], "reset_s": clock["reset"], "sde_step": args.sde_step, "scored_steps": collector.stochastic, "bootstrapped_episodes": len(ledger.after), "ranks": world})
+                        "sim_s": clock["sim"], "reset_s": clock["reset"], "simulators": args.workers, "sde_step": args.sde_step, "scored_steps": collector.stochastic, "bootstrapped_episodes": len(ledger.after), "ranks": world})
             row.update(check)
         t_check = time.time() - t1
         phases.take()

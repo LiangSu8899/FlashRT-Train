@@ -25,6 +25,8 @@ import queue
 
 import numpy as np
 
+from flashrt_train import device
+
 
 class Link:
     """Messages between the ranks, through rank 0. Every rank makes the same calls in the same order."""
@@ -93,20 +95,31 @@ def share(count: int, rank: int, world: int) -> list[int]:
     return list(range(rank * each, (rank + 1) * each))
 
 
-def round_report(buffer, first_row: int, rows_of: dict, steps: dict, success: dict, env_ids) -> dict:
+def round_report(buffer, first_row, rows_of: dict, steps: dict, success: dict, env_ids) -> dict:
     """What rank 0 needs of the round this rank just collected (rows `first_row` on of its buffer): where each row
     stands in its episode, what the critic reads of it, and how each episode ended. `env_ids` are the group's names
-    of this rank's environments."""
-    n = buffer.n - first_row
+    of this rank's environments. With `first_row` None the round's rows are the ones `rows_of` names, wherever they
+    stand (rounds collected at the same time leave theirs interleaved). `rows` lists the buffer's rows the report is
+    of, in its order: what `merge_round` returns for the rank is the ledger's row of each."""
+    if first_row is None:
+        rows = np.sort(np.asarray([row for of in rows_of.values() for row in of], dtype=np.int64))
+    else:
+        rows = np.arange(first_row, buffer.n, dtype=np.int64)
+    n = len(rows)
+    at = {int(row): j for j, row in enumerate(rows)}
     decision, env = np.zeros(n, dtype=np.int64), np.zeros(n, dtype=np.int64)
     after = {}
-    for i, rows in rows_of.items():
-        for d, row in enumerate(rows):
-            decision[row - first_row], env[row - first_row] = d, env_ids[i]
-        if rows and rows[-1] in buffer.after:
-            after[env_ids[i]] = np.asarray(buffer.after[rows[-1]], dtype=np.float32)
-    return {"decision": decision, "env": env, "feat": buffer.feat[first_row:buffer.n].numpy(),
-            "reward": buffer.reward[first_row:buffer.n].copy(), "after": after,
+    for i, of in rows_of.items():
+        for d, row in enumerate(of):
+            decision[at[row]], env[at[row]] = d, env_ids[i]
+        if of and of[-1] in buffer.after:
+            after[env_ids[i]] = np.asarray(buffer.after[of[-1]], dtype=np.float32)
+    if n == 0 or int(rows[-1] - rows[0]) + 1 == n:  # one stretch of the buffer
+        start = int(rows[0]) if n else buffer.n
+        feat = buffer.feat[start:start + n].numpy()
+    else:
+        feat = buffer.feat.take(device.from_numpy(buffer.trainer, rows)).numpy()
+    return {"decision": decision, "env": env, "feat": feat, "reward": buffer.reward[rows].copy(), "after": after, "rows": rows,
             "steps": {env_ids[i]: steps[i] for i in rows_of}, "success": {env_ids[i]: bool(success[i]) for i in rows_of}}
 
 

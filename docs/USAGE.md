@@ -366,6 +366,7 @@ PYTHONPATH=$PWD FRT_TRAIN_LIB=build/libflashrt_train.so python examples/ppo_libe
     --checkpoint-dir <dir> --libero <LIBERO> --sim-python <sim venv>/bin/python --libero-config <dir> \
     --suite libero_10 --tasks 0,7 --iterations 100 --json run.jsonl
 #   --devices 0,1                 the loop as a data-parallel group, a process per device
+#   --workers N                   simulators, a multiple of --envs: that many rounds at once, the same episodes
 #   --egl-device N[,N...]         where the simulators render: one device for every rank, or one per rank
 #   --keep-scene                  resets after an environment's first keep the scene; its check runs first and refuses a task that fails
 #   --checkpoint FILE --resume FILE   the run's state between iterations; a resumed run is the run that did not stop

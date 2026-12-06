@@ -95,3 +95,44 @@ def test_ranks_exchange_messages_and_a_failure_stops_the_group(tmp_path):
     assert [(tmp_path / f"out.{k}").read_text() for k in (1, 2)] == ["None for 1 all", "None for 2 all"]
     with pytest.raises(RuntimeError, match="rank 1 exited with code 3"):
         group.spawn(_fail, 2)
+
+
+def test_rounds_collected_together_report_as_rounds_collected_in_turn():
+    """Two rounds' rows interleaved in one buffer, reported by the rows each round names: the ledger, and each row's
+    place in it, are those of the rounds collected one after the other."""
+    w = np.random.default_rng(1).standard_normal(4).astype(np.float32)
+    value = lambda feat: feat.numpy() @ w + np.float32(0.2)  # noqa: E731
+    rounds = [[0, 1, 2], [3, 4, 5]]
+    parts = [collect(envs, lambda e: np.random.default_rng(200 + e)) for envs in rounds]  # each round alone: rows by decision, then environment
+
+    def ledger_of(reports_of):
+        ledger = RolloutBuffer(32, 0, 0, 4, None)
+        return ledger, [group.merge_round(ledger, [rep], value, gamma=0.99, lam=0.95, max_steps=50)[0] for rep in reports_of]
+
+    in_turn, places_in_turn = ledger_of([group.round_report(buf, 0, rows, steps, success, envs)
+                                         for (buf, rows, steps, success), envs in zip(parts, rounds)])
+    # the same rows in one buffer, the two rounds' taking turns row by row
+    total = sum(p[0].n for p in parts)
+    both, where, at = RolloutBuffer(32, 2, 3, 4, None), [{}, {}], 0
+    cursors = [0, 0]
+    while at < total:
+        for r, (buf, _, _, _) in enumerate(parts):
+            if cursors[r] < buf.n:
+                both.feat[at:at + 1].set(buf.feat.numpy()[cursors[r]:cursors[r] + 1])
+                both.reward[at] = buf.reward[cursors[r]]
+                if cursors[r] in buf.after:
+                    both.after[at] = buf.after[cursors[r]]
+                where[r][cursors[r]] = at
+                cursors[r], at = cursors[r] + 1, at + 1
+    both.n = total
+    reports = [group.round_report(both, None, {i: [where[r][row] for row in of] for i, of in rows.items()}, steps, success, envs)
+               for r, ((_, rows, steps, success), envs) in enumerate(zip(parts, rounds))]
+    together, places = ledger_of(reports)
+    assert together.n == in_turn.n == total
+    assert np.array_equal(together.feat.numpy()[:total], in_turn.feat.numpy()[:total])
+    for name in ("reward", "value", "advantage", "returns", "weight"):
+        assert np.array_equal(getattr(together, name)[:total], getattr(in_turn, name)[:total]), name
+    assert sorted(together.after) == sorted(in_turn.after) and together.after_value == in_turn.after_value
+    for rep, place, before in zip(reports, places, places_in_turn):
+        assert np.array_equal(place, before)  # a row's place does not depend on where it stood in the buffer
+        assert np.array_equal(both.feat.numpy()[rep["rows"]], together.feat.numpy()[place])
