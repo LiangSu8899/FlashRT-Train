@@ -104,3 +104,19 @@ def test_a_caller_is_refused_the_tasks_that_fail(tmp_path, monkeypatch):
     assert len(said) == 1 and "tasks [0, 1] of suite" in said[0] and "the same episodes" in said[0]
     with pytest.raises(SystemExit, match="--keep-scene: task 1 of suite is not the same episode when the scene is kept"):
         reset_check.require("suite", toy_tasks(["plain", "seeded"]), sys.executable, tmp_path, chunks=6, say=lambda *a, **k: None)
+
+
+def test_a_rebuild_that_is_not_a_function_of_its_reset_is_told_apart(tmp_path):
+    names = ["plain", "counted: placed by how often it rebuilt", "envseed: placed by the environment's seed", "seeded: placed by the scene seed"]
+    kept, control, _ = reset_check.keep_scene_check("suite", toy_tasks(names), sys.executable, tmp_path, starts=3, chunks=6, repeat=True,
+                                                    server=STUB)
+    plain, counted, envseed, seeded = kept
+    assert control and plain.repeats and plain.passed
+    # the same reset, another history: another scene from the first compared reset on; the environment's seed does not matter
+    assert not counted.repeats and not counted.history.passed and counted.environment.passed
+    assert counted.history.first == "start 1, the reset: the views, its model" and not counted.passed
+    # the environment's seed places it: the same after any history, another scene in another environment; a kept scene is the same one
+    assert not envseed.repeats and envseed.history.passed and not envseed.environment.passed and envseed.passed
+    # placed by the scene seed: a function of the reset (it repeats), though not a scene to keep
+    assert seeded.repeats and not seeded.passed
+    assert reset_check.keep_scene_check("suite", toy_tasks(["plain"]), sys.executable, tmp_path, starts=1, chunks=2, server=STUB)[0][0].history is None

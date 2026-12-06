@@ -181,7 +181,12 @@ same scene, and the difference shows a few decisions into the episode, at the
 first contacts. `envs/libero` therefore sends a scene seed with every reset
 (the run's seed, the task, the initial state): the same start is the same
 scene, an evaluation episode is the same episode at every evaluation, and the
-simulator part of the check reads zero.
+simulator part of the check reads zero. That is a task's property too. Where
+a rebuild also goes by what the environment did before, no seed makes the
+same start the same scene, an episode is not the same episode twice, and
+only the policy part of a comparison says anything; the check below tells
+such a task apart (its environments that rebuild after another history and
+under another environment seed).
 
 Rebuilding the scene is also most of what a reset costs. With `keep_scene`
 (`EnvPool(keep_scene=True)`, `--keep-scene` in the examples; off by default)
