@@ -505,7 +505,7 @@ def run(args, link):
                            lr=args.lr * lr_scale, value_lr=args.value_lr * lr_scale, epochs=args.update_epochs, global_batch=args.global_batch,
                            micro_batch=args.micro_batch,
                            clip=args.clip, value_clip=args.value_clip, huber_delta=args.huber_delta, ledger=ledger,
-                           local_of=local_of if world > 1 else None, world=world)
+                           local_of=local_of, world=world)  # always: rounds collected together do not stand in the ledger's order
         t_sync = sampler.load_weights(trainer) if sampler is not None else 0.0  # the updated weights, to FlashRT (reported apart)
         sums = link.gather({name: stats[name] for name in ("loss", "clipped", "kl")})
         if not root:

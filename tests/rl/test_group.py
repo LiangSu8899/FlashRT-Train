@@ -136,3 +136,10 @@ def test_rounds_collected_together_report_as_rounds_collected_in_turn():
     for rep, place, before in zip(reports, places, places_in_turn):
         assert np.array_equal(place, before)  # a row's place does not depend on where it stood in the buffer
         assert np.array_equal(both.feat.numpy()[rep["rows"]], together.feat.numpy()[place])
+    # what an update needs of this buffer: its rows are not the ledger's in order, and `local_rows` says which is which
+    held = np.full(total, -1, dtype=np.int64)
+    for rep, place in zip(reports, places):
+        held[rep["rows"]] = place
+    local_of = group.local_rows(total, held)
+    assert not np.array_equal(local_of, np.arange(total))
+    assert np.array_equal(both.feat.numpy()[local_of], together.feat.numpy()[:total])
