@@ -129,10 +129,12 @@ def update(trainer, value_head, transitions: Transitions, advantage, returns, we
     `advantage` and `weight` are host arrays over this process's rows, `returns` over the rows the critic reads.
     In a data-parallel group (`group`), `parts` index the group's rows and every rank calls this with the same ones.
     `local_of` maps a group row to this rank's row (-1: another rank's); `advantage` and `weight` are this rank's
-    rows'. A rank runs the backwards of the rows it holds, its loss scaled by `world` for the engine's reduction, and
-    the optimizer step reduces the ranks' sums. The critic is rank 0's alone: there `ledger` holds the group's features
-    and values, and `returns` and `ledger.weight` are the group's; on the other ranks `value_head` is None. The
-    statistics that are sums over decisions (loss, clipped, kl) are then this rank's part."""
+    rows'. Without it this process's rows are taken to be the ledger's rows in the ledger's order, which holds for one
+    process that collects one round at a time and for nothing else. A rank runs the backwards of the rows it holds, its
+    loss scaled by `world` for the engine's reduction, and the optimizer step reduces the ranks' sums. The critic is
+    rank 0's alone: there `ledger` holds the group's features and values, and `returns` and `ledger.weight` are the
+    group's; on the other ranks `value_head` is None. The statistics that are sums over decisions (loss, clipped, kl)
+    are then this rank's part."""
     buffer, phases = transitions.buffer, transitions.phases
     ledger = buffer if ledger is None else ledger
     # every micro-batch's rows, uploaded once: the policy's (this process's rows) and the critic's (the ledger's)
