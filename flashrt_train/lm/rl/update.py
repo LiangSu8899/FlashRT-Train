@@ -250,14 +250,14 @@ def update_step_ordered(replicas: Sequence[Replica], optimizer: lm.Optimizer, sa
     def fit(u: lm.Update, s: Sample, where: str) -> int:
         """The stride and the boundaries' place for the trajectory; returns the host memory it took of the budget. With
         a budget, the boundaries stay in host memory when they fit at the trajectory's stride, or at twice it (fewer
-        boundaries, a span computed again more: the same bits), and go to the file otherwise."""
+        boundaries, a span computed again more: the same bits; not past longest_rows), and go to the file otherwise."""
         long = s.ids.size > long_rows
         want = 0 if s.ids.size <= short_rows else (longest_stride if s.ids.size > longest_rows else long_stride) if long else stride
         place = where if want > 0 and where else ""
         reserved = 0
         if place and boundary_host_bytes > 0:  # every k-th layer's input and the output, fp32 rows of the stream's width
-            with lock:
-                for k in (want, 2 * want):
+            with lock:  # (twice the stride only below longest_rows: the longest's spans then take more device memory than it has)
+                for k in (want, 2 * want) if s.ids.size <= longest_rows else (want,):
                     need = (decoder_layers // k + 2) * int(s.ids.size) * hidden * 4
                     if in_host[0] + need <= boundary_host_bytes:
                         in_host[0] += need
