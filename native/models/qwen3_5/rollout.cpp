@@ -110,6 +110,9 @@ Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, 
   {
     const char* graphs = std::getenv("FRT_TRAIN_LM_GRAPH");
     step_graphs_on_ = graphs != nullptr ? std::string(graphs) != "0" : bundle::kStepGraphs;
+    // a diagnosis: every phase of every call synchronized and timed, the sums printed when the decoder goes (the
+    // calls run without graphs, so the shares are the reading, not the totals)
+    if (const char* phases = std::getenv("FRT_TRAIN_LM_TIME_PHASES")) time_phases = std::string(phases) != "0";
   }
   if (P == 2 && where[0] != where[1]) {
     const bool peers = enable_peer_access(where[0], where[1]);  // without it the driver stages the copies
@@ -173,6 +176,16 @@ Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, 
 }
 
 Rollout::~Rollout() {
+  if (time_phases && !profile_seconds.empty()) {
+    double total = 0.0;
+    for (const auto& [name, seconds] : profile_seconds) total += seconds;
+    std::vector<std::pair<double, std::string>> by;
+    for (const auto& [name, seconds] : profile_seconds) by.emplace_back(seconds, name);
+    std::sort(by.rbegin(), by.rend());
+    std::fprintf(stderr, "rollout phases (%.2f s timed):", total);
+    for (const auto& [seconds, name] : by) std::fprintf(stderr, " %s %.3f (%.1f%%)", name.c_str(), seconds, 100.0 * seconds / total);
+    std::fprintf(stderr, "\n");
+  }
   if (step_graphs_on_ && std::getenv("FRT_TRAIN_LM_GRAPH_REPORT") != nullptr)
     std::fprintf(stderr, "rollout: calls captured as graphs %lld, calls replayed from one %lld, captures given up %lld\n",
                  static_cast<long long>(step_captures), static_cast<long long>(step_replays), static_cast<long long>(step_refused));
