@@ -28,6 +28,9 @@ inline constexpr int64_t kDraftWindow = 0;               // the draft head's con
 inline constexpr bool kStepGraphs = true;                // a step's calls replayed from device graphs (FRT_TRAIN_LM_GRAPH=0: eager)
 inline constexpr bool kDirectExchange = true;            // two shares exchange through each other's memory where the devices are peers (FRT_TRAIN_LM_EXCHANGE=events: events and copies)
 inline constexpr bool kPushMarks = true;                 // the sequence marks written into the peer's memory (FRT_TRAIN_LM_MARKS=own: each device's own)
+// speed: in calls of so many rows and more a sum across the shares is made in two launches, each share summing its own
+// columns and then reading the others' (fewer bytes across the devices; the same adds), 0: never (FRT_TRAIN_LM_COLUMNS_FROM)
+inline constexpr int64_t kShareColumnsFrom = 256;
 inline constexpr bool kNormInOne = true;                 // a residual join and its norm in one launch where the kernel takes the rows (FRT_TRAIN_LM_NORM=apart)
 inline constexpr bool kSpanAsync = true;                 // a span's calls queued without the host waiting for the devices (FRT_TRAIN_LM_SPAN_ASYNC=0)
 inline constexpr bool kWidePieces = true;                // over a long context a call's pieces take 128 rows of the attention block (FRT_TRAIN_LM_WIDE_PIECES=0: 64)

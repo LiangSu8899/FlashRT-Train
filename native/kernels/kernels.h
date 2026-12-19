@@ -549,12 +549,24 @@ struct ShareTerms {
   int sequence = 0;
   const int* base = nullptr;
   int* late = nullptr;
+  // a sum made in columns (sum_columns_to_bf16): every share's y, of which share k wrote the columns
+  // [k dim / slices, (k + 1) dim / slices)
+  const uint16_t* slice[kMaxShares] = {};
+  int slices = 0;
 };
 // The marks and the waits of t alone (one launch each; none of them when t has none).
 void mark_sequences(const ShareTerms& t);
 void wait_sequences(const ShareTerms& t);
 // out = bf16(((t0 + t1) + t2) + ...): the terms' sum (no waits or marks here).
 void sum_terms_to_bf16(const ShareTerms& t, uint16_t* out, int64_t n);
+// The same sum for calls of many rows in two launches, with fewer bytes across the devices: each share sums its own
+// columns of every row (its slice: dim / terms of them), then every share reads the others' columns where they lie
+// (t.slices), instead of every share reading every term of every row. The same adds and roundings per element.
+// sum_columns_to_bf16: t's marks first, its waits by every block, then y[:, the share's columns] = the terms' sum.
+// gather_columns_bf16: t's marks, its waits, then y = the slices' columns (every share's).
+bool share_columns_fit(int64_t dim, int shares);
+void sum_columns_to_bf16(const ShareTerms& t, int share, uint16_t* y, int64_t rows, int64_t dim);
+void gather_columns_bf16(const ShareTerms& t, uint16_t* y, int64_t rows, int64_t dim);
 // A sublayer's close over an fp32 residual stream in one launch, with the rounding points and the orders of the
 // kernels it stands for: y = bf16(a + b) (sum_f32_to_bf16; a and b null: the bf16 y given), x += y (add_f32_bf16),
 // out = the norm of x under `weight` in bf16 (row_inv_rms_f32, rms_norm_from_inv_f32_to_bf16). With peer_flag: every
@@ -576,7 +588,8 @@ bool rms_norm_rows_bf16(const uint16_t* a, const uint16_t* b, uint16_t* sum, con
 // out = bf16(a + b): two fp32 partial results of one product (its inner dimension cut in two) summed and rounded once.
 void sum_f32_to_bf16(const float* a, const float* b, uint16_t* out, int64_t n);
 // add_norm_f32_stream over the terms of several shares (y null) or the bf16 y given (t with no terms), its marks
-// written first and its waits made by every row's block before it reads the terms.
+// written first and its waits made by every row's block before it reads the terms. With t.slices (no terms, y null):
+// y read from the shares' slices, each column from the share that summed it (sum_columns_to_bf16).
 void add_norm_f32_stream_shares(const ShareTerms& t, const uint16_t* y, float* x, const float* weight, uint16_t* out, int64_t rows, int64_t dim, float eps);
 // The Philox words behind the noise of indices 0 .. count - 1 at (seed, position), on the device and on the host.
 void sample_noise_words(uint64_t seed, int64_t position, uint32_t* out, int64_t count);

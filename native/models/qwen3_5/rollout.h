@@ -286,6 +286,7 @@ class Rollout {
     CallBuffers span_inputs[2];         // a span's calls, in turn (span_async), each with the event behind its last call
     void* span_inputs_done[2] = {nullptr, nullptr};
     DeviceBuffer exchange[2];           // a span's calls: own and spare, across the calls
+    DeviceBuffer columns;               // calls of many rows: this share's columns of a sublayer's sum (bf16 [rows, hidden]), read by the others
     CallBuffers draft_inputs;  // the small arrays of the draft head's drafts: their places depend on the queries alone
     Placed apply;  // per session, how many staged rows precede its rows
     Placed slot, row_session, row_begin, commit, block_table, cache_at, q_begin, seq_len, cos, sin;
@@ -363,6 +364,9 @@ class Rollout {
   // them readable; rotate() follows the kernels that read them.
   // reader_marks: the kernel that reads the results writes its share's marks itself (direct exchange only)
   std::vector<kernels::ShareTerms> exchange(bool reader_marks = false);
+  // A call of many rows (by_columns_): the sum in two exchanges, each kernel writing its share's marks: [0] over the
+  // partial results (kernels::sum_columns_to_bf16 into part.columns), [1] over the columns (every share's slice).
+  std::array<std::vector<kernels::ShareTerms>, 2> exchange_columns();
   void rotate();
   // `nbytes` of `from`'s memory, as its queue leaves them, into `to`'s
   void transfer(Part& from, const void* src, Part& to, void* dst, size_t nbytes);
@@ -465,6 +469,8 @@ class Rollout {
 
  private:
   int sequence_ = 0;
+  int64_t columns_from_ = bundle::kShareColumnsFrom;  // FRT_TRAIN_LM_COLUMNS_FROM
+  bool by_columns_ = false;                          // the call in progress sums across the shares in columns
   void check_marks();
   std::vector<int64_t> lengths_;
   // the attention caches' blocks: which a session holds, in order, and which are free

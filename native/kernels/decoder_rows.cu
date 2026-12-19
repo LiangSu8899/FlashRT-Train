@@ -457,6 +457,54 @@ __device__ __forceinline__ void wait_all(const ShareTerms& t) {
 
 __global__ void waits_kernel(ShareTerms t) { wait_all(t); }
 
+// t's marks by the first block, then its waits by every block's first thread (the block waits for it)
+__device__ __forceinline__ void marks_then_waits(const ShareTerms& t) {
+  if (t.marks == 0 && t.waits == 0) return;
+  if (threadIdx.x == 0) {
+    if (blockIdx.x == 0 && blockIdx.y == 0) {
+      const int sequence = t.sequence + (t.base != nullptr ? *t.base : 0);
+      for (int k = 0; k < t.marks; ++k) *t.mark[k] = sequence;
+    }
+    wait_all(t);
+  }
+  __syncthreads();
+}
+
+// A share's columns of the terms' sum: 4 columns a thread, the terms left to right, one rounding to bf16.
+__global__ void sum_columns_kernel(ShareTerms t, int share, uint16_t* y, int64_t rows, int dim) {
+  marks_then_waits(t);
+  const int quads = dim / t.terms / 4;
+  const int64_t i = (static_cast<int64_t>(blockIdx.y) * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= rows * quads) return;
+  const int64_t at = (i / quads) * dim + static_cast<int64_t>(share) * quads * 4 + (i % quads) * 4;
+  float4 v = *reinterpret_cast<const float4*>(t.term[0] + at);
+#pragma unroll
+  for (int k = 1; k < kMaxShares; ++k) {
+    if (k < t.terms) {
+      const float4 u = *reinterpret_cast<const float4*>(t.term[k] + at);
+      v.x = __fadd_rn(v.x, u.x);
+      v.y = __fadd_rn(v.y, u.y);
+      v.z = __fadd_rn(v.z, u.z);
+      v.w = __fadd_rn(v.w, u.w);
+    }
+  }
+  uint2 packed;
+  packed.x = store_bf16(v.x) | (static_cast<uint32_t>(store_bf16(v.y)) << 16);
+  packed.y = store_bf16(v.z) | (static_cast<uint32_t>(store_bf16(v.w)) << 16);
+  *reinterpret_cast<uint2*>(y + at) = packed;
+}
+
+// Every share's columns into y: 8 columns a thread, each from the share that summed them.
+__global__ void gather_columns_kernel(ShareTerms t, uint16_t* y, int64_t rows, int dim) {
+  marks_then_waits(t);
+  const int octets = dim / 8, width = dim / t.slices;
+  const int64_t i = (static_cast<int64_t>(blockIdx.y) * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= rows * octets) return;
+  const int column = static_cast<int>(i % octets) * 8;
+  const int64_t at = (i / octets) * dim + column;
+  *reinterpret_cast<uint4*>(y + at) = *reinterpret_cast<const uint4*>(t.slice[column / width] + at);
+}
+
 // Two devices ordering themselves without the host (peer access: a kernel reads the other device's memory). A share
 // marks a sequence number behind a result; the other waits for it, on the device, before the kernels that read the
 // result where it lies. Sequence numbers only grow; the difference is taken modulo 2^32.
@@ -559,6 +607,7 @@ __global__ void add_norm_kernel(ShareTerms t, const uint16_t* y, float* x, const
   // the chunk's operands first, by 16-byte loads none of which waits for another (they may come from the peer), then
   // the arithmetic in element order
   float term[kNormChunk], v[kNormChunk], w[kNormChunk];
+  if (y == nullptr && t.slices > 0) y = t.slice[c * kNormChunk / (dim / t.slices)];  // (the chunk lies in one share's columns)
   if (y != nullptr) {
     const uint4* y4 = reinterpret_cast<const uint4*>(y + base);
     uint4 packed[kNormChunk / 8];
@@ -816,6 +865,32 @@ void sum_terms_to_bf16(const ShareTerms& t, uint16_t* out, int64_t n) {
   check_launch("sum_terms_to_bf16");
 }
 
+bool share_columns_fit(int64_t dim, int shares) {
+  return shares >= 2 && shares <= kMaxShares && dim % shares == 0 && (dim / shares) % kNormChunk == 0;
+}
+
+void sum_columns_to_bf16(const ShareTerms& t, int share, uint16_t* y, int64_t rows, int64_t dim) {
+  if (rows <= 0) return;
+  if (!share_columns_fit(dim, t.terms) || share < 0 || share >= t.terms) throw std::runtime_error("sum_columns_to_bf16: the row does not cut in the shares' columns");
+  if (t.waits > 0 && t.late == nullptr) throw std::runtime_error("sum_columns_to_bf16: waits without a cell to report a late one");
+  for (int k = 0; k < t.terms; ++k)
+    if (reinterpret_cast<uintptr_t>(t.term[k]) % 16 != 0) throw std::runtime_error("sum_columns_to_bf16: terms are read by 16 bytes: unaligned base");
+  if (reinterpret_cast<uintptr_t>(y) % 8 != 0) throw std::runtime_error("sum_columns_to_bf16: y is written by 8 bytes: unaligned base");
+  sum_columns_kernel<<<grid_for(rows * (dim / t.terms / 4)), kThreads, 0, static_cast<cudaStream_t>(compute_stream())>>>(t, share, y, rows, static_cast<int>(dim));
+  check_launch("sum_columns_to_bf16");
+}
+
+void gather_columns_bf16(const ShareTerms& t, uint16_t* y, int64_t rows, int64_t dim) {
+  if (rows <= 0) return;
+  if (!share_columns_fit(dim, t.slices)) throw std::runtime_error("gather_columns_bf16: the row does not cut in the shares' columns");
+  if (t.waits > 0 && t.late == nullptr) throw std::runtime_error("gather_columns_bf16: waits without a cell to report a late one");
+  for (int k = 0; k < t.slices; ++k)
+    if (reinterpret_cast<uintptr_t>(t.slice[k]) % 16 != 0) throw std::runtime_error("gather_columns_bf16: slices are read by 16 bytes: unaligned base");
+  if (reinterpret_cast<uintptr_t>(y) % 16 != 0) throw std::runtime_error("gather_columns_bf16: y is written by 16 bytes: unaligned base");
+  gather_columns_kernel<<<grid_for(rows * (dim / 8)), kThreads, 0, static_cast<cudaStream_t>(compute_stream())>>>(t, y, rows, static_cast<int>(dim));
+  check_launch("gather_columns_bf16");
+}
+
 void mark_sequences(const ShareTerms& t) {
   if (t.marks <= 0) return;
   marks_kernel<<<1, 1, 0, static_cast<cudaStream_t>(compute_stream())>>>(t);
@@ -870,7 +945,11 @@ void add_norm_f32_stream(const float* a, const float* b, const uint16_t* y, floa
 
 void add_norm_f32_stream_shares(const ShareTerms& t, const uint16_t* y, float* x, const float* weight, uint16_t* out, int64_t rows, int64_t dim, float eps) {
   if (rows <= 0) return;
-  if ((y == nullptr) == (t.terms == 0) || t.terms == 1 || t.terms > kMaxShares) throw std::runtime_error("add_norm_f32_stream: the shares' terms (2 or more) or a y given");
+  const bool sliced = t.slices > 0;
+  if (sliced ? (y != nullptr || t.terms != 0 || !share_columns_fit(dim, t.slices)) : ((y == nullptr) == (t.terms == 0) || t.terms == 1 || t.terms > kMaxShares))
+    throw std::runtime_error("add_norm_f32_stream: the shares' terms (2 or more), their slices or a y given");
+  for (int k = 0; k < t.slices; ++k)
+    if (reinterpret_cast<uintptr_t>(t.slice[k]) % 16 != 0) throw std::runtime_error("add_norm_f32_stream: slices are read by 16 bytes: unaligned base");
   if (t.marks > 0 && t.waits == 0) throw std::runtime_error("add_norm_f32_stream: marks to write without others to wait for");
   if (t.waits > 0 && t.late == nullptr) throw std::runtime_error("add_norm_f32_stream: waits without a cell to report a late one");
   if (!add_norm_fits(dim)) throw std::runtime_error("add_norm_f32_stream: the row is not a whole number of chunks, or has too many");
