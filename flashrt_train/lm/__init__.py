@@ -140,6 +140,15 @@ class Decoder:
         self.has_draft_head = bool(info.has_draft_head)
         self.embed_dtype = np.float32 if info.embed_is_f32 else np.uint16  # given rows: fp32, or bf16 codes
         self.max_sessions, self.max_len = max_sessions, max_len
+        self.model_dir = model_dir
+        if layers <= 0:  # the checkpoint's (its text model's) layer count
+            import json
+            import os
+
+            with open(os.path.join(model_dir, "config.json")) as f:
+                c = json.load(f)
+            layers = int(c.get("text_config", c).get("num_hidden_layers", 0))
+        self.layers = layers
 
     def close(self) -> None:
         if self._handle:

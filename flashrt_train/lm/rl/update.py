@@ -205,13 +205,15 @@ def batch_order(samples: Sequence[Sample], kept: Sequence[int]) -> list[int]:
 def update_step_ordered(replicas: Sequence[Replica], optimizer: lm.Optimizer, samples: Sequence[Sample], lr: float, image_token: int, chunk: int = 256,
                         stride: int = 8, check: bool = False, log: Callable[[str], None] = print, pixel_dtype: str = "bf16", long_rows: int = 40000,
                         long_stride: int = 2, boundary_dir: Optional[str] = None, short_rows: int = 12000, longest_rows: int = 100000,
-                        longest_stride: int = 1, train_tower: bool = True) -> dict:
+                        longest_stride: int = 1, train_tower: bool = True, boundary_host_bytes: int = 0) -> dict:
     """update_step over replicas at once, in the batch's order (batch_order): the optimizer (its replicas added, the
     order set) adds a parameter's gradients place by place, so the step is the same bits on any number of replicas, one
     replica running every place in turn being the reference. A replica takes the next place when it is free; its tower
     encodes that trajectory's frames again (the bits the rollout's tower gave: the same weights) and, with train_tower,
     takes the image rows' adjoint back; the tower's gradients are handed over at the trajectory's place. Each
-    replica's boundaries go to a directory of its own under boundary_dir."""
+    replica's boundaries go to a directory of its own under boundary_dir; with boundary_host_bytes a trajectory's kept
+    boundaries stay in host memory instead when they fit what the trajectories in flight leave of that budget (the
+    same bits either place)."""
     began = time.time()
     rewards = np.asarray([s.reward for s in samples], dtype=np.float64)
     index = {g: k for k, g in enumerate(dict.fromkeys(s.group for s in samples))}
@@ -228,6 +230,7 @@ def update_step_ordered(replicas: Sequence[Replica], optimizer: lm.Optimizer, sa
     if train_tower and any(r.tower is None for r in replicas):
         raise ValueError("update_step_ordered: training the tower takes every replica's tower")
     order = batch_order(samples, kept)
+    decoder_layers, hidden = replicas[0].decoder.layers, replicas[0].decoder.hidden
     need = (max(samples[i].ids.size for i in kept) + 16 + 255) // 256 * 256
     pools: list[Optional[int]] = [None] * len(replicas)
     updates: list[Optional[lm.Update]] = [None] * len(replicas)
@@ -242,14 +245,58 @@ def update_step_ordered(replicas: Sequence[Replica], optimizer: lm.Optimizer, sa
             s = Sample(**{**s.__dict__, "image": lambda k, e=encoded: e[k], "images": None})
         return _rows_of(r.decoder, s, image_token)
 
-    def fit(u: lm.Update, s: Sample, where: str) -> None:
+    in_host = [0]  # bytes of kept boundaries in host memory, the trajectories in flight
+
+    def fit(u: lm.Update, s: Sample, where: str) -> int:
+        """The stride and the boundaries' place for the trajectory; returns the host memory it took of the budget. With
+        a budget, the boundaries stay in host memory when they fit at the trajectory's stride, or at twice it (fewer
+        boundaries, a span computed again more: the same bits), and go to the file otherwise."""
         long = s.ids.size > long_rows
         want = 0 if s.ids.size <= short_rows else (longest_stride if s.ids.size > longest_rows else long_stride) if long else stride
+        place = where if want > 0 and where else ""
+        reserved = 0
+        if place and boundary_host_bytes > 0:  # every k-th layer's input and the output, fp32 rows of the stream's width
+            with lock:
+                for k in (want, 2 * want):
+                    need = (decoder_layers // k + 2) * int(s.ids.size) * hidden * 4
+                    if in_host[0] + need <= boundary_host_bytes:
+                        in_host[0] += need
+                        reserved, place, want = need, "", k
+                        break
         if want != u.stride:
             u.set_stride(want)
-        place = where if want > 0 and where else ""
         if place != u._where:
             u.set_boundary_dir(place)
+        return reserved
+
+    def give_back(reserved: int) -> None:
+        if reserved:
+            with lock:
+                in_host[0] -= reserved
+
+    def backward_of(k, r, u, s, i, place, lp, lph, generated, scoring, t0, t1) -> None:
+        """A trajectory's loss terms, backward (at its place), and the tower's part; its record."""
+        recorded = np.asarray(s.log_probs, dtype=np.float32)[np.flatnonzero(s.mask)]
+        same = int((lp[scoring].view(np.uint32) == recorded.view(np.uint32)).sum())
+        head_same = int((lph[scoring].view(np.uint32) == np.asarray(s.head_log_probs, dtype=np.float32).view(np.uint32)).sum())
+        terms = loss.head_terms(lp[scoring], lph[scoring], recorded, s.head_log_probs, s.ids[generated], s.head_ids, np.full(generated.size, advantages[i]),
+                                tokens)
+        dense = np.zeros(s.ids.size, dtype=np.float32)
+        dense[scoring] = terms.dense
+        u.set_place(place)
+        t2 = time.time()
+        u.backward(dense, scoring[terms.rows], terms.tokens, terms.values, keep=False)
+        t3 = time.time()
+        if train_tower and s.frames:
+            r.tower.backward(s.frames, u.adjoint_rows(np.flatnonzero(s.ids == image_token)), pixel_dtype)
+            optimizer.take_tower(r.tower.vision, place)
+        optimizer.end_place(place)
+        t4 = time.time()
+        with lock:
+            record[place] = {"terms": terms, "loss": terms.loss, "kl": terms.kl * generated.size, "same": same, "compared": int(generated.size),
+                             "head_same": head_same, "head_compared": int(s.head_log_probs.size), "forward": t1 - t0, "backward": t3 - t2, "tower": t4 - t3}
+        log(f"  [{place}] replica {k} {s.name or i}: {s.ids.size} rows, {generated.size} generated, advantage {advantages[i]:+.4f}; forward {t1 - t0:.1f} s, "
+            f"backward {t3 - t2:.1f} s; the sampler's log-probabilities {same} of {generated.size} the same bits")
 
     def run(k: int, scoring_only: bool) -> None:
         r, u = replicas[k], updates[k]
@@ -265,36 +312,19 @@ def update_step_ordered(replicas: Sequence[Replica], optimizer: lm.Optimizer, sa
                     taken[0] += 1
                 i = order[place]
                 s = samples[i]
-                fit(u, s, where)
-                rows, targets, at_ids, generated, scoring = rows_of(r, s)
-                t0 = time.time()
-                lp, lph = u.forward(rows, targets, at_ids)
-                t1 = time.time()
-                if scoring_only:
-                    with lock:
-                        record[place]["after"] = loss.frozen_loss(record[place]["terms"], lp[scoring], lph[scoring])
-                    continue
-                recorded = np.asarray(s.log_probs, dtype=np.float32)[np.flatnonzero(s.mask)]
-                same = int((lp[scoring].view(np.uint32) == recorded.view(np.uint32)).sum())
-                head_same = int((lph[scoring].view(np.uint32) == np.asarray(s.head_log_probs, dtype=np.float32).view(np.uint32)).sum())
-                terms = loss.head_terms(lp[scoring], lph[scoring], recorded, s.head_log_probs, s.ids[generated], s.head_ids, np.full(generated.size, advantages[i]),
-                                        tokens)
-                dense = np.zeros(s.ids.size, dtype=np.float32)
-                dense[scoring] = terms.dense
-                u.set_place(place)
-                t2 = time.time()
-                u.backward(dense, scoring[terms.rows], terms.tokens, terms.values, keep=False)
-                t3 = time.time()
-                if train_tower and s.frames:
-                    r.tower.backward(s.frames, u.adjoint_rows(np.flatnonzero(s.ids == image_token)), pixel_dtype)
-                    optimizer.take_tower(r.tower.vision, place)
-                optimizer.end_place(place)
-                t4 = time.time()
-                with lock:
-                    record[place] = {"terms": terms, "loss": terms.loss, "kl": terms.kl * generated.size, "same": same, "compared": int(generated.size),
-                                     "head_same": head_same, "head_compared": int(s.head_log_probs.size), "forward": t1 - t0, "backward": t3 - t2, "tower": t4 - t3}
-                log(f"  [{place}] replica {k} {s.name or i}: {s.ids.size} rows, {generated.size} generated, advantage {advantages[i]:+.4f}; forward {t1 - t0:.1f} s, "
-                    f"backward {t3 - t2:.1f} s; the sampler's log-probabilities {same} of {generated.size} the same bits")
+                held = fit(u, s, where)
+                try:
+                    rows, targets, at_ids, generated, scoring = rows_of(r, s)
+                    t0 = time.time()
+                    lp, lph = u.forward(rows, targets, at_ids)
+                    t1 = time.time()
+                    if scoring_only:
+                        with lock:
+                            record[place]["after"] = loss.frozen_loss(record[place]["terms"], lp[scoring], lph[scoring])
+                        continue
+                    backward_of(k, r, u, s, i, place, lp, lph, generated, scoring, t0, t1)
+                finally:
+                    give_back(held)
         except BaseException as e:  # the others stop at their next place, and stop waiting for this one's turns
             with lock:
                 failed.append(e)

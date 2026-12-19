@@ -26,6 +26,7 @@ import argparse
 import itertools
 import json
 import os
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -95,6 +96,7 @@ class Trajectory:
     turns: list[dict[str, Any]] = field(default_factory=list)
     started: float = 0.0
     group: Any = None  # the group its update compares it within (the trajectories of one episode in one step)
+    seed_key: Any = None  # (the step's tag, its place in the step's list): what its draws' seed is made from
     # in flight
     sim: Any = None  # the future of a simulator call
     action: Any = None  # the action that call carries out (None: the initial observation)
@@ -118,9 +120,9 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--libero-mesa", required=True)
     p.add_argument("--libero-config", required=True)
     p.add_argument("--sims", type=int, default=16, help="simulator processes")
-    p.add_argument("--devices", default="0", help="one device, or two for a model in two shares")
+    p.add_argument("--devices", default="0", help="the replicas' devices: one device, or two for a model in two shares; replicas separated by ';' (0,1;2,3)")
     p.add_argument("--profile", default="fp32_stream")
-    p.add_argument("--sessions", type=int, default=6, help="trajectories generating at once")
+    p.add_argument("--sessions", type=int, default=6, help="trajectories generating at once, on each replica")
     p.add_argument("--extra-sessions", type=int, default=10, help="sessions kept beyond them")
     p.add_argument("--n", type=int, default=1, help="trajectories per episode (a group)")
     p.add_argument("--max-prompt", type=int, default=4096)
@@ -139,10 +141,40 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--heads", type=int, default=0, help="keep the sampler's k most probable tokens per generated token (an update that centers its scores reads them)")
 
 
+def devices_of(spec: str) -> list[list[int]]:
+    """--devices: replicas separated by ';', each one device or two (its shares) separated by ','."""
+    layouts = [[int(d) for d in part.split(",") if d.strip()] for part in spec.split(";") if part.strip()]
+    if not layouts or any(len(x) not in (1, 2) for x in layouts):
+        raise ValueError(f"--devices {spec!r}: replicas separated by ';', each of one or two devices")
+    return layouts
+
+
+def trajectory_seed(base: int, tag: Any, ordinal: int, restarts: int) -> int:
+    """The seed of a trajectory's draws: from the run's seed, the step's tag, the trajectory's place in its step's list
+    and its restarts (splitmix64 of their mix), whatever replica or session runs it."""
+    x = (int(base) * 0x9E3779B97F4A7C15 + (hash(str(tag)) & 0xFFFFFFFF) * 0xBF58476D1CE4E5B9 + ordinal * 0x94D049BB133111EB + restarts) & 0xFFFFFFFFFFFFFFFF
+    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+    return x ^ (x >> 31)
+
+
+class Lane:
+    """One replica's part of the loop: its decoder, the server over it, its tower (or the host's), the trajectories it
+    is running. A lane is run by one thread at a time (the decoder's rule)."""
+
+    def __init__(self, index: int, decoder, server, encode, tower) -> None:
+        self.index, self.decoder, self.server, self.encode, self.tower = index, decoder, server, encode, tower
+        self.active: list[Trajectory] = []
+        self.outside = {"sim_wait": 0.0, "idle": 0.0}
+
+
 class Collector:
-    """The simulators, the decoder and its server, and the loop that runs trajectories on them. ``keep_images``: a
-    finished trajectory keeps its frames (``frames``: what an update gives the tower, and the decoder encoded again);
-    its image rows are let go when it ends either way."""
+    """The simulators, the replicas (lanes: a decoder, its server and tower each) and the loop that runs trajectories
+    on them: one lane runs in the caller's thread; several run a thread each, taking the next trajectory of the list
+    when a session is free, over one pool of simulators. A trajectory's draws are seeded by the trajectory
+    (trajectory_seed), so the tokens it gets do not depend on the lane or the session that runs it. ``keep_images``: a
+    finished trajectory keeps its frames (what an update gives the tower, and a decoder encoded again); its image rows
+    are let go when it ends either way. ``decoder``, ``server``, ``encode`` and ``tower`` are the first lane's."""
 
     def __init__(self, a: argparse.Namespace, keep_images: bool = False) -> None:
         self.a = a
@@ -164,57 +196,98 @@ class Collector:
 
         if a.vision == "host":  # the host's libraries first: loaded after the decoder's they do not resolve
             import torch  # noqa: F401
-        devices = [int(d) for d in a.devices.split(",")]
+        layouts = devices_of(a.devices)
+        if a.vision == "host" and len(layouts) > 1:
+            raise ValueError("--vision host is a comparison of one replica")
         self.max_len = (a.max_prompt + a.response_budget + 255) // 256 * 256
         sessions = a.sessions + a.extra_sessions
-        self.decoder = decoder = lm.Decoder(a.model, sessions, self.max_len, a.profile, devices if len(devices) > 1 else [],
-                                            pool_rows=min(a.pool_rows, sessions * self.max_len))
-        if a.vision == "host":  # the family's tower from transformers, for comparisons with the native one
-            from flashrt_train.hosts.transformers.qwen3_5_vision import VisionTower
-            import torch
-            from PIL import Image as Picture
-
-            host_tower = VisionTower(a.model, device=f"cuda:{devices[0]}")
-            host_pixels = torch.bfloat16 if a.pixel_dtype == "bf16" else torch.float32
-
-            def encode(frames):
-                return host_tower.encode([Picture.frombytes("RGB", (w, h), data) for h, w, data in frames], decoder.embed_dtype, host_pixels)
-        else:
-            tower = vision.Tower(a.model, devices[0])
-
-            def encode(frames):
-                return tower.encode([np.frombuffer(data, dtype=np.uint8).reshape(h, w, 3) for h, w, data in frames], decoder.embed_dtype, a.pixel_dtype)
-        self.encode = encode
-        self.tower = tower if a.vision == "native" else None  # the native tower: what an update can train
-        if a.draft_list and decoder.has_draft_head and a.drafts > 0:
+        draft_ids = None
+        if a.draft_list and a.drafts > 0:
             from safetensors.numpy import load_file
 
-            decoder.set_draft_list(load_file(a.draft_list)["ids"])
-        if a.heads:
-            decoder.set_heads(a.heads)
-        self.server = serve.Server(decoder, self.chat.image_pad, drafts=a.drafts, prefill_rows=a.prefill_rows, seed=a.seed)
+            draft_ids = load_file(a.draft_list)["ids"]
+
+        def make(index: int, devices: list[int]) -> Lane:
+            decoder = lm.Decoder(a.model, sessions, self.max_len, a.profile, devices if len(devices) > 1 else devices,
+                                 pool_rows=min(a.pool_rows, sessions * self.max_len))
+            if a.vision == "host":  # the family's tower from transformers, for comparisons with the native one
+                from flashrt_train.hosts.transformers.qwen3_5_vision import VisionTower
+                import torch
+                from PIL import Image as Picture
+
+                host_tower = VisionTower(a.model, device=f"cuda:{devices[0]}")
+                host_pixels = torch.bfloat16 if a.pixel_dtype == "bf16" else torch.float32
+
+                def encode(frames):
+                    return host_tower.encode([Picture.frombytes("RGB", (w, h), data) for h, w, data in frames], decoder.embed_dtype, host_pixels)
+                tower = None
+            else:
+                tower = vision.Tower(a.model, devices[0])
+
+                def encode(frames):
+                    return tower.encode([np.frombuffer(data, dtype=np.uint8).reshape(h, w, 3) for h, w, data in frames], decoder.embed_dtype, a.pixel_dtype)
+            if draft_ids is not None and decoder.has_draft_head:
+                decoder.set_draft_list(draft_ids)
+            if a.heads:
+                decoder.set_heads(a.heads)
+            server = serve.Server(decoder, self.chat.image_pad, drafts=a.drafts, prefill_rows=a.prefill_rows, seed=a.seed)
+            return Lane(index, decoder, server, encode, tower)
+
+        if len(layouts) == 1:
+            self.lanes = [make(0, layouts[0])]
+        else:  # (a decoder's load is a thread's work: the replicas load at once)
+            made: list[Any] = [None] * len(layouts)
+
+            def load(k: int) -> None:
+                try:
+                    made[k] = make(k, layouts[k])
+                except BaseException as e:  # noqa: BLE001
+                    made[k] = e
+
+            threads = [threading.Thread(target=load, args=(k,)) for k in range(len(layouts))]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            for m in made:
+                if isinstance(m, BaseException):
+                    raise m
+            self.lanes = made
+        first = self.lanes[0]
+        self.decoder, self.server, self.encode, self.tower = first.decoder, first.server, first.encode, first.tower
+        print(f"{len(self.lanes)} replica(s) ({a.devices}) ready after {time.time() - began:.0f} s", flush=True)
         print(f"decoder ready after {time.time() - began:.0f} s", flush=True)
+        self.lock = threading.Lock()  # the shared lists, logs and counters, between the lanes' threads
         self.episodes_log = open(os.path.join(a.run, "episodes.jsonl"), "a")
         self.stats_path = os.path.join(a.run, "flashrt_stats.jsonl")
         self.outside = {"sim_wait": 0.0, "idle": 0.0}
         self.started = time.time()  # of the first collect()
         self.active: list[Trajectory] = []
         self.finished: list[Trajectory] = []  # of the last collect()
+        self.waiting: list[Trajectory] = []
 
     def close(self) -> None:
         self.sims.close()
         self.episodes_log.close()
 
+    def forget(self) -> None:
+        """Every lane's server forgets what its sessions held (an update takes the sessions; new weights)."""
+        for lane in self.lanes:
+            lane.server.forget()
+
     def trajectories(self, episodes: list[int], tag: Any = None) -> list[Trajectory]:
         """``n`` new trajectories of each of the episodes (indices into the file's), a group each: (tag, the episode's
         place in the list)."""
-        return [Trajectory(index, self.episodes[index], group=(tag, g)) for g, index in enumerate(episodes) for _ in range(self.a.n)]
+        out = [Trajectory(index, self.episodes[index], group=(tag, g)) for g, index in enumerate(episodes) for _ in range(self.a.n)]
+        for ordinal, t in enumerate(out):
+            t.seed_key = (tag, ordinal)
+        return out
 
     # ---- a trajectory's events --------------------------------------------------------------------------------
-    def _image_of(self, t: Trajectory):
+    def _image_of(self, lane: Lane, t: Trajectory):
         def image(index: int):
             if index not in t.embeds:  # the frames from this one on, in one call of the tower
-                for offset, encoded in enumerate(self.encode(t.frames[index:])):
+                for offset, encoded in enumerate(lane.encode(t.frames[index:])):
                     t.embeds[index + offset] = encoded
             return t.embeds[index]
 
@@ -224,24 +297,24 @@ class Collector:
         t.action, t.asked = action, time.time()
         t.sim = self.sims.submit(t.env_args, list(t.history), action)
 
-    def _generate(self, t: Trajectory) -> None:
+    def _generate(self, lane: Lane, t: Trajectory) -> None:
         budget = self.a.response_budget - len(t.mask)
         room = self.max_len - len(t.ids) - DRAFT_ROOM
-        t.request = self.server.submit(np.asarray(t.ids, dtype=np.int64), max(1, min(budget, room)), self.chat.stops, self.a.temperature, self._image_of(t), tag=t)
+        tag, ordinal = t.seed_key if t.seed_key is not None else (None, t.index)
+        seed = trajectory_seed(self.a.seed, tag, ordinal, t.restarts)
+        t.request = lane.server.submit(np.asarray(t.ids, dtype=np.int64), max(1, min(budget, room)), self.chat.stops, self.a.temperature, self._image_of(lane, t),
+                                       seed=seed, tag=t)
 
-    def _end(self, t: Trajectory, reason: str) -> None:
+    def _end(self, lane: Lane, t: Trajectory, reason: str) -> None:
         a = self.a
         t.end_reason = reason
-        self.active.remove(t)
-        self.finished.append(t)
+        lane.active.remove(t)
         record = {
             "index": t.index, "env": t.env_args, "task": t.task, self.source_key: t.env_args.get(self.source_key), "uid": t.uid,
             "success": t.success, "done": t.done, "end_reason": reason, "num_chunks": t.chunks, "executed_steps": len(t.history),
             "tokens": len(t.ids), "generated": int(sum(t.mask)), "turns": len(t.turns), "restarts": t.restarts,
-            "seconds": round(time.time() - t.started, 1), "ended": round(time.time() - self.started, 1),
+            "seconds": round(time.time() - t.started, 1), "ended": round(time.time() - self.started, 1), "replica": lane.index,
         }
-        self.episodes_log.write(json.dumps(record) + "\n")
-        self.episodes_log.flush()
         arrays = {
             "ids": np.asarray(t.ids, dtype=np.int64), "prompt": np.int64(t.prompt), "mask": np.asarray(t.mask, dtype=np.uint8),
             "log_probs": np.asarray(t.log_probs, dtype=np.float32), "chunk_rewards": np.asarray(t.chunk_rewards, dtype=np.float32),
@@ -256,19 +329,23 @@ class Collector:
         t.embeds = {}
         if not self.keep_images:
             t.frames = []
+        with self.lock:
+            self.finished.append(t)
+            self.episodes_log.write(json.dumps(record) + "\n")
+            self.episodes_log.flush()
         print(f"EPISODE_END {json.dumps(record)}", flush=True)
 
-    def _lost(self, t: Trajectory, exc: BaseException) -> None:
+    def _lost(self, lane: Lane, t: Trajectory, exc: BaseException) -> None:
         if t.restarts == MAX_RESTARTS:
             print(f"TRAJECTORY_LOST index={t.index} env={t.env_args}: {exc}", flush=True)
-            self._end(t, "lost")
+            self._end(lane, t, "lost")
             return
         t.restarts += 1
         print(f"TRAJECTORY_RESTART index={t.index} env={t.env_args} restart={t.restarts}: {exc}", flush=True)
         t.reset()
         self._ask(t, None)
 
-    def _observed(self, t: Trajectory, result: dict[str, Any]) -> None:
+    def _observed(self, lane: Lane, t: Trajectory, result: dict[str, Any]) -> None:
         """A simulator's reply: the episode's first observation, or what the last action did."""
         a, chat, facts = self.a, self.chat, self.facts
         first = t.action is None
@@ -281,7 +358,7 @@ class Collector:
             t.turns[-1]["sim_seconds"] = round(time.time() - t.asked, 2)
             t.turns[-1]["executed"] = len(result["actions"])
             if t.done:
-                self._end(t, "env")
+                self._end(lane, t, "env")
                 return
         text = protocol.turn_text(result["state"], facts["reminder"])
         sizes = [(h, w) for h, w, _ in result["images"]]
@@ -295,15 +372,15 @@ class Collector:
         else:
             turn = chat.next_turn(text, self.cameras, sizes, t.closed)
             if len(t.mask) + len(turn) >= a.response_budget:  # the turn does not fit: nothing of it is kept
-                self._end(t, "budget")
+                self._end(lane, t, "budget")
                 return
             t.ids += turn
             t.mask += [0] * len(turn)
             t.log_probs += [0.0] * len(turn)
         t.frames += [tuple(frame) for frame in result["images"]]
-        self._generate(t)
+        self._generate(lane, t)
 
-    def _answered(self, t: Trajectory, request) -> None:
+    def _answered(self, lane: Lane, t: Trajectory, request) -> None:
         a, chat = self.a, self.chat
         # the stop token is the answer's last token, sampled like the others (the host's loop keeps it so too)
         tokens, log_probs = list(request.tokens), list(request.log_probs)
@@ -318,72 +395,105 @@ class Collector:
         t.turns.append({"tokens": len(tokens), "steps": request.steps, "drafted": request.drafted, "held": request.held, "stop": request.stop_reason})
         t.request = None
         if len(t.mask) >= a.response_budget:
-            self._end(t, "budget")
+            self._end(lane, t, "budget")
             return
         try:
             action = protocol.action_of(chat.decode(tokens[:-1] if stopped else tokens), THINK_END, self.facts["schema"])
         except protocol.NoAction as exc:
             print(f"PARSE_FAILURE index={t.index} env={t.env_args} error={str(exc)!r}", flush=True)
-            self._end(t, "parse")
+            self._end(lane, t, "parse")
             return
         self._ask(t, action)
 
     # ---- the loop ----------------------------------------------------------------------------------------------
-    def collect(self, trajectories: list[Trajectory]) -> list[Trajectory]:
-        """Runs the trajectories to their ends, at most ``sessions`` at once, in their order; returns them as they
-        ended."""
-        a, server, sims, decoder = self.a, self.server, self.sims, self.decoder
-        waiting = list(reversed(trajectories))  # popped from the end: the given order
-        self.finished = []
+    def _run(self, lane: Lane) -> None:
+        """A lane's loop: trajectories from the shared list while its sessions allow, until the list and the lane are
+        empty."""
+        a, server, decoder, sims = self.a, lane.server, lane.decoder, self.sims
         last_stats = time.time()
-        try:
-            while waiting or self.active:
-                while waiting and len(self.active) < a.sessions:
-                    t = waiting.pop()
+        while True:
+            with self.lock:
+                while self.waiting and len(lane.active) < a.sessions:
+                    t = self.waiting.pop()
                     t.started = time.time()
-                    self.active.append(t)
+                    lane.active.append(t)
                     self._ask(t, None)
-                for t in [t for t in self.active if t.sim is not None and t.sim.done()]:
-                    future, t.sim = t.sim, None
-                    try:
-                        result = future.result()
-                    except EpisodeLost as exc:
-                        self._lost(t, exc)
-                        continue
-                    self._observed(t, result)
-                if server.idle():
-                    tick = time.time()
-                    time.sleep(0.002)
-                    self.outside["sim_wait" if self.active else "idle"] += time.time() - tick
-                else:
-                    for request in server.tick():
-                        self._answered(request.tag, request)
-                if time.time() - last_stats >= a.stats_seconds:
-                    last_stats = time.time()
-                    record = {"time": round(last_stats, 1), "replica": 0, **server.stats, **decoder.times(), "decoding": len(server.decoding),
-                              "filling": len(server.filling), "waiting": len(server.waiting), "sessions": sum(1 for s in server.sessions if s.length),
-                              "active": len(self.active), "at_simulator": sum(1 for t in self.active if t.sim is not None), "sim_calls": sims.calls,
-                              "sim_seconds": round(sims.seconds, 1), "no_request_seconds": round(self.outside["sim_wait"], 1)}
+                if self.failed or (not self.waiting and not lane.active):
+                    return
+            for t in [t for t in lane.active if t.sim is not None and t.sim.done()]:
+                future, t.sim = t.sim, None
+                try:
+                    result = future.result()
+                except EpisodeLost as exc:
+                    self._lost(lane, t, exc)
+                    continue
+                self._observed(lane, t, result)
+            if server.idle():
+                tick = time.time()
+                time.sleep(0.002)
+                lane.outside["sim_wait" if lane.active else "idle"] += time.time() - tick
+            else:
+                for request in server.tick():
+                    self._answered(lane, request.tag, request)
+            if time.time() - last_stats >= a.stats_seconds:
+                last_stats = time.time()
+                record = {"time": round(last_stats, 1), "replica": lane.index, **server.stats, **decoder.times(), "decoding": len(server.decoding),
+                          "filling": len(server.filling), "waiting": len(server.waiting), "sessions": sum(1 for s in server.sessions if s.length),
+                          "active": len(lane.active), "at_simulator": sum(1 for t in lane.active if t.sim is not None), "sim_calls": sims.calls,
+                          "sim_seconds": round(sims.seconds, 1), "no_request_seconds": round(lane.outside["sim_wait"], 1)}
+                with self.lock:
                     with open(self.stats_path, "a") as f:
                         f.write(json.dumps(record) + "\n")
+
+    def collect(self, trajectories: list[Trajectory]) -> list[Trajectory]:
+        """Runs the trajectories to their ends, at most ``sessions`` at once on each lane, started in their order;
+        returns them as they ended."""
+        self.waiting = list(reversed(trajectories))  # popped from the end: the given order
+        self.finished = []
+        self.failed: list[BaseException] = []
+
+        def run(lane: Lane) -> None:
+            try:
+                self._run(lane)
+            except BaseException as e:  # noqa: BLE001 (the other lanes stop at their next turn of the loop)
+                with self.lock:
+                    self.failed.append(e)
+
+        try:
+            if len(self.lanes) == 1:
+                self._run(self.lanes[0])
+            else:
+                threads = [threading.Thread(target=run, args=(lane,), name=f"lane{lane.index}") for lane in self.lanes]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+                if self.failed:
+                    raise self.failed[0]
         except BaseException:
-            for t in self.active:  # what a later collect() must not find running
-                if t.request is not None:
-                    server.abort(t.request)
-            self.active = []
+            for lane in self.lanes:
+                for t in lane.active:  # what a later collect() must not find running
+                    if t.request is not None:
+                        lane.server.abort(t.request)
+                lane.active = []
+            self.waiting = []
             raise
+        self.outside = {k: sum(lane.outside[k] for lane in self.lanes) for k in ("sim_wait", "idle")}
         return list(self.finished)
 
     def summary(self, finished: list[Trajectory], seconds: float) -> dict[str, Any]:
         by_task: dict[str, list[int]] = {}
         for t in sorted(finished, key=lambda t: t.index):
             by_task.setdefault(t.task, []).append(int(t.success))
+        times = [lane.decoder.times() for lane in self.lanes]
         summary = {
             "episodes": len(finished), "success": sum(int(t.success) for t in finished), "seconds": round(seconds, 1),
             "by_task": {task: "".join(str(v) for v in values) for task, values in sorted(by_task.items())},
             "end_reasons": {reason: sum(1 for t in finished if t.end_reason == reason) for reason in ("env", "parse", "budget", "lost")},
-            "tokens": int(self.server.stats["tokens"]), "requests": int(self.server.stats["requests"]), **{k: v for k, v in self.decoder.times().items()},
+            "tokens": int(sum(lane.server.stats["tokens"] for lane in self.lanes)), "requests": int(sum(lane.server.stats["requests"] for lane in self.lanes)),
+            **{k: (sum(t[k] for t in times) if isinstance(times[0][k], (int, float)) else times[0][k]) for k in times[0]},
             "sim_calls": self.sims.calls, "sim_seconds": round(self.sims.seconds, 1), "no_request_seconds": round(self.outside["sim_wait"], 1),
+            "replicas": len(self.lanes),
         }
         summary["vision"], summary["pixel_dtype"] = self.a.vision, self.a.pixel_dtype  # what a replay must use to see the same bits
         return summary

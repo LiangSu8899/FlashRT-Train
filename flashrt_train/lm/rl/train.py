@@ -119,6 +119,10 @@ def main() -> None:
     p.add_argument("--grad-device-gb", default="", help="a share's device memory for the gradients of the parameters it alone holds (GB a share, comma-separated, e.g. 0,16; the same bits); default none")
     p.add_argument("--grad-host-reserve-gb", type=float, default=32.0, help="with --grad-host-gb auto: the memory left for the update's other arrays and the "
                                                                               "machine's other processes")
+    p.add_argument("--boundary-host-gb", type=float, default=0.0, help="the update in the batch's order with --boundary-dir: host memory the kept "
+                   "boundaries of the trajectories in flight may take (a trajectory's that fit stay there, the others go to the files)")
+    p.add_argument("--ordered", action="store_true", help="the update in the batch's order (update.update_step_ordered) on one replica too: the "
+                   "reference of several (with several replicas, --devices 0,1;2,3, it always is)")
     a = p.parse_args()
     if a.grad_host_gb is not None and not a.state_dir:
         p.error("--grad-host-gb needs --state-dir (the gradients past the budget go to the state files)")
@@ -126,6 +130,9 @@ def main() -> None:
         p.error("the update centers its scores over the sampler's head: --heads k")
     if a.n < 2:
         p.error("a group of one has no variance: --n 2 or more")
+    ordered = a.ordered or len(rollout.devices_of(a.devices)) > 1
+    if ordered and (a.grad_host_gb is not None or a.grad_device_gb):
+        p.error("the update in the batch's order keeps the gradients in host memory: no --grad-host-gb or --grad-device-gb")
     collector = rollout.Collector(a, keep_images=True)
     decoder = collector.decoder
     t0 = time.time()
@@ -138,8 +145,13 @@ def main() -> None:
         optimizer.add_vision(tower.vision)
     elif not a.frozen_tower:
         print("note: the host's tower (--vision host) is not trained", flush=True)
+    for lane in collector.lanes[1:]:  # the other replicas: their weights written by every step, their gradients added in order
+        optimizer.add_replica(lane.decoder, lane.tower.vision if tower is not None else None)
+    if ordered:
+        optimizer.set_ordered(True)
+    replicas = [update.Replica(lane.decoder, lane.tower) for lane in collector.lanes]
     print(f"optimizer ready after {time.time() - t0:.0f} s (states {'in ' + a.state_dir if a.state_dir else 'in host memory'}; the tower "
-          f"{'trained' if tower is not None else 'frozen'})", flush=True)
+          f"{'trained' if tower is not None else 'frozen'}; {len(replicas)} replica(s){', the batch in its order' if ordered else ''})", flush=True)
     log = open(os.path.join(a.run, "train.jsonl"), "a")
     at = 0
     try:
@@ -163,17 +175,24 @@ def main() -> None:
                          "end_reasons": {r: sum(1 for t in trajectories if t.end_reason == r) for r in ("env", "parse", "budget", "lost")},
                          "collect_seconds": round(collected, 1), "generated": int(sum(sum(t.mask) for t in trajectories))}
                 print(f"step {step}: {len(trajectories)} trajectories in {collected:.0f} s, {ended['success']} succeeded; the update of {len(samples)}", flush=True)
-            collector.server.forget()  # the update takes the sessions
+            collector.forget()  # the update takes the sessions
             if a.grad_host_gb == "auto":
                 room = host_room()
                 budget = max(int(room - a.grad_host_reserve_gb * 1e9), 1)
                 optimizer.set_grad_host_bytes(budget)
                 print(f"the gradients' budget of host memory {budget / 1e9:.1f} GB (room {room / 1e9:.1f} GB, reserve {a.grad_host_reserve_gb:.0f} GB)", flush=True)
-            stats = update.update_step(decoder, optimizer, samples, a.lr, collector.chat.image_pad, a.chunk, a.stride, check=a.check,
-                                       log=lambda text: print(text, flush=True), tower=tower, pixel_dtype=a.pixel_dtype, long_rows=a.long_rows,
-                                       long_stride=a.long_stride, boundary_dir=a.boundary_dir, short_rows=a.short_rows, longest_rows=a.longest_rows,
-                                       longest_stride=a.longest_stride)
-            collector.server.forget()  # the weights changed
+            if ordered:
+                stats = update.update_step_ordered(replicas, optimizer, samples, a.lr, collector.chat.image_pad, a.chunk, a.stride, check=a.check,
+                                                   log=lambda text: print(text, flush=True), pixel_dtype=a.pixel_dtype, long_rows=a.long_rows,
+                                                   long_stride=a.long_stride, boundary_dir=a.boundary_dir, short_rows=a.short_rows, longest_rows=a.longest_rows,
+                                                   longest_stride=a.longest_stride, train_tower=tower is not None,
+                                                   boundary_host_bytes=int(a.boundary_host_gb * 1e9))
+            else:
+                stats = update.update_step(decoder, optimizer, samples, a.lr, collector.chat.image_pad, a.chunk, a.stride, check=a.check,
+                                           log=lambda text: print(text, flush=True), tower=tower, pixel_dtype=a.pixel_dtype, long_rows=a.long_rows,
+                                           long_stride=a.long_stride, boundary_dir=a.boundary_dir, short_rows=a.short_rows, longest_rows=a.longest_rows,
+                                           longest_stride=a.longest_stride)
+            collector.forget()  # the weights changed
             in_host, in_file = optimizer.grad_placement()
             stats["grad_bytes"] = {"host": in_host, "file": in_file, **({"device": optimizer.grad_device_used()} if a.grad_device_gb else {})}
             for t in trajectories:

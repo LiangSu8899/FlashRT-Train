@@ -39,6 +39,7 @@ import glob
 import json
 import os
 import sys
+import threading
 import time
 
 import numpy as np
@@ -119,7 +120,11 @@ def main():
     ap.add_argument("--rounds", type=int, default=2)
     ap.add_argument("--longest-rows", type=int, default=100000)
     ap.add_argument("--longest-stride", type=int, default=1)
+    ap.add_argument("--ordered", action="store_true", help="--step in the batch's order (update.update_step_ordered); with --replica-devices over several replicas")
+    ap.add_argument("--replica-devices", default="", help="--ordered: more replicas' devices (each one device or two, replicas separated by ';', e.g. 2,3;4,5)")
     a = ap.parse_args()
+    if a.replica_devices and not (a.ordered and a.step and a.vision == "native"):
+        ap.error("--replica-devices: replicas of an --ordered --step with the native tower")
     devices = [int(d) for d in a.devices.split(",")] if a.devices else []
     with open(os.path.join(a.model, "config.json")) as f:
         image_token = int(json.load(f)["image_token_id"])
@@ -161,6 +166,27 @@ def main():
         trained_tower = tower if a.vision == "native" and not a.frozen_tower else None
         if trained_tower is not None:
             optimizer.add_vision(trained_tower.vision)
+        replicas = [update_step.Replica(decoder, tower if a.vision == "native" else None)]
+        if a.replica_devices:  # the other replicas, loaded at once (a thread each)
+            layouts = [[int(d) for d in part.split(",")] for part in a.replica_devices.split(";") if part.strip()]
+            made = [None] * len(layouts)
+
+            def load(k):
+                d = lm.Decoder(a.model, 1, decoder.max_len, a.profile, layouts[k])
+                made[k] = update_step.Replica(d, vision.Tower(a.model, layouts[k][0]))
+
+            threads = [threading.Thread(target=load, args=(k,)) for k in range(len(layouts))]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+            if any(m is None for m in made):
+                sys.exit("a replica did not load")
+            for r in made:
+                optimizer.add_replica(r.decoder, r.tower.vision if trained_tower is not None else None)
+            replicas += made
+        if a.ordered:
+            optimizer.set_ordered(True)
         print(f"profile {a.profile}, shares {decoder.shares}, tower {a.vision}, chunks of {a.chunk} rows, stride {a.stride}; optimizer ready after "
               f"{time.time() - t0:.0f} s, states {'in ' + a.state_dir if a.state_dir else 'in host memory'}", flush=True)
         samples = []
@@ -176,9 +202,15 @@ def main():
                                               reward=given[k] if given is not None else float(t["success"]),
                                               group=0 if a.group_by == "all" else int(name.split("_")[0]), image=lambda i, e=images: e[i], name=name,
                                               frames=list(t["frames"])))
-        out = update_step.update_step(decoder, optimizer, samples, a.lr, image_token, a.chunk, a.stride, check=True, log=lambda text: print(text, flush=True),
-                                      tower=trained_tower, pixel_dtype=a.pixel_dtype, long_rows=a.long_rows, long_stride=a.long_stride, boundary_dir=a.boundary_dir,
-                                      short_rows=a.short_rows, longest_rows=a.longest_rows, longest_stride=a.longest_stride)
+        if a.ordered:
+            out = update_step.update_step_ordered(replicas, optimizer, samples, a.lr, image_token, a.chunk, a.stride, check=True, log=lambda text: print(text, flush=True),
+                                                  pixel_dtype=a.pixel_dtype, long_rows=a.long_rows, long_stride=a.long_stride, boundary_dir=a.boundary_dir,
+                                                  short_rows=a.short_rows, longest_rows=a.longest_rows, longest_stride=a.longest_stride,
+                                                  train_tower=trained_tower is not None)
+        else:
+            out = update_step.update_step(decoder, optimizer, samples, a.lr, image_token, a.chunk, a.stride, check=True, log=lambda text: print(text, flush=True),
+                                          tower=trained_tower, pixel_dtype=a.pixel_dtype, long_rows=a.long_rows, long_stride=a.long_stride, boundary_dir=a.boundary_dir,
+                                          short_rows=a.short_rows, longest_rows=a.longest_rows, longest_stride=a.longest_stride)
         in_host, in_file = optimizer.grad_placement()
         out["grad_bytes"] = {"host": in_host, "file": in_file, **({"device": optimizer.grad_device_used()} if a.grad_device_gb else {})}
         print("STEP " + json.dumps(out), flush=True)
