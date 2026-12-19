@@ -14,7 +14,7 @@ import numpy as np
 
 from flashrt_train.native import _find_library
 
-ABI_VERSION = 3
+ABI_VERSION = 4
 MAX_DRAFTS = 4
 
 
@@ -397,9 +397,15 @@ class Update:
         self._lib.frt_lm_update_zero(self._handle)
 
     def set_optimizer(self, optimizer: Optional["Optimizer"]) -> None:
-        """The gradients of every backward with keep off go to the optimizer as they are settled."""
+        """The gradients of every backward with keep off go to the optimizer as they are settled (the update's decoder:
+        the optimizer's, or one of its replicas)."""
         _check(self._lib.frt_lm_update_set_optimizer(self._handle, optimizer._handle if optimizer is not None else None))
         self._optimizer = optimizer  # kept alive while the update hands gradients to it
+
+    def set_place(self, place: int) -> None:
+        """The place in the step's batch of the trajectory whose backward runs next (an ordered optimizer adds the
+        gradients in the batch's order)."""
+        _check(self._lib.frt_lm_update_set_place(self._handle, ctypes.c_int64(int(place))))
 
 
 class _OptimizerConfig(ctypes.Structure):
@@ -474,6 +480,32 @@ class Optimizer:
         """The image tower's parameters trained too: a step takes the gradients its backward accumulated."""
         _check(self._lib.frt_lm_optimizer_add_vision(self._handle, vision._handle))
         self._vision = vision  # the optimizer holds the tower: kept alive with it
+
+    def add_replica(self, decoder: Decoder, vision: Optional["Vision"] = None) -> None:
+        """Another decoder of the same checkpoint and cut on devices of its own, and its tower (when the optimizer
+        trains one): every step writes its weights too, and its updates' gradients come here (in the batch's order:
+        set_ordered). Before set_ordered and before any gradient."""
+        _check(self._lib.frt_lm_optimizer_add_replica(self._handle, decoder._handle, vision._handle if vision is not None else None))
+        self._replicas = getattr(self, "_replicas", []) + [(decoder, vision)]  # kept alive with the optimizer
+
+    def set_ordered(self, ordered: bool = True) -> None:
+        """The batch's order: gradients carry their trajectory's place (Update.set_place) and are added in that order
+        whatever replica gives them, so a step's gradients do not depend on the replicas; the tower's are taken a
+        trajectory at a time (take_tower). The gradients stay in host memory. Between steps."""
+        _check(self._lib.frt_lm_optimizer_set_ordered(self._handle, ctypes.c_int32(1 if ordered else 0)))
+
+    def abort(self) -> None:
+        """A replica failed in the middle of a step: the others stop waiting for their turns; the step is refused."""
+        _check(self._lib.frt_lm_optimizer_abort(self._handle))
+
+    def end_place(self, place: int) -> None:
+        """The trajectory at `place` is over (its backward and its tower's): a parameter it gave nothing of is passed."""
+        _check(self._lib.frt_lm_optimizer_end_place(self._handle, ctypes.c_int64(int(place))))
+
+    def take_tower(self, vision: "Vision", place: int) -> None:
+        """A trajectory's tower gradients (after its backward through `vision`, or none) at its place, then the
+        tower's gradients cleared."""
+        _check(self._lib.frt_lm_optimizer_take_tower(self._handle, vision._handle, ctypes.c_int64(int(place))))
 
 
 class _VisionInfo(ctypes.Structure):

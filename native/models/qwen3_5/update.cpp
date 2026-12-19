@@ -2365,6 +2365,7 @@ void Update::settle(const std::function<bool(const std::string&)>& wanted, int64
       }
     }
   }
+  if (!keep && settled_group) settled_group();
 }
 
 void Update::release_later() {

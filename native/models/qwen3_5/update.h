@@ -120,6 +120,9 @@ class Update {
   // When set, the token embeddings' gradient goes here instead: only the rows of the trajectory's tokens are not
   // zero, those rows (ascending), `width` elements each, gathered one after the other at `gradient` (on the device).
   std::function<void(int64_t share, const std::string& name, const float* gradient, int64_t width, const std::vector<int64_t>& rows)> taken_rows;
+  // When set, called after each group of gradients is handed over (a settle: every share's gradients of a group of
+  // parameters, share after share): what an ordered optimizer takes as the end of the trajectory's pieces of them.
+  std::function<void()> settled_group;
   // The sum over the shares of the squares of each share's settled gradients: the squared norm of a trajectory's
   // gradient, but for a whole parameter several shares give parts of (the head norms), whose parts' squares are
   // added rather than their sum's; the optimizer's norm is of the accumulated gradients.

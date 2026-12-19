@@ -182,6 +182,8 @@ Optimizer::Optimizer(Rollout& rollout, const Config& config) : rollout_(rollout)
   if (const char* how = std::getenv("FRT_TRAIN_LM_FILE_THREAD")) file_thread_ = std::string(how) != "0";
   grad_device_bytes_.assign(rollout_.parts_.size(), 0);
   grad_device_used_.assign(rollout_.parts_.size(), 0);
+  replicas_ = {&rollout_};
+  towers_ = {nullptr};
   // the trained parameters, by name then share; a whole one once with every share that holds it
   std::map<std::string, std::vector<int64_t>> holders;
   for (auto& owned : rollout_.parts_)
@@ -285,7 +287,7 @@ void Optimizer::start_adder() {
   ring_bytes_ = std::max(aligned(ring_bytes_), kStage * 4);
   ring_ = PinnedBuffer(static_cast<size_t>(ring_bytes_));
   ring_head_ = ring_used_ = 0;
-  free_events_.assign(rollout_.parts_.size(), {});
+  free_events_.assign(replicas_.size() * static_cast<size_t>(slots_per_replica()), {});
   adder_ = std::thread([this] { adder_loop(false); });
   if (file_thread_) filer_ = std::thread([this] { adder_loop(true); });
 }
@@ -323,14 +325,15 @@ void Optimizer::adder_loop(bool file) {
         ring_used_ -= held_.front().room;
         held_.pop_front();
       }
-      free_events_[static_cast<size_t>(a.share)].push_back(a.event);
+      free_events_[static_cast<size_t>(a.slot)].push_back(a.event);
+      --a.s->queued;
       --pending_;
     }
     cv_.notify_all();
   }
 }
 
-float* Optimizer::take_room(int64_t share, int64_t bytes, Held*& held, void*& event) {
+float* Optimizer::take_room(int64_t slot, int64_t bytes, Held*& held, void*& event) {
   bytes = aligned(bytes);
   if (bytes > ring_bytes_) throw std::runtime_error("optimizer: a piece larger than the gradients' ring");
   std::unique_lock<std::mutex> lock(mu_);
@@ -358,7 +361,7 @@ float* Optimizer::take_room(int64_t share, int64_t bytes, Held*& held, void*& ev
   held_.push_back(Held{room, false});
   held = &held_.back();  // (a deque's elements stay where they are as others come and go at its ends)
   ++pending_;
-  std::vector<void*>& events = free_events_[static_cast<size_t>(share)];
+  std::vector<void*>& events = free_events_[static_cast<size_t>(slot)];
   if (events.empty()) {
     lock.unlock();
     event = event_create();  // (the current device: the share's)
@@ -472,23 +475,30 @@ void Optimizer::accumulate(int64_t share, const std::string& name, const float* 
     }
     return;
   }
+  if (ordered_) throw std::runtime_error("optimizer: ordered, a gradient of " + s.name + " without its place in the batch");
   start_adder();
+  enqueue(s, fresh, share, gradient, count);
+}
+
+void Optimizer::enqueue(State& s, bool fresh, int64_t slot, const float* gradient, int64_t count) {
   for (int64_t first = 0; first < count; first += kStage) {
     const int64_t n = std::min(kStage, count - first);
     Held* held = nullptr;
     void* event = nullptr;
-    float* data = take_room(share, n * 4, held, event);
+    float* data = take_room(slot, n * 4, held, event);
     copy_device_to_host_async(data, gradient + first, static_cast<size_t>(n) * 4);  // behind the work that wrote it
     event_record(event);
     {
       std::lock_guard<std::mutex> lock(mu_);
-      (file_thread_ && s.spilled ? file_arrivals_ : arrivals_).push_back(Arrival{&s, fresh, first, n, data, held, event, share});
+      ++s.queued;
+      (file_thread_ && s.spilled ? file_arrivals_ : arrivals_).push_back(Arrival{&s, fresh, first, n, data, held, event, slot});
     }
     cv_.notify_all();
   }
 }
 
 void Optimizer::accumulate_host(int64_t share, const std::string& name, const float* gradient, int64_t count) {
+  if (ordered_) throw std::runtime_error("optimizer: ordered, a host gradient of " + name + " without its place in the batch");
   flush();  // after what is on its way
   State& s = state(share, name);
   if (count != s.count) throw std::runtime_error("optimizer: a gradient of " + s.name + " of another size than the parameter");
@@ -499,6 +509,7 @@ void Optimizer::accumulate_host(int64_t share, const std::string& name, const fl
 }
 
 void Optimizer::accumulate_rows(int64_t share, const std::string& name, const float* gradient, int64_t width, const std::vector<int64_t>& rows) {
+  if (ordered_) throw std::runtime_error("optimizer: ordered, rows of a gradient of " + name + " without their place in the batch");
   flush();  // after what is on its way: the adder idle, its stages and the gradients' file this thread's
   State& s = state(share, name);
   if (width <= 0 || width > kStage || s.count % width != 0) throw std::runtime_error("optimizer: rows of " + s.name + " of a width that is not its");
@@ -583,6 +594,229 @@ void Optimizer::accumulate_rows(int64_t share, const std::string& name, const fl
     for (const std::exception_ptr& e : failed)
       if (e) std::rethrow_exception(e);
   }
+}
+
+// ---- replicas and the batch's order ------------------------------------------------------------------------------
+
+void Optimizer::add_replica(Rollout& rollout, Vision* tower) {
+  if (ordered_ || adder_.joinable()) throw std::runtime_error("optimizer: a replica is added before the batch's order and before any gradient");
+  if (&rollout == &rollout_ || std::find(replicas_.begin(), replicas_.end(), &rollout) != replicas_.end()) throw std::runtime_error("optimizer: a replica added twice");
+  if (rollout.profile() != rollout_.profile() || rollout.parts_.size() != rollout_.parts_.size() || rollout.model_dir() != rollout_.model_dir())
+    throw std::runtime_error("optimizer: a replica of another checkpoint, profile or cut");
+  for (size_t p = 0; p < rollout_.parts_.size(); ++p) {  // the same parameters in the same places
+    const auto& mine = rollout_.parts_[p]->params;
+    const auto& its = rollout.parts_[p]->params;
+    if (mine.size() != its.size()) throw std::runtime_error("optimizer: a replica's share holds other parameters");
+    for (const auto& [name, param] : mine) {
+      const auto found = its.find(name);
+      if (found == its.end() || found->second.shape != param.shape || found->second.dtype != param.dtype || found->second.whole != param.whole)
+        throw std::runtime_error("optimizer: a replica's " + name + " is not the first decoder's");
+    }
+  }
+  if ((tower_ != nullptr) != (tower != nullptr)) throw std::runtime_error("optimizer: a replica's tower, as the first decoder's (add_tower first)");
+  if (tower != nullptr) {
+    if (std::find(towers_.begin(), towers_.end(), tower) != towers_.end()) throw std::runtime_error("optimizer: a tower of two replicas");
+    if (tower->parameters() != tower_->parameters()) throw std::runtime_error("optimizer: a replica's tower of other parameters");
+  }
+  replicas_.push_back(&rollout);
+  towers_.push_back(tower);
+}
+
+void Optimizer::set_ordered(bool ordered) {
+  if (ordered == ordered_) return;
+  flush();
+  for (const State& s : states_)
+    if (s.has_grad) throw std::runtime_error("optimizer: the batch's order is set between steps");
+  if (ordered) {
+    if (config_.grad_host_bytes > 0) throw std::runtime_error("optimizer: ordered, the gradients stay in host memory (no budget for them)");
+    for (const int64_t b : grad_device_bytes_)
+      if (b > 0) throw std::runtime_error("optimizer: ordered, the gradients stay in host memory (no device budget for them)");
+    start_adder();  // here, before the replicas' threads hand over
+    row_stages_.resize(replicas_.size());
+    turns_held_.assign(replicas_.size(), {});
+  } else if (replicas_.size() > 1) {
+    throw std::runtime_error("optimizer: replicas add their gradients in the batch's order");
+  }
+  ordered_ = ordered;
+  for (State& s : states_) s.next_place = 0, s.held = false;
+  places_over_.clear();
+}
+
+int64_t Optimizer::replica_of(const Rollout& rollout) const {
+  for (size_t r = 0; r < replicas_.size(); ++r)
+    if (replicas_[r] == &rollout) return static_cast<int64_t>(r);
+  throw std::runtime_error("optimizer: a gradient of a decoder that is not one of its replicas");
+}
+
+int64_t Optimizer::replica_of(const Vision& tower) const {
+  for (size_t r = 0; r < towers_.size(); ++r)
+    if (towers_[r] == &tower) return static_cast<int64_t>(r);
+  throw std::runtime_error("optimizer: gradients of a tower that is not one of its replicas'");
+}
+
+void Optimizer::wait_turn(State& s, int64_t at, int64_t replica) {
+  std::unique_lock<std::mutex> lock(mu_);
+  std::vector<State*>& mine = turns_held_.at(static_cast<size_t>(replica));
+  if (s.held && s.next_place == at && std::find(mine.begin(), mine.end(), &s) != mine.end()) return;  // (its turn, held)
+  if (at < s.next_place || places_over_.count(at) > 0) throw std::runtime_error("optimizer: " + s.name + " given at place " + std::to_string(at) + " after its turn");
+  const auto ready = [&] { return adder_error_ != nullptr || aborted_ || (s.next_place == at && !s.held); };
+  if (!cv_.wait_for(lock, std::chrono::seconds(60), ready)) {  // (a turn that never comes is a defect: say which)
+    std::fprintf(stderr, "optimizer: %s at place %lld waits for a minute: the state takes place %lld next (%s)\n", s.name.c_str(), static_cast<long long>(at),
+                 static_cast<long long>(s.next_place), s.held ? "its turn held" : "not held");
+    cv_.wait(lock, ready);
+  }
+  if (adder_error_) std::rethrow_exception(adder_error_);
+  if (aborted_) throw std::runtime_error("optimizer: the step was given up (a replica failed)");
+  s.held = true;
+  mine.push_back(&s);
+}
+
+void Optimizer::pass_turn(State& s) {
+  s.held = false;
+  ++s.next_place;
+  while (places_over_.count(s.next_place) > 0) ++s.next_place;  // (over without a piece of it)
+}
+
+void Optimizer::settled(const Rollout& rollout) {
+  if (!ordered_) return;
+  const int64_t replica = replica_of(rollout);
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::vector<State*>& mine = turns_held_.at(static_cast<size_t>(replica));
+    for (State* s : mine) pass_turn(*s);
+    mine.clear();
+  }
+  cv_.notify_all();
+}
+
+void Optimizer::end_place(int64_t at) {
+  if (!ordered_) throw std::runtime_error("optimizer: a place is over in the batch's order only");
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (const std::vector<State*>& mine : turns_held_)
+      for (const State* s : mine)
+        if (s->next_place == at) throw std::runtime_error("optimizer: place " + std::to_string(at) + " is over with the turn of " + s->name + " held");
+    places_over_.insert(at);
+    for (State& s : states_)
+      if (s.next_place == at && !s.held) pass_turn(s);
+  }
+  cv_.notify_all();
+}
+
+void Optimizer::abort() {
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    aborted_ = true;
+  }
+  cv_.notify_all();
+}
+
+void Optimizer::accumulate(const Rollout& rollout, int64_t share, const std::string& name, const float* gradient, int64_t count, int64_t at) {
+  if (!ordered_) {
+    if (&rollout != &rollout_) throw std::runtime_error("optimizer: a replica's gradient without the batch's order");
+    accumulate(share, name, gradient, count);
+    return;
+  }
+  if (at < 0) throw std::runtime_error("optimizer: ordered, a gradient of " + name + " without its place in the batch");
+  const int64_t replica = replica_of(rollout);
+  State& s = state(share, name);
+  if (count != s.count) throw std::runtime_error("optimizer: a gradient of " + s.name + " of another size than the parameter");
+  wait_turn(s, at, replica);  // (held until the group is settled)
+  const bool fresh = !s.has_grad;
+  if (fresh) {
+    std::lock_guard<std::mutex> lock(place_mu_);
+    place(s, share);
+  }
+  s.has_grad = true;
+  DeviceScope scope(rollout.parts_.at(static_cast<size_t>(share))->device);
+  enqueue(s, fresh, slot_of(replica, share), gradient, count);
+}
+
+void Optimizer::accumulate_rows(const Rollout& rollout, int64_t share, const std::string& name, const float* gradient, int64_t width, const std::vector<int64_t>& rows,
+                                int64_t at) {
+  if (!ordered_) {
+    if (&rollout != &rollout_) throw std::runtime_error("optimizer: a replica's gradient without the batch's order");
+    accumulate_rows(share, name, gradient, width, rows);
+    return;
+  }
+  if (at < 0) throw std::runtime_error("optimizer: ordered, rows of a gradient of " + name + " without their place in the batch");
+  const int64_t replica = replica_of(rollout);
+  State& s = state(share, name);
+  if (width <= 0 || width > kStage || s.count % width != 0) throw std::runtime_error("optimizer: rows of " + s.name + " of a width that is not its");
+  const int64_t table = s.count / width;
+  for (size_t i = 0; i < rows.size(); ++i)
+    if (rows[i] < 0 || rows[i] >= table || (i > 0 && rows[i] <= rows[i - 1])) throw std::runtime_error("optimizer: the rows of " + s.name + " are not ascending rows of it");
+  wait_turn(s, at, replica);  // (held until the group is settled)
+  {
+    {  // the state's pieces queued before (a whole gradient of it from an earlier place) added first
+      std::unique_lock<std::mutex> lock(mu_);
+      cv_.wait(lock, [&] { return s.queued == 0 || adder_error_ != nullptr; });
+      if (adder_error_) std::rethrow_exception(adder_error_);
+    }
+    if (!s.has_grad) {  // the other rows' zeros, as a whole gradient's first copy has them
+      {
+        std::lock_guard<std::mutex> lock(place_mu_);
+        place(s);
+      }
+      float* g = s.grad.data();
+      parallel_slices(s.count, [&](int64_t a, int64_t b) { std::memset(g + a, 0, static_cast<size_t>(b - a) * 4); });
+    }
+    s.has_grad = true;
+    if (!rows.empty()) {
+      DeviceScope scope(rollout.parts_.at(static_cast<size_t>(share))->device);
+      PinnedBuffer& stage_buffer = row_stages_.at(static_cast<size_t>(replica));
+      if (stage_buffer.data() == nullptr) stage_buffer = PinnedBuffer(static_cast<size_t>(kStage) * 4);
+      float* stage = static_cast<float*>(stage_buffer.data());
+      float* g = s.grad.data();
+      const int64_t per = kStage / width;  // rows a stage
+      for (size_t done = 0; done < rows.size(); done += static_cast<size_t>(per)) {
+        const int64_t n = std::min<int64_t>(per, static_cast<int64_t>(rows.size() - done));
+        const int64_t* r = rows.data() + done;
+        copy_device_to_host(stage, gradient + static_cast<int64_t>(done) * width, static_cast<size_t>(n * width) * 4);  // (behind the work that wrote it)
+        parallel_slices(
+            n,
+            [&](int64_t a, int64_t b) {
+              for (int64_t i = a; i < b; ++i) {
+                float* d = g + r[i] * width;
+                const float* x = stage + i * width;
+                for (int64_t j = 0; j < width; ++j) d[j] += x[j];
+              }
+            },
+            std::max<int64_t>(1, kGrain / width));
+      }
+    }
+  }
+}
+
+void Optimizer::take_tower(Vision& tower, int64_t at) {
+  if (!ordered_) throw std::runtime_error("optimizer: a trajectory's tower gradients are taken in the batch's order (set_ordered)");
+  if (at < 0) throw std::runtime_error("optimizer: a tower's gradients without their place in the batch");
+  const int64_t replica = replica_of(tower);
+  DeviceScope scope(tower.device());
+  cuda_synchronize();  // the trajectory's backward through the tower over (its gradients whole)
+  for (State& s : states_) {
+    if (s.tower_name.empty()) continue;
+    const float* g = tower.grad(s.tower_name);
+    if (g == nullptr) continue;  // (no piece: the place passes it when it is over)
+    wait_turn(s, at, replica);
+    const bool fresh = !s.has_grad;
+    if (fresh) {
+      std::lock_guard<std::mutex> lock(place_mu_);
+      s.grad.allocate(static_cast<size_t>(s.count));  // (in host memory: the tower's are small)
+      s.spilled = false;
+    }
+    s.has_grad = true;
+    enqueue(s, fresh, slot_of(replica, -1), g, s.count);
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      std::vector<State*>& mine = turns_held_.at(static_cast<size_t>(replica));
+      mine.erase(std::remove(mine.begin(), mine.end(), &s), mine.end());
+      pass_turn(s);
+    }
+    cv_.notify_all();
+  }
+  cuda_synchronize();  // the copies out of the tower's gradients over before they go
+  tower.zero_grads();
 }
 
 void Optimizer::set_grad_host_bytes(int64_t bytes) {
@@ -734,6 +968,7 @@ void Optimizer::add_tower(Vision& tower) {
     }
   }
   tower_ = &tower;
+  towers_[0] = &tower;
 }
 
 // The tower's accumulated gradients into its states', from its device.
@@ -775,7 +1010,7 @@ void Optimizer::write_back(State& s, const float* before, const float* after, co
       r.predicted_tower += predicted[i];
       r.changed_tower += changed[i];
     }
-    tower_->set_parameter(s.tower_name, after, first, n);
+    for (Vision* tower : towers_) tower->set_parameter(s.tower_name, after, first, n);
     return;
   }
   const Param& p0 = rollout_.parts_[static_cast<size_t>(s.holders[0])]->param(s.name);
@@ -827,21 +1062,24 @@ void Optimizer::write_back(State& s, const float* before, const float* after, co
     r.predicted += predicted[i];
     r.changed += changed[i];
   }
-  for (const int64_t share : s.holders) {
-    auto& part = *rollout_.parts_[static_cast<size_t>(share)];
-    DeviceScope scope(part.device);
-    Param& p = part.params.at(s.name);
-    if (bf16) {
-      copy_host_to_device(static_cast<uint16_t*>(p.data.data()) + first, halves, static_cast<size_t>(n) * 2);
-      const auto wide = part.params.find(s.name + ".f32");
-      if (wide != part.params.end()) copy_host_to_device(static_cast<float*>(wide->second.data.data()) + first, values, static_cast<size_t>(n) * 4);
-    } else {
-      copy_host_to_device(static_cast<float*>(p.data.data()) + first, values, static_cast<size_t>(n) * 4);
+  for (Rollout* replica : replicas_) {  // (every replica holds the same weights)
+    for (const int64_t share : s.holders) {
+      auto& part = *replica->parts_[static_cast<size_t>(share)];
+      DeviceScope scope(part.device);
+      Param& p = part.params.at(s.name);
+      if (bf16) {
+        copy_host_to_device(static_cast<uint16_t*>(p.data.data()) + first, halves, static_cast<size_t>(n) * 2);
+        const auto wide = part.params.find(s.name + ".f32");
+        if (wide != part.params.end()) copy_host_to_device(static_cast<float*>(wide->second.data.data()) + first, values, static_cast<size_t>(n) * 4);
+      } else {
+        copy_host_to_device(static_cast<float*>(p.data.data()) + first, values, static_cast<size_t>(n) * 4);
+      }
     }
   }
 }
 
 Optimizer::Result Optimizer::step(double lr) {
+  if (aborted_) throw std::runtime_error("optimizer: the step's gradients are a part of the batch's (a replica failed): no step");
   Result r;
   using Clock = std::chrono::steady_clock;
   auto sec = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); };
@@ -854,7 +1092,7 @@ Optimizer::Result Optimizer::step(double lr) {
                  room_waited_, static_cast<long long>(room_waits_), adder_copies_, adder_memory_, adder_file_, adder_file_bytes_ / 1e9);
   room_waited_ = adder_copies_ = adder_memory_ = adder_file_ = 0.0;
   room_waits_ = adder_file_bytes_ = 0;
-  take_tower_gradients();
+  if (!ordered_) take_tower_gradients();  // (ordered: taken a trajectory at a time)
   const auto t_flushed = Clock::now();
   // the global norm: a parameter's sum of squares in fp64, the parameters' in their order
   double squares = 0.0;
@@ -1018,7 +1256,8 @@ Optimizer::Result Optimizer::step(double lr) {
     reader.join();
     writer.join();
     if (error) std::rethrow_exception(error);
-    if (!rollout_.draft_list_host_.empty()) rollout_.set_draft_list(std::vector<int64_t>(rollout_.draft_list_host_));  // its rows of lm_head
+    for (Rollout* replica : replicas_)  // its rows of lm_head
+      if (!replica->draft_list_host_.empty()) replica->set_draft_list(std::vector<int64_t>(replica->draft_list_host_));
   }
   if (report_)
     std::fprintf(stderr,
@@ -1030,6 +1269,7 @@ Optimizer::Result Optimizer::step(double lr) {
   for (State& s : states_) {
     s.has_grad = false;
     s.spilled = false;
+    s.next_place = 0, s.held = false;
     if (config_.grad_host_bytes > 0) s.grad.release();
     if (s.on_device.data() != nullptr) {
       DeviceScope scope(rollout_.parts_[static_cast<size_t>(s.holders[0])]->device);
@@ -1045,7 +1285,8 @@ Optimizer::Result Optimizer::step(double lr) {
   grad_host_used_ = grad_file_used_ = 0;
   for (int64_t& b : grad_device_used_) b = 0;
   grad_placed_ = grad_spilled_ = grad_total_ = 0;
-  if (tower_ != nullptr) tower_->zero_grads();
+  for (Vision* tower : towers_)
+    if (tower != nullptr) tower->zero_grads();
   return r;
 }
 

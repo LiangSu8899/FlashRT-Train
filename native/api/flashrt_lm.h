@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define FRT_LM_ABI_VERSION 3
+#define FRT_LM_ABI_VERSION 4
 #define FRT_LM_MAX_DRAFTS 4 /* drafts a stream may bring to a step (the rows a call can keep) */
 
 typedef struct frt_lm frt_lm;
@@ -222,6 +222,26 @@ void frt_lm_vision_zero(frt_lm_vision* tower);
 int frt_lm_vision_gradient(frt_lm_vision* tower, const char* name, float* out, int64_t capacity, int64_t* count);
 /* The tower's parameters trained by the optimizer too (the tower must outlive it). */
 int frt_lm_optimizer_add_vision(frt_lm_optimizer* optimizer, frt_lm_vision* tower);
+/* Data parallelism over one host's devices (models/qwen3_5/optimizer.h, replicas). Another decoder of the same
+ * checkpoint, profile and cut, on devices of its own, and its tower (null when the optimizer trains none): every step
+ * writes its weights too, and its updates' gradients come to the step as the first decoder's do. Before
+ * frt_lm_optimizer_set_ordered and before any gradient; both outlive the optimizer. */
+int frt_lm_optimizer_add_replica(frt_lm_optimizer* optimizer, frt_lm* lm, frt_lm_vision* tower);
+/* The batch's order (1): every gradient comes with its trajectory's place in the step's batch
+ * (frt_lm_update_set_place) and a parameter's gradients are added in that order, whatever replica gives them: the
+ * step's gradients are the same bits on any number of replicas. The tower's are taken a trajectory at a time
+ * (frt_lm_optimizer_take_tower), which sums them in another association than without the order. The gradients
+ * stay in host memory. Between steps. */
+int frt_lm_optimizer_set_ordered(frt_lm_optimizer* optimizer, int32_t ordered);
+/* The place in the batch (0, 1, ... in a step) of the trajectory whose backward the update runs next. */
+int frt_lm_update_set_place(frt_lm_update* update, int64_t place);
+/* A trajectory's tower gradients (after its frt_lm_vision_backward on that tower) into the step's at its place,
+ * then the tower's gradients cleared. */
+int frt_lm_optimizer_take_tower(frt_lm_optimizer* optimizer, frt_lm_vision* tower, int64_t place);
+/* The trajectory at `place` is over (its backward, and its tower's): a parameter it gave no gradient of is passed. */
+int frt_lm_optimizer_end_place(frt_lm_optimizer* optimizer, int64_t place);
+/* A replica failed in the middle of a step: every replica waiting for its turn gives up, and the step is refused. */
+int frt_lm_optimizer_abort(frt_lm_optimizer* optimizer);
 
 #ifdef __cplusplus
 }

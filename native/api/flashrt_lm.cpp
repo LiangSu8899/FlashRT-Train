@@ -31,10 +31,12 @@ struct frt_lm_update {
   std::shared_ptr<qwen3_5::Rollout> rollout;  // before the update: it goes after it
   std::unique_ptr<qwen3_5::Update> update;
   int64_t hidden = 0;
+  int64_t place = -1;  // the next backward's trajectory's place in the batch (an ordered optimizer)
 };
 
 struct frt_lm_optimizer {
   std::shared_ptr<qwen3_5::Rollout> rollout;
+  std::vector<std::shared_ptr<qwen3_5::Rollout>> replicas;  // (the others: they go after the optimizer too)
   std::unique_ptr<qwen3_5::Optimizer> optimizer;
 };
 
@@ -398,13 +400,19 @@ int frt_lm_update_set_optimizer(frt_lm_update* update, frt_lm_optimizer* optimiz
     if (optimizer == nullptr) {
       update->update->taken = nullptr;
       update->update->taken_rows = nullptr;
+      update->update->settled_group = nullptr;
       return;
     }
     qwen3_5::Optimizer* o = optimizer->optimizer.get();
-    update->update->taken = [o](int64_t share, const std::string& name, const float* gradient, int64_t count) { o->accumulate(share, name, gradient, count); };
-    update->update->taken_rows = [o](int64_t share, const std::string& name, const float* gradient, int64_t width, const std::vector<int64_t>& rows) {
-      o->accumulate_rows(share, name, gradient, width, rows);
+    const qwen3_5::Rollout* r = update->rollout.get();  // (the optimizer's first decoder or one of its replicas)
+    const int64_t* place = &update->place;           // (the update outlives its handover functions)
+    update->update->taken = [o, r, place](int64_t share, const std::string& name, const float* gradient, int64_t count) {
+      o->accumulate(*r, share, name, gradient, count, *place);
     };
+    update->update->taken_rows = [o, r, place](int64_t share, const std::string& name, const float* gradient, int64_t width, const std::vector<int64_t>& rows) {
+      o->accumulate_rows(*r, share, name, gradient, width, rows, *place);
+    };
+    update->update->settled_group = [o, r] { o->settled(*r); };
   });
 }
 
@@ -510,6 +518,49 @@ int frt_lm_optimizer_add_vision(frt_lm_optimizer* optimizer, frt_lm_vision* towe
   return guarded([&] {
     need(optimizer != nullptr && tower != nullptr, "frt_lm_optimizer_add_vision: null argument");
     optimizer->optimizer->add_tower(*tower->tower);
+  });
+}
+
+int frt_lm_optimizer_add_replica(frt_lm_optimizer* optimizer, frt_lm* lm, frt_lm_vision* tower) {
+  return guarded([&] {
+    need(optimizer != nullptr && lm != nullptr, "frt_lm_optimizer_add_replica: null argument");
+    optimizer->optimizer->add_replica(*lm->rollout, tower != nullptr ? tower->tower.get() : nullptr);
+    optimizer->replicas.push_back(lm->rollout);
+  });
+}
+
+int frt_lm_optimizer_set_ordered(frt_lm_optimizer* optimizer, int32_t ordered) {
+  return guarded([&] {
+    need(optimizer != nullptr, "frt_lm_optimizer_set_ordered: null optimizer");
+    optimizer->optimizer->set_ordered(ordered != 0);
+  });
+}
+
+int frt_lm_update_set_place(frt_lm_update* update, int64_t place) {
+  return guarded([&] {
+    need(update != nullptr && place >= 0, "frt_lm_update_set_place: null update or a negative place");
+    update->place = place;
+  });
+}
+
+int frt_lm_optimizer_abort(frt_lm_optimizer* optimizer) {
+  return guarded([&] {
+    need(optimizer != nullptr, "frt_lm_optimizer_abort: null optimizer");
+    optimizer->optimizer->abort();
+  });
+}
+
+int frt_lm_optimizer_end_place(frt_lm_optimizer* optimizer, int64_t place) {
+  return guarded([&] {
+    need(optimizer != nullptr && place >= 0, "frt_lm_optimizer_end_place: null optimizer or a negative place");
+    optimizer->optimizer->end_place(place);
+  });
+}
+
+int frt_lm_optimizer_take_tower(frt_lm_optimizer* optimizer, frt_lm_vision* tower, int64_t place) {
+  return guarded([&] {
+    need(optimizer != nullptr && tower != nullptr, "frt_lm_optimizer_take_tower: null argument");
+    optimizer->optimizer->take_tower(*tower->tower, place);
   });
 }
 

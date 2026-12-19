@@ -6,6 +6,7 @@
 #include <exception>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -84,6 +85,41 @@ class Optimizer {
   // The image tower's parameters trained too (named model.visual.<name>, share -1 in view() and parameters()); the
   // tower must outlive the optimizer.
   void add_tower(Vision& tower);
+
+  // Replicas: data parallelism over one host's devices. Another decoder of the same checkpoint, profile and cut (its
+  // shares, on devices of its own) and its image tower (when the optimizer trains one: add_tower first; else null):
+  // a step writes its weights and its tower's parameters too, and its update's gradients come here as the first
+  // decoder's do. Both must outlive the optimizer. Before set_ordered and before any gradient.
+  void add_replica(Rollout& rollout, Vision* tower);
+  int64_t replicas() const { return static_cast<int64_t>(replicas_.size()); }
+  // The batch's order. Every gradient comes with its trajectory's place in the step's batch (0, 1, ... in a step: the
+  // update's set_place), and a parameter's gradients are added in that order whatever replica gives them and whenever:
+  // a parameter takes a place's pieces once the place before is over for it, and a replica that comes early waits for
+  // its turn there. A trajectory's pieces of a parameter come from one thread, its update's, in the order its backward
+  // gives them (the shares that compute a part of the gradient, in share order); they are over when the group they
+  // were handed in is (settled: the end of a settle of the update) or when the place is (end_place). The step's gradients are then the batch's sum in the batch's order: the same bits on any
+  // number of replicas, one replica running the places in turn being the reference. The tower's gradients are taken
+  // a trajectory at a time (take_tower) instead of summed on its device across trajectories, which adds them in
+  // another association than without the order: the order is an arithmetic of its own. The gradients stay in host
+  // memory (no budget of host or device memory for them). Before any gradient; the adder starts here.
+  void set_ordered(bool ordered);
+  bool ordered() const { return ordered_; }
+  // A share's gradient of a parameter, from `rollout`'s update (the first decoder or a replica), at `place` in the
+  // batch (ordered); waits for the parameter's turn, then as accumulate() above.
+  void accumulate(const Rollout& rollout, int64_t share, const std::string& name, const float* gradient, int64_t count, int64_t at);
+  // The same for the rows of a gradient (accumulate_rows above), added before it returns.
+  void accumulate_rows(const Rollout& rollout, int64_t share, const std::string& name, const float* gradient, int64_t width, const std::vector<int64_t>& rows,
+                       int64_t at);
+  // `rollout`'s update has handed a group of gradients over: its pieces of them for their place are over.
+  void settled(const Rollout& rollout);
+  // A trajectory's tower gradients (its tower's, after that trajectory's backward through it) at its place (ordered),
+  // then the tower's gradients cleared.
+  void take_tower(Vision& tower, int64_t at);
+  // The trajectory at place `at` is over (its backward and its tower's): a parameter it gave no piece of passes it.
+  void end_place(int64_t at);
+  // A replica failed in the middle of a step: every replica waiting for its turn gives up (throws), and the step's
+  // gradients, now a part of the batch's, are refused by step() (the loop ends there).
+  void abort();
 
   struct Result {
     double norm = 0.0;         // the accumulated gradients' global norm (fp64)
@@ -168,6 +204,11 @@ class Optimizer {
     DeviceBuffer on_device;  // or in its holder's device memory (set_grad_device_bytes)
     bool has_grad = false;
     int64_t step = 0;
+    // ordered: the place whose pieces the state takes next (whose turn it is), whether that place's thread holds the
+    // turn (its pieces are coming), and the state's pieces queued for the adder and not added yet
+    int64_t next_place = 0;
+    bool held = false;
+    int64_t queued = 0;
   };
   enum Kind { kMaster = 0, kExpAvg = 1, kExpAvgSq = 2, kGrad = 3 };  // kGrad: in the files only
   State& state(int64_t share, const std::string& name);
@@ -226,6 +267,27 @@ class Optimizer {
   Vision* tower_ = nullptr;
   void take_tower_gradients();
 
+  // the replicas (the first decoder and its tower first) and the batch's order
+  std::vector<Rollout*> replicas_;
+  std::vector<Vision*> towers_;
+  bool ordered_ = false;
+  bool aborted_ = false;
+  std::mutex place_mu_;                       // place()'s counters, from the replicas' threads
+  std::vector<PinnedBuffer> row_stages_;      // ordered accumulate_rows: a replica's stage (the ring is the adder's)
+  int64_t replica_of(const Rollout& rollout) const;
+  int64_t replica_of(const Vision& tower) const;
+  // the ring's pieces carry an event of their slot's device: a replica's shares, then its tower
+  int64_t slots_per_replica() const { return static_cast<int64_t>(rollout_.parts_.size()) + 1; }
+  int64_t slot_of(int64_t replica, int64_t share) const { return replica * slots_per_replica() + (share < 0 ? slots_per_replica() - 1 : share); }
+  // waits for the state's turn at place `at` and holds it for the replica (once: the place's later pieces of it come
+  // with the turn held); pass_turn() ends the place's turn (under mu_), and the places over without a piece after it
+  void wait_turn(State& s, int64_t at, int64_t replica);
+  void pass_turn(State& s);
+  std::vector<std::vector<State*>> turns_held_;  // by replica: the states whose turn it holds
+  std::set<int64_t> places_over_;          // the step's places that are over (end_place)
+  // a gradient on the current device (the slot's) through the ring to the adder, behind the work queued on the stream
+  void enqueue(State& s, bool fresh, int64_t slot, const float* gradient, int64_t count);
+
   // the gradients on their way from the devices: a ring of page-locked memory the pieces take room of in turn (as
   // many bytes as they have, so that a layer's many small gradients and its large ones are on their way at once), each
   // with an event of its share's device recorded after its copy. The pieces of the states in host memory are queued
@@ -243,14 +305,14 @@ class Optimizer {
     int64_t first, n;
     float* data;   // in the ring
     Held* held;    // its room
-    void* event;   // its share's
-    int64_t share;
+    void* event;   // its slot's
+    int64_t slot;  // (one decoder without replicas: its share)
   };
   PinnedBuffer ring_;
   mutable PinnedBuffer norm_stage_;  // a device's gradient read back for its sum of squares, a slice at a time
   int64_t ring_bytes_ = 0, ring_head_ = 0, ring_used_ = 0;  // the next piece's offset (or the start), the bytes held
   std::deque<Held> held_;                                  // the rooms held, oldest first
-  std::vector<std::vector<void*>> free_events_;            // by share
+  std::vector<std::vector<void*>> free_events_;            // by slot
   std::vector<void*> all_events_;                          // with their devices (all_devices_), destroyed at the end
   std::vector<int> all_devices_;
   std::deque<Arrival> arrivals_, file_arrivals_;
@@ -263,9 +325,9 @@ class Optimizer {
   std::thread adder_, filer_;
   void start_adder();
   void adder_loop(bool file);
-  // room for `bytes` in the ring (waits for it) and an event of the share's device: where the piece goes, the room
-  // it holds; the caller queues the piece with them
-  float* take_room(int64_t share, int64_t bytes, Held*& held, void*& event);
+  // room for `bytes` in the ring (waits for it) and an event of the slot's device (the current one): where the piece
+  // goes, the room it holds; the caller queues the piece with them
+  float* take_room(int64_t slot, int64_t bytes, Held*& held, void*& event);
 };
 
 }  // namespace flashrt_train::qwen3_5
