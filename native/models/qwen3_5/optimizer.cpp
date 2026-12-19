@@ -182,6 +182,8 @@ Optimizer::Optimizer(Rollout& rollout, const Config& config) : rollout_(rollout)
   handover_times_ = std::getenv("FRT_TRAIN_LM_HANDOVER_TIMES") != nullptr;
   if (const char* how = std::getenv("FRT_TRAIN_LM_SPILL_SPREAD")) spill_spread_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_FILE_THREAD")) file_thread_ = std::string(how) != "0";
+  if (const char* how = std::getenv("FRT_TRAIN_LM_ADDERS")) adders_ = std::max(1, std::atoi(how));
+  arrivals_.resize(static_cast<size_t>(adders_));
   grad_device_bytes_.assign(rollout_.parts_.size(), 0);
   grad_device_used_.assign(rollout_.parts_.size(), 0);
   replicas_ = {&rollout_};
@@ -270,6 +272,7 @@ Optimizer::~Optimizer() {
     }
     cv_.notify_all();
     adder_.join();
+    for (std::thread& t : more_adders_) t.join();
     if (filer_.joinable()) filer_.join();
   }
   for (size_t k = 0; k < all_events_.size(); ++k) {
@@ -291,12 +294,13 @@ void Optimizer::start_adder() {
   ring_ = PinnedBuffer(static_cast<size_t>(ring_bytes_));
   ring_head_ = ring_used_ = 0;
   free_events_.assign(replicas_.size() * static_cast<size_t>(slots_per_replica()), {});
-  adder_ = std::thread([this] { adder_loop(false); });
+  adder_ = std::thread([this] { adder_loop(false, 0); });
+  for (size_t k = 1; k < arrivals_.size(); ++k) more_adders_.emplace_back([this, k] { adder_loop(false, k); });
   if (file_thread_) filer_ = std::thread([this] { adder_loop(true); });
 }
 
-void Optimizer::adder_loop(bool file) {
-  std::deque<Arrival>& queue = file ? file_arrivals_ : arrivals_;
+void Optimizer::adder_loop(bool file, size_t which) {
+  std::deque<Arrival>& queue = file ? file_arrivals_ : arrivals_[which];
   for (;;) {
     Arrival a{};
     {
@@ -494,7 +498,7 @@ void Optimizer::enqueue(State& s, bool fresh, int64_t slot, const float* gradien
     {
       std::lock_guard<std::mutex> lock(mu_);
       ++s.queued;
-      (file_thread_ && s.spilled ? file_arrivals_ : arrivals_).push_back(Arrival{&s, fresh, first, n, data, held, event, slot});
+      (file_thread_ && s.spilled ? file_arrivals_ : arrivals_[adder_of(s)]).push_back(Arrival{&s, fresh, first, n, data, held, event, slot});
     }
     cv_.notify_all();
   }

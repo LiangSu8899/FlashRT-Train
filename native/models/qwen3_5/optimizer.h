@@ -328,7 +328,12 @@ class Optimizer {
   std::vector<std::vector<void*>> free_events_;            // by slot
   std::vector<void*> all_events_;                          // with their devices (all_devices_), destroyed at the end
   std::vector<int> all_devices_;
-  std::deque<Arrival> arrivals_, file_arrivals_;
+  // the pieces of the states in host memory go to one of several adder threads by their state (a state's pieces all to
+  // the same thread, in the order they come: the same adds), those in the file to one thread of their own
+  std::vector<std::deque<Arrival>> arrivals_;
+  std::deque<Arrival> file_arrivals_;
+  int adders_ = bundle::kAdders;  // FRT_TRAIN_LM_ADDERS
+  size_t adder_of(const State& s) const { return static_cast<size_t>(&s - states_.data()) % arrivals_.size(); }
   bool file_thread_ = bundle::kFileThread;
   size_t pending_ = 0;  // pieces queued or being added
   bool stop_ = false;
@@ -336,8 +341,9 @@ class Optimizer {
   std::mutex mu_;
   std::condition_variable cv_;
   std::thread adder_, filer_;
+  std::vector<std::thread> more_adders_;
   void start_adder();
-  void adder_loop(bool file);
+  void adder_loop(bool file, size_t which = 0);
   // room for `bytes` in the ring (waits for it) and an event of the slot's device (the current one): where the piece
   // goes, the room it holds; the caller queues the piece with them
   float* take_room(int64_t slot, int64_t bytes, Held*& held, void*& event);

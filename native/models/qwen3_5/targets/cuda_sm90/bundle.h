@@ -72,5 +72,8 @@ inline constexpr bool kFileThread = true;                // the file's pieces ad
 // speed: a step whose states are all in host memory runs its slices on every device the replicas hold, the states
 // page-locked, the weights rounded on the devices (FRT_TRAIN_LM_DEVICE_STEP; 0: the slice pipeline of the files' case)
 inline constexpr bool kDeviceStep = true;
+// speed: the host threads that add the gradients' pieces in host memory, a state's pieces always to the same one
+// (FRT_TRAIN_LM_ADDERS; 1: the one thread of before)
+inline constexpr int kAdders = 4;
 
 }  // namespace flashrt_train::qwen3_5::bundle
