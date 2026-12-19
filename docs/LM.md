@@ -19,7 +19,7 @@ from nothing by `tools/sandbox/make_lm_models.py`, and `tools/sandbox/gates.py` 
 | Contract | the arithmetic below; one profile, `fp32_stream`, with the image tower in fp32 |
 | Native pipeline | `flashrt_train/lm/`: the binding (`__init__.py`), the serving loop (`serve.py`), the tower's processor (`vision.py`), the loop (`rl/`) |
 | Host entries | none on the update side. On the rollout side `flashrt_train/hosts/verl/` puts the decoder behind the call a trainer framework makes to its serving engine; `hosts/vllm/` and `hosts/transformers/` are references to measure against |
-| Roles in the C ABI (`native/api/flashrt_lm.h`) | version: `frt_lm_abi_version`. Load: `frt_lm_create`, `frt_lm_vision_create`. Sampling: `frt_lm_step`, `frt_lm_propose`, `frt_lm_fork`. Scoring again: `frt_lm_score`, `frt_lm_score_at`, `frt_lm_update_forward`. Update: `frt_lm_update_backward`, `frt_lm_vision_backward`, `frt_lm_optimizer_step`. State: `frt_lm_optimizer_save`. Weights to the next rollout: written back by the optimizer's step. Devices: a model cut in shares |
+| Roles in the C ABI (`native/api/flashrt_lm.h`) | version: `frt_lm_abi_version`. Load: `frt_lm_create`, `frt_lm_vision_create`. Sampling: `frt_lm_step`, `frt_lm_propose`, `frt_lm_fork`. Scoring again: `frt_lm_score`, `frt_lm_score_at`, `frt_lm_update_forward`. Update: `frt_lm_update_backward`, `frt_lm_vision_backward`, `frt_lm_optimizer_step`. State: `frt_lm_optimizer_save`. Weights to the next rollout: written back by the optimizer's step. Devices: a model cut in shares; replicas (`frt_lm_optimizer_add_replica`) and the batch's order (`frt_lm_optimizer_set_ordered`, `frt_lm_update_set_place`, `frt_lm_optimizer_take_tower`, `frt_lm_optimizer_end_place`) |
 | Stages | update step, rollout, loop: native. Simulators and the tasks' protocol: the environment family's. No data path: the trajectories are the loop's own |
 | The loop's imports | numpy and `tokenizers`; `safetensors` to read a draft list. torch and PIL only with `--vision host`, a comparison |
 | Targets | `cuda_sm80`: every check of this page. `cuda_sm90`: the kernels' tests and the small models' checks pass on one H100, its forms timed there on a random model of the checkpoint's shapes (`benchmarks/h100/lm.json`); a run of the checkpoint itself has not been made there |
@@ -49,6 +49,17 @@ tile of outputs a block computes.
 A model can be cut in two shares, one per device (heads, the MLP's width and the
 vocabulary halved); the cut is part of the arithmetic, the devices are not: two
 shares on one device give the bits of two devices.
+
+Several replicas (decoders of the same checkpoint and cut, on devices of their
+own) are not part of the arithmetic either. A trajectory's draws are seeded by
+the trajectory, so it gets the same tokens on any replica. The update in the
+batch's order adds a parameter's gradients trajectory by trajectory in one
+order of the batch, its kept trajectories by their rows, shortest first,
+whatever replica computes each and whenever it hands them over: the step is the
+same bits on one replica and on several. It is an arithmetic of its own beside
+the update without the order (which adds in the batch's given order, and sums the
+tower's gradients on its device across trajectories, where the order takes them a
+trajectory at a time).
 
 ## Rollout
 
@@ -165,6 +176,23 @@ are made; the step takes them by a device copy. Every placement adds the same
 values in the same order: the same bits. A step reports its first-order change of the loss (the gradients times the change of the weights
 the rollout computes with), which a check reads against the batch scored again.
 
+With every state in host memory the step runs on the devices of all the
+replicas at once: the states are page-locked once, each slice goes from them to
+a device and back, the device rounds the new weights and copies them to its own
+share and, over the link, to the other replicas' shares that hold the
+parameter, and sums the slice's first-order change in the host's pieces and
+order. The same bits as the slices through host stages (the states in files, or
+gradients on a device), which run on one replica's devices.
+
+The replicas: `add_replica` gives the optimizer another decoder (and its
+tower); every step writes its weights too. In the batch's order (`set_ordered`)
+a gradient comes with its trajectory's place in the batch (the update's
+`set_place`); a parameter takes a place's pieces once the place before is over
+for it, the pieces of one place coming from one thread in its backward's order
+and being over when the group they were handed in is settled (or the place ends),
+and a replica that comes early waits for its turn. The gradients stay in host
+memory.
+
 ## The loop
 
 `flashrt_train.lm.rl.train`: a `Collector` runs a step's groups of trajectories
@@ -178,12 +206,20 @@ frames, not its image rows: the update encodes them again with the same tower
 and pixels (the same bits), so no batch of fp32 rows is held in host memory
 beside the optimizer's gradients.
 
+With several replicas (`--devices 0,1;2,3;...`) the collector runs a lane a
+replica, a thread each, over one pool of simulators: a lane takes the step's next
+trajectory when one of its sessions is free. The update is `update_step_ordered`:
+every replica takes the batch's next place when it is free and encodes that
+trajectory's frames with its own tower, and the optimizer adds the gradients in
+the batch's order. `--ordered` runs that update on one replica, the reference of
+several.
+
 ## What lives where
 
 | | |
 |---|---|
 | each device | its share's weights; the attention caches (made again, for the update's time, for its longest trajectory); the update's arrays: `2 k + 1` stream boundaries, the adjoint, a half layer's inputs and adjoints, a layer's gradients |
-| host memory | the gradient accumulators; the batch's frames; with a stride and no boundary directory, the kept boundaries |
+| host memory | the gradient accumulators; the batch's frames; with a stride and no boundary directory, the kept boundaries; with a boundary directory and `--boundary-host-gb` (the update in the batch's order), the kept boundaries of the trajectories in flight that fit the budget |
 | a local disk | the optimizer's masters and moments when they do not fit host memory; with a boundary directory, the kept boundaries of every trajectory with a stride |
 
 A trajectory longer than a threshold takes a shorter stride, the device holding
@@ -198,8 +234,8 @@ attention outputs too); in host memory they are copied at the computation's pace
 | `tests/native/lm/test_lm_update` | every piece of the backward and the chain against a host's fp32 gradients on a small model; chunkings; strides and the boundaries in a file, as bits |
 | `tests/native/lm/test_lm_optimizer` | masters against the checkpoint; two steps against torch's AdamW in fp64; the weights handed back; a rollout made from the saved masters; the states in files against host memory, as bits |
 | `tests/native/lm/test_lm_vision` | the tower's stages and gradients against an fp64 reference (`tools/hosts/transformers/dump_reference_lm_vision.py`, with an fp32 host's reading beside it); an image alone against a call of many |
-| `tools/lm/lm_step_check.py` | the update phase on trajectories a small decoder samples: scores against the sampler's bits; the step's change against its prediction; the tower trained; the long path; the attention caches made again |
-| `tools/lm/lm_update_check.py` | recorded trajectories of a real run: scores against the records, the backward's time, two runs against each other (a race between the shares), a step of a batch |
+| `tools/lm/lm_step_check.py` | the update phase on trajectories a small decoder samples: scores against the sampler's bits; the step's change against its prediction; the tower trained; the long path; the attention caches made again; `--replicas N` the batch's order over N decoders of one device, the same bits for every N (`tools/sandbox/gates.py`, tier lm) |
+| `tools/lm/lm_update_check.py` | recorded trajectories of a real run: scores against the records, the backward's time, two runs against each other (a race between the shares), a step of a batch; `--ordered --replica-devices` the step over replicas |
 | `tools/lm/lm_score_check.py`, `tools/lm/lm_rl_replay_check.py` | the rollout's scores against a host's; a run's trajectories scored again |
 | `tests/native/kernels/test_paged_attention` | the rollout's attention against fp64; a sequence alone against a batch, verify against decode, other physical blocks, every block shape and chunk order, as bits; `bench` times a launch after a second of warm-up launches |
 | `tests/native/kernels/test_causal_attention` | the update's fused attention against fp64, beside the GEMM path's rounding points; the same call twice, every loop form against the default, a query block in two parts, as bits |
