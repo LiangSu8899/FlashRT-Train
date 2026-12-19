@@ -8,8 +8,8 @@ namespace flashrt_train {
 void check_cuda(int status, const char* what);
 void cuda_synchronize();
 // Stream that device work is queued on: kernel launches, cuBLASLt calls and the asynchronous copies below (a
-// cudaStream_t; nullptr is the legacy default stream). Graph capture needs a non-default stream. One per device:
-// the calls set and return the current device's.
+// cudaStream_t; nullptr is the legacy default stream). Graph capture needs a non-default stream. One per device and
+// thread: the calls set and return the calling thread's for the current device.
 void set_compute_stream(void* stream);
 void* compute_stream();
 // A graph of the work queued on a stream, for the current device: stream_create a stream to capture on (make it the

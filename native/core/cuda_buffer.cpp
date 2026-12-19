@@ -18,9 +18,11 @@ void check_cuda(int status, const char* what) {
 void cuda_synchronize() { check_cuda(cudaDeviceSynchronize(), "cudaDeviceSynchronize"); }
 
 namespace {
-// One compute stream a device: the current device's is the one in use (two devices can each capture a graph).
+// One compute stream a device and a thread: the thread's current device's is the one in use (two devices can each
+// capture a graph, and two threads that run two decoders on one device each queue their work on their own stream:
+// a thread that sets a stream, for a capture or a side stream, does not move another's work onto it).
 constexpr int kStreamDevices = 64;
-cudaStream_t g_compute_streams[kStreamDevices] = {};
+thread_local cudaStream_t g_compute_streams[kStreamDevices] = {};
 int stream_slot() {
   int device = 0;
   cudaGetDevice(&device);
