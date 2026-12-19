@@ -755,6 +755,14 @@ void adamw_step_bf16(uint16_t* param, const uint16_t* grad, uint16_t* exp_avg, u
 // with the python-float hyperparameters entering each op as fp32. `step` is the step count after the increment.
 void adamw_step_foreach(DType dtype, void* param, const void* grad, void* exp_avg, void* exp_avg_sq, int64_t n, float grad_scale, double lr,
                         double beta1, double beta2, double eps, double weight_decay, int64_t step);
+// The weights a step leaves, from a slice's fp32 masters before and after it: halves[i] (when not null) the host's bf16
+// code of after[i] (core/tensor.h f32_to_bf16: nearest, ties to even; an inf or nan its top bits); values[i] (when not
+// null) the weight computed with as fp32, the code widened when `rounded`, else after[i]. Per piece of `grain`
+// elements: counts[piece] the weights computed with that differ from before's (rounded the same way), sums[piece] the
+// fp64 sum over those, in element order, of grad[i] * (now - was), every product, difference and sum rounded on its
+// own: the bits of the host's loop over the piece (models/qwen3_5/optimizer.cpp write_back).
+void weights_after_step_f32(const float* before, const float* after, const float* grad, uint16_t* halves, float* values, int64_t n, bool rounded,
+                            int64_t grain, double* sums, int64_t* counts);
 // A bf16 parameter run with an fp32 master copy and fp32 moments (DeepSpeed ZeRO over a bf16 model with torch's fused
 // AdamW on the master): g = fp32(grad) * grad_scale, fused fp32 math on the master, param = bf16(master).
 // ---- image history (MEM space-time SigLIP): the frames of a camera as a time axis -------------------------

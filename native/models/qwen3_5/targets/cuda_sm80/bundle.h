@@ -62,5 +62,8 @@ inline constexpr bool kSpillSpread = true;               // the file's part of t
 inline constexpr bool kParallelIo = true;                // a slice's three arrays read and written back at once (FRT_TRAIN_LM_OPTIMIZER_PARALLEL_IO)
 inline constexpr bool kKeepBuffers = true;               // the write-back's arrays kept from slice to slice (FRT_TRAIN_LM_OPTIMIZER_KEEP_BUFFERS)
 inline constexpr bool kFileThread = true;                // the file's pieces added on a thread of their own (FRT_TRAIN_LM_FILE_THREAD)
+// speed: a step whose states are all in host memory runs its slices on every device the replicas hold, the states
+// page-locked, the weights rounded on the devices (FRT_TRAIN_LM_DEVICE_STEP; 0: the slice pipeline of the files' case)
+inline constexpr bool kDeviceStep = true;
 
 }  // namespace flashrt_train::qwen3_5::bundle

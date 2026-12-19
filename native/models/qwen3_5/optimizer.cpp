@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -176,6 +177,7 @@ Optimizer::Optimizer(Rollout& rollout, const Config& config) : rollout_(rollout)
   if (config_.grad_host_bytes > 0 && config_.state_dir.empty()) throw std::runtime_error("optimizer: a budget of host memory for the gradients needs the state files (state_dir)");
   if (const char* how = std::getenv("FRT_TRAIN_LM_OPTIMIZER_PARALLEL_IO")) parallel_io_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_OPTIMIZER_KEEP_BUFFERS")) keep_buffers_ = std::string(how) != "0";
+  if (const char* how = std::getenv("FRT_TRAIN_LM_DEVICE_STEP")) device_step_ = std::string(how) != "0";
   report_ = std::getenv("FRT_TRAIN_LM_UPDATE_REPORT") != nullptr;
   handover_times_ = std::getenv("FRT_TRAIN_LM_HANDOVER_TIMES") != nullptr;
   if (const char* how = std::getenv("FRT_TRAIN_LM_SPILL_SPREAD")) spill_spread_ = std::string(how) != "0";
@@ -274,6 +276,7 @@ Optimizer::~Optimizer() {
     DeviceScope scope(all_devices_[k]);
     event_destroy(all_events_[k]);
   }
+  for (const auto& [data, bytes] : registered_) host_unregister(data);  // (before the arrays are freed)
   for (const int fd : files_)
     if (fd >= 0) ::close(fd);
 }
@@ -1078,6 +1081,188 @@ void Optimizer::write_back(State& s, const float* before, const float* after, co
   }
 }
 
+void Optimizer::step_on_devices(const std::vector<SliceJob>& jobs, double lr, Result& r) {
+  // the devices a state's slices may run on: every replica's device of a share that holds it (a tower's: the towers')
+  std::vector<std::vector<int>> candidates(jobs.size());
+  std::vector<int> devices;
+  for (size_t j = 0; j < jobs.size(); ++j) {
+    const State& s = *jobs[j].s;
+    if (!s.tower_name.empty()) {
+      for (const Vision* tower : towers_) candidates[j].push_back(tower->device());
+    } else {
+      for (const Rollout* replica : replicas_)
+        for (const int64_t share : s.holders) candidates[j].push_back(replica->parts_[static_cast<size_t>(share)]->device);
+    }
+    for (const int d : candidates[j])
+      if (std::find(devices.begin(), devices.end(), d) == devices.end()) devices.push_back(d);
+  }
+  std::sort(devices.begin(), devices.end());
+  if (!peers_enabled_) {  // a slice's weights go to the other replicas' devices over the link
+    for (const int a : devices)
+      for (const int b : devices)
+        if (a < b) enable_peer_access(a, b);
+    peers_enabled_ = true;
+  }
+  // the states page-locked once: their slices go to and from the devices without a host stage
+  const auto t_register = std::chrono::steady_clock::now();
+  {  // (a thread an array at a time: the kernel pins the pages of several at once)
+    std::vector<std::pair<void*, size_t>> arrays;
+    for (const SliceJob& job : jobs) {
+      State& s = *job.s;
+      if (job.first != 0) continue;
+      for (const auto& [data, bytes] : {std::pair<void*, size_t>{s.master.data(), s.master.size() * 4}, {s.exp_avg.data(), s.exp_avg.size() * 4},
+                                        {s.exp_avg_sq.data(), s.exp_avg_sq.size() * 4}, {s.grad.data(), static_cast<size_t>(s.count) * 4}}) {
+        bool known = data == nullptr || bytes == 0;
+        for (const auto& r : registered_) known = known || r.first == data;
+        if (!known) arrays.emplace_back(data, bytes);
+      }
+    }
+    std::atomic<size_t> next{0};
+    std::mutex mu;
+    std::vector<std::exception_ptr> errors(16);
+    std::vector<std::thread> pinning;
+    for (size_t k = 0; k < errors.size(); ++k)
+      pinning.emplace_back([&, k] {
+        try {
+          for (size_t a = next++; a < arrays.size(); a = next++) {
+            host_register(arrays[a].first, arrays[a].second);
+            std::lock_guard<std::mutex> lock(mu);
+            registered_.push_back(arrays[a]);
+          }
+        } catch (...) {
+          errors[k] = std::current_exception();
+        }
+      });
+    for (std::thread& th : pinning) th.join();
+    for (const std::exception_ptr& e : errors)
+      if (e) std::rethrow_exception(e);
+  }
+  const double registering = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_register).count();
+  // a slice to a device: the job's turn among its candidates, so that the devices take about as many each
+  std::vector<std::vector<size_t>> mine(devices.size());
+  for (size_t j = 0; j < jobs.size(); ++j) {
+    const int d = candidates[j][j % candidates[j].size()];
+    mine[static_cast<size_t>(std::find(devices.begin(), devices.end(), d) - devices.begin())].push_back(j);
+  }
+  const int64_t pieces_max = kSlice / kGrain;
+  PinnedBuffer host_sums(jobs.size() * static_cast<size_t>(pieces_max) * 8), host_counts(jobs.size() * static_cast<size_t>(pieces_max) * 8);
+  double* all_sums = static_cast<double*>(host_sums.data());
+  int64_t* all_counts = static_cast<int64_t*>(host_counts.data());
+  std::vector<std::exception_ptr> failed(devices.size());
+  const auto t_start = std::chrono::steady_clock::now();
+  std::vector<std::thread> workers;
+  for (size_t w = 0; w < devices.size(); ++w) {
+    workers.emplace_back([&, w] {
+      try {
+        const int d = devices[w];
+        DeviceScope scope(d);
+        void* const outer = compute_stream();
+        // two sets of a slice's arrays, a stream each: one slice's copies beside the other's
+        struct Set {
+          void* stream = nullptr;
+          DeviceBuffer master, grad, exp_avg, exp_avg_sq, before, halves, values, sums, counts;
+        };
+        Set sets[2];
+        for (Set& set : sets) {
+          set.stream = stream_create_nonblocking();
+          for (DeviceBuffer* b : {&set.master, &set.grad, &set.exp_avg, &set.exp_avg_sq, &set.before, &set.values}) *b = DeviceBuffer(static_cast<size_t>(kSlice) * 4);
+          set.halves = DeviceBuffer(static_cast<size_t>(kSlice) * 2);
+          set.sums = DeviceBuffer(static_cast<size_t>(pieces_max) * 8);
+          set.counts = DeviceBuffer(static_cast<size_t>(pieces_max) * 8);
+        }
+        size_t k = 0;
+        for (const size_t j : mine[w]) {
+          Set& set = sets[k++ % 2];
+          set_compute_stream(set.stream);
+          const SliceJob& job = jobs[j];
+          State& s = *job.s;
+          const size_t bytes = static_cast<size_t>(job.n) * 4;
+          float* master = static_cast<float*>(set.master.data());
+          float* before = static_cast<float*>(set.before.data());
+          float* grad = static_cast<float*>(set.grad.data());
+          float* values = static_cast<float*>(set.values.data());
+          uint16_t* halves = static_cast<uint16_t*>(set.halves.data());
+          copy_host_to_device_async(master, s.master.data() + job.first, bytes);
+          copy_host_to_device_async(grad, s.grad.data() + job.first, bytes);
+          copy_host_to_device_async(set.exp_avg.data(), s.exp_avg.data() + job.first, bytes);
+          copy_host_to_device_async(set.exp_avg_sq.data(), s.exp_avg_sq.data() + job.first, bytes);
+          copy_device_to_device(before, master, bytes);
+          kernels::adamw_step_foreach(DType::F32, master, grad, set.exp_avg.data(), set.exp_avg_sq.data(), job.n, r.coefficient, lr, config_.beta1, config_.beta2,
+                                      config_.eps, config_.weight_decay, s.step);
+          double* d_sums = static_cast<double*>(set.sums.data());
+          int64_t* d_counts = static_cast<int64_t*>(set.counts.data());
+          const int64_t pieces = (job.n + kGrain - 1) / kGrain;
+          if (!s.tower_name.empty()) {  // fp32, computed with as it is
+            kernels::weights_after_step_f32(before, master, grad, nullptr, nullptr, job.n, false, kGrain, d_sums, d_counts);
+          } else {  // the weights computed with, as write_back makes them
+            const Param& p0 = rollout_.parts_[static_cast<size_t>(s.holders[0])]->param(s.name);
+            const bool bf16 = p0.dtype == DType::BF16;
+            const bool rounded = bf16 || rollout_.profile() == Profile::fp32_stream;
+            kernels::weights_after_step_f32(before, master, grad, bf16 ? halves : nullptr, values, job.n, rounded, kGrain, d_sums, d_counts);
+            for (Rollout* replica : replicas_) {
+              for (const int64_t share : s.holders) {
+                auto& part = *replica->parts_[static_cast<size_t>(share)];
+                Param& p = part.params.at(s.name);
+                const auto put = [&](void* to, const void* from, size_t n) {
+                  if (part.device == d) {
+                    copy_device_to_device(to, from, n);
+                  } else {
+                    copy_peer_async(to, part.device, from, d, n);
+                  }
+                };
+                if (bf16) {
+                  put(static_cast<uint16_t*>(p.data.data()) + job.first, halves, static_cast<size_t>(job.n) * 2);
+                  const auto wide = part.params.find(s.name + ".f32");
+                  if (wide != part.params.end()) put(static_cast<float*>(wide->second.data.data()) + job.first, values, bytes);
+                } else {
+                  put(static_cast<float*>(p.data.data()) + job.first, values, bytes);
+                }
+              }
+            }
+          }
+          copy_device_to_host_async(s.master.data() + job.first, master, bytes);
+          copy_device_to_host_async(s.exp_avg.data() + job.first, set.exp_avg.data(), bytes);
+          copy_device_to_host_async(s.exp_avg_sq.data() + job.first, set.exp_avg_sq.data(), bytes);
+          copy_device_to_host_async(all_sums + j * static_cast<size_t>(pieces_max), d_sums, static_cast<size_t>(pieces) * 8);
+          copy_device_to_host_async(all_counts + j * static_cast<size_t>(pieces_max), d_counts, static_cast<size_t>(pieces) * 8);
+          if (!s.tower_name.empty()) {  // every tower's parameter from the master, once it is back
+            stream_synchronize(set.stream);
+            for (Vision* tower : towers_) tower->set_parameter(s.tower_name, s.master.data() + job.first, job.first, job.n);
+          }
+        }
+        for (Set& set : sets) {
+          stream_synchronize(set.stream);
+          stream_destroy(set.stream);
+        }
+        set_compute_stream(outer);
+      } catch (...) {
+        failed[w] = std::current_exception();
+      }
+    });
+  }
+  for (std::thread& t : workers) t.join();
+  for (const std::exception_ptr& e : failed)
+    if (e) std::rethrow_exception(e);
+  // the first-order change, in the slices' order and each slice's pieces' (write_back's)
+  for (size_t j = 0; j < jobs.size(); ++j) {
+    const int64_t pieces = (jobs[j].n + kGrain - 1) / kGrain;
+    const bool tower = !jobs[j].s->tower_name.empty();
+    for (int64_t i = 0; i < pieces; ++i) {
+      const double sum = all_sums[j * static_cast<size_t>(pieces_max) + static_cast<size_t>(i)];
+      const int64_t count = all_counts[j * static_cast<size_t>(pieces_max) + static_cast<size_t>(i)];
+      r.predicted += sum;
+      r.changed += count;
+      if (tower) {
+        r.predicted_tower += sum;
+        r.changed_tower += count;
+      }
+    }
+  }
+  if (report_)
+    std::fprintf(stderr, "optimizer step on %zu devices: %.2f s (%zu slices; the states page-locked in %.2f s)\n", devices.size(),
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count(), jobs.size(), registering);
+}
+
 Optimizer::Result Optimizer::step(double lr) {
   if (aborted_) throw std::runtime_error("optimizer: the step's gradients are a part of the batch's (a replica failed): no step");
   Result r;
@@ -1114,10 +1299,7 @@ Optimizer::Result Optimizer::step(double lr) {
     // the slices, in the states' order; three stages at once: a thread reads slice j + 1's master and moments while
     // this one computes slice j on its device and another writes slice j - 1's back, through three sets of a slice's
     // page-locked arrays (master before, after, the two moments) taken in turn
-    struct Job {
-      State* s;
-      int64_t first, n;
-    };
+    using Job = SliceJob;
     std::vector<Job> jobs;
     for (State& s : states_) {
       if (!s.has_grad) continue;
@@ -1125,137 +1307,145 @@ Optimizer::Result Optimizer::step(double lr) {
       ++r.parameters;
       for (int64_t first = 0; first < s.count; first += kSlice) jobs.push_back({&s, first, std::min(kSlice, s.count - first)});
     }
-    constexpr size_t kSets = 3;
-    int64_t largest = 1;
-    for (const Job& job : jobs) largest = std::max(largest, job.n);
-    const size_t bytes_max = static_cast<size_t>(aligned(largest * 4));  // what a slice's direct read or write may take
-    bool any_spilled = false;  // (or on a device: a slice's gradient read back into the fifth array)
-    for (const Job& job : jobs) any_spilled = any_spilled || job.s->spilled || job.s->on_device.data() != nullptr;
-    std::array<std::array<PinnedBuffer, 5>, kSets> sets;  // master before, after, the two moments, a gradient from the file
-    for (auto& set : sets)
-      for (size_t k = 0; k < set.size(); ++k)
-        if (k < 4 || any_spilled) set[k] = PinnedBuffer(bytes_max);
-    auto host = [&](size_t j, int k) { return static_cast<float*>(sets[j % kSets][static_cast<size_t>(k)].data()); };
-    std::mutex mu;
-    std::condition_variable cv;
-    size_t read_count = 0, computed = 0, written = 0;
-    std::exception_ptr error;
-    auto fail = [&](std::exception_ptr e) {
-      std::lock_guard<std::mutex> lock(mu);
-      if (!error) error = e;
-      cv.notify_all();
-    };
-    auto wait_for = [&](auto ready) {
-      std::unique_lock<std::mutex> lock(mu);
-      cv.wait(lock, [&] { return error != nullptr || ready(); });
-      return error == nullptr;
-    };
-    auto advance = [&](size_t& counter) {
-      {
+    // every state in host memory: the slices on the replicas' devices (step_on_devices); else the pipeline over host
+    // stages below, a slice at a time on its holder's device (the states in files, or gradients on a device)
+    bool on_devices = device_step_ && files_[0] < 0;
+    for (const Job& job : jobs) on_devices = on_devices && !job.s->spilled && job.s->on_device.data() == nullptr;
+    if (on_devices) {
+      step_on_devices(jobs, lr, r);
+    } else {
+      constexpr size_t kSets = 3;
+      int64_t largest = 1;
+      for (const Job& job : jobs) largest = std::max(largest, job.n);
+      const size_t bytes_max = static_cast<size_t>(aligned(largest * 4));  // what a slice's direct read or write may take
+      bool any_spilled = false;  // (or on a device: a slice's gradient read back into the fifth array)
+      for (const Job& job : jobs) any_spilled = any_spilled || job.s->spilled || job.s->on_device.data() != nullptr;
+      std::array<std::array<PinnedBuffer, 5>, kSets> sets;  // master before, after, the two moments, a gradient from the file
+      for (auto& set : sets)
+        for (size_t k = 0; k < set.size(); ++k)
+          if (k < 4 || any_spilled) set[k] = PinnedBuffer(bytes_max);
+      auto host = [&](size_t j, int k) { return static_cast<float*>(sets[j % kSets][static_cast<size_t>(k)].data()); };
+      std::mutex mu;
+      std::condition_variable cv;
+      size_t read_count = 0, computed = 0, written = 0;
+      std::exception_ptr error;
+      auto fail = [&](std::exception_ptr e) {
         std::lock_guard<std::mutex> lock(mu);
-        ++counter;
-      }
-      cv.notify_all();
-    };
-    // a slice's three arrays (four: a gradient from the file): one after another, or (files and parallel_io_) at
-    // once, a thread each
-    auto three = [&](auto&& each, int arrays = 3) {
-      if (!parallel_io_ || files_[0] < 0) {
-        for (int k = 0; k < arrays; ++k) each(k);
-        return;
-      }
-      std::exception_ptr failed[4];
-      std::thread others[3];
-      for (int k = 1; k < arrays; ++k)
-        others[k - 1] = std::thread([&, k] {
-          try {
-            each(k);
-          } catch (...) {
-            failed[k] = std::current_exception();
+        if (!error) error = e;
+        cv.notify_all();
+      };
+      auto wait_for = [&](auto ready) {
+        std::unique_lock<std::mutex> lock(mu);
+        cv.wait(lock, [&] { return error != nullptr || ready(); });
+        return error == nullptr;
+      };
+      auto advance = [&](size_t& counter) {
+        {
+          std::lock_guard<std::mutex> lock(mu);
+          ++counter;
+        }
+        cv.notify_all();
+      };
+      // a slice's three arrays (four: a gradient from the file): one after another, or (files and parallel_io_) at
+      // once, a thread each
+      auto three = [&](auto&& each, int arrays = 3) {
+        if (!parallel_io_ || files_[0] < 0) {
+          for (int k = 0; k < arrays; ++k) each(k);
+          return;
+        }
+        std::exception_ptr failed[4];
+        std::thread others[3];
+        for (int k = 1; k < arrays; ++k)
+          others[k - 1] = std::thread([&, k] {
+            try {
+              each(k);
+            } catch (...) {
+              failed[k] = std::current_exception();
+            }
+          });
+        try {
+          each(0);
+        } catch (...) {
+          failed[0] = std::current_exception();
+        }
+        for (auto& t : others)
+          if (t.joinable()) t.join();
+        for (const auto& e : failed)
+          if (e) std::rethrow_exception(e);
+      };
+      std::thread reader([&] {
+        try {
+          for (size_t j = 0; j < jobs.size(); ++j) {
+            if (!wait_for([&] { return j < written + kSets; })) return;  // the set's last slice written back
+            const Job& job = jobs[j];
+            const auto t0 = Clock::now();
+            three([&](int k) { read(static_cast<Kind>(k), *job.s, job.first, job.n, host(j, k == 0 ? 0 : k == 3 ? 4 : k + 1)); }, job.s->spilled ? 4 : 3);
+            read_busy += sec(t0, Clock::now());
+            advance(read_count);
           }
-        });
+        } catch (...) {
+          fail(std::current_exception());
+        }
+      });
+      std::thread writer([&] {
+        try {
+          for (size_t j = 0; j < jobs.size(); ++j) {
+            if (!wait_for([&] { return j < computed; })) return;
+            const Job& job = jobs[j];
+            const auto t0 = Clock::now();
+            three([&](int k) { write(static_cast<Kind>(k), *job.s, job.first, job.n, host(j, k + 1)); });
+            write_busy += sec(t0, Clock::now());
+            advance(written);
+          }
+        } catch (...) {
+          fail(std::current_exception());
+        }
+      });
       try {
-        each(0);
-      } catch (...) {
-        failed[0] = std::current_exception();
-      }
-      for (auto& t : others)
-        if (t.joinable()) t.join();
-      for (const auto& e : failed)
-        if (e) std::rethrow_exception(e);
-    };
-    std::thread reader([&] {
-      try {
+        std::map<int, std::array<DeviceBuffer, 4>> slots;  // a slice's arrays on each device
         for (size_t j = 0; j < jobs.size(); ++j) {
-          if (!wait_for([&] { return j < written + kSets; })) return;  // the set's last slice written back
+          if (!wait_for([&] { return j < read_count; })) break;
           const Job& job = jobs[j];
+          State& s = *job.s;
+          const int device = s.tower_name.empty() ? rollout_.parts_[static_cast<size_t>(s.holders[0])]->device : tower_->device();
+          DeviceScope scope(device);
+          auto& b = slots[device];
+          if (b[0].data() == nullptr)
+            for (auto& buffer : b) buffer = DeviceBuffer(bytes_max);
+          const size_t bytes = static_cast<size_t>(job.n) * 4;
           const auto t0 = Clock::now();
-          three([&](int k) { read(static_cast<Kind>(k), *job.s, job.first, job.n, host(j, k == 0 ? 0 : k == 3 ? 4 : k + 1)); }, job.s->spilled ? 4 : 3);
-          read_busy += sec(t0, Clock::now());
-          advance(read_count);
+          const float* held = s.on_device.data() != nullptr ? static_cast<const float*>(s.on_device.data()) + job.first : nullptr;  // on the device
+          copy_host_to_device(b[0].data(), host(j, 0), bytes);
+          const float* grad = s.spilled || held != nullptr ? host(j, 4) : s.grad.data() + job.first;
+          if (held != nullptr) {
+            copy_device_to_device(b[1].data(), held, bytes);  // (queued before the step on the same stream)
+          } else {
+            copy_host_to_device(b[1].data(), grad, bytes);
+          }
+          copy_host_to_device(b[2].data(), host(j, 2), bytes);
+          copy_host_to_device(b[3].data(), host(j, 3), bytes);
+          const auto t1 = Clock::now();
+          kernels::adamw_step_foreach(DType::F32, b[0].data(), b[1].data(), b[2].data(), b[3].data(), job.n, r.coefficient, lr, config_.beta1, config_.beta2,
+                                      config_.eps, config_.weight_decay, s.step);
+          copy_device_to_host(host(j, 1), b[0].data(), bytes);
+          copy_device_to_host(host(j, 2), b[2].data(), bytes);
+          copy_device_to_host(host(j, 3), b[3].data(), bytes);
+          if (held != nullptr) copy_device_to_host(host(j, 4), held, bytes);  // write_back reads it (the step does not write it)
+          const auto t2 = Clock::now();
+          write_back(s, host(j, 0), host(j, 1), grad, job.first, job.n, r);
+          in_copies += sec(t0, t1);
+          step_out += sec(t1, t2);
+          back_busy += sec(t2, Clock::now());
+          ++slices;
+          advance(computed);
         }
       } catch (...) {
         fail(std::current_exception());
       }
-    });
-    std::thread writer([&] {
-      try {
-        for (size_t j = 0; j < jobs.size(); ++j) {
-          if (!wait_for([&] { return j < computed; })) return;
-          const Job& job = jobs[j];
-          const auto t0 = Clock::now();
-          three([&](int k) { write(static_cast<Kind>(k), *job.s, job.first, job.n, host(j, k + 1)); });
-          write_busy += sec(t0, Clock::now());
-          advance(written);
-        }
-      } catch (...) {
-        fail(std::current_exception());
-      }
-    });
-    try {
-      std::map<int, std::array<DeviceBuffer, 4>> slots;  // a slice's arrays on each device
-      for (size_t j = 0; j < jobs.size(); ++j) {
-        if (!wait_for([&] { return j < read_count; })) break;
-        const Job& job = jobs[j];
-        State& s = *job.s;
-        const int device = s.tower_name.empty() ? rollout_.parts_[static_cast<size_t>(s.holders[0])]->device : tower_->device();
-        DeviceScope scope(device);
-        auto& b = slots[device];
-        if (b[0].data() == nullptr)
-          for (auto& buffer : b) buffer = DeviceBuffer(bytes_max);
-        const size_t bytes = static_cast<size_t>(job.n) * 4;
-        const auto t0 = Clock::now();
-        const float* held = s.on_device.data() != nullptr ? static_cast<const float*>(s.on_device.data()) + job.first : nullptr;  // on the device
-        copy_host_to_device(b[0].data(), host(j, 0), bytes);
-        const float* grad = s.spilled || held != nullptr ? host(j, 4) : s.grad.data() + job.first;
-        if (held != nullptr) {
-          copy_device_to_device(b[1].data(), held, bytes);  // (queued before the step on the same stream)
-        } else {
-          copy_host_to_device(b[1].data(), grad, bytes);
-        }
-        copy_host_to_device(b[2].data(), host(j, 2), bytes);
-        copy_host_to_device(b[3].data(), host(j, 3), bytes);
-        const auto t1 = Clock::now();
-        kernels::adamw_step_foreach(DType::F32, b[0].data(), b[1].data(), b[2].data(), b[3].data(), job.n, r.coefficient, lr, config_.beta1, config_.beta2,
-                                    config_.eps, config_.weight_decay, s.step);
-        copy_device_to_host(host(j, 1), b[0].data(), bytes);
-        copy_device_to_host(host(j, 2), b[2].data(), bytes);
-        copy_device_to_host(host(j, 3), b[3].data(), bytes);
-        if (held != nullptr) copy_device_to_host(host(j, 4), held, bytes);  // write_back reads it (the step does not write it)
-        const auto t2 = Clock::now();
-        write_back(s, host(j, 0), host(j, 1), grad, job.first, job.n, r);
-        in_copies += sec(t0, t1);
-        step_out += sec(t1, t2);
-        back_busy += sec(t2, Clock::now());
-        ++slices;
-        advance(computed);
-      }
-    } catch (...) {
-      fail(std::current_exception());
+      reader.join();
+      writer.join();
+      if (error) std::rethrow_exception(error);
     }
-    reader.join();
-    writer.join();
-    if (error) std::rethrow_exception(error);
     for (Rollout* replica : replicas_)  // its rows of lm_head
       if (!replica->draft_list_host_.empty()) replica->set_draft_list(std::vector<int64_t>(replica->draft_list_host_));
   }

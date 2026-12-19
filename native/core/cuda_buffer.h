@@ -41,6 +41,12 @@ void copy_host_to_device_async(void* dst, const void* src, size_t nbytes);
 void copy_device_to_host_async(void* dst, const void* src, size_t nbytes);
 void zero_device(void* dst, size_t nbytes);
 size_t cuda_free_bytes();
+// A host array page-locked for every device (cudaHostRegisterPortable): queued copies from and into it run at the
+// link's rate without a stage. host_unregister before the array is freed.
+void host_register(void* data, size_t nbytes);
+// The host waits for everything queued on a stream so far.
+void stream_synchronize(void* stream);
+void host_unregister(void* data);
 
 // More than one device. A thread has a current device: allocations, launches on the legacy default stream and
 // cuBLASLt handles belong to it. A pipeline that spans devices keeps one share of its state on each and switches

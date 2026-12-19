@@ -108,6 +108,16 @@ void copy_device_to_host_async(void* dst, const void* src, size_t nbytes) {
   if (nbytes) check_cuda(cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyDeviceToHost, static_cast<cudaStream_t>(compute_stream())), "cudaMemcpyAsync D2H");
 }
 
+void host_register(void* data, size_t nbytes) {
+  if (data != nullptr && nbytes > 0) check_cuda(cudaHostRegister(data, nbytes, cudaHostRegisterPortable), "cudaHostRegister");
+}
+
+void stream_synchronize(void* stream) { check_cuda(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)), "cudaStreamSynchronize"); }
+
+void host_unregister(void* data) {
+  if (data != nullptr) cudaHostUnregister(data);  // (at the end of the array's use: an error leaves nothing to undo)
+}
+
 void zero_device(void* dst, size_t nbytes) {
   if (nbytes) check_cuda(cudaMemset(dst, 0, nbytes), "cudaMemset");
 }

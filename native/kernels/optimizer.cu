@@ -218,7 +218,90 @@ void launch_blocks(const char* name, int64_t blocks, K kernel, Args... args) {
   check_launch(name);
 }
 
+
+// ---- the weights after a step ---------------------------------------------------------------------------
+// The host's bf16 code of an fp32 value (core/tensor.cpp f32_to_bf16): nearest, ties to even; an inf or a nan keeps
+// its top bits (no rounding).
+__device__ __forceinline__ uint32_t host_bf16(float value) {
+  const uint32_t bits = __float_as_uint(value);
+  const uint32_t exponent = (bits >> 23) & 0xffu, mantissa = bits & 0x7fffffu;
+  uint32_t out = ((bits >> 31) << 15) | (exponent << 7) | (mantissa >> 16);
+  if (exponent != 0xffu) {
+    const uint32_t remainder = mantissa & 0xffffu;
+    if (remainder > 0x8000u || (remainder == 0x8000u && (out & 1u))) ++out;
+  }
+  return out & 0xffffu;
+}
+
+// A block a piece of `grain` elements, a tile of kAfterTile elements at a time: every thread its elements of the tile
+// (the codes and values written, each changed element's product kept in shared memory, a warp's changes as a mask),
+// then the first thread adds the tile's products in element order, those of the elements that changed only: the host
+// loop's sum (the other threads go on with the next tile meanwhile, in the other half of the shared arrays).
+constexpr int kAfterBlock = 256;
+constexpr int kAfterTile = kAfterBlock * 4;
+__global__ void __launch_bounds__(kAfterBlock) k_weights_after_step(const float* before, const float* after, const float* grad, uint16_t* halves, float* values,
+                                                                    int64_t n, bool rounded, int64_t grain, double* sums, int64_t* counts) {
+  __shared__ double products[2][kAfterTile];
+  __shared__ unsigned masks[2][kAfterTile / 32];
+  const int t = threadIdx.x, lane = t & 31;
+  const int64_t first = static_cast<int64_t>(blockIdx.x) * grain, last = min(n, first + grain);
+  double sum = 0.0;
+  int64_t count = 0;
+  int buffer = 0;
+  for (int64_t base = first; base < last; base += kAfterTile, buffer ^= 1) {
+    // element base + k * kAfterBlock + t of the tile is its (k * kAfterBlock + t)-th: a warp's 32 in a row, coalesced
+#pragma unroll
+    for (int k = 0; k < kAfterTile / kAfterBlock; ++k) {
+      const int at = k * kAfterBlock + t;
+      const int64_t i = base + at;
+      bool changed = false;
+      if (i < last) {
+        const float a = after[i], b = before[i];
+        const uint32_t h = host_bf16(a);
+        if (halves != nullptr) halves[i] = static_cast<uint16_t>(h);
+        const float now = rounded ? __uint_as_float(h << 16) : a;
+        const float was = rounded ? __uint_as_float(host_bf16(b) << 16) : b;
+        if (values != nullptr) values[i] = now;
+        changed = now != was;
+        if (changed) products[buffer][at] = __dmul_rn(static_cast<double>(grad[i]), __dsub_rn(static_cast<double>(now), static_cast<double>(was)));
+      }
+      const unsigned mask = __ballot_sync(0xffffffffu, changed);
+      if (lane == 0) masks[buffer][at >> 5] = mask;
+    }
+    // the tile's products and masks whole; the sum over the other buffer (two tiles back) over: thread 0 reaches this
+    // barrier only after it
+    __syncthreads();
+    if (t == 0) {
+      for (int m = 0; m < kAfterTile / 32; ++m) {
+        unsigned mask = masks[buffer][m];
+        count += __popc(mask);
+        while (mask != 0u) {
+          const int k = __ffs(static_cast<int>(mask)) - 1;
+          sum = __dadd_rn(sum, products[buffer][m * 32 + k]);
+          mask &= mask - 1u;
+        }
+      }
+    }
+  }
+  if (t == 0) {
+    sums[blockIdx.x] = sum;
+    counts[blockIdx.x] = count;
+  }
+}
+
 }  // namespace
+
+void weights_after_step_f32(const float* before, const float* after, const float* grad, uint16_t* halves, float* values, int64_t n, bool rounded,
+                            int64_t grain, double* sums, int64_t* counts) {
+  if (n <= 0) return;
+  if (grain <= 0) throw std::runtime_error("weights_after_step_f32: a piece of no elements");
+  const int64_t pieces = (n + grain - 1) / grain;
+  if (pieces > kMaxGrid) throw std::runtime_error("weights_after_step_f32: too many pieces");
+  const ::flashrt_train::profile::Scope scope("op:", "k_weights_after_step", n);
+  k_weights_after_step<<<static_cast<unsigned>(pieces), kAfterBlock, 0, static_cast<cudaStream_t>(compute_stream())>>>(before, after, grad, halves, values, n,
+                                                                                                                      rounded, grain, sums, counts);
+  check_launch("k_weights_after_step");
+}
 
 void range_sum_squares_bf16(const uint16_t* x, const int64_t* begin, const int64_t* end, double* out, int64_t tasks) {
   launch_blocks("k_range_sum_squares<uint16_t>", tasks, k_range_sum_squares<uint16_t>, x, begin, end, out);

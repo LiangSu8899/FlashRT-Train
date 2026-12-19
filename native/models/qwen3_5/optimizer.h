@@ -267,6 +267,19 @@ class Optimizer {
   Vision* tower_ = nullptr;
   void take_tower_gradients();
 
+  // The step with every state in host memory (bundle::kDeviceStep): the slices spread over the devices the replicas hold,
+  // a thread a device, each slice's arrays copied from the states (page-locked) and back, its new weights rounded on the
+  // device and copied to every replica's share that holds the parameter (another device's over the link), its
+  // first-order change summed there as write_back sums it. The same bits as the pipeline over host stages.
+  struct SliceJob {
+    State* s;
+    int64_t first, n;
+  };
+  bool device_step_ = bundle::kDeviceStep;
+  std::vector<std::pair<void*, size_t>> registered_;  // host arrays page-locked for the device step
+  bool peers_enabled_ = false;
+  void step_on_devices(const std::vector<SliceJob>& jobs, double lr, Result& r);
+
   // the replicas (the first decoder and its tower first) and the batch's order
   std::vector<Rollout*> replicas_;
   std::vector<Vision*> towers_;
