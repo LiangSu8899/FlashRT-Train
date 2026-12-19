@@ -41,6 +41,9 @@ LM_STEP = ("--model {m}/tiny4v --shares 1 --tower", "--model {m}/tiny4v --shares
            "--model {m}/tiny4v --shares 1 --tower --state-dir {s} --grad-host-bytes 40000000",
            "--model {m}/tiny4v --shares 2 --tower --state-dir {s} --grad-host-bytes 40000000", "--model {m}/tiny4v --shares 2 --tower --long",
            "--model {m}/tiny4 --shares 1 --long")
+# lm_step_check's configurations whose step, in the batch's order, must be the same bits on one replica and on three
+LM_REPLICAS = ("--model {m}/tiny4v --shares 1 --tower", "--model {m}/tiny4v --shares 2 --tower", "--model {m}/tiny4v --shares 2 --tower --file",
+               "--model {m}/tiny4 --shares 1 --long")
 
 
 class Gates:
@@ -144,8 +147,6 @@ class Gates:
                          expect=lambda o: "FAIL" not in o)
             else:
                 self.skip("lm", "test_lm_update", "no reference_grads_stream_bfloat16.safetensors (the host could not write it on the machine that made the models)")
-            if not a.reference_lib:
-                return self.skip("lm", "the step's bits under seven configurations", "no --reference-lib to compare with")
 
             def bits(lib, config):
                 env = dict(self.env, FRT_TRAIN_LIB=str(lib))
@@ -153,6 +154,16 @@ class Gates:
                                       capture_output=True, text=True, env=env, cwd=ROOT, timeout=900)
                 found = [re.sub(r"; the gradients.*", "", line) for line in (done.stdout + done.stderr).splitlines() if "step's bits" in line]
                 return found[0] if found else None
+
+            differ = []
+            for config in LM_REPLICAS:
+                one, three = bits(self.lib, config + " --replicas 1"), bits(self.lib, config + " --replicas 3")
+                if one is None or one != three:
+                    differ.append(config.format(m="", s=""))
+            self.record("lm", "the step in the batch's order: one replica and three", "FAIL" if differ else "PASS",
+                        f"{len(differ)} differ: {differ[0]}" if differ else f"the same bits under {len(LM_REPLICAS)} configurations")
+            if not a.reference_lib:
+                return self.skip("lm", "the step's bits under seven configurations", "no --reference-lib to compare with")
 
             differ = []
             for config in LM_STEP:

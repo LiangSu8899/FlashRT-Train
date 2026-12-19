@@ -22,6 +22,8 @@ back beside the computation; host memory otherwise, copied at the computation's 
 """
 from __future__ import annotations
 
+import os
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Sequence
@@ -179,6 +181,182 @@ def update_step(decoder: lm.Decoder, optimizer: lm.Optimizer, samples: Sequence[
             decoder.reset(session)
         if resized:
             decoder.resize_pool(pool)
+    out["seconds"] = {k: round(v, 1) for k, v in seconds.items()}
+    out["seconds"]["total"] = round(time.time() - began, 1)
+    return out
+
+
+@dataclass
+class Replica:
+    """A decoder an update runs trajectories on and its tower: what encodes the trajectories' images again for that
+    decoder and, when the optimizer trains the tower, takes the image rows' adjoint back through it."""
+
+    decoder: lm.Decoder
+    tower: Any = None  # vision.Tower
+
+
+def batch_order(samples: Sequence[Sample], kept: Sequence[int]) -> list[int]:
+    """The batch's order of the kept trajectories: by rows, the shortest first (of equal ones the earlier). The order
+    the gradients are added in, whatever replicas compute them; replicas taking the next place when free then hand a
+    parameter's gradients nearly in that order already (a shorter trajectory goes through the layers sooner)."""
+    return sorted(kept, key=lambda i: (samples[i].ids.size, i))
+
+
+def update_step_ordered(replicas: Sequence[Replica], optimizer: lm.Optimizer, samples: Sequence[Sample], lr: float, image_token: int, chunk: int = 256,
+                        stride: int = 8, check: bool = False, log: Callable[[str], None] = print, pixel_dtype: str = "bf16", long_rows: int = 40000,
+                        long_stride: int = 2, boundary_dir: Optional[str] = None, short_rows: int = 12000, longest_rows: int = 100000,
+                        longest_stride: int = 1, train_tower: bool = True) -> dict:
+    """update_step over replicas at once, in the batch's order (batch_order): the optimizer (its replicas added, the
+    order set) adds a parameter's gradients place by place, so the step is the same bits on any number of replicas, one
+    replica running every place in turn being the reference. A replica takes the next place when it is free; its tower
+    encodes that trajectory's frames again (the bits the rollout's tower gave: the same weights) and, with train_tower,
+    takes the image rows' adjoint back; the tower's gradients are handed over at the trajectory's place. Each
+    replica's boundaries go to a directory of its own under boundary_dir."""
+    began = time.time()
+    rewards = np.asarray([s.reward for s in samples], dtype=np.float64)
+    index = {g: k for k, g in enumerate(dict.fromkeys(s.group for s in samples))}
+    groups = np.asarray([index[s.group] for s in samples], dtype=np.int64)
+    advantages = loss.advantages(rewards, groups)
+    kept_groups = set(loss.groups_with_variance(rewards, groups).tolist())
+    kept = [i for i in range(len(samples)) if groups[i] in kept_groups]
+    tokens = int(sum(samples[i].generated.size for i in kept))
+    out: dict = {"samples": len(samples), "groups": int(np.unique(groups).size), "kept_groups": len(kept_groups), "kept": len(kept), "tokens": tokens,
+                 "rows": int(sum(samples[i].ids.size for i in kept)), "reward_mean": float(rewards.mean()) if rewards.size else 0.0, "replicas": len(replicas)}
+    if not kept:
+        out.update(skipped="no group with variance", seconds=round(time.time() - began, 1))
+        return out
+    if train_tower and any(r.tower is None for r in replicas):
+        raise ValueError("update_step_ordered: training the tower takes every replica's tower")
+    order = batch_order(samples, kept)
+    need = (max(samples[i].ids.size for i in kept) + 16 + 255) // 256 * 256
+    pools: list[Optional[int]] = [None] * len(replicas)
+    updates: list[Optional[lm.Update]] = [None] * len(replicas)
+    lock = threading.Lock()
+    taken = [0]  # the next place a free replica takes
+    failed: list[BaseException] = []
+    record: dict[int, dict] = {}  # by place
+
+    def rows_of(r: Replica, s: Sample):
+        if s.frames is not None and r.tower is not None:  # the replica's own tower: the rollout's bits, from its frames
+            encoded = r.tower.encode(s.frames, r.decoder.embed_dtype, pixel_dtype)
+            s = Sample(**{**s.__dict__, "image": lambda k, e=encoded: e[k], "images": None})
+        return _rows_of(r.decoder, s, image_token)
+
+    def fit(u: lm.Update, s: Sample, where: str) -> None:
+        long = s.ids.size > long_rows
+        want = 0 if s.ids.size <= short_rows else (longest_stride if s.ids.size > longest_rows else long_stride) if long else stride
+        if want != u.stride:
+            u.set_stride(want)
+        place = where if want > 0 and where else ""
+        if place != u._where:
+            u.set_boundary_dir(place)
+
+    def run(k: int, scoring_only: bool) -> None:
+        r, u = replicas[k], updates[k]
+        where = os.path.join(boundary_dir, f"replica{k}") if boundary_dir else ""
+        if where:
+            os.makedirs(where, exist_ok=True)
+        try:
+            while True:
+                with lock:
+                    if failed or taken[0] >= len(order):
+                        return
+                    place = taken[0]
+                    taken[0] += 1
+                i = order[place]
+                s = samples[i]
+                fit(u, s, where)
+                rows, targets, at_ids, generated, scoring = rows_of(r, s)
+                t0 = time.time()
+                lp, lph = u.forward(rows, targets, at_ids)
+                t1 = time.time()
+                if scoring_only:
+                    with lock:
+                        record[place]["after"] = loss.frozen_loss(record[place]["terms"], lp[scoring], lph[scoring])
+                    continue
+                recorded = np.asarray(s.log_probs, dtype=np.float32)[np.flatnonzero(s.mask)]
+                same = int((lp[scoring].view(np.uint32) == recorded.view(np.uint32)).sum())
+                head_same = int((lph[scoring].view(np.uint32) == np.asarray(s.head_log_probs, dtype=np.float32).view(np.uint32)).sum())
+                terms = loss.head_terms(lp[scoring], lph[scoring], recorded, s.head_log_probs, s.ids[generated], s.head_ids, np.full(generated.size, advantages[i]),
+                                        tokens)
+                dense = np.zeros(s.ids.size, dtype=np.float32)
+                dense[scoring] = terms.dense
+                u.set_place(place)
+                t2 = time.time()
+                u.backward(dense, scoring[terms.rows], terms.tokens, terms.values, keep=False)
+                t3 = time.time()
+                if train_tower and s.frames:
+                    r.tower.backward(s.frames, u.adjoint_rows(np.flatnonzero(s.ids == image_token)), pixel_dtype)
+                    optimizer.take_tower(r.tower.vision, place)
+                optimizer.end_place(place)
+                t4 = time.time()
+                with lock:
+                    record[place] = {"terms": terms, "loss": terms.loss, "kl": terms.kl * generated.size, "same": same, "compared": int(generated.size),
+                                     "head_same": head_same, "head_compared": int(s.head_log_probs.size), "forward": t1 - t0, "backward": t3 - t2, "tower": t4 - t3}
+                log(f"  [{place}] replica {k} {s.name or i}: {s.ids.size} rows, {generated.size} generated, advantage {advantages[i]:+.4f}; forward {t1 - t0:.1f} s, "
+                    f"backward {t3 - t2:.1f} s; the sampler's log-probabilities {same} of {generated.size} the same bits")
+        except BaseException as e:  # the others stop at their next place, and stop waiting for this one's turns
+            with lock:
+                failed.append(e)
+            if not scoring_only:
+                optimizer.abort()
+
+    def all_replicas(scoring_only: bool) -> float:
+        t0 = time.time()
+        taken[0] = 0
+        threads = [threading.Thread(target=run, args=(k, scoring_only), name=f"update-replica{k}") for k in range(len(replicas))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        if failed:
+            raise failed[0]
+        return time.time() - t0
+
+    try:
+        for k, r in enumerate(replicas):
+            d = r.decoder
+            for session in range(d.max_sessions):
+                d.reset(session)
+            pool = d.free_rows()
+            if pool > 2 * need:
+                d.resize_pool(need)
+                pools[k] = pool
+            updates[k] = lm.Update(d, chunk, stride)
+            updates[k].set_optimizer(optimizer)
+        seconds = {"passes": all_replicas(False)}
+        places = range(len(order))
+        for key in ("forward", "backward", "tower"):
+            seconds[key] = sum(record[p][key] for p in places)
+        t0 = time.time()
+        result = optimizer.step(lr)
+        seconds["step"] = time.time() - t0
+        loss_before = 0.0
+        kl = 0.0
+        for p in places:  # (in the batch's order: the same sums whatever the replicas)
+            loss_before += record[p]["loss"]
+            kl += record[p]["kl"]
+        out.update(loss=loss_before, kl=kl / max(tokens, 1), norm=result["norm"], coefficient=result["coefficient"], skipped=result["skipped"],
+                   parameters=result["parameters"], predicted=result["predicted"], changed=result["changed"], predicted_tower=result["predicted_tower"],
+                   changed_tower=result["changed_tower"], same_bits=sum(record[p]["same"] for p in places), compared=sum(record[p]["compared"] for p in places),
+                   head_same_bits=sum(record[p]["head_same"] for p in places), head_compared=sum(record[p]["head_compared"] for p in places))
+        if check:
+            for r in replicas:
+                for session in range(r.decoder.max_sessions):
+                    r.decoder.reset(session)
+            seconds["check"] = all_replicas(True)
+            loss_after = 0.0
+            for p in places:
+                loss_after += record[p]["after"]
+            out.update(loss_after=loss_after, measured=loss_after - loss_before)
+    finally:  # every decoder as the rollout wants it, whatever happened
+        for k, r in enumerate(replicas):
+            if updates[k] is not None:
+                updates[k].close()
+            for session in range(r.decoder.max_sessions):
+                r.decoder.reset(session)
+            if pools[k] is not None:
+                r.decoder.resize_pool(pools[k])
     out["seconds"] = {k: round(v, 1) for k, v in seconds.items()}
     out["seconds"]["total"] = round(time.time() - began, 1)
     return out

@@ -21,6 +21,9 @@ kept boundaries in a file, the caches made for the update). --file: every trajec
 boundaries in a file (the place of a trajectory with a stride when a boundary directory is given). --state-dir: the
 optimizer's states in files there; --grad-host-bytes: the gradients' budget of host memory, the others in the state
 files (the step's bits are printed: two runs that differ in the budget alone give the same).
+--replicas N: the update in the batch's order (update_step_ordered) over N decoders of the same model and cut, each with
+its tower, all on the first decoder's device (the devices are not the arithmetic): the step's bits printed are the
+same for every N, one replica being the reference (tools/sandbox/gates.py compares 1 with 3).
 """
 import argparse
 import atexit
@@ -49,6 +52,7 @@ def main() -> int:
     ap.add_argument("--grad-host-bytes", type=int, default=0, help="with --state-dir: the gradients' budget of host memory (the others in the state files)")
     ap.add_argument("--grad-device-bytes", default="", help="a share's device memory for the gradients of the parameters it alone holds (bytes a share, comma-separated)")
     ap.add_argument("--frozen-decoder", action="store_true", help="with --tower: the step moves the tower alone")
+    ap.add_argument("--replicas", type=int, default=0, help="the update in the batch's order over so many decoders (0: the update without the order)")
     a = ap.parse_args()
     failures = 0
 
@@ -148,8 +152,22 @@ def main() -> int:
         extra = dict(boundary_dir=boundaries, short_rows=0)
         if a.long:
             extra.update(long_rows=0, long_stride=1)
-    out = update_mod.update_step(dec, opt, samples, a.lr, image_token, chunk=32, stride=2, check=True, tower=tower, pixel_dtype="fp32",
-                                 train_decoder=not a.frozen_decoder, **extra)
+    if a.replicas > 0:
+        if a.frozen_decoder:
+            ap.error("--replicas trains the decoder")
+        replicas = [update_mod.Replica(dec, tower)]
+        for _ in range(a.replicas - 1):
+            other = lm.Decoder(a.model, 4, 1024, "fp32_stream", [0, 0] if a.shares == 2 else [])
+            other.set_heads(8)
+            replicas.append(update_mod.Replica(other, vision.Tower(a.model, 0) if a.tower else None))
+            opt.add_replica(other, replicas[-1].tower.vision if a.tower else None)
+        opt.set_ordered(True)
+        out = update_mod.update_step_ordered(replicas, opt, samples, a.lr, image_token, chunk=32, stride=2, check=True, pixel_dtype="fp32",
+                                             train_tower=tower is not None, **extra)
+        print(f"note  the batch's order over {a.replicas} replicas: {out['seconds']}")
+    else:
+        out = update_mod.update_step(dec, opt, samples, a.lr, image_token, chunk=32, stride=2, check=True, tower=tower, pixel_dtype="fp32",
+                                     train_decoder=not a.frozen_decoder, **extra)
     expect(out["same_bits"] == out["compared"] and out["head_same_bits"] == out["head_compared"],
            f"scores: the sampled tokens {out['same_bits']} of {out['compared']}, the heads' {out['head_same_bits']} of {out['head_compared']} the sampler's bits")
     ratio = out["measured"] / out["predicted"] if out["predicted"] else float("nan")
