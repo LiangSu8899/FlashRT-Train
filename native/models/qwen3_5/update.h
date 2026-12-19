@@ -65,7 +65,8 @@ class Update {
   // The stride for the trajectories that follow (between one backward and the next forward): a short trajectory's
   // boundaries fit with a long stride, a long one's need a short one (the device holds 2 stride + 1 of them).
   void set_stride(int64_t stride);
-  // With a stride: where the kept boundaries live. Empty: host memory, an array each. A directory: one file there,
+  // With a stride: where the kept boundaries live. Empty: host memory, laid out as the file's and written and read
+  // ahead the same way, by copies (bundle::kBoundaryMemoryFile; else an array each). A directory: one file there,
   // the kept boundaries one after another, written by the forward a chunk at a time and read back a boundary at a
   // time by each span's recompute, with direct I/O (a 161k-row trajectory's boundaries are 3.3 GB each and do not fit
   // host memory next to an optimizer's gradients). The bits are the same either way.
@@ -295,6 +296,19 @@ class Update {
   std::string boundary_dir_;
   int boundary_fd_ = -1;
   bool boundary_direct_ = false;
+  // without a directory, the kept boundaries in host memory laid out as the file's (bundle::kBoundaryMemoryFile): the
+  // same writes through the stages and reads ahead, by copies (the trajectory's, freed after its backward)
+  bool memory_store_ = bundle::kBoundaryMemoryFile;
+  struct MemoryFile {  // anonymous memory in huge pages where the system gives them (its pages taken as the writes come)
+    char* data = nullptr;
+    size_t bytes = 0;
+    void reset(size_t n = 0);
+    char* get() const { return data; }
+    ~MemoryFile() { reset(); }
+  };
+  MemoryFile memory_file_;
+  bool filed() const { return boundary_fd_ >= 0 || memory_file_.get() != nullptr; }  // the kept boundaries in a file, or one in memory
+  void io(bool writing, void* buffer, int64_t bytes, int64_t offset);
   std::vector<int64_t> boundary_at_;  // [2 layers + 1]: -1 for a boundary not kept
   PinnedBuffer boundary_stage_;       // the reads'
   // the forward's writes: a chunk's rows copied to a stage of a ring on the compute stream (an event after the copy),
@@ -304,7 +318,12 @@ class Update {
     PinnedBuffer buffer;
     void* event = nullptr;
     bool busy = false;
+    // with the side stream: the rows copied on the device first (the compute stream goes on), then to the host beside it
+    DeviceBuffer device;
+    void* ready = nullptr;
   };
+  bool write_side_ = bundle::kWriteSideStream;  // FRT_TRAIN_LM_WRITE_SIDE
+  void* write_stream_ = nullptr;
   struct Write {
     size_t stage;
     int64_t offset, bytes;

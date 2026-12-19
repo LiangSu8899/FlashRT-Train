@@ -1,6 +1,7 @@
 #include "models/qwen3_5/update.h"
 
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -65,6 +66,8 @@ Update::Update(Rollout& rollout, int64_t chunk, int64_t stride) : rollout_(rollo
   // the candidates' switches, read when an update is made (a process can make updates of several)
   if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_KEEP_ROWS")) keep_rows_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_BOUNDARY_PREFETCH")) prefetch_on_ = std::string(how) != "0";
+  if (const char* how = std::getenv("FRT_TRAIN_LM_BOUNDARY_MEMORY")) memory_store_ = std::string(how) != "0";
+  if (const char* how = std::getenv("FRT_TRAIN_LM_WRITE_SIDE")) write_side_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_SPAN_MIXER_LAST")) mixer_last_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_OVERLAP")) delta_overlap_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_SPAN_INPUT_ASYNC")) input_async_ = std::string(how) != "0";
@@ -178,6 +181,27 @@ constexpr int64_t kFusedQueryRows = 16384;              // the fused attention b
 constexpr size_t kWriteStages = 16;  // the forward's writes in flight
 constexpr int64_t kWriteStage = int64_t{8} << 20;
 
+void Update::MemoryFile::reset(size_t n) {
+  if (data != nullptr) ::munmap(data, bytes);
+  data = nullptr;
+  bytes = 0;
+  if (n == 0) return;
+  void* p = ::mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (p == MAP_FAILED) throw std::runtime_error(std::string("update: host memory for the kept boundaries: ") + std::strerror(errno));
+  ::madvise(p, n, MADV_HUGEPAGE);  // (a hint: 2 MiB pages fault in 512 times fewer)
+  data = static_cast<char*>(p);
+  bytes = n;
+}
+
+void Update::io(bool writing, void* buffer, int64_t bytes, int64_t offset) {
+  if (boundary_fd_ >= 0) return transfer(writing, boundary_fd_, buffer, bytes, offset);
+  if (writing) {
+    std::memcpy(memory_file_.get() + offset, buffer, static_cast<size_t>(bytes));
+  } else {
+    std::memcpy(buffer, memory_file_.get() + offset, static_cast<size_t>(bytes));
+  }
+}
+
 // a chunk's rows of a kept boundary into its place in the file, through a stage of the ring (the rows' offset is a
 // multiple of the chunk's bytes; the tail of a write past the rows lands in the boundary's padding)
 void Update::boundary_write(int64_t boundary, int64_t first_row, const void* device, int64_t rows) {
@@ -194,9 +218,12 @@ void Update::file_write(int64_t offset, int64_t first_row, const void* device, i
       st.buffer = PinnedBuffer(static_cast<size_t>(kWriteStage + kAlign));
       st.event = event_create();  // on the lead device, the one the forward's boundaries are on
     }
+  }
+  {
     const char* how = std::getenv("FRT_TRAIN_LM_WRITERS");
-    const int count = how != nullptr ? std::max(1, std::min(static_cast<int>(kWriteStages), std::atoi(how))) : bundle::kBoundaryWriters;
-    for (int i = 0; i < count; ++i)
+    const int want = how != nullptr ? std::max(1, std::min(static_cast<int>(kWriteStages), std::atoi(how)))
+                                    : (boundary_fd_ >= 0 ? bundle::kBoundaryWriters : bundle::kMemoryWriters);  // (copies: more threads)
+    for (int i = static_cast<int>(writers_.size()); i < want; ++i)
       writers_.emplace_back([this] {
         for (;;) {
           Write w{};
@@ -210,7 +237,7 @@ void Update::file_write(int64_t offset, int64_t first_row, const void* device, i
           const auto t0 = std::chrono::steady_clock::now();
           try {
             event_synchronize(write_stages_[w.stage].event);
-            transfer(true, boundary_fd_, write_stages_[w.stage].buffer.data(), aligned(w.bytes), w.offset);
+            io(true, write_stages_[w.stage].buffer.data(), aligned(w.bytes), w.offset);
           } catch (...) {
             std::lock_guard<std::mutex> lock(write_mu_);
             if (!writer_error_) writer_error_ = std::current_exception();
@@ -243,8 +270,25 @@ void Update::file_write(int64_t offset, int64_t first_row, const void* device, i
       write_stages_[k].busy = true;
       ++writes_pending_;
     }
-    copy_device_to_host_async(write_stages_[k].buffer.data(), src + done * row_bytes, static_cast<size_t>(n * row_bytes));  // behind the rows' work
-    event_record(write_stages_[k].event);
+    WriteStage& st = write_stages_[k];
+    if (write_side_) {  // a copy on the device behind the rows' work, then to the host on the side stream
+      if (write_stream_ == nullptr) write_stream_ = stream_create_nonblocking();
+      if (st.device.data() == nullptr) {
+        st.device = DeviceBuffer(static_cast<size_t>(kWriteStage + kAlign));
+        st.ready = event_create();
+      }
+      copy_device_to_device(st.device.data(), src + done * row_bytes, static_cast<size_t>(n * row_bytes));
+      event_record(st.ready);
+      void* compute = compute_stream();
+      set_compute_stream(write_stream_);
+      stream_wait_event(st.ready);
+      copy_device_to_host_async(st.buffer.data(), st.device.data(), static_cast<size_t>(n * row_bytes));
+      event_record(st.event);
+      set_compute_stream(compute);
+    } else {
+      copy_device_to_host_async(st.buffer.data(), src + done * row_bytes, static_cast<size_t>(n * row_bytes));  // behind the rows' work
+      event_record(st.event);
+    }
     {
       std::lock_guard<std::mutex> lock(write_mu_);
       writes_.push_back(Write{k, offset + (first_row + done) * row_bytes, n * row_bytes});
@@ -265,7 +309,7 @@ void Update::boundary_read(int64_t boundary, void* device) {
   const int64_t H = rollout_.config().hidden, row_bytes = H * 4, total = rows_ * row_bytes;
   for (int64_t done = 0; done < total;) {
     const int64_t n = std::min(total - done, kBoundaryStage / row_bytes * row_bytes);
-    transfer(false, boundary_fd_, boundary_stage_.data(), aligned(n), boundary_at_[static_cast<size_t>(boundary)] + done);
+    io(false, boundary_stage_.data(), aligned(n), boundary_at_[static_cast<size_t>(boundary)] + done);
     copy_host_to_device(static_cast<char*>(device) + done, boundary_stage_.data(), static_cast<size_t>(n));
     done += n;
   }
@@ -283,8 +327,13 @@ Update::~Update() {
   }
   {
     DeviceScope scope(rollout_.lead_part().device);
-    for (WriteStage& st : write_stages_)
+    if (write_stream_ != nullptr) synchronize_device(rollout_.lead_part().device);
+    for (WriteStage& st : write_stages_) {
       if (st.event != nullptr) event_destroy(st.event);
+      if (st.ready != nullptr) event_destroy(st.ready);
+      st.device.reset();
+    }
+    if (write_stream_ != nullptr) stream_destroy(write_stream_);
     if (input_stream_ != nullptr) {
       synchronize_device(rollout_.lead_part().device);
       for (void* e : input_events_) event_destroy(e);
@@ -441,8 +490,10 @@ void Update::set_adjoint(const std::vector<float>& host) {
 
 bool Update::mix_kept(int64_t layer) const {
   const Config& c = rollout_.config();
-  // (with the boundaries in host memory the spans are short and the copies cost the forward more than they save)
-  if (!keep_mix_ || !mixer_last_ || stride_ == 0 || boundary_fd_ < 0 || layer + 1 >= c.layers || !c.full_attention[static_cast<size_t>(layer)]) return false;
+  // (with the boundaries in host memory an array each the copies cost the forward more than they save; in the memory
+  // file, laid out as the file's, they are kept as there)
+  if (!keep_mix_ || !mixer_last_ || stride_ == 0 || (boundary_fd_ < 0 && !memory_store_) || layer + 1 >= c.layers || !c.full_attention[static_cast<size_t>(layer)])
+    return false;
   return (layer + 1) % stride_ == 0;  // the last layer of its span
 }
 
@@ -457,7 +508,7 @@ void Update::mix_add(int64_t layer, const float* x, float* mid) {
     if (slot >= 0) {  // read with the span's input while the span before was computed
       copy_host_to_device(mix_stage_.data(), static_cast<const char*>(prefetch_mix_[slot].data()) + first * row_bytes, static_cast<size_t>(n * row_bytes));
     } else if (mix_at_[static_cast<size_t>(layer)] >= 0) {
-      transfer(false, boundary_fd_, boundary_stage_.data(), aligned(n * row_bytes), mix_at_[static_cast<size_t>(layer)] + first * row_bytes);
+      io(false, boundary_stage_.data(), aligned(n * row_bytes), mix_at_[static_cast<size_t>(layer)] + first * row_bytes);
       copy_host_to_device(mix_stage_.data(), boundary_stage_.data(), static_cast<size_t>(n * row_bytes));
     } else {
       copy_host_to_device(mix_stage_.data(), host_mix_[static_cast<size_t>(layer)].get() + first * H, static_cast<size_t>(n * row_bytes));
@@ -537,10 +588,12 @@ void Update::forward(const SessionRows& rows, const std::vector<int64_t>& target
     mix_at_.assign(static_cast<size_t>(L), -1);
     host_mix_.clear();
     host_mix_.resize(static_cast<size_t>(L));
+    flush_writes();  // the last trajectory's, before its file changes size or its memory goes
+    if (prefetch_.joinable()) prefetch_.join();
+    memory_file_.reset();
     if (stride_ == 0) {
       for (int64_t b = 0; b < 2 * L + 1; ++b) hold(b);
-    } else if (boundary_fd_ >= 0) {  // a place in the file for every kept boundary, each padded to 4 KiB
-      flush_writes();                 // the last trajectory's, before the file changes size
+    } else if (boundary_fd_ >= 0 || memory_store_) {  // a place in the file for every kept boundary, each padded to 4 KiB
       if (prefetch_.joinable()) prefetch_.join();
       prefetch_error_ = nullptr;
       prefetched_ = held_in_ = -1;
@@ -556,7 +609,11 @@ void Update::forward(const SessionRows& rows, const std::vector<int64_t>& target
           mix_at_[static_cast<size_t>(i)] = at;
           at += aligned(T * H * 2) + kAlign;
         }
-      if (::ftruncate(boundary_fd_, at) != 0) throw std::runtime_error(std::string("update: cannot size the boundaries' file: ") + std::strerror(errno));
+      if (boundary_fd_ < 0) {
+        memory_file_.reset(static_cast<size_t>(at));
+      } else if (::ftruncate(boundary_fd_, at) != 0) {
+        throw std::runtime_error(std::string("update: cannot size the boundaries' file: ") + std::strerror(errno));
+      }
       if (boundary_stage_.data() == nullptr) boundary_stage_ = PinnedBuffer(static_cast<size_t>(kBoundaryStage + kAlign));
     } else {
       for (int64_t b = 0; b < 2 * L + 1; ++b)
@@ -578,7 +635,7 @@ void Update::forward(const SessionRows& rows, const std::vector<int64_t>& target
     const size_t at = static_cast<size_t>(first * H), bytes = static_cast<size_t>(count * H) * 4;
     if (stride_ == 0) {
       copy_device_to_device(tape(boundary) + at, data, bytes);
-    } else if (kept(boundary) && boundary_fd_ >= 0) {
+    } else if (kept(boundary) && filed()) {
       boundary_write(boundary, first, data, count);
     } else if (kept(boundary)) {
       copy_device_to_host(host_tape_[static_cast<size_t>(boundary)].get() + at, data, bytes);
@@ -727,11 +784,11 @@ void Update::forward(const SessionRows& rows, const std::vector<int64_t>& target
   }
   DeviceScope scope(lead.device);
   cuda_synchronize();
-  if (std::getenv("FRT_TRAIN_LM_UPDATE_REPORT") != nullptr && boundary_fd_ >= 0 && stride_ != 0) {  // its writes to the file so far
+  if (std::getenv("FRT_TRAIN_LM_UPDATE_REPORT") != nullptr && filed() && stride_ != 0) {  // its writes to the file (or memory) so far
     std::lock_guard<std::mutex> lock(write_mu_);
-    std::fprintf(stderr, "update forward: %lld rows, %.2f s; the kept rows to the file: %.1f GB written by %zu writers busy %.2f s, at most %.1f GB still queued; the forward waited %.2f s for a stage\n",
+    std::fprintf(stderr, "update forward: %lld rows, %.2f s; the kept rows to the %s: %.1f GB written by %zu writers busy %.2f s, at most %.1f GB still queued; the forward waited %.2f s for a stage\n",
                  static_cast<long long>(T), std::chrono::duration<double>(std::chrono::steady_clock::now() - forward_began).count(),
-                 static_cast<double>(written_bytes_ - written_before) / 1e9, writers_.size(), write_busy_ - busy_before,
+                 boundary_fd_ >= 0 ? "file" : "host memory", static_cast<double>(written_bytes_ - written_before) / 1e9, writers_.size(), write_busy_ - busy_before,
                  static_cast<double>(writes_pending_) * static_cast<double>(kWriteStage) / 1e9, write_waited_ - waited_before);
   }
   // FRT_TRAIN_LM_DUMP_STREAM=<dir> (a diagnosis; stride 0): the forward's residual stream at every boundary (a layer's
@@ -792,7 +849,7 @@ void Update::span(int64_t first, int64_t last) {
   const size_t bytes = static_cast<size_t>(aligned(T * H * 4) + kAlign), mix_bytes = static_cast<size_t>(aligned(T * H * 2) + kAlign);
   const float* held = nullptr;  // the span's input read ahead into page-locked memory, not on the device yet
   const uint16_t* given = nullptr;  // a resumed span's kept mixer output, in page-locked memory
-  if (boundary_fd_ >= 0) {
+  if (filed()) {
     // the two kept arrays a span reads (its input; a resumed span's or a mixed span's kept mixer output), and those of
     // the span after it, which a resumed span holds for its next
     auto input_of = [&](int64_t f) {
@@ -816,7 +873,7 @@ void Update::span(int64_t first, int64_t last) {
       held_in_ = in;
     } else if (resumed) {
       if (prefetch_held_.nbytes() < bytes) prefetch_held_ = PinnedBuffer(bytes);
-      transfer(false, boundary_fd_, prefetch_held_.data(), aligned(T * H * 4), boundary_at_[static_cast<size_t>(in)]);
+      io(false, prefetch_held_.data(), aligned(T * H * 4), boundary_at_[static_cast<size_t>(in)]);
       held = static_cast<const float*>(prefetch_held_.data());
       held_in_ = in;
     } else {
@@ -828,7 +885,7 @@ void Update::span(int64_t first, int64_t last) {
       if (slot < 0) {
         slot = prefetched_mix_[mix_turn_] == -1 ? mix_turn_ : 1 - mix_turn_;
         if (prefetch_mix_[slot].nbytes() < mix_bytes) prefetch_mix_[slot] = PinnedBuffer(mix_bytes);
-        transfer(false, boundary_fd_, prefetch_mix_[slot].data(), aligned(T * H * 2), mix_at_[static_cast<size_t>(from)]);
+        io(false, prefetch_mix_[slot].data(), aligned(T * H * 2), mix_at_[static_cast<size_t>(from)]);
         prefetched_mix_[slot] = from;
       }
       given = static_cast<const uint16_t*>(prefetch_mix_[slot].data());
@@ -855,8 +912,8 @@ void Update::span(int64_t first, int64_t last) {
       }
       prefetch_ = std::thread([this, next, T, H, mix_layer, turn] {
         try {
-          transfer(false, boundary_fd_, prefetch_buffer_.data(), aligned(T * H * 4), boundary_at_[static_cast<size_t>(next)]);
-          if (mix_layer >= 0) transfer(false, boundary_fd_, prefetch_mix_[turn].data(), aligned(T * H * 2), mix_at_[static_cast<size_t>(mix_layer)]);
+          io(false, prefetch_buffer_.data(), aligned(T * H * 4), boundary_at_[static_cast<size_t>(next)]);
+          if (mix_layer >= 0) io(false, prefetch_mix_[turn].data(), aligned(T * H * 2), mix_at_[static_cast<size_t>(mix_layer)]);
         } catch (...) {
           prefetch_error_ = std::current_exception();
         }
@@ -2521,6 +2578,11 @@ void Update::backward(const std::vector<float>& dense, const std::vector<int32_t
   });
   release_later();
   fold_squares();
+  if (memory_file_.get() != nullptr) {  // the trajectory's kept boundaries in host memory: done with them
+    if (prefetch_.joinable()) prefetch_.join();
+    prefetched_ = held_in_ = -1;
+    memory_file_.reset();
+  }
   if (report) {
     double total = 0.0;
     for (const auto& [kind, sec] : seconds) total += sec;

@@ -262,7 +262,7 @@ def main():
         print(f"{os.path.basename(path)}: {ids.size} rows, stride {update.stride}{', boundaries in a file' if update._where else ''}, {len(images)} frames, "
               f"{generated.size} generated; forward {forward:.1f} s ({ids.size / forward:.0f} rows/s): "
               f"log-probabilities {same} of {generated.size} the same bits, heads {head_same} of {recorded_heads.size}; loss {terms.loss:+.5f}; backward {backward:.1f} s "
-              f"({ids.size / backward:.0f} rows/s); gradient norm {norm:.4f}; image rows' adjoint mean |.| {given:.3e}", flush=True)
+              f"({ids.size / backward:.0f} rows/s); gradient norm {norm:.4f} (squares {squares!r}); image rows' adjoint mean |.| {given:.3e}", flush=True)
         if a.keep:
             update.zero()
         if a.twice:

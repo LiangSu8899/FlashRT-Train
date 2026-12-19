@@ -22,6 +22,7 @@ back beside the computation; host memory otherwise, copied at the computation's 
 """
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
@@ -74,6 +75,18 @@ def _rows_of(decoder: lm.Decoder, s: Sample, image_token: int):
     at_ids[scoring] = s.head_ids
     targets = np.append(s.ids[1:], s.ids[-1])
     return rows, targets, at_ids, generated, scoring
+
+
+def kept_mixer_outputs(decoder: lm.Decoder, stride: int) -> int:
+    """The attention layers whose mixer output an update's forward keeps beside the kept boundaries at a stride, in a
+    file or in host memory (Update's mix_kept): those that end a span of `stride` layers, but the model's last."""
+    with open(os.path.join(decoder.model_dir, "config.json")) as f:
+        config = json.load(f)
+    text = config.get("text_config", config)
+    layers = decoder.layers
+    every = int(text.get("full_attention_interval") or 4)
+    types = text.get("layer_types") or ["full_attention" if (i + 1) % every == 0 else "linear_attention" for i in range(layers)]
+    return sum(1 for i in range(layers - 1) if types[i] == "full_attention" and (i + 1) % stride == 0)
 
 
 def update_step(decoder: lm.Decoder, optimizer: lm.Optimizer, samples: Sequence[Sample], lr: float, image_token: int, chunk: int = 256, stride: int = 8,
@@ -231,6 +244,7 @@ def update_step_ordered(replicas: Sequence[Replica], optimizer: lm.Optimizer, sa
         raise ValueError("update_step_ordered: training the tower takes every replica's tower")
     order = batch_order(samples, kept)
     decoder_layers, hidden = replicas[0].decoder.layers, replicas[0].decoder.hidden
+    mixes = {}  # by stride: the attention layers whose mixer output the forward keeps too
     need = (max(samples[i].ids.size for i in kept) + 16 + 255) // 256 * 256
     pools: list[Optional[int]] = [None] * len(replicas)
     updates: list[Optional[lm.Update]] = [None] * len(replicas)
@@ -258,7 +272,9 @@ def update_step_ordered(replicas: Sequence[Replica], optimizer: lm.Optimizer, sa
         if place and boundary_host_bytes > 0:  # every k-th layer's input and the output, fp32 rows of the stream's width
             with lock:  # (twice the stride only below longest_rows: the longest's spans then take more device memory than it has)
                 for k in (want, 2 * want) if s.ids.size <= longest_rows else (want,):
-                    need = (decoder_layers // k + 2) * int(s.ids.size) * hidden * 4
+                    if k not in mixes:
+                        mixes[k] = kept_mixer_outputs(replicas[0].decoder, k)
+                    need = ((decoder_layers // k + 2) * 4 + mixes[k] * 2) * int(s.ids.size) * hidden  # (fp32 boundaries, bf16 mixer outputs)
                     if in_host[0] + need <= boundary_host_bytes:
                         in_host[0] += need
                         reserved, place, want = need, "", k

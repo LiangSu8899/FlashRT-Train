@@ -102,11 +102,13 @@ weight, a trajectory at a time.
   backward by the rollout's span mode: the same bits as the whole forward, so the
   gradients do not depend on the stride. A span's last layer is computed through
   its mixer half only (its output is the next span's kept input); the next span's
-  input is read from the file while a span is computed, and goes to the device a
+  input is read from the file (or host memory) while a span is computed, and goes to the device a
   call's rows at a time beside the span's calls; the span's Gated
   DeltaNet layers hand their states before every call and their rows to the
-  backward, which then has no pass over the calls of its own. With the
-  boundaries in a file the forward also keeps the mixer output of an attention
+  backward, which then has no pass over the calls of its own. Kept boundaries in
+  host memory are laid out as the file's and go the same way, by copies. With
+  the boundaries in a file or so in memory the forward also keeps the mixer
+  output of an attention
   layer that ends a span, so the span does not compute that layer again (its
   middle boundary is its input plus the kept output, the forward's own add). The
   forward's calls take more rows where the devices have room: with the
@@ -226,9 +228,16 @@ several.
 | a local disk | the optimizer's masters and moments when they do not fit host memory; with a boundary directory, the kept boundaries of every trajectory with a stride |
 
 A trajectory longer than a threshold takes a shorter stride, the device holding
-fewer boundaries. Kept boundaries in a file go through pinned staging buffers,
-written and read back beside the computation (and the file keeps the spans' last
-attention outputs too); in host memory they are copied at the computation's pace.
+fewer boundaries. Kept boundaries go through staging buffers (a device copy on
+the compute stream, then a page-locked one on a stream beside it), written by
+threads into a file or into host memory laid out as the file is, and read back
+ahead of the spans; they keep the spans' last attention outputs too.
+
+A sum across shares in a call of many rows (256 and more) is made in two
+launches: every share sums its own columns of the shares' partial results, then
+reads the others' columns where they lie. The adds and roundings per element
+are those of one launch reading every share's partial result; the bytes across
+the devices are fewer (with four shares, 22.5 KB a row instead of 60).
 
 ## Checks
 

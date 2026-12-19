@@ -18,7 +18,8 @@ answer) with mixed rewards in every group, the sampler's top-8 heads kept; a fou
 tools/hosts/transformers/dump_reference_lm_vision.py --make-tiny --out-hidden <the decoder's width> merged into a decoder's checkpoint):
 every turn shows an image and the tower is trained too. --long: every trajectory takes the long path (stride 1, the
 kept boundaries in a file, the caches made for the update). --file: every trajectory takes stride 2 with its kept
-boundaries in a file (the place of a trajectory with a stride when a boundary directory is given). --state-dir: the
+boundaries in a file (the place of a trajectory with a stride when a boundary directory is given). --host-stride:
+every trajectory takes stride 2 with its kept boundaries in host memory (the place without a directory). --state-dir: the
 optimizer's states in files there; --grad-host-bytes: the gradients' budget of host memory, the others in the state
 files (the step's bits are printed: two runs that differ in the budget alone give the same).
 --replicas N: the update in the batch's order (update_step_ordered) over N decoders of the same model and cut, each with
@@ -48,6 +49,7 @@ def main() -> int:
     ap.add_argument("--tower", action="store_true")
     ap.add_argument("--long", action="store_true")
     ap.add_argument("--file", action="store_true")
+    ap.add_argument("--host-stride", action="store_true", help="every trajectory at stride 2, its kept boundaries in host memory")
     ap.add_argument("--state-dir", default=None)
     ap.add_argument("--grad-host-bytes", type=int, default=0, help="with --state-dir: the gradients' budget of host memory (the others in the state files)")
     ap.add_argument("--grad-device-bytes", default="", help="a share's device memory for the gradients of the parameters it alone holds (bytes a share, comma-separated)")
@@ -159,6 +161,8 @@ def main() -> int:
         extra = dict(boundary_dir=boundaries, short_rows=0)
         if a.long:
             extra.update(long_rows=0, long_stride=1)
+    elif a.host_stride:
+        extra = dict(short_rows=0)
     if a.replicas > 0:
         if a.frozen_decoder:
             ap.error("--replicas trains the decoder")

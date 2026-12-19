@@ -52,6 +52,13 @@ inline constexpr int64_t kForwardRows = -1;              // the forward's rows a
 inline constexpr bool kForwardMeasure = true;            // the larger calls' arenas by the first call's (FRT_TRAIN_LM_FORWARD_MEASURE)
 inline constexpr bool kBoundaryPrefetch = true;          // the next span's input read while a span is computed (FRT_TRAIN_LM_BOUNDARY_PREFETCH)
 inline constexpr int kBoundaryWriters = 1;               // threads writing the kept boundaries to the file (FRT_TRAIN_LM_WRITERS)
+// speed: the kept boundaries in host memory laid out as the file's, written through its stages and read ahead as its
+// are, instead of an array each copied at once (FRT_TRAIN_LM_BOUNDARY_MEMORY=0); the threads that copy them there
+inline constexpr bool kBoundaryMemoryFile = true;
+inline constexpr int kMemoryWriters = 8;
+// speed: the forward's kept rows copied to a device stage on the compute stream and to the host on a stream beside it
+// (the device-to-host copies no longer between the forward's kernels; FRT_TRAIN_LM_WRITE_SIDE=0)
+inline constexpr bool kWriteSideStream = true;
 inline constexpr bool kInputAsync = false;               // a span's input copied to the device beside its calls (FRT_TRAIN_LM_SPAN_INPUT_ASYNC)
 inline constexpr bool kMixerLast = true;                 // a span's last layer computed again through its mixer half only (FRT_TRAIN_LM_SPAN_MIXER_LAST)
 inline constexpr bool kSpanTake = true;                  // a span's Gated DeltaNet layers' states and rows taken for their backward (FRT_TRAIN_LM_SPAN_TAKE)
