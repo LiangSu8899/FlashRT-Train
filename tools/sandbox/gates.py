@@ -12,7 +12,8 @@ Four tiers, each run only where what it needs is at hand:
             binding
   lm        with `--lm-models` (the directory tools/sandbox/make_lm_models.py made): the language-model pipeline's
             tests on the small models, and with `--reference-lib` the update's bits under seven configurations
-            against that library's
+            against that library's; with two devices or more the shares on their devices against all on one (two
+            shares; four with four devices: the decoder and the step)
 
 The first line names the build's target and architecture (from its CMakeCache.txt). A gate passes when its command exits 0 (and, where a line is compared, the lines agree). The last line printed is a
 receipt: `sandbox gates: passed=<n> failed=<n> skipped=<n>`, and the exit code is the number of failures.
@@ -162,6 +163,19 @@ class Gates:
                     differ.append(config.format(m="", s=""))
             self.record("lm", "the step in the batch's order: one replica and three", "FAIL" if differ else "PASS",
                         f"{len(differ)} differ: {differ[0]}" if differ else f"the same bits under {len(LM_REPLICAS)} configurations")
+            devices, wide = visible_devices(), m / "tiny4wv"
+            if devices < 2:
+                self.skip("lm", "the shares on their devices", "one device")
+            else:
+                self.run("lm", "test_lm_shares (two shares)", [tests / "test_lm_shares", tiny, "0", "bf16", "0,1"], expect=lambda o: "FAIL" not in o)
+            if devices < 4 or not wide.exists():
+                self.skip("lm", "four shares on their devices", "they need four devices and tiny4w, tiny4wv")
+            else:
+                self.run("lm", "test_lm_shares (four shares)", [tests / "test_lm_shares", m / "tiny4w", "0", "bf16", "0,1,2,3"], expect=lambda o: "FAIL" not in o)
+                config = "--model {m}/tiny4wv --shares 4 --tower --share-devices "
+                one, four = bits(self.lib, config + "0,0,0,0"), bits(self.lib, config + "0,1,2,3")
+                self.record("lm", "the step on four shares: on four devices and on one", "PASS" if one is not None and one == four else "FAIL",
+                            "the same bits" if one is not None and one == four else f"{one} against {four}")
             if not a.reference_lib:
                 return self.skip("lm", "the step's bits under seven configurations", "no --reference-lib to compare with")
 
@@ -172,6 +186,17 @@ class Gates:
                     differ.append(config.format(m="", s=""))
             self.record("lm", "the step's bits under seven configurations", "FAIL" if differ else "PASS",
                         f"{len(differ)} differ: {differ[0]}" if differ else "the same as the reference library's")
+
+
+def visible_devices():
+    """The CUDA devices this process would see (CUDA_VISIBLE_DEVICES, else nvidia-smi's list)."""
+    listed = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if listed is not None:
+        return len([d for d in listed.split(",") if d.strip()])
+    try:
+        return sum(1 for line in subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True, timeout=60).stdout.splitlines() if line.startswith("GPU "))
+    except (OSError, subprocess.SubprocessError):
+        return 0
 
 
 def main():

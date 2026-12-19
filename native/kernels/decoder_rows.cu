@@ -429,6 +429,34 @@ __global__ void sum_round_kernel(const float* a, const float* b, uint16_t* out, 
   out[i] = store_bf16(__fadd_rn(a[i], b[i]));
 }
 
+// The shares' terms added left to right in share order, then rounded once (two terms: sum_round_kernel's bits).
+__global__ void sum_terms_kernel(ShareTerms t, uint16_t* out, int64_t count) {
+  const int64_t i = (static_cast<int64_t>(blockIdx.y) * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  float v = t.term[0][i];
+#pragma unroll
+  for (int k = 1; k < kMaxShares; ++k)
+    if (k < t.terms) v = __fadd_rn(v, t.term[k][i]);
+  out[i] = store_bf16(v);
+}
+
+__global__ void marks_kernel(ShareTerms t) {
+  const int sequence = t.sequence + (t.base != nullptr ? *t.base : 0);
+  for (int k = 0; k < t.marks; ++k) *t.mark[k] = sequence;
+}
+
+__device__ __forceinline__ void wait_all(const ShareTerms& t) {
+  const int sequence = t.sequence + (t.base != nullptr ? *t.base : 0);
+  for (int k = 0; k < t.waits; ++k) {
+    const volatile int* flag = t.wait[k];
+    int spins = 0;
+    while (static_cast<int>(static_cast<unsigned>(*flag) - static_cast<unsigned>(sequence)) < 0 && spins < (1 << 26)) ++spins;
+    if (static_cast<int>(static_cast<unsigned>(*flag) - static_cast<unsigned>(sequence)) < 0 && t.late != nullptr) *t.late = sequence;
+  }
+}
+
+__global__ void waits_kernel(ShareTerms t) { wait_all(t); }
+
 // Two devices ordering themselves without the host (peer access: a kernel reads the other device's memory). A share
 // marks a sequence number behind a result; the other waits for it, on the device, before the kernels that read the
 // result where it lies. Sequence numbers only grow; the difference is taken modulo 2^32.
@@ -513,18 +541,17 @@ __global__ void norm_rows_kernel(const uint16_t* a, const uint16_t* b, uint16_t*
   pack_bf16(reinterpret_cast<uint4*>(out + row * out_pitch + static_cast<int64_t>(c) * kNormChunk), v);
 }
 
-__global__ void add_norm_kernel(const float* a, const float* b, const uint16_t* y, float* x, const float* weight, uint16_t* out, const volatile int* flag,
-                                int sequence, int* late, int* own, int dim, float eps, const int* counted_from) {
+__global__ void add_norm_kernel(ShareTerms t, const uint16_t* y, float* x, const float* weight, uint16_t* out, int dim, float eps) {
   extern __shared__ float parts[];  // a sum per chunk, then the row's scale at [chunks]
   const int64_t row = blockIdx.x;
   const int c = threadIdx.x, chunks = dim / kNormChunk;
-  if (flag != nullptr) {
+  if (t.waits > 0) {
     if (c == 0) {
-      if (counted_from != nullptr) sequence += *counted_from;
-      if (own != nullptr && row == 0) *own = sequence;
-      int spins = 0;
-      while (static_cast<int>(static_cast<unsigned>(*flag) - static_cast<unsigned>(sequence)) < 0 && spins < (1 << 26)) ++spins;
-      if (static_cast<int>(static_cast<unsigned>(*flag) - static_cast<unsigned>(sequence)) < 0) *late = sequence;
+      if (row == 0) {  // this share's mark of the sequence, before it waits for the others' (the kernel runs behind its result)
+        const int sequence = t.sequence + (t.base != nullptr ? *t.base : 0);
+        for (int k = 0; k < t.marks; ++k) *t.mark[k] = sequence;
+      }
+      wait_all(t);
     }
     __syncthreads();
   }
@@ -547,8 +574,9 @@ __global__ void add_norm_kernel(const float* a, const float* b, const uint16_t* 
       }
     }
   } else {
-    const float4* a4 = reinterpret_cast<const float4*>(a + base);
-    const float4* b4 = reinterpret_cast<const float4*>(b + base);
+    // the shares' terms left to right in share order (each add rounded to fp32), then one rounding to bf16
+    const float4* a4 = reinterpret_cast<const float4*>(t.term[0] + base);
+    const float4* b4 = reinterpret_cast<const float4*>(t.term[1] + base);
     float4 va[kNormChunk / 4], vb[kNormChunk / 4];
 #pragma unroll
     for (int j = 0; j < kNormChunk / 4; ++j) {
@@ -557,10 +585,29 @@ __global__ void add_norm_kernel(const float* a, const float* b, const uint16_t* 
     }
 #pragma unroll
     for (int j = 0; j < kNormChunk / 4; ++j) {
-      term[j * 4 + 0] = round_bf16(__fadd_rn(va[j].x, vb[j].x));
-      term[j * 4 + 1] = round_bf16(__fadd_rn(va[j].y, vb[j].y));
-      term[j * 4 + 2] = round_bf16(__fadd_rn(va[j].z, vb[j].z));
-      term[j * 4 + 3] = round_bf16(__fadd_rn(va[j].w, vb[j].w));
+      va[j].x = __fadd_rn(va[j].x, vb[j].x);
+      va[j].y = __fadd_rn(va[j].y, vb[j].y);
+      va[j].z = __fadd_rn(va[j].z, vb[j].z);
+      va[j].w = __fadd_rn(va[j].w, vb[j].w);
+    }
+    for (int k = 2; k < t.terms; ++k) {
+      const float4* c4 = reinterpret_cast<const float4*>(t.term[k] + base);
+#pragma unroll
+      for (int j = 0; j < kNormChunk / 4; ++j) vb[j] = c4[j];
+#pragma unroll
+      for (int j = 0; j < kNormChunk / 4; ++j) {
+        va[j].x = __fadd_rn(va[j].x, vb[j].x);
+        va[j].y = __fadd_rn(va[j].y, vb[j].y);
+        va[j].z = __fadd_rn(va[j].z, vb[j].z);
+        va[j].w = __fadd_rn(va[j].w, vb[j].w);
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < kNormChunk / 4; ++j) {
+      term[j * 4 + 0] = round_bf16(va[j].x);
+      term[j * 4 + 1] = round_bf16(va[j].y);
+      term[j * 4 + 2] = round_bf16(va[j].z);
+      term[j * 4 + 3] = round_bf16(va[j].w);
     }
   }
   float4* x4 = reinterpret_cast<float4*>(x + base);
@@ -761,6 +808,26 @@ void sum_f32_to_bf16(const float* a, const float* b, uint16_t* out, int64_t n) {
   check_launch("sum_f32_to_bf16");
 }
 
+void sum_terms_to_bf16(const ShareTerms& t, uint16_t* out, int64_t n) {
+  if (n <= 0) return;
+  if (t.terms < 1 || t.terms > kMaxShares) throw std::runtime_error("sum_terms_to_bf16: 1 to kMaxShares terms");
+  if (t.terms == 2) return sum_f32_to_bf16(t.term[0], t.term[1], out, n);
+  sum_terms_kernel<<<grid_for(n), kThreads, 0, static_cast<cudaStream_t>(compute_stream())>>>(t, out, n);
+  check_launch("sum_terms_to_bf16");
+}
+
+void mark_sequences(const ShareTerms& t) {
+  if (t.marks <= 0) return;
+  marks_kernel<<<1, 1, 0, static_cast<cudaStream_t>(compute_stream())>>>(t);
+  check_launch("mark_sequences");
+}
+
+void wait_sequences(const ShareTerms& t) {
+  if (t.waits <= 0) return;
+  waits_kernel<<<1, 1, 0, static_cast<cudaStream_t>(compute_stream())>>>(t);
+  check_launch("wait_sequences");
+}
+
 void mark_sequence(int* flag, int sequence, const int* base) {
   mark_kernel<<<1, 1, 0, static_cast<cudaStream_t>(compute_stream())>>>(flag, sequence, base);
   check_launch("mark_sequence");
@@ -790,15 +857,30 @@ bool rms_norm_rows_bf16(const uint16_t* a, const uint16_t* b, uint16_t* sum, con
 
 void add_norm_f32_stream(const float* a, const float* b, const uint16_t* y, float* x, const float* weight, uint16_t* out, int64_t rows, int64_t dim,
                          float eps, const int* peer_flag, int sequence, int* late, int* own_flag, const int* base) {
-  if (rows <= 0) return;
   if (own_flag != nullptr && peer_flag == nullptr) throw std::runtime_error("add_norm_f32_stream: a mark to write without a peer to wait for");
+  ShareTerms t;
+  if (a != nullptr || b != nullptr) {
+    t.term[0] = a, t.term[1] = b, t.terms = 2;
+  }
+  if (peer_flag != nullptr) t.wait[0] = peer_flag, t.waits = 1;
+  if (own_flag != nullptr) t.mark[0] = own_flag, t.marks = 1;
+  t.sequence = sequence, t.base = base, t.late = late;
+  add_norm_f32_stream_shares(t, y, x, weight, out, rows, dim, eps);
+}
+
+void add_norm_f32_stream_shares(const ShareTerms& t, const uint16_t* y, float* x, const float* weight, uint16_t* out, int64_t rows, int64_t dim, float eps) {
+  if (rows <= 0) return;
+  if ((y == nullptr) == (t.terms == 0) || t.terms == 1 || t.terms > kMaxShares) throw std::runtime_error("add_norm_f32_stream: the shares' terms (2 or more) or a y given");
+  if (t.marks > 0 && t.waits == 0) throw std::runtime_error("add_norm_f32_stream: marks to write without others to wait for");
+  if (t.waits > 0 && t.late == nullptr) throw std::runtime_error("add_norm_f32_stream: waits without a cell to report a late one");
   if (!add_norm_fits(dim)) throw std::runtime_error("add_norm_f32_stream: the row is not a whole number of chunks, or has too many");
-  for (const void* p : {static_cast<const void*>(a), static_cast<const void*>(b), static_cast<const void*>(y), static_cast<const void*>(x),
-                        static_cast<const void*>(weight), static_cast<const void*>(out)})
+  for (const void* p : {static_cast<const void*>(y), static_cast<const void*>(x), static_cast<const void*>(weight), static_cast<const void*>(out)})
     if (reinterpret_cast<uintptr_t>(p) % 16 != 0) throw std::runtime_error("add_norm_f32_stream: operands are read by 16 bytes: unaligned base");
+  for (int k = 0; k < t.terms; ++k)
+    if (reinterpret_cast<uintptr_t>(t.term[k]) % 16 != 0) throw std::runtime_error("add_norm_f32_stream: operands are read by 16 bytes: unaligned base");
   const int chunks = static_cast<int>(dim / kNormChunk);
   add_norm_kernel<<<static_cast<unsigned>(rows), chunks, (static_cast<size_t>(chunks) + 1) * sizeof(float), static_cast<cudaStream_t>(compute_stream())>>>(
-      a, b, y, x, weight, out, peer_flag, sequence, late, own_flag, static_cast<int>(dim), eps, base);
+      t, y, x, weight, out, static_cast<int>(dim), eps);
   check_launch("add_norm_f32_stream");
 }
 

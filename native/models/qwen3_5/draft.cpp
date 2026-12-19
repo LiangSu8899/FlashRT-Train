@@ -33,8 +33,8 @@ const char* const kLayer = "mtp.layers.0.";
 // layer's norm of them, on every share; writes the items' keys and values at `at` (session * max_len + slot) into
 // every share's cache, rotated by the rows' tables. Everything is queued: the tables and the index are device memory
 // (a copy per share) that stays until the queues have passed.
-void Rollout::draft_fuse_at(const uint16_t* embedding, const uint16_t* state, int64_t m, const std::array<const uint16_t*, 2>& cos,
-                            const std::array<const uint16_t*, 2>& sin, const std::array<const int32_t*, 2>& at, DraftRows* out) {
+void Rollout::draft_fuse_at(const uint16_t* embedding, const uint16_t* state, int64_t m, const std::array<const uint16_t*, kMaxShares>& cos,
+                            const std::array<const uint16_t*, kMaxShares>& sin, const std::array<const int32_t*, kMaxShares>& at, DraftRows* out) {
   const Config& c = config_;
   const int64_t H = c.hidden, hd = c.head_dim;
   Part& lead = lead_part();
@@ -89,8 +89,8 @@ void Rollout::draft_fuse(const uint16_t* embedding, const uint16_t* state, const
   }
   std::vector<uint16_t> cos16, sin16;
   rotary_tables(pos, &cos16, &sin16, nullptr, nullptr);
-  std::array<const uint16_t*, 2> cos_p{}, sin_p{};
-  std::array<const int32_t*, 2> at_p{};
+  std::array<const uint16_t*, kMaxShares> cos_p{}, sin_p{};
+  std::array<const int32_t*, kMaxShares> at_p{};
   for (auto& owned : parts_) {
     const size_t p = static_cast<size_t>(owned->index);
     DeviceScope scope(owned->device);
@@ -102,22 +102,21 @@ void Rollout::draft_fuse(const uint16_t* embedding, const uint16_t* state, const
 }
 
 // The shares' partial results of an output projection of the draft layer, summed where they are read.
-void Rollout::draft_join(const std::array<float*, 2>& own, const std::array<uint16_t*, 2>& mixed, int64_t n, bool first_only) {
-  Part& a = *parts_[0];
-  Part& b = *parts_[1];
-  float* const kept[2] = {a.own, b.own};
-  a.own = own[0];
-  b.own = own[1];
-  const std::array<Operands, 2> ops = exchange();
-  a.own = kept[0];
-  b.own = kept[1];
+void Rollout::draft_join(const std::array<float*, kMaxShares>& own, const std::array<uint16_t*, kMaxShares>& mixed, int64_t n, bool first_only) {
+  std::array<float*, kMaxShares> kept{};
+  for (auto& part : parts_) {
+    kept[static_cast<size_t>(part->index)] = part->own;
+    part->own = own[static_cast<size_t>(part->index)];
+  }
+  const std::vector<kernels::ShareTerms> ex = exchange();
+  for (auto& part : parts_) part->own = kept[static_cast<size_t>(part->index)];
   for (auto& owned : parts_) {
     Part& part = *owned;
     if (first_only && part.index != 0) continue;
-    const Operands& o = ops[static_cast<size_t>(part.index)];
+    const kernels::ShareTerms& t = ex[static_cast<size_t>(part.index)];
     DeviceScope scope(part.device);
-    if (o.flag != nullptr) kernels::wait_sequence(o.flag, o.sequence, static_cast<int*>(part.marks.data()) + 1, o.base);
-    kernels::sum_f32_to_bf16(o.first, o.second, mixed[static_cast<size_t>(part.index)], n);
+    kernels::wait_sequences(t);
+    kernels::sum_terms_to_bf16(t, mixed[static_cast<size_t>(part.index)], n);
   }
 }
 
@@ -246,11 +245,11 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
     owned->draft_inputs.reset();  // the last drafts' arrays: read before this call
   }
   auto marks = [&]() {
-    std::array<size_t, 2> at{};
+    std::array<size_t, kMaxShares> at{};
     for (auto& owned : parts_) at[static_cast<size_t>(owned->index)] = owned->draft_arena->mark();
     return at;
   };
-  auto release = [&](const std::array<size_t, 2>& at) {
+  auto release = [&](const std::array<size_t, kMaxShares>& at) {
     for (auto& owned : parts_) owned->draft_arena->release(at[static_cast<size_t>(owned->index)]);
   };
   const uint16_t* table = w("embed_tokens.weight");
@@ -273,7 +272,7 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
     for (auto& owned : parts_) owned->draft_arena->seek(0);
   }
   uint16_t* prev = draft_alloc(m, H);  // the head's output of the last step
-  std::vector<std::array<std::array<float*, 2>, 2>> own(static_cast<size_t>(count));  // [draft][projection][share]
+  std::vector<std::array<std::array<float*, kMaxShares>, 2>> own(static_cast<size_t>(count));  // [draft][projection][share]
   if (P > 1) {
     for (auto& step : own)
       for (auto& projection : step)
@@ -323,7 +322,7 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
   if (step_graphs_on_)
     for (int64_t& total : totals) total = key_bound(total);  // a graph's launches keep their bound
   const Placed where{lead.draft_inputs.put(address_all)}, state_rows{lead.draft_inputs.put(at)};
-  std::array<Placed, 2> cos, sin, qb, sl, bt, slots, sf;  // a copy per share
+  std::array<Placed, kMaxShares> cos, sin, qb, sl, bt, slots, sf;  // a copy per share
   for (auto& owned : parts_) {
     const size_t p = static_cast<size_t>(owned->index);
     DeviceScope there(owned->device);
@@ -340,9 +339,9 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
   // the devices captured of them (rollout.cpp, the call's device work).
   const auto drafts_work = [&]() {
   for (int64_t j = 0; j < count; ++j) {
-    const std::array<size_t, 2> mark = marks();
-    std::array<const uint16_t*, 2> cos_j{}, sin_j{};
-    std::array<const int32_t*, 2> slots_j{};
+    const std::array<size_t, kMaxShares> mark = marks();
+    std::array<const uint16_t*, kMaxShares> cos_j{}, sin_j{};
+    std::array<const int32_t*, kMaxShares> slots_j{};
     for (size_t p = 0; p < static_cast<size_t>(P); ++p) {
       cos_j[p] = static_cast<const uint16_t*>(cos[p].data()) + j * m * rot;
       sin_j[p] = static_cast<const uint16_t*>(sin[p].data()) + j * m * rot;
@@ -360,7 +359,7 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
     draft_fuse_at(embedding, state, m, cos_j, sin_j, slots_j, &fused);
     // the layer on every share: its heads' attention and the share's part of the output projection, joined; then its
     // channels of the MLP and the share's part of the down projection, joined on the first share
-    std::array<uint16_t*, 2> mixed{}, y{}, down{};
+    std::array<uint16_t*, kMaxShares> mixed{}, y{}, down{};
     for (auto& owned : parts_) {
       Part& part = *owned;
       const size_t p = static_cast<size_t>(part.index);
@@ -499,9 +498,9 @@ std::vector<std::vector<int64_t>> Rollout::draft(const std::vector<DraftRow>& co
       draft_seen_.erase(key);
       StepGraphs graphs;
       const int before = sequence_;
-      const std::array<size_t, 2> tops = marks();
+      const std::array<size_t, kMaxShares> tops = marks();
       if (!capture_work(graphs, drafts_work) || places() != key.places) {  // not capturable: the usual way, from the same state
-        for (int p = 0; p < 2; ++p) graph_destroy(graphs.graph[p], graphs.exec[p]);
+        for (int p = 0; p < kMaxShares; ++p) graph_destroy(graphs.graph[p], graphs.exec[p]);
         for (auto& owned : parts_) owned->draft_arena->seek(tops[static_cast<size_t>(owned->index)]);
         sequence_ = before;
         draft_seen_[key] = -(1 << 20);

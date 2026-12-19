@@ -46,9 +46,12 @@ plan's first call checks it against the pinned algorithm's bits and keeps the
 pinned one where they differ. A row's bits follow the order of its sums, not the
 tile of outputs a block computes.
 
-A model can be cut in two shares, one per device (heads, the MLP's width and the
-vocabulary halved); the cut is part of the arithmetic, the devices are not: two
-shares on one device give the bits of two devices.
+A model can be cut in two or four shares, one per device (heads, the MLP's
+width and the vocabulary divided among them; four need head counts that divide
+by four); the cut is part of the arithmetic, the devices are not: the shares on
+one device give the bits of as many devices. A sum across shares adds their
+partial results in the shares' order. Four shares are on four devices with peer
+access between them all, or all on one device.
 
 Several replicas (decoders of the same checkpoint and cut, on devices of their
 own) are not part of the arithmetic either. A trajectory's draws are seeded by
@@ -302,4 +305,4 @@ readings in `benchmarks/h100/lm.json`:
 
 - Several trajectories through a layer together (the layer's gradients summed on
   the device before they go to the host).
-- More than two shares; a target bundle for a class other than `cuda_sm80` and `cuda_sm90`.
+- More than four shares, or three; a target bundle for a class other than `cuda_sm80` and `cuda_sm90`.

@@ -9,6 +9,7 @@ small model" takes these, on any card.
 
     <out dir>/tiny4    config.json, model.safetensors, mtp.safetensors, reference_*.safetensors, reference_grads_*.safetensors
     <out dir>/tiny4v   the same decoder with the tower: config.json, model.safetensors, preprocessor_config.json
+    <out dir>/tiny4w, tiny4wv   a decoder with heads enough to cut in four shares (8 query, 4 key/value heads), and with the tower
 
 The references are the host's (tools/hosts/transformers/dump_reference_qwen3_5.py, dump_gradients_qwen3_5.py;
 tools/hosts/transformers/dump_reference_lm_vision.py); this file only runs them in order and merges the tower into the decoder.
@@ -70,9 +71,27 @@ def main():
         if name not in ("config.json", "model.safetensors") and (tiny / name).is_file() and not name.startswith("reference"):
             shutil.copy(tiny / name, tiny_v / name)
     shutil.copy(tower / "reference.safetensors", tiny_v / "reference_tower.safetensors")
+    # a decoder of more heads, for cuts in four shares, and the same tower merged into it
+    wide, wide_v = out / "tiny4w", out / "tiny4wv"
+    run(HOST / "dump_reference_qwen3_5.py", "tiny", wide, "--wide")
+    wide_v.mkdir(exist_ok=True)
+    with open(wide / "config.json") as f:
+        wide_config = json.load(f)
+    wide_config["vision_config"], wide_config["image_token_id"] = config["vision_config"], 250
+    with open(wide_v / "config.json", "w") as f:
+        json.dump(wide_config, f, indent=1)
+    tensors = load_file(str(wide / "model.safetensors"))
+    tensors.update(load_file(str(tower / "model.safetensors")))
+    save_file(tensors, str(wide_v / "model.safetensors"), metadata={"format": "pt"})
+    shutil.copy(tiny_v / "preprocessor_config.json", wide_v / "preprocessor_config.json")
+    for name in os.listdir(wide):
+        if name not in ("config.json", "model.safetensors") and (wide / name).is_file() and not name.startswith("reference"):
+            shutil.copy(wide / name, wide_v / name)
     shutil.rmtree(tower)
     print("made", tiny, sorted(os.listdir(tiny)))
     print("made", tiny_v, sorted(os.listdir(tiny_v)))
+    print("made", wide, sorted(os.listdir(wide)))
+    print("made", wide_v, sorted(os.listdir(wide_v)))
 
 
 if __name__ == "__main__":

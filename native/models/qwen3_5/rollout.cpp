@@ -77,9 +77,16 @@ Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, 
     if (where.empty()) where.push_back(current_device());
   }
   const int64_t P = static_cast<int64_t>(where.size());
-  if (P > 2) throw std::runtime_error("rollout: one or two shares");
-  if (P == 2 && (c.heads % 2 || c.kv_heads % 2 || c.key_heads % 2 || c.value_heads % 2 || c.intermediate % 2 || c.vocab % 2))
-    throw std::runtime_error("rollout: the model's heads, intermediate size and vocabulary do not cut in two");
+  if (P > kMaxShares) throw std::runtime_error("rollout: at most " + std::to_string(kMaxShares) + " shares");
+  if (P > 1 && (c.heads % P || c.kv_heads % P || c.key_heads % P || c.value_heads % P || c.intermediate % P || c.vocab % P))
+    throw std::runtime_error("rollout: the model's heads, intermediate size and vocabulary do not cut in " + std::to_string(P));
+  if (P > 2) {  // more than two: every share on a device of its own (with peer access, below), or all of them on one
+    std::vector<int> distinct = where;
+    std::sort(distinct.begin(), distinct.end());
+    const bool apart = std::unique(distinct.begin(), distinct.end()) == distinct.end();
+    const bool together = std::all_of(where.begin(), where.end(), [&](int d) { return d == where[0]; });
+    if (!apart && !together) throw std::runtime_error("rollout: more than two shares are on devices of their own or all on one");
+  }
   // a row's result must not depend on the rows it is computed with: every linear runs the algorithm of one reference
   // row count. A rollout's calls are a few rows (decode, verify, a few sessions) and a few hundred (a turn's
   // observation), not a training batch's thousands; the algorithms cuBLASLt ranks first at kReferenceRows run those at
@@ -114,10 +121,13 @@ Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, 
     // calls run without graphs, so the shares are the reading, not the totals)
     if (const char* phases = std::getenv("FRT_TRAIN_LM_TIME_PHASES")) time_phases = std::string(phases) != "0";
   }
-  if (P == 2 && where[0] != where[1]) {
-    const bool peers = enable_peer_access(where[0], where[1]);  // without it the driver stages the copies
+  if (P >= 2 && where[0] != where[1]) {  // shares on devices of their own (more than two: all of them, checked above)
+    bool peers = true;  // without it the driver stages the copies
+    for (int64_t a = 0; a < P; ++a)
+      for (int64_t b = a + 1; b < P; ++b) peers = enable_peer_access(where[static_cast<size_t>(a)], where[static_cast<size_t>(b)]) && peers;
     const char* how = std::getenv("FRT_TRAIN_LM_EXCHANGE");
     direct_ = peers && (how != nullptr ? std::string(how) != "events" : bundle::kDirectExchange);
+    if (P > 2 && !direct_) throw std::runtime_error("rollout: more than two shares exchange directly (peer access between every two devices)");
     const char* marks = std::getenv("FRT_TRAIN_LM_MARKS");
     push_marks_ = direct_ && (marks != nullptr ? std::string(marks) != "own" : bundle::kPushMarks);
     for (auto& part : parts_) {
@@ -683,12 +693,13 @@ void Rollout::output_projection(Part& part, const uint16_t* x, const std::string
   }
 }
 
-// The cell a share's mark lies in: in the other share's memory ([2] of its marks), so the share's store crosses to
-// the other device as soon as it marks and the other waits on a cell of its own, with no read across the devices
-// before the ones of the result. FRT_TRAIN_LM_MARKS=own: in the share's own memory ([0]), read across.
-int* Rollout::mark_cell(Part& writer) {
+// The cell a share's mark for a reader lies in: in the reader's memory ([4 + the writer's index] of its marks), so the
+// writer's store crosses to the reader's device as soon as it marks and the reader waits on a cell of its own, with no
+// read across the devices before the ones of the result. FRT_TRAIN_LM_MARKS=own: in the writer's own memory ([0]),
+// one cell every reader reads across.
+int* Rollout::mark_cell(Part& writer, Part& reader) {
   if (!push_marks_) return static_cast<int*>(writer.marks.data());
-  return static_cast<int*>(parts_[static_cast<size_t>(1 - writer.index)]->marks.data()) + 2;
+  return static_cast<int*>(reader.marks.data()) + 4 + writer.index;
 }
 
 // With graphs the bound is the next of a ladder of whole numbers of 8192 keys, each an eighth above the one before:
@@ -789,7 +800,7 @@ bool Rollout::capture_work(StepGraphs& graphs, const std::function<void()>& work
     whole = whole && graphs.graph[part->index] != nullptr;
   }
   if (!whole) {
-    for (int p = 0; p < 2; ++p) {
+    for (int p = 0; p < kMaxShares; ++p) {
       graph_destroy(graphs.graph[p], nullptr);
       graphs.graph[p] = nullptr;
     }
@@ -834,7 +845,7 @@ void Rollout::capture_step(const StepKey& key, const std::function<void()>& work
   // a buffer the work reads replaced while it was queued (the first launches name the old one), or something in it
   // that cannot be captured: the work is queued again the usual way, and the shape is left alone from here on
   if (!capture_work(graphs, work) || step_key(key.key_bound).places != key.places) {
-    for (int p = 0; p < 2; ++p) graph_destroy(graphs.graph[p], graphs.exec[p]);
+    for (int p = 0; p < kMaxShares; ++p) graph_destroy(graphs.graph[p], graphs.exec[p]);
     put_step(start);
     sequence_ = before;
     step_seen_[key] = -(1 << 20);
@@ -897,10 +908,10 @@ void Rollout::transfer(Part& from, const void* src, Part& to, void* dst, size_t 
     const int sequence = ++sequence_ - base_;
     {
       DeviceScope scope(from.device);
-      kernels::mark_sequence(mark_cell(from), sequence, base_cell(from));
+      kernels::mark_sequence(mark_cell(from, to), sequence, base_cell(from));
     }
     DeviceScope scope(to.device);
-    kernels::wait_sequence(mark_cell(from), sequence, static_cast<int*>(to.marks.data()) + 1, base_cell(to));
+    kernels::wait_sequence(mark_cell(from, to), sequence, static_cast<int*>(to.marks.data()) + 1, base_cell(to));
     kernels::copy_rows(dst, static_cast<int64_t>(nbytes), src, static_cast<int64_t>(nbytes), static_cast<int64_t>(nbytes), 1);
     return;
   }
@@ -918,36 +929,47 @@ void Rollout::transfer(Part& from, const void* src, Part& to, void* dst, size_t 
   stream_wait_event(to.copied);  // the source is not touched before the copy is over
 }
 
-// What lets each share read both partial results of the sublayer. Two devices with peer access: each marks the
-// sequence behind its result; the other waits for the mark on its device and reads the result where it lies. A
-// share's result is read by the other before the other marks the next sequence, and the share writes that buffer
-// again only two sublayers on (own alternates, rotate()), after it has seen that mark: no copy, no event, nothing the
-// host waits for. Two devices without it: events and peer copies order the two queues. One device: the other
-// share's buffer is read as it is.
-std::array<Rollout::Operands, 2> Rollout::exchange(bool reader_marks) {
-  Part& a = *parts_[0];
-  Part& b = *parts_[1];
+// What lets each share read the partial results of every share. Devices with peer access: each share marks the
+// sequence behind its result, in every reader's cell; a reader waits for the marks on its device and reads the results
+// where they lie. A share's result is read by every other before that one marks the next sequence, and the share
+// writes that buffer again only two sublayers on (own alternates, rotate()), after it has seen all those marks: no
+// copy, no event, nothing the host waits for. Two devices without it: events and peer copies order the two queues.
+// One device: the others' buffers are read as they are.
+std::vector<kernels::ShareTerms> Rollout::exchange(bool reader_marks) {
+  const size_t P = parts_.size();
   const size_t nbytes = static_cast<size_t>(rows_ * config_.hidden) * 4;
-  std::array<Operands, 2> ops;
-  ops[0].first = ops[1].first = a.own;
-  ops[0].second = ops[1].second = b.own;
+  std::vector<kernels::ShareTerms> ex(P);
+  for (kernels::ShareTerms& t : ex) {
+    t.terms = static_cast<int>(P);
+    for (size_t k = 0; k < P; ++k) t.term[k] = parts_[k]->own;
+  }
   if (direct_) {
     const int sequence = ++sequence_ - base_;
-    ops[0].base = base_cell(a);
-    ops[1].base = base_cell(b);
-    if (reader_marks) {
-      ops[0].mark = mark_cell(a);
-      ops[1].mark = mark_cell(b);
-    } else {
-      for (Part* part : {&a, &b}) {
-        DeviceScope scope(part->device);
-        kernels::mark_sequence(mark_cell(*part), sequence, base_cell(*part));
+    for (size_t s = 0; s < P; ++s) {
+      Part& me = *parts_[s];
+      kernels::ShareTerms& t = ex[s];
+      t.sequence = sequence;
+      t.base = base_cell(me);
+      t.late = static_cast<int*>(me.marks.data()) + 1;
+      for (size_t w = 0; w < P; ++w)
+        if (w != s) t.wait[t.waits++] = mark_cell(*parts_[w], me);
+      if (push_marks_) {
+        for (size_t r = 0; r < P; ++r)
+          if (r != s) t.mark[t.marks++] = mark_cell(me, *parts_[r]);
+      } else {
+        t.mark[t.marks++] = mark_cell(me, me);  // (its own cell, every reader reads it)
       }
     }
-    ops[0].flag = mark_cell(b);
-    ops[1].flag = mark_cell(a);
-    ops[0].sequence = ops[1].sequence = sequence;
-  } else if (a.device != b.device) {
+    if (!reader_marks) {  // the marks now, each behind its share's queue; the readers' kernels only wait
+      for (size_t s = 0; s < P; ++s) {
+        DeviceScope scope(parts_[s]->device);
+        kernels::mark_sequences(ex[s]);
+        ex[s].marks = 0;
+      }
+    }
+  } else if (P == 2 && parts_[0]->device != parts_[1]->device) {
+    Part& a = *parts_[0];
+    Part& b = *parts_[1];
     {
       DeviceScope scope(a.device);
       event_record(a.done);
@@ -970,10 +992,10 @@ std::array<Rollout::Operands, 2> Rollout::exchange(bool reader_marks) {
       DeviceScope scope(b.device);
       stream_wait_event(a.copied);
     }
-    ops[0].second = a.peer;
-    ops[1].first = b.peer;
+    ex[0].term[1] = a.peer;
+    ex[1].term[0] = b.peer;
   }
-  return ops;
+  return ex;
 }
 
 void Rollout::rotate() {
@@ -981,7 +1003,7 @@ void Rollout::rotate() {
   for (auto& part : parts_) std::swap(part->own, part->spare);
 }
 
-// mix = bf16(own of share 0 + own of share 1) on both shares; with given rows, those.
+// mix = bf16(own of share 0 + own of share 1 + ...) on every share; with given rows, those.
 void Rollout::join(const uint16_t* given) {
   const int64_t n = rows_ * config_.hidden;
   Part& lead = *parts_[0];
@@ -990,18 +1012,19 @@ void Rollout::join(const uint16_t* given) {
     copy_device_to_device(lead.mix, given, static_cast<size_t>(n) * 2);
   }
   if (shares() == 1) return;
-  const std::array<Operands, 2> ops = exchange();
+  const std::vector<kernels::ShareTerms> ex = exchange();
   for (auto& owned : parts_) {
     Part& part = *owned;
-    const Operands& o = ops[static_cast<size_t>(part.index)];
+    const kernels::ShareTerms& t = ex[static_cast<size_t>(part.index)];
     DeviceScope scope(part.device);
-    if (o.flag != nullptr) kernels::wait_sequence(o.flag, o.sequence, static_cast<int*>(part.marks.data()) + 1, o.base);
-    if (given == nullptr) kernels::sum_f32_to_bf16(o.first, o.second, part.mix, n);
+    kernels::wait_sequences(t);
+    if (given == nullptr) kernels::sum_terms_to_bf16(t, part.mix, n);
   }
   rotate();
-  // (the other share reads the source before it marks the layer's next exchange, which the first share's queue
+  // (the other shares read the source before they mark the layer's next exchange, which the first share's queue
   // waits for: work queued on the first share after that exchange finds the source read)
-  if (given != nullptr) transfer(lead, given, *parts_[1], parts_[1]->mix, static_cast<size_t>(n) * 2);
+  if (given != nullptr)
+    for (size_t p = 1; p < parts_.size(); ++p) transfer(lead, given, *parts_[p], parts_[p]->mix, static_cast<size_t>(n) * 2);
 }
 
 void Rollout::attention_layer(Part& part, int64_t layer) {
@@ -1431,8 +1454,8 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
       if (!stream) kernels::copy_rows(embed_, c.hidden * 2, lead.x, c.hidden * 2, c.hidden * 2, R);
     }
   }
-  if (cut) {
-    Part& other = *parts_[1];
+  for (size_t p = 1; p < parts_.size(); ++p) {  // the stream to every other share
+    Part& other = *parts_[p];
     {
       DeviceScope scope(other.device);
       other.x = nullptr;
@@ -1489,15 +1512,13 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
   // the pieces are computed apart, so that the tap sees them.
   const bool fused = stream && !tap && kernels::add_norm_fits(c.hidden);
   auto close = [&](const std::string& next_norm, bool last) {
-    std::array<Operands, 2> ops;
-    if (cut) ops = exchange(true);
+    std::vector<kernels::ShareTerms> ex;
+    if (cut) ex = exchange(true);
     each([&](Part& part) {
-      const Operands& o = ops[static_cast<size_t>(part.index)];
       const float* weight = static_cast<const float*>(part.param(next_norm + ".f32").data.data());
       uint16_t* out = last ? part.final : part.h;
       if (cut) {
-        kernels::add_norm_f32_stream(o.first, o.second, nullptr, part.xf, weight, out, R, c.hidden, c.norm_eps, o.flag, o.sequence,
-                                     o.flag != nullptr ? static_cast<int*>(part.marks.data()) + 1 : nullptr, o.mark, o.base);
+        kernels::add_norm_f32_stream_shares(ex[static_cast<size_t>(part.index)], nullptr, part.xf, weight, out, R, c.hidden, c.norm_eps);
       } else {
         kernels::add_norm_f32_stream(nullptr, nullptr, part.mix, part.xf, weight, out, R, c.hidden, c.norm_eps);
       }
@@ -1575,7 +1596,7 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
   lap("call: final norm and head");
   };
   const bool graphable = step_graphs_on_ && stream && !tap && !spanned && !time_phases && kernels::add_norm_fits(c.hidden) && (!cut || direct_) &&
-                         given_rows.empty() && R <= 64 && parts_.size() <= 2;
+                         given_rows.empty() && R <= 64 && parts_.size() <= static_cast<size_t>(kMaxShares);
   if (!graphable) {
     device_work();
   } else {

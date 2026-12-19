@@ -57,11 +57,12 @@ M.chunk_gated_delta_rule = M.fused_recurrent_gated_delta_rule = M.FusedRMSNormGa
 M.is_fast_path_available = False
 
 
-def tiny_config(layers):
+def tiny_config(layers, wide=False):
+    # wide: heads enough to cut in four shares (8 query, 4 key/value, 4 and 12 Gated DeltaNet heads)
     return Qwen3_5TextConfig(
-        vocab_size=256, hidden_size=256, intermediate_size=384, num_hidden_layers=layers, num_attention_heads=4,
-        num_key_value_heads=2, head_dim=256, linear_conv_kernel_dim=4, linear_key_head_dim=128, linear_value_head_dim=128,
-        linear_num_key_heads=2, linear_num_value_heads=6, max_position_embeddings=4096, rms_norm_eps=1e-6,
+        vocab_size=256, hidden_size=256, intermediate_size=384, num_hidden_layers=layers, num_attention_heads=8 if wide else 4,
+        num_key_value_heads=4 if wide else 2, head_dim=256, linear_conv_kernel_dim=4, linear_key_head_dim=128, linear_value_head_dim=128,
+        linear_num_key_heads=4 if wide else 2, linear_num_value_heads=12 if wide else 6, max_position_embeddings=4096, rms_norm_eps=1e-6,
         rope_parameters={"rope_type": "default", "rope_theta": 10000000, "partial_rotary_factor": 0.25,
                          "mrope_section": [11, 11, 10], "mrope_interleaved": True})
 
@@ -307,13 +308,14 @@ def main():
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--dtypes", default="float32,bfloat16")
     ap.add_argument("--profile", default="bf16", choices=["bf16", "fp32_stream"])
+    ap.add_argument("--wide", action="store_true", help="tiny: heads enough to cut in four shares")
     a = ap.parse_args()
     dtypes = [torch.bfloat16] if a.profile == "fp32_stream" else [getattr(torch, d) for d in a.dtypes.split(",")]
     torch.manual_seed(a.seed)
     out_dir = a.paths[-1]
     os.makedirs(out_dir, exist_ok=True)
     if a.mode == "tiny":
-        cfg = tiny_config(a.layers)
+        cfg = tiny_config(a.layers, a.wide)
         model = M.Qwen3_5TextModel(cfg)
         head = torch.empty(cfg.vocab_size, cfg.hidden_size)
         randomize(model, head, a.seed)

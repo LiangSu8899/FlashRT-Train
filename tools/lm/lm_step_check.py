@@ -1,7 +1,7 @@
 """An update step on a small model, end to end through the Python path, without simulators: the decoder samples its
 own trajectories, the update phase (flashrt_train.lm.rl.update) runs on them, and the step is read.
 
-  lm_step_check.py --model DIR [--shares 1|2] [--lr 1e-4] [--tower] [--long | --file] [--state-dir DIR [--grad-host-bytes N]]
+  lm_step_check.py --model DIR [--shares 1|2|4] [--lr 1e-4] [--tower] [--long | --file] [--state-dir DIR [--grad-host-bytes N]]
 
 The trajectories: three groups of four, each trajectory two turns (a prompt, an answer, an injected turn, an
 answer) with mixed rewards in every group, the sampler's top-8 heads kept; a fourth group of two with one reward
@@ -53,7 +53,14 @@ def main() -> int:
     ap.add_argument("--grad-device-bytes", default="", help="a share's device memory for the gradients of the parameters it alone holds (bytes a share, comma-separated)")
     ap.add_argument("--frozen-decoder", action="store_true", help="with --tower: the step moves the tower alone")
     ap.add_argument("--replicas", type=int, default=0, help="the update in the batch's order over so many decoders (0: the update without the order)")
+    ap.add_argument("--share-devices", default="", help="the shares' devices, comma-separated (default: all on device 0); the step's bits are the same either way")
     a = ap.parse_args()
+    if a.share_devices:
+        layout = [int(d) for d in a.share_devices.split(",")]
+        if len(layout) != a.shares:
+            ap.error("--share-devices: one device for each share")
+    else:
+        layout = [0] * a.shares if a.shares > 1 else []
     failures = 0
 
     def expect(ok: bool, text: str) -> None:
@@ -63,7 +70,7 @@ def main() -> int:
 
     with open(os.path.join(a.model, "config.json")) as f:
         image_token = int(json.load(f).get("image_token_id") or -1) if a.tower else -1
-    dec = lm.Decoder(a.model, 4, 1024, "fp32_stream", [0, 0] if a.shares == 2 else [])
+    dec = lm.Decoder(a.model, 4, 1024, "fp32_stream", layout)
     dec.set_heads(8)
     tower = vision.Tower(a.model, 0) if a.tower else None
     server = serve.Server(dec, image_token, drafts=0, seed=3)
@@ -157,7 +164,7 @@ def main() -> int:
             ap.error("--replicas trains the decoder")
         replicas = [update_mod.Replica(dec, tower)]
         for _ in range(a.replicas - 1):
-            other = lm.Decoder(a.model, 4, 1024, "fp32_stream", [0, 0] if a.shares == 2 else [])
+            other = lm.Decoder(a.model, 4, 1024, "fp32_stream", layout)
             other.set_heads(8)
             replicas.append(update_mod.Replica(other, vision.Tower(a.model, 0) if a.tower else None))
             opt.add_replica(other, replicas[-1].tower.vision if a.tower else None)

@@ -142,10 +142,10 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
 
 
 def devices_of(spec: str) -> list[list[int]]:
-    """--devices: replicas separated by ';', each one device or two (its shares) separated by ','."""
+    """--devices: replicas separated by ';', each one device or its shares' devices (two or four) separated by ','."""
     layouts = [[int(d) for d in part.split(",") if d.strip()] for part in spec.split(";") if part.strip()]
-    if not layouts or any(len(x) not in (1, 2) for x in layouts):
-        raise ValueError(f"--devices {spec!r}: replicas separated by ';', each of one or two devices")
+    if not layouts or any(len(x) not in (1, 2, 4) for x in layouts):
+        raise ValueError(f"--devices {spec!r}: replicas separated by ';', each of one, two or four devices")
     return layouts
 
 

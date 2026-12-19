@@ -16,6 +16,7 @@
 #include "core/call_buffers.h"
 #include "core/cuda_buffer.h"
 #include "core/tensor.h"
+#include "kernels/kernels.h"
 #include "models/qwen3_5/bundle.h"
 #include "models/qwen3_5/config.h"
 
@@ -100,12 +101,14 @@ struct DraftRow {
 
 class Rollout {
  public:
+  static constexpr int kMaxShares = kernels::kMaxShares;  // the most shares a model is cut in
   static constexpr int64_t kReferenceRows = bundle::kReferenceRows;  // the row count whose GEMM algorithms every call runs
   static constexpr int64_t kAttentionChunk = bundle::kAttentionChunk;  // keys per partial result of the attention: part of its arithmetic
   // dir: config.json and model*.safetensors in the family's layout (model.language_model.*, lm_head.weight).
   // layers > 0 keeps the first `layers` decoder layers (a reference dump of a truncated model).
   // devices: one share of the model per entry (empty: FRT_TRAIN_LM_DEVICES when set, else the whole model on the
-  // current device). One or two shares.
+  // current device). One, two or four shares (up to kMaxShares, each head count dividing by it); more than two
+  // shares are on as many distinct devices with peer access between them all, or all on one device.
   // max_len: the rows a session can hold. pool_rows: the rows all sessions hold together, the size of the attention
   // caches; 0: max_sessions * max_len (every session can be full at once), or FRT_TRAIN_LM_POOL_ROWS when set. The
   // caches are a pool of blocks of 256 rows: a session takes blocks as it grows and returns them on reset(), so
@@ -354,19 +357,12 @@ class Rollout {
   void output_projection(Part& part, const uint16_t* x, const std::string& weight);
   // given (bf16 rows on the first share's device): those as the sublayer's output on every share, the exchange made
   void join(const uint16_t* given = nullptr);
-  // What each share reads to join: the two partial results in share order as that share reaches them, and, when the
-  // other's lies on its device, the mark to wait for. exchange() queues what makes them readable; rotate() follows
-  // the kernels that read them.
-  struct Operands {
-    const float* first = nullptr;
-    const float* second = nullptr;
-    const int* flag = nullptr;
-    int sequence = 0;     // counted from the call's first (base)
-    const int* base = nullptr;  // the cell of this share's device that holds the call's first sequence
-    int* mark = nullptr;  // the share's own flag, left for its reader to write (exchange(true))
-  };
-  // reader_marks: the kernel that reads the results writes its share's mark itself (direct exchange only)
-  std::array<Operands, 2> exchange(bool reader_marks = false);
+  // What each share reads to join (kernels::ShareTerms): the shares' partial results in share order as that share
+  // reaches them, and, for those on other devices, the marks to wait for (their cells in this share's memory) and the
+  // cells this share's mark goes to; the sequence is counted from the call's first (base). exchange() queues what makes
+  // them readable; rotate() follows the kernels that read them.
+  // reader_marks: the kernel that reads the results writes its share's marks itself (direct exchange only)
+  std::vector<kernels::ShareTerms> exchange(bool reader_marks = false);
   void rotate();
   // `nbytes` of `from`'s memory, as its queue leaves them, into `to`'s
   void transfer(Part& from, const void* src, Part& to, void* dst, size_t nbytes);
@@ -385,14 +381,14 @@ class Rollout {
   // joined); the projection that fuses its inputs and the head over the list stay on the first share. A draft is a
   // guess: the cut changes its bits, never what is generated.
   struct DraftRows {
-    std::array<uint16_t*, 2> fused{}, normed{};  // per share
+    std::array<uint16_t*, kMaxShares> fused{}, normed{};  // per share
   };
   void draft_fuse(const uint16_t* embedding, const uint16_t* state, const std::vector<DraftItem>& items, DraftRows* out);
-  void draft_fuse_at(const uint16_t* embedding, const uint16_t* state, int64_t m, const std::array<const uint16_t*, 2>& cos,
-                     const std::array<const uint16_t*, 2>& sin, const std::array<const int32_t*, 2>& at, DraftRows* out);
-  // mixed[p] = bf16(own[0] + own[1]) on every share, or on the first only: the shares' fp32 partial results of one of
-  // the draft layer's output projections (each rows_ * hidden floats long at least: what exchange() may copy)
-  void draft_join(const std::array<float*, 2>& own, const std::array<uint16_t*, 2>& mixed, int64_t n, bool first_only);
+  void draft_fuse_at(const uint16_t* embedding, const uint16_t* state, int64_t m, const std::array<const uint16_t*, kMaxShares>& cos,
+                     const std::array<const uint16_t*, kMaxShares>& sin, const std::array<const int32_t*, kMaxShares>& at, DraftRows* out);
+  // mixed[p] = bf16(own[0] + own[1] + ...) on every share, or on the first only: the shares' fp32 partial results of one
+  // of the draft layer's output projections (each rows_ * hidden floats long at least: what exchange() may copy)
+  void draft_join(const std::array<float*, kMaxShares>& own, const std::array<uint16_t*, kMaxShares>& mixed, int64_t n, bool first_only);
   void draft_fill_call(const std::vector<SessionRows>& rows, const std::vector<int64_t>& before);
   uint16_t* draft_alloc(int64_t rows, int64_t dim) { return draft_alloc(lead_part(), rows, dim); }
   static uint16_t* draft_alloc(Part& part, int64_t rows, int64_t dim) { return static_cast<uint16_t*>(part.draft_arena->alloc(static_cast<size_t>(rows * dim) * 2)); }
@@ -406,7 +402,7 @@ class Rollout {
   // events and peer copies order the two queues. FRT_TRAIN_LM_EXCHANGE=events forces the latter.
   bool direct_ = false;
   bool push_marks_ = false;
-  int* mark_cell(Part& writer);
+  int* mark_cell(Part& writer, Part& reader);
   // Sequences are passed to the kernels counted from a base each device holds in a cell of its own ([3] of marks),
   // so a call's launches take the same arguments every time; rebase() makes the next sequence the base.
   int base_ = 0;
@@ -424,8 +420,8 @@ class Rollout {
     }
   };
   struct StepGraphs {
-    void* graph[2] = {nullptr, nullptr};
-    void* exec[2] = {nullptr, nullptr};
+    std::array<void*, kMaxShares> graph{};
+    std::array<void*, kMaxShares> exec{};
     // what the work leaves on the host: the buffers it allocated, the sequences it used
     struct Left {
       uint16_t* x = nullptr;
@@ -439,13 +435,14 @@ class Rollout {
       void* logits = nullptr;
       uint16_t* final = nullptr;
       size_t top = 0;
-    } left[2];
+    };
+    std::array<Left, kMaxShares> left{};
     uint16_t* embed = nullptr;
     int sequences = 0;
     uint64_t used = 0;
   };
   bool step_graphs_on_ = false;
-  void* step_stream_[2] = {nullptr, nullptr};
+  std::array<void*, kMaxShares> step_stream_{};
   std::map<StepKey, StepGraphs> step_graphs_;
   std::map<StepKey, int> step_seen_;
   uint64_t step_clock_ = 0;
@@ -515,10 +512,10 @@ class Rollout {
     std::vector<uint64_t> seeds;
     std::vector<int64_t> positions;
     float temperature = 0.0f;
-    std::array<void*, 2> out{};
+    std::array<void*, kMaxShares> out{};
     std::vector<int64_t> tokens;
     std::vector<float> log_probs;
-    std::array<void*, 2> head_values{}, head_index{};  // the shares' own k largest logits and their tokens
+    std::array<void*, kMaxShares> head_values{}, head_index{};  // the shares' own k largest logits and their tokens
     std::vector<int32_t> head_ids;
     std::vector<float> head_log_probs;
   };

@@ -1,8 +1,9 @@
-// A model cut in two shares: two devices against one device running the two shares.
+// A model cut in shares: a device for each share against one device running them all.
 //   test_lm_shares <dir> [layers=0] [profile=bf16|fp32_stream] [devices=0,1] [tokens=48]
 // <dir>: a checkpoint and the dumps of dump_reference_qwen3_5.py (the reference sequence's tokens and positions).
-// The cut is the arithmetic and the devices are not (models/qwen3_5/rollout.h): the decoder with its shares on two
-// devices must give, bit for bit, what it gives with both shares on the first.
+// devices: one index for each share, two to four of them (four cuts need a model whose heads divide by four).
+// The cut is the arithmetic and the devices are not (models/qwen3_5/rollout.h): the decoder with its shares on their
+// devices must give, bit for bit, what it gives with all of them on the first.
 //   calls    a script of calls on both (a session in one call, another in pieces next to a third, speculative rows):
 //            logits, final states, log-probabilities and draws
 //   streams  two streams generated with sampled drafts, three per step (with a draft head): tokens, log-probabilities
@@ -17,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -67,15 +69,23 @@ int main(int argc, char** argv) {
     const int64_t layers = argc > 2 ? std::atoll(argv[2]) : 0;
     const std::string profile_name = argc > 3 ? argv[3] : "bf16";
     const qwen3_5::Profile profile = profile_name == "fp32_stream" ? qwen3_5::Profile::fp32_stream : qwen3_5::Profile::bf16;
-    int first = 0, second = device_count() > 1 ? 1 : 0;
-    if (argc > 4 && std::sscanf(argv[4], "%d,%d", &first, &second) != 2) throw std::runtime_error("devices: two indices, a,b");
+    std::vector<int> devices{0, device_count() > 1 ? 1 : 0};
+    if (argc > 4) {
+      devices.clear();
+      std::stringstream list(argv[4]);
+      for (std::string item; std::getline(list, item, ',');) devices.push_back(std::atoi(item.c_str()));
+      if (devices.size() < 2) throw std::runtime_error("devices: two or more indices, a,b[,c,d]");
+    }
+    const int first = devices[0];
     const int64_t want = argc > 5 ? std::atoll(argv[5]) : 48;
     SafetensorsFile ref(dir + "/reference_float32.safetensors");
     const std::vector<int64_t> ids = read<int64_t>(ref, "input_ids", DType::I64), pos4 = read<int64_t>(ref, "position_ids", DType::I64);
     const int64_t n = static_cast<int64_t>(ids.size());
     const std::vector<int64_t> pos(pos4.begin() + n, pos4.end());
-    std::printf("profile %s, %lld rows; two shares on device %d, against shares on devices %d and %d\n", profile_name.c_str(), static_cast<long long>(n), first,
-                first, second);
+    std::string listed;
+    for (int d : devices) listed += (listed.empty() ? "" : ",") + std::to_string(d);
+    std::printf("profile %s, %lld rows; %zu shares on device %d, against shares on devices %s\n", profile_name.c_str(), static_cast<long long>(n), devices.size(),
+                first, listed.c_str());
 
     auto rows_of = [&](int32_t session, int64_t from, int64_t to, std::vector<int64_t>& p, int64_t commit = -1) {
       p.clear();
@@ -160,15 +170,15 @@ int main(int argc, char** argv) {
       return d;
     };
 
-    auto one = std::make_unique<qwen3_5::Rollout>(dir, 3, 1024, layers, profile, std::vector<int>{first, first});
-    auto two = std::make_unique<qwen3_5::Rollout>(dir, 3, 1024, layers, profile, std::vector<int>{first, second});
+    auto one = std::make_unique<qwen3_5::Rollout>(dir, 3, 1024, layers, profile, std::vector<int>(devices.size(), first));
+    auto two = std::make_unique<qwen3_5::Rollout>(dir, 3, 1024, layers, profile, devices);
     const size_t width = dtype_size(one->logits_dtype());
     const Trace t1 = run(*one), t2 = run(*two);
     {
       const size_t d = differ(t1.logits, t2.logits, width) + differ(t1.finals, t2.finals, 2) + differ(t1.log_probs, t2.log_probs, 4) + differ(t1.draws, t2.draws, 8);
       char text[240];
-      std::snprintf(text, sizeof text, "calls: two devices == one device with the two shares (%zu logits, %zu states, %zu log-probabilities, %zu draws; %zu differ)",
-                    t1.logits.size() / width, t1.finals.size() / 2, t1.log_probs.size() / 4, t1.draws.size() / 8, d);
+      std::snprintf(text, sizeof text, "calls: a device for each share == one device with all %zu (%zu logits, %zu states, %zu log-probabilities, %zu draws; %zu differ)",
+                    devices.size(), t1.logits.size() / width, t1.finals.size() / 2, t1.log_probs.size() / 4, t1.draws.size() / 8, d);
       report(d == 0 && !t1.logits.empty(), text);
     }
     {
