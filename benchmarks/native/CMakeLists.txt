@@ -14,4 +14,5 @@ frt_train_test(bench_lm_reference bench_lm_reference.cpp)
 frt_train_test(probe_lm_reference_bits probe_lm_reference_bits.cpp)
 frt_train_test(bench_read_rate bench_read_rate.cu)
 frt_train_test(bench_device_exchange bench_device_exchange.cu)
+frt_train_test(bench_share_exchange bench_share_exchange.cu)
 target_include_directories(bench_step PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/pi05)  # host_form.h: the host's form from the environment
