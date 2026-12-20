@@ -111,11 +111,13 @@ class Blas {
   void set_same_sums(int64_t from_rows, SameSums control = SameSums::kChecked);
   int64_t same_sums_from() const { return same_sums_from_; }
   // Few rows (with invariance): a call of at most `rows` rows that computes its rows from rows (a linear without bias,
-  // or a product y = x w^T of one batch, packed, bf16 operands, alpha 1 and beta 0) whose pinned algorithm sums as
-  // split-K 1 does runs kernels::few_rows_linear_bf16, which sums in that order and reads each weight once. The plan's
-  // first call computes the call both ways and keeps the kernel only if the bytes are the same (else the library's,
-  // with a line on stderr under FRT_TRAIN_GEMM_ALGO_LOG); a first call being captured into a graph runs the library's
-  // and leaves the check to a later call. 0: off. The default is the target's (kGemmFewRows; FRT_TRAIN_GEMM_FEW_ROWS).
+  // or a product y = x w^T of one batch, packed, bf16 operands, alpha 1 and beta 0) whose pinned algorithm is of split-K
+  // 1 and of a family whose order of sums the kernel takes (id 6: one chain along the inner dimension; id 31: two, the
+  // dimension sliced over two warps) may run kernels::few_rows_linear_bf16 in that order. The plan's first call computes
+  // the call both ways, on its own rows and on two sets of rows of a wide range of magnitudes (where its own may round
+  // alike in another order), and takes the kernel only if every byte is the same, then the faster of the two by time
+  // (lines on stderr under FRT_TRAIN_GEMM_ALGO_LOG); a first call being captured into a graph runs the library's and
+  // leaves the check to a later call. 0: off. The default is the target's (kGemmFewRows; FRT_TRAIN_GEMM_FEW_ROWS).
   void set_few_rows(int64_t rows) { few_rows_ = rows; }
   int64_t few_rows() const { return few_rows_; }
   static constexpr int64_t kFewRows = target::kGemmFewRows;

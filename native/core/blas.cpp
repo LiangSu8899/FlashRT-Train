@@ -6,6 +6,7 @@
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -397,8 +398,11 @@ bool Blas::few_rows_call(Plan& p, const void* weight, const void* x, void* y, in
     kernels::few_rows_linear_bf16(static_cast<const uint16_t*>(x), static_cast<const uint16_t*>(weight), y, rows, in, out, f32_out, p.few_order, p.few_shape);
     return true;
   }
-  // the first call: the shape and the pinned algorithm's sums, then the bytes
-  if (!kernels::few_rows_linear_fits(rows, in, out) || algo_attribute(p.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM) > 1) {
+  // the first call: the shape and the pinned algorithm's family (id 6 sums along the inner dimension in one chain, the
+  // kernel's order 0; id 31 slices it over two warps, order 1; no other family is taken), then the bytes
+  const long long family = algo_attribute(p.algo, CUBLASLT_ALGO_CONFIG_ID);
+  const int order = family == 6 ? 0 : family == 31 ? 1 : -1;
+  if (!kernels::few_rows_linear_fits(rows, in, out) || algo_attribute(p.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM) > 1 || order < 0) {
     p.few = -1;
     return false;
   }
@@ -406,19 +410,37 @@ bool Blas::few_rows_call(Plan& p, const void* weight, const void* x, void* y, in
   cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
   if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess || capture != cudaStreamCaptureStatusNone) return false;  // (checked at a later call)
   const size_t bytes = static_cast<size_t>(rows * out) * (f32_out ? 4 : 2);
-  DeviceBuffer scratch(bytes);
+  DeviceBuffer scratch(bytes), mine(bytes);
   const float alpha = 1.0f, beta = 0.0f;
-  check_cublas(cublasLtMatmul(handle_, p.desc, &alpha, weight, p.first, x, p.second, &beta, scratch.data(), p.out, scratch.data(), p.out, &p.algo,
-                              workspace_.data(), workspace_.nbytes(), stream),
-               "cublasLtMatmul (few rows, the pinned algorithm)");
-  std::vector<uint8_t> got(bytes), want(bytes);
-  if (cudaStreamSynchronize(stream) != cudaSuccess || cudaMemcpy(want.data(), scratch.data(), bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
-    throw std::runtime_error("Blas: the few rows check's copies failed");
-  for (int order = 0; order < kernels::kFewRowsOrders; ++order) {  // the kernel in each order of sums, the first that gives the same bytes
-    kernels::few_rows_linear_bf16(static_cast<const uint16_t*>(x), static_cast<const uint16_t*>(weight), y, rows, in, out, f32_out, order);
-    if (cudaStreamSynchronize(stream) != cudaSuccess || cudaMemcpy(got.data(), y, bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
+  // the kernel's bytes against the library's for the call's rows and for two sets of rows of a wide range of magnitudes
+  // (where the call's own may round alike in another order of sums)
+  auto same_bytes = [&](const void* rows_in) {
+    check_cublas(cublasLtMatmul(handle_, p.desc, &alpha, weight, p.first, rows_in, p.second, &beta, scratch.data(), p.out, scratch.data(), p.out, &p.algo,
+                                workspace_.data(), workspace_.nbytes(), stream),
+                 "cublasLtMatmul (few rows, the pinned algorithm)");
+    kernels::few_rows_linear_bf16(static_cast<const uint16_t*>(rows_in), static_cast<const uint16_t*>(weight), mine.data(), rows, in, out, f32_out, order);
+    std::vector<uint8_t> a(bytes), b(bytes);
+    if (cudaStreamSynchronize(stream) != cudaSuccess || cudaMemcpy(a.data(), scratch.data(), bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(b.data(), mine.data(), bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
       throw std::runtime_error("Blas: the few rows check's copies failed");
-    if (std::memcmp(got.data(), want.data(), bytes) != 0) continue;
+    return std::memcmp(a.data(), b.data(), bytes) == 0;
+  };
+  bool same = same_bytes(x);
+  for (uint64_t seed = 1; same && seed <= 2; ++seed) {
+    std::vector<uint16_t> host(static_cast<size_t>(rows * in));
+    uint64_t state = 0x2545f4914f6cdd1dull * seed ^ static_cast<uint64_t>(rows * 131 + in * 7 + out);
+    for (uint16_t& v : host) {
+      state ^= state << 13;
+      state ^= state >> 7;
+      state ^= state << 17;
+      const float e = static_cast<float>((state >> 20) & 0xffff) / 65536.0f * 16.0f - 8.0f;  // magnitudes 2^-8 .. 2^8
+      v = f32_to_bf16(((state >> 63) ? -1.0f : 1.0f) * std::exp2(e));
+    }
+    DeviceBuffer wide(host.size() * 2);
+    copy_host_to_device(wide.data(), host.data(), host.size() * 2);
+    same = same_bytes(wide.data());
+  }
+  if (same) {
     // the same bits: the faster of the library and the kernel's launch shapes, each timed with the cache emptied before
     // (a decode step reads every weight from memory), and kept for the plan; y holds the kernel's output, the same bytes
     DeviceBuffer flush(size_t{96} << 20);
@@ -484,8 +506,9 @@ bool Blas::few_rows_call(Plan& p, const void* weight, const void* x, void* y, in
   if (autotune_log_)
     std::fprintf(stderr, "frt gemm few rows: %lld rows, %lld -> %lld%s: the kernel's bits are not the pinned algorithm's (%s); the library's kept\n",
                  static_cast<long long>(rows), static_cast<long long>(in), static_cast<long long>(out), f32_out ? " f32" : "", describe_algo(p.algo).c_str());
-  check_cuda(cudaMemcpyAsync(y, scratch.data(), bytes, cudaMemcpyDeviceToDevice, stream), "cudaMemcpyAsync (few rows, the library's)");
-  check_cuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize");  // (the scratch goes)
+  check_cublas(cublasLtMatmul(handle_, p.desc, &alpha, weight, p.first, x, p.second, &beta, y, p.out, y, p.out, &p.algo, workspace_.data(), workspace_.nbytes(), stream),
+               "cublasLtMatmul (few rows, the library's)");  // (the call's own rows: the checks' last may have been the wide ones)
+  check_cuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize");  // (the buffers go)
   return true;
 }
 
