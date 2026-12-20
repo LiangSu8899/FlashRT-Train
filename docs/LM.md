@@ -233,11 +233,16 @@ the compute stream, then a page-locked one on a stream beside it), written by
 threads into a file or into host memory laid out as the file is, and read back
 ahead of the spans; they keep the spans' last attention outputs too.
 
-A sum across shares in a call of many rows (256 and more) is made in two
-launches: every share sums its own columns of the shares' partial results, then
-reads the others' columns where they lie. The adds and roundings per element
-are those of one launch reading every share's partial result; the bytes across
-the devices are fewer (with four shares, 22.5 KB a row instead of 60).
+A sum across shares is made in two launches where that is faster: with more
+than two shares in every call (a step's graphs included: they keep buffers made
+once), with two from 256 rows a call. Every share sums its own columns of the
+shares' partial results, then reads the others' columns where they lie. The adds
+and roundings per element are those of one launch reading every share's partial
+result; the bytes across the devices are fewer (with four shares, 22.5 KB a row
+instead of 60). On the A800 with four shares, an exchange of 4 / 32 / 64 rows
+costs 2.5 / 4.5 / 25 us in columns against 9 / 34 / 69 read whole
+(`benchmarks/native/bench_share_exchange`); a decode step of eight streams at
+20k rows of context went from 23.1 to 20.7 ms.
 
 ## Checks
 
