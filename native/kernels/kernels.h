@@ -567,6 +567,10 @@ void sum_terms_to_bf16(const ShareTerms& t, uint16_t* out, int64_t n);
 bool share_columns_fit(int64_t dim, int shares);
 void sum_columns_to_bf16(const ShareTerms& t, int share, uint16_t* y, int64_t rows, int64_t dim);
 void gather_columns_bf16(const ShareTerms& t, uint16_t* y, int64_t rows, int64_t dim);
+// out[:, the share's columns] = ((t0 + t1) + t2) + ... in fp32, no rounding after (the terms where they lie; out may be
+// one of them, each element read before it is written): a sum of fp32 arrays over the shares, each share summing its
+// columns into the array of the one that keeps the sum. No marks or waits (the caller orders it).
+void sum_columns_f32(const ShareTerms& t, int share, float* out, int64_t rows, int64_t dim);
 // A sublayer's close over an fp32 residual stream in one launch, with the rounding points and the orders of the
 // kernels it stands for: y = bf16(a + b) (sum_f32_to_bf16; a and b null: the bf16 y given), x += y (add_f32_bf16),
 // out = the norm of x under `weight` in bf16 (row_inv_rms_f32, rms_norm_from_inv_f32_to_bf16). With peer_flag: every

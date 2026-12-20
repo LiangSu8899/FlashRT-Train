@@ -68,6 +68,8 @@ Update::Update(Rollout& rollout, int64_t chunk, int64_t stride) : rollout_(rollo
   if (const char* how = std::getenv("FRT_TRAIN_LM_BOUNDARY_PREFETCH")) prefetch_on_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_BOUNDARY_MEMORY")) memory_store_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_WRITE_SIDE")) write_side_ = std::string(how) != "0";
+  if (const char* how = std::getenv("FRT_TRAIN_LM_DH_COLUMNS")) dh_columns_ = std::string(how) != "0";
+  if (const char* how = std::getenv("FRT_TRAIN_LM_SPREAD_HALVES")) spread_halves_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_SPAN_MIXER_LAST")) mixer_last_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_DELTA_OVERLAP")) delta_overlap_ = std::string(how) != "0";
   if (const char* how = std::getenv("FRT_TRAIN_LM_SPAN_INPUT_ASYNC")) input_async_ = std::string(how) != "0";
@@ -355,7 +357,7 @@ Update::~Update() {
     if (static_cast<size_t>(owned->index) < lanes_.size()) {
       Lanes& l = lanes_[static_cast<size_t>(owned->index)];
       if (l.side != nullptr) synchronize_device(owned->device);
-      for (void* e : {l.ready, l.copied, l.finished, l.side_in[0], l.side_in[1], l.side_out[0], l.side_out[1]})
+      for (void* e : {l.ready, l.copied, l.finished, l.summed, l.scattered, l.side_in[0], l.side_in[1], l.side_out[0], l.side_out[1]})
         if (e != nullptr) event_destroy(e);
       stream_destroy(l.side);
       l = Lanes{};
@@ -1168,7 +1170,8 @@ void Update::lanes(int64_t rows) {
       l.h = DeviceBuffer(bf16_rows);
       l.gy = DeviceBuffer(bf16_rows);
       l.dh = DeviceBuffer(f32_rows);
-      l.peer = part.index == 0 && rollout_.parts_.size() > 1 ? DeviceBuffer(f32_rows) : DeviceBuffer();
+      const bool by_columns = dh_columns_ && rollout_.direct_ && kernels::share_columns_fit(H, static_cast<int>(rollout_.parts_.size()));
+      l.peer = part.index == 0 && rollout_.parts_.size() > 1 && !by_columns ? DeviceBuffer(f32_rows) : DeviceBuffer();  // (summed in columns: none)
       const size_t kv = static_cast<size_t>(part.kv_heads * T * hd);
       l.keys = DeviceBuffer(kv * 2);
       l.values = DeviceBuffer(kv * 2);
@@ -1192,6 +1195,8 @@ void Update::lanes(int64_t rows) {
       l.ready = event_create();
       l.copied = event_create();
       l.finished = event_create();
+      l.summed = event_create();
+      l.scattered = event_create();
     }
     if (delta_overlap_ && !plain_delta_ && l.side == nullptr) {
       l.side = stream_create_nonblocking();
@@ -1220,7 +1225,45 @@ void Update::begin_half(const std::string& norm, const float* x, const float* g)
     arena(lead).release(mark);
     event_record(l0.ready);
   }
-  for (size_t p = 1; p < lanes_.size(); ++p) {
+  const size_t P = lanes_.size();
+  if (P > 2 && spread_halves_ && rollout_.direct_) {
+    // the rows in P pieces: piece p to share p from the first share, then every share the other pieces from their keepers
+    auto piece = [&](size_t q) {
+      const size_t row = static_cast<size_t>(H) * 2, first = static_cast<size_t>(T) * q / P, last = static_cast<size_t>(T) * (q + 1) / P;
+      return std::make_pair(first * row, (last - first) * row);
+    };
+    for (size_t p = 1; p < P; ++p) {
+      Part& part = *rollout_.parts_[p];
+      Lanes& l = lanes_[p];
+      DeviceScope scope(part.device);
+      stream_wait_event(l0.ready);  // h and gy are computed, and the last half's dh of this share was taken
+      for (DeviceBuffer* b : {&l.h, &l.gy}) {
+        const DeviceBuffer& from = b == &l.h ? l0.h : l0.gy;
+        const auto [at, bytes] = piece(p);
+        copy_peer_async(static_cast<char*>(b->data()) + at, part.device, static_cast<const char*>(from.data()) + at, lead.device, bytes);
+      }
+      event_record(l.scattered);
+    }
+    for (size_t p = 1; p < P; ++p) {
+      Part& part = *rollout_.parts_[p];
+      Lanes& l = lanes_[p];
+      DeviceScope scope(part.device);
+      for (size_t q = 0; q < P; ++q) {
+        if (q == p) continue;
+        if (q != 0) stream_wait_event(lanes_[q].scattered);
+        const Lanes& keeper = lanes_[q];
+        const int keeper_device = rollout_.parts_[q]->device;
+        for (DeviceBuffer* b : {&l.h, &l.gy}) {
+          const DeviceBuffer& from = b == &l.h ? keeper.h : keeper.gy;
+          const auto [at, bytes] = piece(q);
+          copy_peer_async(static_cast<char*>(b->data()) + at, part.device, static_cast<const char*>(from.data()) + at, keeper_device, bytes);
+        }
+      }
+      event_record(l.copied);
+    }
+    return;
+  }
+  for (size_t p = 1; p < P; ++p) {
     Part& part = *rollout_.parts_[p];
     Lanes& l = lanes_[p];
     DeviceScope scope(part.device);
@@ -1239,13 +1282,35 @@ void Update::end_half(const std::string& norm, const float* x, const float* g_th
     DeviceScope scope(rollout_.parts_[p]->device);
     event_record(lanes_[p].finished);
   }
-  DeviceScope scope(lead.device);
   float* dh = static_cast<float*>(lanes_[0].dh.data());
-  for (size_t p = 1; p < lanes_.size(); ++p) {
-    stream_wait_event(lanes_[p].finished);
-    copy_peer_async(lanes_[0].peer.data(), lead.device, lanes_[p].dh.data(), rollout_.parts_[p]->device, lanes_[0].peer.nbytes());
-    kernels::add_f32(dh, static_cast<const float*>(lanes_[0].peer.data()), dh, T * H);
+  const size_t P = lanes_.size();
+  if (P > 1 && dh_columns_ && rollout_.direct_ && kernels::share_columns_fit(H, static_cast<int>(P))) {
+    // every share sums its columns of the shares' dh into the first share's, in share order, once every dh is complete
+    {
+      DeviceScope scope(lead.device);
+      event_record(lanes_[0].finished);
+    }
+    kernels::ShareTerms t;
+    t.terms = static_cast<int>(P);
+    for (size_t p = 0; p < P; ++p) t.term[p] = static_cast<const float*>(lanes_[p].dh.data());
+    for (size_t q = 0; q < P; ++q) {
+      DeviceScope scope(rollout_.parts_[q]->device);
+      for (size_t p = 0; p < P; ++p)
+        if (p != q) stream_wait_event(lanes_[p].finished);
+      kernels::sum_columns_f32(t, static_cast<int>(q), dh, T, H);
+      event_record(lanes_[q].summed);
+    }
+    DeviceScope scope(lead.device);
+    for (size_t q = 1; q < P; ++q) stream_wait_event(lanes_[q].summed);
+  } else {
+    DeviceScope scope(lead.device);
+    for (size_t p = 1; p < P; ++p) {
+      stream_wait_event(lanes_[p].finished);
+      copy_peer_async(lanes_[0].peer.data(), lead.device, lanes_[p].dh.data(), rollout_.parts_[p]->device, lanes_[0].peer.nbytes());
+      kernels::add_f32(dh, static_cast<const float*>(lanes_[0].peer.data()), dh, T * H);
+    }
   }
+  DeviceScope scope(lead.device);
   // the next half's h and gy go out behind this event: the shares' dh have been read by then
   // (begin_half records lanes_[0].ready after this point on the same stream)
   const size_t mark = arena(lead).mark();

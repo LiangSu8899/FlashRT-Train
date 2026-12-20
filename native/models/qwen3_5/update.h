@@ -190,6 +190,8 @@ class Update {
     void* ready = nullptr;     // the first share: h and gy are computed / another share's dh is taken
     void* copied = nullptr;    // a share: its copies of h and gy are made
     void* finished = nullptr;  // a share: its calls of the half are done (dh is complete)
+    void* summed = nullptr;    // a share: its columns of the shares' dh are summed into the first share's (by columns)
+    void* scattered = nullptr; // a share: its piece of the rows of h and gy is copied from the first share (spread)
   };
   void lanes(int64_t rows);  // for a trajectory of `rows` rows
   // A trajectory of another length: the arrays sized by the last one's rows (the lanes', the kept and taken Gated
@@ -323,6 +325,8 @@ class Update {
     void* ready = nullptr;
   };
   bool write_side_ = bundle::kWriteSideStream;  // FRT_TRAIN_LM_WRITE_SIDE
+  bool dh_columns_ = bundle::kDhColumns;        // FRT_TRAIN_LM_DH_COLUMNS
+  bool spread_halves_ = bundle::kSpreadHalves;   // FRT_TRAIN_LM_SPREAD_HALVES
   void* write_stream_ = nullptr;
   struct Write {
     size_t stage;

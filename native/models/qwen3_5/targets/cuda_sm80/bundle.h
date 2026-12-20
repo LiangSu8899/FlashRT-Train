@@ -62,6 +62,14 @@ inline constexpr int kMemoryWriters = 8;
 // speed: the forward's kept rows copied to a device stage on the compute stream and to the host on a stream beside it
 // (the device-to-host copies no longer between the forward's kernels; FRT_TRAIN_LM_WRITE_SIDE=0)
 inline constexpr bool kWriteSideStream = true;
+// speed: a half's dh summed over the shares in columns (each share its columns of every share's dh, into the first
+// share's: the same adds, a quarter of the bytes into the first share with four), where the shares exchange directly
+// (FRT_TRAIN_LM_DH_COLUMNS=0: every share's dh copied to the first and added there)
+inline constexpr bool kDhColumns = true;
+// speed: with more than two shares a half's h and gy go out from the first share a piece of the rows to each other
+// share, which then copy the other pieces from each other (the first share sends them about once and a half instead
+// of once a share; FRT_TRAIN_LM_SPREAD_HALVES=0: every share copies all of them from the first)
+inline constexpr bool kSpreadHalves = true;
 inline constexpr bool kInputAsync = false;               // a span's input copied to the device beside its calls (FRT_TRAIN_LM_SPAN_INPUT_ASYNC)
 inline constexpr bool kMixerLast = true;                 // a span's last layer computed again through its mixer half only (FRT_TRAIN_LM_SPAN_MIXER_LAST)
 inline constexpr bool kSpanTake = true;                  // a span's Gated DeltaNet layers' states and rows taken for their backward (FRT_TRAIN_LM_SPAN_TAKE)

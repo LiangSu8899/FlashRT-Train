@@ -242,7 +242,9 @@ result; the bytes across the devices are fewer (with four shares, 22.5 KB a row
 instead of 60). On the A800 with four shares, an exchange of 4 / 32 / 64 rows
 costs 2.5 / 4.5 / 25 us in columns against 9 / 34 / 69 read whole
 (`benchmarks/native/bench_share_exchange`); a decode step of eight streams at
-20k rows of context went from 23.1 to 20.7 ms.
+20k rows of context went from 23.1 to 20.7 ms. The backward sums a half's input
+adjoint over the shares the same way: each share adds its columns of every
+share's array, in share order, into the first share's.
 
 ## Checks
 

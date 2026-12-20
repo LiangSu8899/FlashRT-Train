@@ -494,6 +494,26 @@ __global__ void sum_columns_kernel(ShareTerms t, int share, uint16_t* y, int64_t
   *reinterpret_cast<uint2*>(y + at) = packed;
 }
 
+// A share's columns of the terms' fp32 sum, left to right, into out (4 columns a thread).
+__global__ void sum_columns_f32_kernel(ShareTerms t, int share, float* out, int64_t rows, int dim) {
+  const int quads = dim / t.terms / 4;
+  const int64_t i = (static_cast<int64_t>(blockIdx.y) * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= rows * quads) return;
+  const int64_t at = (i / quads) * dim + static_cast<int64_t>(share) * quads * 4 + (i % quads) * 4;
+  float4 v = *reinterpret_cast<const float4*>(t.term[0] + at);
+#pragma unroll
+  for (int k = 1; k < kMaxShares; ++k) {
+    if (k < t.terms) {
+      const float4 u = *reinterpret_cast<const float4*>(t.term[k] + at);
+      v.x = __fadd_rn(v.x, u.x);
+      v.y = __fadd_rn(v.y, u.y);
+      v.z = __fadd_rn(v.z, u.z);
+      v.w = __fadd_rn(v.w, u.w);
+    }
+  }
+  *reinterpret_cast<float4*>(out + at) = v;
+}
+
 // Every share's columns into y: 8 columns a thread, each from the share that summed them.
 __global__ void gather_columns_kernel(ShareTerms t, uint16_t* y, int64_t rows, int dim) {
   marks_then_waits(t);
@@ -878,6 +898,16 @@ void sum_columns_to_bf16(const ShareTerms& t, int share, uint16_t* y, int64_t ro
   if (reinterpret_cast<uintptr_t>(y) % 8 != 0) throw std::runtime_error("sum_columns_to_bf16: y is written by 8 bytes: unaligned base");
   sum_columns_kernel<<<grid_for(rows * (dim / t.terms / 4)), kThreads, 0, static_cast<cudaStream_t>(compute_stream())>>>(t, share, y, rows, static_cast<int>(dim));
   check_launch("sum_columns_to_bf16");
+}
+
+void sum_columns_f32(const ShareTerms& t, int share, float* out, int64_t rows, int64_t dim) {
+  if (rows <= 0) return;
+  if (!share_columns_fit(dim, t.terms) || share < 0 || share >= t.terms) throw std::runtime_error("sum_columns_f32: the row does not cut in the shares' columns");
+  for (int k = 0; k < t.terms; ++k)
+    if (reinterpret_cast<uintptr_t>(t.term[k]) % 16 != 0) throw std::runtime_error("sum_columns_f32: terms are read by 16 bytes: unaligned base");
+  if (reinterpret_cast<uintptr_t>(out) % 16 != 0) throw std::runtime_error("sum_columns_f32: out is written by 16 bytes: unaligned base");
+  sum_columns_f32_kernel<<<grid_for(rows * (dim / t.terms / 4)), kThreads, 0, static_cast<cudaStream_t>(compute_stream())>>>(t, share, out, rows, static_cast<int>(dim));
+  check_launch("sum_columns_f32");
 }
 
 void gather_columns_bf16(const ShareTerms& t, uint16_t* y, int64_t rows, int64_t dim) {
