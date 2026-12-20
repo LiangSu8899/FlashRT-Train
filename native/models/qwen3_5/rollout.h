@@ -467,11 +467,14 @@ class Rollout {
 
  public:
   int64_t step_captures = 0, step_replays = 0, step_refused = 0;  // calls captured as graphs; replayed from one; not capturable
+  double launch_seconds = 0.0;  // the host's time in the graphs' launches (a share's launch after another's)
+  std::array<double, kMaxShares> launch_share_seconds{};
 
  private:
   int sequence_ = 0;
   int64_t columns_from_ = bundle::kShareColumnsFrom;  // FRT_TRAIN_LM_COLUMNS_FROM (two shares; more: columns_from_more_)
   int64_t columns_from_more_ = bundle::kShareColumnsFromMore;
+  bool batch_uploads_ = bundle::kBatchUploads;  // FRT_TRAIN_LM_BATCH_UPLOADS
   static constexpr int64_t kGraphRows = 64;           // the most rows of a call a step's graph takes
   uint16_t* columns_of(Part& part) const;             // the buffer of the call in progress' columns
   bool by_columns_ = false;                          // the call in progress sums across the shares in columns

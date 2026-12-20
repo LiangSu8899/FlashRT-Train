@@ -22,6 +22,8 @@ void CallBuffers::reset() {
     blocks_.push_back(std::move(b));
   }
   for (Block& b : blocks_) b.used = 0;
+  deferring_ = false;
+  pending_block_ = -1;
 }
 
 size_t CallBuffers::place(size_t nbytes) {
@@ -48,9 +50,36 @@ void* CallBuffers::put(const void* host, size_t nbytes) {
   if (nbytes > 0) {
     void* staged = static_cast<char*>(b.host.data()) + at;
     std::memcpy(staged, host, nbytes);
-    copy_host_to_device_async(device, staged, nbytes);
+    if (!deferring_) {
+      copy_host_to_device_async(device, staged, nbytes);
+    } else {
+      const int last = static_cast<int>(blocks_.size()) - 1;
+      if (pending_block_ != last) {  // (a new block: the last one's range goes now)
+        copy_pending();
+        pending_block_ = last;
+        pending_lo_ = at;
+        pending_hi_ = at;
+      }
+      pending_lo_ = std::min(pending_lo_, at);
+      pending_hi_ = std::max(pending_hi_, at + nbytes);
+    }
   }
   return device;
+}
+
+void CallBuffers::copy_pending() {
+  if (pending_block_ < 0) return;
+  Block& b = blocks_[static_cast<size_t>(pending_block_)];
+  if (pending_hi_ > pending_lo_)
+    copy_host_to_device_async(static_cast<char*>(b.device.data()) + pending_lo_, static_cast<char*>(b.host.data()) + pending_lo_, pending_hi_ - pending_lo_);
+  pending_block_ = -1;
+}
+
+void CallBuffers::defer() { deferring_ = true; }
+
+void CallBuffers::flush() {
+  copy_pending();
+  deferring_ = false;
 }
 
 void* CallBuffers::take(size_t nbytes) {

@@ -121,6 +121,7 @@ Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, 
     // calls run without graphs, so the shares are the reading, not the totals)
     if (const char* phases = std::getenv("FRT_TRAIN_LM_TIME_PHASES")) time_phases = std::string(phases) != "0";
     if (const char* from = std::getenv("FRT_TRAIN_LM_COLUMNS_FROM")) columns_from_ = columns_from_more_ = std::max<int64_t>(0, std::atoll(from));
+    if (const char* how = std::getenv("FRT_TRAIN_LM_BATCH_UPLOADS")) batch_uploads_ = std::string(how) != "0";
   }
   if (P >= 2 && where[0] != where[1]) {  // shares on devices of their own (more than two: all of them, checked above)
     bool peers = true;  // without it the driver stages the copies
@@ -202,9 +203,12 @@ Rollout::~Rollout() {
     for (const auto& [seconds, name] : by) std::fprintf(stderr, " %s %.3f (%.1f%%)", name.c_str(), seconds, 100.0 * seconds / total);
     std::fprintf(stderr, "\n");
   }
-  if (step_graphs_on_ && std::getenv("FRT_TRAIN_LM_GRAPH_REPORT") != nullptr)
-    std::fprintf(stderr, "rollout: calls captured as graphs %lld, calls replayed from one %lld, captures given up %lld\n",
-                 static_cast<long long>(step_captures), static_cast<long long>(step_replays), static_cast<long long>(step_refused));
+  if (step_graphs_on_ && std::getenv("FRT_TRAIN_LM_GRAPH_REPORT") != nullptr) {
+    std::fprintf(stderr, "rollout: calls captured as graphs %lld, calls replayed from one %lld, captures given up %lld; the host in their launches %.3f s",
+                 static_cast<long long>(step_captures), static_cast<long long>(step_replays), static_cast<long long>(step_refused), launch_seconds);
+    for (size_t p = 0; p < parts_.size(); ++p) std::fprintf(stderr, " (share %zu launched %.3f s after each launch began, summed)", p, launch_share_seconds[p]);
+    std::fprintf(stderr, "\n");
+  }
   for (auto& part : parts_) {
     int now = 0;
     try {
@@ -820,10 +824,13 @@ bool Rollout::capture_work(StepGraphs& graphs, const std::function<void()>& work
 }
 
 void Rollout::launch_graphs(StepGraphs& graphs) {
+  const auto t0 = std::chrono::steady_clock::now();
   for (auto& part : parts_) {
     DeviceScope scope(part->device);
     graph_launch(graphs.exec[part->index], step_stream_[part->index]);
+    launch_share_seconds[static_cast<size_t>(part->index)] += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   }
+  launch_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   graphs.used = ++step_clock_;
 }
 
@@ -1439,6 +1446,7 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
   each([&](Part& part) {
     CallBuffers& in = async ? part.span_inputs[span_parity_] : part.inputs;
     in.reset();
+    if (batch_uploads_) in.defer();  // the call's small arrays in one copy
     part.slot.ptr = in.put(slot_host_);
     part.row_session.ptr = in.put(row_session);
     part.row_begin.ptr = in.put(row_begin_host_);
@@ -1450,6 +1458,7 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
     part.cache_at.ptr = in.put(cache_at);
     part.cos.ptr = stream ? in.put(cos_wide) : in.put(cos_host);
     part.sin.ptr = stream ? in.put(sin_wide) : in.put(sin_host);
+    if (part.index != 0) in.flush();  // (the first share's goes after the ids below)
     // (a layer's buffers are released when the layer is done)
     const size_t need = call_bytes(part);
     part.arena->release(0);
@@ -1458,7 +1467,9 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
   Part& lead = lead_part();
   {
     DeviceScope scope(lead.device);
-    ids_.ptr = (async ? lead.span_inputs[span_parity_] : lead.inputs).put(ids);
+    CallBuffers& in = async ? lead.span_inputs[span_parity_] : lead.inputs;
+    ids_.ptr = in.put(ids);
+    in.flush();
   }
   lap("call: host arrays and uploads");
 

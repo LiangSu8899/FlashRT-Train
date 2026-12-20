@@ -28,6 +28,11 @@ class CallBuffers {
   }
   // Device memory of the call with nothing in it.
   void* take(size_t nbytes);
+  // Puts from defer() to flush() are staged only and copied by one queued copy at flush() (a copy a block): a call's
+  // small arrays in one transfer instead of one each. The pieces are where they would have been. flush() before any
+  // work that reads them.
+  void defer();
+  void flush();
 
  private:
   struct Block {
@@ -36,7 +41,11 @@ class CallBuffers {
     size_t used = 0;
   };
   size_t place(size_t nbytes);  // the offset of `nbytes` in the last block (a new block when they do not fit)
+  void copy_pending();          // the staged range of the deferred puts' block, by one queued copy
   std::vector<Block> blocks_;
+  bool deferring_ = false;
+  int pending_block_ = -1;  // the block of the deferred puts not copied yet, and their range in it
+  size_t pending_lo_ = 0, pending_hi_ = 0;
 };
 
 }  // namespace flashrt_train
