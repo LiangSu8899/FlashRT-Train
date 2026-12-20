@@ -59,6 +59,9 @@ class Vision {
   // position table are made again when it changes.
   void set_parameter(const std::string& name, const float* host, int64_t first, int64_t n);
   std::vector<float> parameter_host(const std::string& name) const;
+  // Every parameter from `from`, a tower of the same checkpoint on another device (or this one), over the link: the
+  // weights another tower's optimizer step wrote. Complete on return.
+  void copy_parameters_from(const Vision& from);
 
   // Tests: when set, every stage's output of the calls that follow is read back and appended, image after image:
   // [0] the patch embedding (before the position table), [1 + i] block i, on the host.

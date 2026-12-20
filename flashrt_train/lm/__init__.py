@@ -187,6 +187,12 @@ class Decoder:
         a = np.unique(np.asarray(ids, dtype=np.int64))
         _check(self._lib.frt_lm_set_draft_list(self._handle, a.ctypes.data_as(ctypes.c_void_p), ctypes.c_int64(a.size)))
 
+    def copy_weights_from(self, other: "Decoder") -> None:
+        """Every weight from ``other``, a decoder of the same checkpoint, profile and cut on devices of its own (a share's
+        from the same share's, over the link), and the draft list's rows of lm_head again: the weights another decoder's
+        optimizer step wrote (a decoder that samples while another trains). Complete on return; neither in a call."""
+        _check(self._lib.frt_lm_copy_weights(self._handle, other._handle))
+
     def set_draft_window(self, rows: int) -> None:
         """The draft head's attention looks at a session's last ``rows`` keys (0: all): drafts only, not what is generated."""
         _check(self._lib.frt_lm_set_draft_window(self._handle, ctypes.c_int64(rows)))
@@ -547,6 +553,10 @@ class Vision:
             self.close()
         except Exception:
             pass
+
+    def copy_parameters_from(self, other: "Vision") -> None:
+        """Every parameter from ``other``, a tower of the same checkpoint (on another device or this one)."""
+        _check(self._lib.frt_lm_vision_copy_parameters(self._handle, other._handle))
 
     def encode(self, pixels: np.ndarray, grid_thw: np.ndarray) -> np.ndarray:
         """pixels fp32 [patches, inputs], grid_thw [images, 3] = (1, h, w) in patches -> fp32 [rows, hidden]."""

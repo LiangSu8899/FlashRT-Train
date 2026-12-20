@@ -29,6 +29,7 @@ import os
 import threading
 import time
 import uuid
+import zlib
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -151,8 +152,9 @@ def devices_of(spec: str) -> list[list[int]]:
 
 def trajectory_seed(base: int, tag: Any, ordinal: int, restarts: int) -> int:
     """The seed of a trajectory's draws: from the run's seed, the step's tag, the trajectory's place in its step's list
-    and its restarts (splitmix64 of their mix), whatever replica or session runs it."""
-    x = (int(base) * 0x9E3779B97F4A7C15 + (hash(str(tag)) & 0xFFFFFFFF) * 0xBF58476D1CE4E5B9 + ordinal * 0x94D049BB133111EB + restarts) & 0xFFFFFFFFFFFFFFFF
+    and its restarts (splitmix64 of their mix), whatever replica or session runs it, and whatever process (the tag by
+    its text's CRC-32: Python's own hash of a string is salted per process)."""
+    x = (int(base) * 0x9E3779B97F4A7C15 + zlib.crc32(str(tag).encode()) * 0xBF58476D1CE4E5B9 + ordinal * 0x94D049BB133111EB + restarts) & 0xFFFFFFFFFFFFFFFF
     x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
     x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
     return x ^ (x >> 31)
@@ -174,9 +176,11 @@ class Collector:
     when a session is free, over one pool of simulators. A trajectory's draws are seeded by the trajectory
     (trajectory_seed), so the tokens it gets do not depend on the lane or the session that runs it. ``keep_images``: a
     finished trajectory keeps its frames (what an update gives the tower, and a decoder encoded again); its image rows
-    are let go when it ends either way. ``decoder``, ``server``, ``encode`` and ``tower`` are the first lane's."""
+    are let go when it ends either way. ``decoder``, ``server``, ``encode`` and ``tower`` are the first lane's.
+    ``samplers``: the lanes that run trajectories are the first so many (default all); the others are made for an
+    update alone (one session, caches for one trajectory: a trainer of the fixed-version pipeline, train.py)."""
 
-    def __init__(self, a: argparse.Namespace, keep_images: bool = False) -> None:
+    def __init__(self, a: argparse.Namespace, keep_images: bool = False, samplers: Optional[int] = None) -> None:
         self.a = a
         self.keep_images = keep_images
         os.makedirs(a.run, exist_ok=True)
@@ -207,9 +211,14 @@ class Collector:
 
             draft_ids = load_file(a.draft_list)["ids"]
 
+        samples = len(layouts) if samplers is None else samplers
+        if not 1 <= samples <= len(layouts):
+            raise ValueError(f"{samplers} sampling replicas of {len(layouts)}")
+
         def make(index: int, devices: list[int]) -> Lane:
-            decoder = lm.Decoder(a.model, sessions, self.max_len, a.profile, devices if len(devices) > 1 else devices,
-                                 pool_rows=min(a.pool_rows, sessions * self.max_len))
+            trains = index >= samples  # a trainer's decoder: the update's one session, caches for one trajectory
+            decoder = lm.Decoder(a.model, 1 if trains else sessions, self.max_len, a.profile, devices if len(devices) > 1 else devices,
+                                 pool_rows=self.max_len if trains else min(a.pool_rows, sessions * self.max_len))
             if a.vision == "host":  # the family's tower from transformers, for comparisons with the native one
                 from flashrt_train.hosts.transformers.qwen3_5_vision import VisionTower
                 import torch
@@ -253,6 +262,7 @@ class Collector:
                 if isinstance(m, BaseException):
                     raise m
             self.lanes = made
+        self.samplers = self.lanes[:samples]
         first = self.lanes[0]
         self.decoder, self.server, self.encode, self.tower = first.decoder, first.server, first.encode, first.tower
         print(f"{len(self.lanes)} replica(s) ({a.devices}) ready after {time.time() - began:.0f} s", flush=True)
@@ -318,7 +328,8 @@ class Collector:
         arrays = {
             "ids": np.asarray(t.ids, dtype=np.int64), "prompt": np.int64(t.prompt), "mask": np.asarray(t.mask, dtype=np.uint8),
             "log_probs": np.asarray(t.log_probs, dtype=np.float32), "chunk_rewards": np.asarray(t.chunk_rewards, dtype=np.float32),
-            "history": np.asarray(t.history, dtype=np.float64).reshape(len(t.history), -1), "success": np.bool_(t.success),
+            "history": np.asarray(t.history, dtype=np.float64).reshape(len(t.history), -1) if t.history else np.zeros((0, 0)),  # (none: ended before its first action)
+            "success": np.bool_(t.success),
         }
         if t.head_ids:  # of the generated tokens, in order
             arrays["head_ids"] = np.concatenate(t.head_ids)
@@ -460,10 +471,10 @@ class Collector:
                     self.failed.append(e)
 
         try:
-            if len(self.lanes) == 1:
-                self._run(self.lanes[0])
+            if len(self.samplers) == 1:
+                self._run(self.samplers[0])
             else:
-                threads = [threading.Thread(target=run, args=(lane,), name=f"lane{lane.index}") for lane in self.lanes]
+                threads = [threading.Thread(target=run, args=(lane,), name=f"lane{lane.index}") for lane in self.samplers]
                 for t in threads:
                     t.start()
                 for t in threads:
@@ -471,21 +482,21 @@ class Collector:
                 if self.failed:
                     raise self.failed[0]
         except BaseException:
-            for lane in self.lanes:
+            for lane in self.samplers:
                 for t in lane.active:  # what a later collect() must not find running
                     if t.request is not None:
                         lane.server.abort(t.request)
                 lane.active = []
             self.waiting = []
             raise
-        self.outside = {k: sum(lane.outside[k] for lane in self.lanes) for k in ("sim_wait", "idle")}
+        self.outside = {k: sum(lane.outside[k] for lane in self.samplers) for k in ("sim_wait", "idle")}
         return list(self.finished)
 
     def summary(self, finished: list[Trajectory], seconds: float) -> dict[str, Any]:
         by_task: dict[str, list[int]] = {}
         for t in sorted(finished, key=lambda t: t.index):
             by_task.setdefault(t.task, []).append(int(t.success))
-        times = [lane.decoder.times() for lane in self.lanes]
+        times = [lane.decoder.times() for lane in self.samplers]
         summary = {
             "episodes": len(finished), "success": sum(int(t.success) for t in finished), "seconds": round(seconds, 1),
             "by_task": {task: "".join(str(v) for v in values) for task, values in sorted(by_task.items())},

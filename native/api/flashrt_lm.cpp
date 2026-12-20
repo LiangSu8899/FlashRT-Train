@@ -145,6 +145,13 @@ int frt_lm_set_draft_list(frt_lm* lm, const int64_t* ids, int64_t count) {
   });
 }
 
+int frt_lm_copy_weights(frt_lm* to, frt_lm* from) {
+  return guarded([&] {
+    need(to != nullptr && from != nullptr, "frt_lm_copy_weights: null decoder");
+    to->rollout->copy_weights_from(*from->rollout);
+  });
+}
+
 int frt_lm_set_draft_window(frt_lm* lm, int64_t rows) {
   return guarded([&] {
     need(lm != nullptr && rows >= 0, "frt_lm_set_draft_window: null handle or a negative window");
@@ -477,6 +484,13 @@ int frt_lm_vision_get_info(frt_lm_vision* tower, frt_lm_vision_info* info) {
     need(tower != nullptr && info != nullptr, "frt_lm_vision_get_info: null argument");
     const qwen3_5::VisionConfig& c = tower->tower->config();
     *info = frt_lm_vision_info{c.patch, c.temporal, c.merge, c.channels, c.out_hidden};
+  });
+}
+
+int frt_lm_vision_copy_parameters(frt_lm_vision* to, frt_lm_vision* from) {
+  return guarded([&] {
+    need(to != nullptr && from != nullptr, "frt_lm_vision_copy_parameters: null tower");
+    to->tower->copy_parameters_from(*from->tower);
   });
 }
 

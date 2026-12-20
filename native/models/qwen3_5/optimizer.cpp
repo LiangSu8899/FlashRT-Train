@@ -52,16 +52,19 @@ void parallel_slices(int64_t n, F&& f, int64_t grain = kGrain) {
   for (auto& th : pool) th.join();
 }
 
+// The sum of squares in fp64 of x[first, last), in order: a piece's (every sum of squares here is of such pieces).
+[[gnu::noinline]] double piece_squares(const float* x, int64_t first, int64_t last) {
+  double s = 0.0;
+  for (int64_t i = first; i < last; ++i) s += static_cast<double>(x[i]) * x[i];
+  return s;
+}
+
 // The sums of squares in fp64 of a host array's pieces of a fixed size (each summed in order), appended to `parts`.
 void square_parts(const float* x, int64_t n, std::vector<double>& parts) {
   const int64_t pieces = (n + kGrain - 1) / kGrain;
   const size_t at = parts.size();
   parts.resize(at + static_cast<size_t>(std::max<int64_t>(pieces, 1)), 0.0);
-  parallel_slices(n, [&](int64_t first, int64_t last) {
-    double s = 0.0;
-    for (int64_t i = first; i < last; ++i) s += static_cast<double>(x[i]) * x[i];
-    parts[at + static_cast<size_t>(first / kGrain)] = s;
-  });
+  parallel_slices(n, [&](int64_t first, int64_t last) { parts[at + static_cast<size_t>(first / kGrain)] = piece_squares(x, first, last); });
 }
 
 // The sum of squares of a host array in fp64: pieces of a fixed size summed in order, the pieces' sums in order
@@ -661,7 +664,7 @@ int64_t Optimizer::replica_of(const Vision& tower) const {
   throw std::runtime_error("optimizer: gradients of a tower that is not one of its replicas'");
 }
 
-void Optimizer::wait_turn(State& s, int64_t at, int64_t replica) {
+void Optimizer::wait_turn(State& s, int64_t at, int64_t replica, bool track) {
   std::unique_lock<std::mutex> lock(mu_);
   std::vector<State*>& mine = turns_held_.at(static_cast<size_t>(replica));
   if (s.held && s.next_place == at && std::find(mine.begin(), mine.end(), &s) != mine.end()) return;  // (its turn, held)
@@ -675,7 +678,7 @@ void Optimizer::wait_turn(State& s, int64_t at, int64_t replica) {
   if (adder_error_) std::rethrow_exception(adder_error_);
   if (aborted_) throw std::runtime_error("optimizer: the step was given up (a replica failed)");
   s.held = true;
-  mine.push_back(&s);
+  if (track) mine.push_back(&s);
 }
 
 void Optimizer::pass_turn(State& s) {
@@ -805,7 +808,7 @@ void Optimizer::take_tower(Vision& tower, int64_t at) {
     if (s.tower_name.empty()) continue;
     const float* g = tower.grad(s.tower_name);
     if (g == nullptr) continue;  // (no piece: the place passes it when it is over)
-    wait_turn(s, at, replica);
+    wait_turn(s, at, replica, false);  // (held here alone: the decoder's settling does not pass it)
     const bool fresh = !s.has_grad;
     if (fresh) {
       std::lock_guard<std::mutex> lock(place_mu_);
@@ -816,8 +819,6 @@ void Optimizer::take_tower(Vision& tower, int64_t at) {
     enqueue(s, fresh, slot_of(replica, -1), g, s.count);
     {
       std::lock_guard<std::mutex> lock(mu_);
-      std::vector<State*>& mine = turns_held_.at(static_cast<size_t>(replica));
-      mine.erase(std::remove(mine.begin(), mine.end(), &s), mine.end());
       pass_turn(s);
     }
     cv_.notify_all();
@@ -1153,6 +1154,15 @@ void Optimizer::step_on_devices(const std::vector<SliceJob>& jobs, double lr, Re
   double* all_sums = static_cast<double*>(host_sums.data());
   int64_t* all_counts = static_cast<int64_t*>(host_counts.data());
   std::vector<std::exception_ptr> failed(devices.size());
+  // the towers' parameters from the masters after every slice is back (FRT_TRAIN_LM_TOWER_AFTER, default 1; 0: a tower
+  // slice's as soon as it is back, its stream synchronized there: the host held a slice at a time, its device's queue
+  // drained, the step's slowest device): the same values written
+  static const bool tower_after = [] {
+    const char* how = std::getenv("FRT_TRAIN_LM_TOWER_AFTER");
+    return how == nullptr || std::string(how) != "0";
+  }();
+  std::vector<double> done_at(devices.size(), 0.0), queued_at(devices.size(), 0.0);  // (the report's: when a device's last slice was back, queued)
+  std::vector<int64_t> moved(devices.size(), 0);                                       // (the report's: elements a device stepped)
   const auto t_start = std::chrono::steady_clock::now();
   std::vector<std::thread> workers;
   for (size_t w = 0; w < devices.size(); ++w) {
@@ -1181,6 +1191,7 @@ void Optimizer::step_on_devices(const std::vector<SliceJob>& jobs, double lr, Re
           const SliceJob& job = jobs[j];
           State& s = *job.s;
           const size_t bytes = static_cast<size_t>(job.n) * 4;
+          moved[w] += job.n;
           float* master = static_cast<float*>(set.master.data());
           float* before = static_cast<float*>(set.before.data());
           float* grad = static_cast<float*>(set.grad.data());
@@ -1229,15 +1240,17 @@ void Optimizer::step_on_devices(const std::vector<SliceJob>& jobs, double lr, Re
           copy_device_to_host_async(s.exp_avg_sq.data() + job.first, set.exp_avg_sq.data(), bytes);
           copy_device_to_host_async(all_sums + j * static_cast<size_t>(pieces_max), d_sums, static_cast<size_t>(pieces) * 8);
           copy_device_to_host_async(all_counts + j * static_cast<size_t>(pieces_max), d_counts, static_cast<size_t>(pieces) * 8);
-          if (!s.tower_name.empty()) {  // every tower's parameter from the master, once it is back
+          if (!s.tower_name.empty() && !tower_after) {  // every tower's parameter from the master, once it is back
             stream_synchronize(set.stream);
             for (Vision* tower : towers_) tower->set_parameter(s.tower_name, s.master.data() + job.first, job.first, job.n);
           }
         }
+        queued_at[w] = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
         for (Set& set : sets) {
           stream_synchronize(set.stream);
           stream_destroy(set.stream);
         }
+        done_at[w] = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
         set_compute_stream(outer);
       } catch (...) {
         failed[w] = std::current_exception();
@@ -1247,6 +1260,10 @@ void Optimizer::step_on_devices(const std::vector<SliceJob>& jobs, double lr, Re
   for (std::thread& t : workers) t.join();
   for (const std::exception_ptr& e : failed)
     if (e) std::rethrow_exception(e);
+  if (tower_after)  // (every slice's stream synchronized by its worker: the masters are back)
+    for (const SliceJob& job : jobs)
+      if (!job.s->tower_name.empty())
+        for (Vision* tower : towers_) tower->set_parameter(job.s->tower_name, job.s->master.data() + job.first, job.first, job.n);
   // the first-order change, in the slices' order and each slice's pieces' (write_back's)
   for (size_t j = 0; j < jobs.size(); ++j) {
     const int64_t pieces = (jobs[j].n + kGrain - 1) / kGrain;
@@ -1262,9 +1279,14 @@ void Optimizer::step_on_devices(const std::vector<SliceJob>& jobs, double lr, Re
       }
     }
   }
-  if (report_)
+  if (report_) {
     std::fprintf(stderr, "optimizer step on %zu devices: %.2f s (%zu slices; the states page-locked in %.2f s)\n", devices.size(),
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count(), jobs.size(), registering);
+    for (size_t w = 0; w < devices.size(); ++w)  // 16 B an element in (master, gradient, moments), 12 out
+      std::fprintf(stderr, "  device %d: %zu slices, %.2f G elements (%.1f GB in, %.1f GB out), queued by %.2f s, done at %.2f s: %.1f GB/s in, %.1f out\n",
+                   devices[w], mine[w].size(), moved[w] / 1e9, moved[w] * 16 / 1e9, moved[w] * 12 / 1e9, queued_at[w], done_at[w],
+                   done_at[w] > 0 ? moved[w] * 16 / 1e9 / done_at[w] : 0.0, done_at[w] > 0 ? moved[w] * 12 / 1e9 / done_at[w] : 0.0);
+  }
 }
 
 Optimizer::Result Optimizer::step(double lr) {
@@ -1283,10 +1305,48 @@ Optimizer::Result Optimizer::step(double lr) {
   room_waits_ = adder_file_bytes_ = 0;
   if (!ordered_) take_tower_gradients();  // (ordered: taken a trajectory at a time)
   const auto t_flushed = Clock::now();
-  // the global norm: a parameter's sum of squares in fp64, the parameters' in their order
+  // the global norm: a parameter's sum of squares in fp64, the parameters' in their order. The pieces of the gradients
+  // in host memory all at once on a pool of threads first (FRT_TRAIN_LM_NORM_THREADS, default 64; 0: a state at a
+  // time, as squares_of): the same pieces, each summed in order, added in the same order, so the same bits
   double squares = 0.0;
-  for (const State& s : states_)
-    if (s.has_grad) squares += squares_of(s);
+  {
+    const char* how = std::getenv("FRT_TRAIN_LM_NORM_THREADS");
+    const int64_t threads = std::min<int64_t>(how != nullptr ? std::atoll(how) : 64, std::max(1u, std::thread::hardware_concurrency()));
+    std::vector<std::vector<double>> parts(states_.size());  // a state's pieces' sums (empty: squares_of at the sum)
+    struct Task {
+      size_t state;
+      int64_t first, last;
+    };
+    std::vector<Task> tasks;
+    if (threads > 0) {
+      for (size_t i = 0; i < states_.size(); ++i) {
+        const State& s = states_[i];
+        if (!s.has_grad || s.on_device.data() != nullptr || s.spilled) continue;
+        const int64_t n = static_cast<int64_t>(s.grad.size()), pieces = (n + kGrain - 1) / kGrain;
+        parts[i].assign(static_cast<size_t>(std::max<int64_t>(pieces, 1)), 0.0);
+        for (int64_t k = 0; k < pieces; ++k) tasks.push_back({i, k * kGrain, std::min(n, (k + 1) * kGrain)});
+      }
+      std::atomic<size_t> next{0};
+      std::vector<std::thread> pool;
+      for (int64_t w = 0; w < std::min<int64_t>(threads, static_cast<int64_t>(tasks.size())); ++w)
+        pool.emplace_back([&] {
+          for (size_t k = next++; k < tasks.size(); k = next++)
+            parts[tasks[k].state][static_cast<size_t>(tasks[k].first / kGrain)] = piece_squares(states_[tasks[k].state].grad.data(), tasks[k].first, tasks[k].last);
+        });
+      for (std::thread& th : pool) th.join();
+    }
+    for (size_t i = 0; i < states_.size(); ++i) {
+      const State& s = states_[i];
+      if (!s.has_grad) continue;
+      if (parts[i].empty()) {
+        squares += squares_of(s);
+      } else {  // (sum_squares: the pieces' sums in order)
+        double total = 0.0;
+        for (const double p : parts[i]) total += p;
+        squares += total;
+      }
+    }
+  }
   r.norm = std::sqrt(squares);
   const auto t_norm = Clock::now();
   double read_busy = 0.0, write_busy = 0.0, in_copies = 0.0, step_out = 0.0, back_busy = 0.0;  // (the report's)
@@ -1469,6 +1529,10 @@ Optimizer::Result Optimizer::step(double lr) {
       DeviceScope scope(rollout_.parts_[static_cast<size_t>(s.holders[0])]->device);
       s.on_device = DeviceBuffer();
     }
+  }
+  {  // the batch's order starts again at place 0 (every place of this step was over)
+    std::lock_guard<std::mutex> lock(mu_);
+    places_over_.clear();
   }
   if (config_.grad_host_bytes > 0) spill_.release();
   if ((report_ || handover_times_) && config_.grad_host_bytes > 0)

@@ -314,6 +314,29 @@ void Vision::set_parameter(const std::string& name, const float* host, int64_t f
   copy_host_to_device(static_cast<float*>(params_.at(name).data()) + first, host, static_cast<size_t>(n) * sizeof(float));
 }
 
+void Vision::copy_parameters_from(const Vision& from) {
+  if (&from == this) return;
+  if (from.params_.size() != params_.size() || from.position_table_.size() != position_table_.size())
+    throw std::runtime_error("vision: copy_parameters_from: a tower of other parameters");
+  for (const auto& [name, buffer] : params_) {
+    const auto it = from.params_.find(name);
+    if (it == from.params_.end() || it->second.nbytes() != buffer.nbytes()) throw std::runtime_error("vision: copy_parameters_from: " + name + " is not the same parameter");
+  }
+  if (from.device_ != device_) enable_peer_access(device_, from.device_);
+  DeviceScope scope(device_);
+  for (auto& [name, buffer] : params_) {
+    const DeviceBuffer& given = from.params_.at(name);
+    if (from.device_ == device_) {
+      copy_device_to_device(buffer.data(), given.data(), buffer.nbytes());
+    } else {
+      copy_peer_async(buffer.data(), device_, given.data(), from.device_, buffer.nbytes());
+    }
+  }
+  stream_synchronize(compute_stream());
+  position_table_ = from.position_table_;
+  tables_.clear();  // made again from the new table when next asked for
+}
+
 std::vector<float> Vision::parameter_host(const std::string& name) const {
   if (name == "pos_embed.weight") return position_table_;
   std::vector<float> out(static_cast<size_t>(count_of(name)));

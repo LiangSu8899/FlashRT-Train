@@ -24,7 +24,14 @@ optimizer's states in files there; --grad-host-bytes: the gradients' budget of h
 files (the step's bits are printed: two runs that differ in the budget alone give the same).
 --replicas N: the update in the batch's order (update_step_ordered) over N decoders of the same model and cut, each with
 its tower, all on the first decoder's device (the devices are not the arithmetic): the step's bits printed are the
-same for every N, one replica being the reference (tools/sandbox/gates.py compares 1 with 3).
+same for every N, one replica being the reference (tools/sandbox/gates.py compares 1 with 3). --steps K (with --replicas):
+K steps in the batch's order on the same samples, each step's bits printed (the order starts again at every step).
+--copy DEVICES (a device for each share, comma-separated): after the step, a new decoder there (and a tower on the
+first) takes the stepped weights with Decoder.copy_weights_from (and Vision.copy_parameters_from), as the loop's
+sampler takes a trainer's; checked:
+  copy    its answers to the pool's prompts (the same seeds) are the stepped decoder's as bits (tokens, log-probabilities,
+          heads), and its tower's rows of the same frames the stepped tower's; a new decoder without the copy answers
+          otherwise (the step changed what the check compares)
 """
 import argparse
 import atexit
@@ -56,6 +63,8 @@ def main() -> int:
     ap.add_argument("--frozen-decoder", action="store_true", help="with --tower: the step moves the tower alone")
     ap.add_argument("--replicas", type=int, default=0, help="the update in the batch's order over so many decoders (0: the update without the order)")
     ap.add_argument("--share-devices", default="", help="the shares' devices, comma-separated (default: all on device 0); the step's bits are the same either way")
+    ap.add_argument("--steps", type=int, default=1, help="with --replicas: so many steps in the batch's order, one after the other, on the same samples")
+    ap.add_argument("--copy", default="", help="a device for each share: a new decoder there takes the stepped weights (Decoder.copy_weights_from), checked against the stepped one")
     a = ap.parse_args()
     if a.share_devices:
         layout = [int(d) for d in a.share_devices.split(",")]
@@ -176,6 +185,10 @@ def main() -> int:
         out = update_mod.update_step_ordered(replicas, opt, samples, a.lr, image_token, chunk=32, stride=2, check=True, pixel_dtype="fp32",
                                              train_tower=tower is not None, **extra)
         print(f"note  the batch's order over {a.replicas} replicas: {out['seconds']}")
+        for k in range(2, a.steps + 1):  # (after the first step the scores are no longer the sampler's: not judged)
+            more = update_mod.update_step_ordered(replicas, opt, samples, a.lr, image_token, chunk=32, stride=2, check=False, pixel_dtype="fp32",
+                                                  train_tower=tower is not None, **extra)
+            print(f"note  step {k}'s bits: norm {more['norm']!r}, predicted {more['predicted']!r}, changed {more['changed']}, loss {more['loss']!r}")
     else:
         out = update_mod.update_step(dec, opt, samples, a.lr, image_token, chunk=32, stride=2, check=True, tower=tower, pixel_dtype="fp32",
                                      train_decoder=not a.frozen_decoder, **extra)
@@ -188,6 +201,45 @@ def main() -> int:
     in_host, in_file = opt.grad_placement()
     print(f"note  the step's bits: norm {out['norm']!r}, predicted {out['predicted']!r}, changed {out['changed']}, loss after {out['loss_after']!r}; "
           f"the gradients {in_host} B in host memory, {in_file} B in the file" + (f", {opt.grad_device_used()} B in device memory" if a.grad_device_bytes else ""))
+    if a.copy:
+        target = [int(d) for d in a.copy.split(",")]
+        if len(target) != a.shares:
+            ap.error("--copy: one device for each share")
+
+        def made():
+            d = lm.Decoder(a.model, 4, 1024, "fp32_stream", target if a.shares > 1 else target)
+            d.set_heads(8)
+            return d, (vision.Tower(a.model, target[0]) if a.tower else None)
+
+        def replies(d) -> list:
+            sv = serve.Server(d, image_token, drafts=0, seed=3)
+            out = []
+            for k, ids in enumerate(prompts):
+                r = sv.submit(ids, 32, (), 1.0, seed=2000 + k)
+                while not r.done:
+                    sv.tick()
+                out.append((list(r.tokens), np.asarray(r.log_probs, dtype=np.float32).view(np.uint32).tobytes(),
+                            np.concatenate(r.head_log_probs).astype(np.float32).view(np.uint32).tobytes()))
+            sv.forget()
+            return out
+
+        server.forget()
+        stepped = replies(dec)
+        copied, copied_tower = made()
+        copied.copy_weights_from(dec)
+        if tower:
+            copied_tower.vision.copy_parameters_from(tower.vision)
+        same = replies(copied) == stepped
+        untouched, _ = made()
+        differ = replies(untouched) != stepped
+        rows_same = True
+        if tower:
+            frames = [np.random.default_rng(9).integers(0, 256, size=(16, 16, 3), dtype=np.uint8) for _ in range(2)]
+            mine = tower.encode(frames, dec.embed_dtype, "fp32")
+            theirs = copied_tower.encode(frames, dec.embed_dtype, "fp32")
+            rows_same = all(np.array_equal(np.asarray(x.embeds).view(np.uint8), np.asarray(y.embeds).view(np.uint8)) for x, y in zip(mine, theirs))
+        expect(same and differ and rows_same, f"copy: a decoder on {target} after copy_weights_from answers as the stepped one ({same}); without the copy it does not "
+                                              f"({differ}); its tower's rows the stepped tower's ({rows_same})")
     if a.frozen_decoder:
         print("note  " + text + " (the tower alone)")
     elif a.lr >= 1e-4:

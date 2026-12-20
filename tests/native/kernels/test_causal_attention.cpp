@@ -2,7 +2,7 @@
 // the GEMM path's rounding points in fp64 (its probabilities and their adjoints rounded to bf16 where it rounds them).
 //   test_causal_attention          the checks (the device's tiles; FRT_TRAIN_ATTENTION_TILES=small: the small ones)
 //   test_causal_attention bench    ms of the forward and the backward of a share's shape (12 query heads on 2 key heads)
-//                                  for 12196, 38283 and 65536 rows
+//                                  for 12196, 38283 and 65536 rows; bench Hq Hk T [T ...]: that shape at those rows
 // Checks, for 1, 77 and 300 rows (row counts past the tiles' edges), 4 query heads on 2 key heads and 6 on 1:
 //   values   out, lse, delta, d_q, d_k, d_v against fp64, rel-L2, printed with the GEMM path's distance beside them
 //            (the bound, 2e-2, catches a wrong term or mask, which gives a distance near 1); lse in absolute terms
@@ -275,9 +275,8 @@ void check(int T, int Hq, int Hk, uint32_t seed) {
                           std::to_string(differ) + " rows differ)");
 }
 
-void bench() {
-  const int Hq = 12, Hk = 2;
-  for (const int T : {12196, 38283, 65536}) {
+void bench(int Hq, int Hk, const std::vector<int>& lengths) {
+  for (const int T : lengths) {
     std::mt19937 rng(7);
     const auto q = random_bf16(static_cast<size_t>(Hq) * T * kD, rng, 1.0f), k = random_bf16(static_cast<size_t>(Hk) * T * kD, rng, 1.0f);
     const auto v = random_bf16(static_cast<size_t>(Hk) * T * kD, rng, 1.0f), d_o = random_bf16(static_cast<size_t>(Hq) * T * kD, rng, 0.05f);
@@ -334,7 +333,13 @@ void bench() {
 
 int main(int argc, char** argv) {
   if (argc > 1 && std::string(argv[1]) == "bench") {
-    bench();
+    if (argc > 4) {
+      std::vector<int> lengths;
+      for (int i = 4; i < argc; ++i) lengths.push_back(std::atoi(argv[i]));
+      bench(std::atoi(argv[2]), std::atoi(argv[3]), lengths);
+    } else {
+      bench(12, 2, {12196, 38283, 65536});
+    }
     return 0;
   }
   for (const int T : {1, 77, 300}) check(T, 4, 2, 11 + static_cast<uint32_t>(T));

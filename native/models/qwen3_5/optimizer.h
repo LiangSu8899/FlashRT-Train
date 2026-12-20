@@ -294,7 +294,9 @@ class Optimizer {
   int64_t slot_of(int64_t replica, int64_t share) const { return replica * slots_per_replica() + (share < 0 ? slots_per_replica() - 1 : share); }
   // waits for the state's turn at place `at` and holds it for the replica (once: the place's later pieces of it come
   // with the turn held); pass_turn() ends the place's turn (under mu_), and the places over without a piece after it
-  void wait_turn(State& s, int64_t at, int64_t replica);
+  // track: the turn goes on the replica's list (passed when its decoder's pieces are settled); a tower's turn does not
+  // (take_tower passes it itself: the tower may run on a thread of its own beside the decoder's)
+  void wait_turn(State& s, int64_t at, int64_t replica, bool track = true);
   void pass_turn(State& s);
   std::vector<std::vector<State*>> turns_held_;  // by replica: the states whose turn it holds
   std::set<int64_t> places_over_;          // the step's places that are over (end_place)

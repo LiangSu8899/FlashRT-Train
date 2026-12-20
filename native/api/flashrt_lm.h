@@ -87,6 +87,10 @@ int frt_lm_fork(frt_lm* lm, int32_t from, int32_t to);
 int frt_lm_set_draft_list(frt_lm* lm, const int64_t* ids, int64_t count);
 /* The draft head's attention looks at the last `rows` keys of a session (0: all of them). */
 int frt_lm_set_draft_window(frt_lm* lm, int64_t rows);
+/* Every weight of `to` from `from`, a decoder of the same checkpoint, profile and cut on devices of its own (a share's
+ * from the same share's), and the draft list's rows of lm_head again: what another decoder's optimizer step wrote.
+ * Complete on return; neither decoder in a call. */
+int frt_lm_copy_weights(frt_lm* to, frt_lm* from);
 
 /* One call of the decoder: the context rows and a step of the streams (either may be empty). stops: tokens that end
  * a stream's turn. The streams' output fields are written and their next / position advanced. */
@@ -210,6 +214,8 @@ typedef struct frt_lm_vision_info {
 int frt_lm_vision_create(const char* model_dir, int32_t device, frt_lm_vision** out);
 void frt_lm_vision_destroy(frt_lm_vision* tower);
 int frt_lm_vision_get_info(frt_lm_vision* tower, frt_lm_vision_info* info);
+/* Every parameter of `to` from `from`, a tower of the same checkpoint (on another device or the same). */
+int frt_lm_vision_copy_parameters(frt_lm_vision* to, frt_lm_vision* from);
 /* `images` single-frame images in the family's processor layout: grid_thw [images][3] = (1, h, w) in patches, pixels
  * fp32 [sum of h * w, channels * temporal * patch * patch] with the patches of a merge block together; out fp32
  * [sum of h * w / merge^2, out_hidden]. An image's rows do not depend on the other images of the call. */

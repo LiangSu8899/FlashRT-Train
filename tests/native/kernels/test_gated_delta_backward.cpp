@@ -3,6 +3,10 @@
 //   test_gated_delta_backward            the checks
 //   test_gated_delta_backward bench      ms of a call of 256 rows of a share's shape (8 key heads, 24 value heads)
 //   test_gated_delta_backward one S E    the same for one form (S 1: staged; E: the history's interval)
+//   test_gated_delta_backward bench VH   the bench with VH value heads (and VH / 3 key heads)
+//   test_gated_delta_backward digest     a hash of every output of the column form, unstaged and staged, for calls of
+//                                        several lengths and value heads: two builds' (another blocking of the
+//                                        columns) the same bits when their lines are
 // Checks, for calls of 1, 5, 70 and 257 rows, from an empty state and from a given one, with and without an adjoint
 // of the state after the call:
 //   history   the column form's state after every row == the plain form's history, as bits; and the state after the
@@ -388,8 +392,31 @@ void norm_check() {
   }
 }
 
-void bench() {
-  const int R = 256, KH = 8, VH = 24;
+// FNV-1a over the outputs' bytes
+uint64_t digest_of(const Outputs& o) {
+  uint64_t h = 1469598103934665603ull;
+  for (const std::vector<float>* v : {&o.d_mixed, &o.d_z, &o.d_b, &o.d_a, &o.d_norm, &o.d_a_log, &o.d_dt_bias, &o.adjoint, &o.history}) {
+    const auto* bytes = reinterpret_cast<const unsigned char*>(v->data());
+    for (size_t i = 0; i < v->size() * sizeof(float); ++i) h = (h ^ bytes[i]) * 1099511628211ull;
+  }
+  return h;
+}
+
+void digest() {
+  uint32_t seed = 101;
+  for (const int vh : {12, 24})
+    for (const int rows : {1, 17, 70, 257})
+      for (const bool initial : {false, true}) {
+        const Inputs in = make(rows, vh / 3, vh, initial, initial, seed++);
+        std::printf("digest %d value heads, %d rows, initial %d: columns %016llx", vh, rows, initial ? 1 : 0,
+                    static_cast<unsigned long long>(digest_of(run(in, false))));
+        for (const int every : {1, 2, 4}) std::printf(", staged every %d %016llx", every, static_cast<unsigned long long>(digest_of(run(in, false, nullptr, 0, true, every))));
+        std::printf("\n");
+      }
+}
+
+void bench(int VH = 24) {
+  const int R = 256, KH = VH / 3;
   const Inputs in = make(R, KH, VH, true, true, 11);
   double plain_ms = 0.0, columns_ms = 0.0;
   run(in, true, &plain_ms, 5);
@@ -411,7 +438,11 @@ void bench() {
 int main(int argc, char** argv) {
   try {
     if (argc > 1 && std::string(argv[1]) == "bench") {
-      bench();
+      bench(argc > 2 ? std::atoi(argv[2]) : 24);
+      return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "digest") {
+      digest();
       return 0;
     }
     if (argc > 3 && std::string(argv[1]) == "one") {  // one <staged 0|1> <every>: one form timed (with FRT_TRAIN_LM_DELTA_TIMING=1, its kernels)

@@ -295,6 +295,41 @@ static bool norm_in_one() {
   return one;
 }
 
+void Rollout::copy_weights_from(Rollout& from) {
+  if (&from == this) return;
+  if (from.parts_.size() != parts_.size() || from.model_dir_ != model_dir_ || from.profile_ != profile_)
+    throw std::runtime_error("lm: copy_weights_from: a decoder of another checkpoint, profile or cut");
+  for (size_t p = 0; p < parts_.size(); ++p) {  // (first every check: nothing copied unless every share matches)
+    const Part& to = *parts_[p];
+    const Part& src = *from.parts_[p];
+    if (to.params.size() != src.params.size()) throw std::runtime_error("lm: copy_weights_from: a share of other parameters");
+    for (const auto& [name, param] : to.params) {
+      const auto it = src.params.find(name);
+      if (it == src.params.end() || it->second.data.nbytes() != param.data.nbytes() || it->second.dtype != param.dtype)
+        throw std::runtime_error("lm: copy_weights_from: " + name + " is not the same parameter");
+    }
+  }
+  for (size_t p = 0; p < parts_.size(); ++p) {
+    Part& to = *parts_[p];
+    const Part& src = *from.parts_[p];
+    if (to.device != src.device) enable_peer_access(to.device, src.device);
+    DeviceScope scope(to.device);
+    for (auto& [name, param] : to.params) {
+      const Param& given = src.params.at(name);
+      if (to.device == src.device) {
+        copy_device_to_device(param.data.data(), given.data.data(), param.data.nbytes());
+      } else {
+        copy_peer_async(param.data.data(), to.device, given.data.data(), src.device, param.data.nbytes());
+      }
+    }
+  }
+  for (const auto& part : parts_) {  // (the copies were queued on each destination's compute stream)
+    DeviceScope scope(part->device);
+    stream_synchronize(compute_stream());
+  }
+  if (!draft_list_host_.empty()) set_draft_list(std::vector<int64_t>(draft_list_host_));
+}
+
 void Rollout::rms_norm(Arena& arena, const uint16_t* x, const uint16_t* weight, uint16_t* out, float eps, int64_t rows, int64_t dim, int64_t out_pitch) {
   if (norm_in_one() && kernels::rms_norm_rows_bf16(x, nullptr, nullptr, weight, out, eps, rows, dim, out_pitch)) return;
   float* inv = static_cast<float*>(arena.alloc(static_cast<size_t>(rows) * 4));

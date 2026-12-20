@@ -122,6 +122,11 @@ class Rollout {
   // name the caches' memory: they are dropped and captured again as calls come. The calls' arenas and the attention's
   // scratch are made small again too (the next calls grow them to their own sizes).
   void resize_pool(int64_t rows);
+  // Every parameter from `from`, a decoder of the same checkpoint, profile and cut on devices of its own (a share's
+  // from the same share's, over the link), then what holds copies of them (the draft list's rows of lm_head): the
+  // weights another decoder's optimizer step wrote, given to this one (a decoder that samples while another trains).
+  // The parameters keep their addresses, so the calls' graphs stay. Complete on return; neither decoder in a call.
+  void copy_weights_from(Rollout& from);
   ~Rollout();
   int64_t shares() const { return static_cast<int64_t>(parts_.size()); }
 
