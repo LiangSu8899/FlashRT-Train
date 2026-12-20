@@ -20,6 +20,12 @@ inline constexpr int64_t kGemmMinReferenceRows = 32;         // under a referenc
 inline constexpr int64_t kGemmProductReferenceRows = 256;    // the strided-batch products' reference rows (FRT_TRAIN_GEMM_PRODUCT_REFERENCE_ROWS)
 inline constexpr int64_t kGemmReferenceRows = 2048;          // the fixed reference, where a call has no unit or the width is 0
 inline constexpr int64_t kGemmReferenceBatch = 8;            // and its batch, for the batched products
+// Speed, the same bits: a pinned linear (or a product computing rows) of at most so many rows, whose pinned algorithm
+// sums as split-K 1 does, may run kernels::few_rows_linear_bf16 instead: its plan's first call finds the kernel's order
+// that gives the pinned algorithm's bytes and keeps the faster of the two by time (core/blas.h; FRT_TRAIN_GEMM_FEW_ROWS,
+// 0: off). On the A800 the kernel wins up to 16 rows on the fp32-output products and the head (a four-share decode step
+// of one stream 17.05 -> 16.50 ms); at 32 rows and more the library's held its own in the step.
+inline constexpr int64_t kGemmFewRows = 16;
 
 // ---- kernels whose launch reads the device ----
 // Speed only, the same bits: these kernels pick their block shape from the device's multiprocessor count and the

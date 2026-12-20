@@ -1,5 +1,7 @@
 #include "core/blas.h"
 
+#include "kernels/kernels.h"
+
 #include <cublasLt.h>
 #include <cuda_runtime_api.h>
 
@@ -7,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -40,6 +43,10 @@ struct Blas::Plan {
   // same sums (Blas::set_same_sums): the family's reference algorithm, and whether the plan's first call is to come
   cublasLtMatmulAlgo_t reference{};
   bool verify = false;
+  // few rows (Blas::set_few_rows): 0 the first call is to come, 1 the kernel's, -1 the library's
+  int few = 0;
+  int few_order = 0;  // the kernel's order of sums that gives the pinned algorithm's bytes
+  int few_shape = 0;  // its launch shape, the fastest timed at the first call
   // the call's shape in cuBLAS's column-major terms, for the check of the first rows
   int dtype_code = 0;
   int64_t second_rows = 0, out_rows = 0, out_cols = 0, second_ld = 0, out_ld = 0;
@@ -110,6 +117,10 @@ Blas::Blas(size_t workspace_bytes) : selection_workspace_bytes_(workspace_bytes)
     }
   }
   if (const char* log = std::getenv("FRT_TRAIN_GEMM_ALGO_LOG")) autotune_log_ = std::atoi(log) != 0;
+  if (const char* rows = std::getenv("FRT_TRAIN_GEMM_FEW_ROWS")) {
+    few_rows_ = std::atoll(rows);
+    if (few_rows_ < 0) throw std::runtime_error("FRT_TRAIN_GEMM_FEW_ROWS must not be negative");
+  }
   if (const char* width = std::getenv("FRT_TRAIN_GEMM_REFERENCE_WIDTH")) {
     reference_width_ = std::atoll(width);
     if (reference_width_ < 0) throw std::runtime_error("FRT_TRAIN_GEMM_REFERENCE_WIDTH must not be negative");
@@ -379,6 +390,105 @@ void Blas::verify_same_sums(Plan& p, const void* first, const void* second, void
   }
 }
 
+bool Blas::few_rows_call(Plan& p, const void* weight, const void* x, void* y, int64_t rows, int64_t in, int64_t out, bool f32_out) {
+  if (few_rows_ <= 0 || rows > few_rows_ || !invariant_ || p.few < 0 || p.verify) return false;
+  if ((reinterpret_cast<uintptr_t>(weight) | reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(y)) % 16 != 0) return false;
+  if (p.few == 1) {
+    kernels::few_rows_linear_bf16(static_cast<const uint16_t*>(x), static_cast<const uint16_t*>(weight), y, rows, in, out, f32_out, p.few_order, p.few_shape);
+    return true;
+  }
+  // the first call: the shape and the pinned algorithm's sums, then the bytes
+  if (!kernels::few_rows_linear_fits(rows, in, out) || algo_attribute(p.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM) > 1) {
+    p.few = -1;
+    return false;
+  }
+  cudaStream_t stream = static_cast<cudaStream_t>(compute_stream());
+  cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess || capture != cudaStreamCaptureStatusNone) return false;  // (checked at a later call)
+  const size_t bytes = static_cast<size_t>(rows * out) * (f32_out ? 4 : 2);
+  DeviceBuffer scratch(bytes);
+  const float alpha = 1.0f, beta = 0.0f;
+  check_cublas(cublasLtMatmul(handle_, p.desc, &alpha, weight, p.first, x, p.second, &beta, scratch.data(), p.out, scratch.data(), p.out, &p.algo,
+                              workspace_.data(), workspace_.nbytes(), stream),
+               "cublasLtMatmul (few rows, the pinned algorithm)");
+  std::vector<uint8_t> got(bytes), want(bytes);
+  if (cudaStreamSynchronize(stream) != cudaSuccess || cudaMemcpy(want.data(), scratch.data(), bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
+    throw std::runtime_error("Blas: the few rows check's copies failed");
+  for (int order = 0; order < kernels::kFewRowsOrders; ++order) {  // the kernel in each order of sums, the first that gives the same bytes
+    kernels::few_rows_linear_bf16(static_cast<const uint16_t*>(x), static_cast<const uint16_t*>(weight), y, rows, in, out, f32_out, order);
+    if (cudaStreamSynchronize(stream) != cudaSuccess || cudaMemcpy(got.data(), y, bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
+      throw std::runtime_error("Blas: the few rows check's copies failed");
+    if (std::memcmp(got.data(), want.data(), bytes) != 0) continue;
+    // the same bits: the faster of the library and the kernel's launch shapes, each timed with the cache emptied before
+    // (a decode step reads every weight from memory), and kept for the plan; y holds the kernel's output, the same bytes
+    DeviceBuffer flush(size_t{96} << 20);
+    void* start = nullptr;
+    void* end = nullptr;
+    check_cuda(cudaEventCreate(reinterpret_cast<cudaEvent_t*>(&start)), "cudaEventCreate");
+    check_cuda(cudaEventCreate(reinterpret_cast<cudaEvent_t*>(&end)), "cudaEventCreate");
+    auto time_us = [&](const std::function<void()>& call) {
+      double total = 0.0;
+      for (int rep = 0; rep < 6; ++rep) {
+        check_cuda(cudaMemsetAsync(flush.data(), rep, flush.nbytes(), stream), "cudaMemsetAsync (few rows, the cache emptied)");
+        check_cuda(cudaEventRecord(static_cast<cudaEvent_t>(start), stream), "cudaEventRecord");
+        call();
+        check_cuda(cudaEventRecord(static_cast<cudaEvent_t>(end), stream), "cudaEventRecord");
+        check_cuda(cudaEventSynchronize(static_cast<cudaEvent_t>(end)), "cudaEventSynchronize");
+        float ms = 0.0f;
+        check_cuda(cudaEventElapsedTime(&ms, static_cast<cudaEvent_t>(start), static_cast<cudaEvent_t>(end)), "cudaEventElapsedTime");
+        if (rep > 0) total += ms * 1000.0;  // (the first a warm-up)
+      }
+      return total / 5;
+    };
+    const double library = time_us([&] {
+      check_cublas(cublasLtMatmul(handle_, p.desc, &alpha, weight, p.first, x, p.second, &beta, scratch.data(), p.out, scratch.data(), p.out, &p.algo,
+                                  workspace_.data(), workspace_.nbytes(), stream),
+                   "cublasLtMatmul (few rows, timed)");
+    });
+    double best = library;
+    int best_shape = -1;
+    const char* forced = std::getenv("FRT_TRAIN_GEMM_FEW_SHAPE");
+    for (int shape = 0; shape < kernels::kFewRowsShapes; ++shape) {
+      if (order == 0 && shape >= 4) continue;
+      if (forced != nullptr && std::atoi(forced) != shape) continue;
+      double t = 0.0;
+      try {
+        t = time_us([&] {
+          kernels::few_rows_linear_bf16(static_cast<const uint16_t*>(x), static_cast<const uint16_t*>(weight), y, rows, in, out, f32_out, order, shape);
+        });
+      } catch (const kernels::FewRowsShapeDoesNotFit&) {
+        continue;
+      }
+      if (t < best || forced != nullptr) best = t, best_shape = shape;
+    }
+    cudaEventDestroy(static_cast<cudaEvent_t>(start));
+    cudaEventDestroy(static_cast<cudaEvent_t>(end));
+    if (best_shape < 0) {
+      p.few = -1;
+      check_cuda(cudaMemcpyAsync(y, scratch.data(), bytes, cudaMemcpyDeviceToDevice, stream), "cudaMemcpyAsync (few rows, the library's)");
+      check_cuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize");
+    } else {
+      p.few = 1;
+      p.few_order = order;
+      p.few_shape = best_shape;
+      kernels::few_rows_linear_bf16(static_cast<const uint16_t*>(x), static_cast<const uint16_t*>(weight), y, rows, in, out, f32_out, order, best_shape);
+      check_cuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize");
+    }
+    if (autotune_log_)
+      std::fprintf(stderr, "frt gemm few rows: %lld rows, %lld -> %lld%s: the kernel's bits in order %d are the pinned algorithm's (%s); library %.1f us, %s\n",
+                   static_cast<long long>(rows), static_cast<long long>(in), static_cast<long long>(out), f32_out ? " f32" : "", order, describe_algo(p.algo).c_str(),
+                   library, best_shape < 0 ? "the library kept" : ("the kernel's shape " + std::to_string(best_shape) + " " + std::to_string(best) + " us").c_str());
+    return true;
+  }
+  p.few = -1;
+  if (autotune_log_)
+    std::fprintf(stderr, "frt gemm few rows: %lld rows, %lld -> %lld%s: the kernel's bits are not the pinned algorithm's (%s); the library's kept\n",
+                 static_cast<long long>(rows), static_cast<long long>(in), static_cast<long long>(out), f32_out ? " f32" : "", describe_algo(p.algo).c_str());
+  check_cuda(cudaMemcpyAsync(y, scratch.data(), bytes, cudaMemcpyDeviceToDevice, stream), "cudaMemcpyAsync (few rows, the library's)");
+  check_cuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize");  // (the scratch goes)
+  return true;
+}
+
 Blas::Plan& Blas::plan(const PlanKey& key) {
   // a plan belongs to its call shape and, under a reference width, to its rows per sample: one shape can be two row
   // structures (r rows of one sample each, or one sample's r rows), and they are different families
@@ -531,6 +641,7 @@ void Blas::linear(DType dtype, const void* x, const void* weight, const void* bi
   }
   const float alpha = 1.0f, beta = 0.0f;
   tuned(p, weight, x, y, &alpha, &beta);
+  if (bias == nullptr && dtype == DType::BF16 && few_rows_call(p, weight, x, y, n, in_features, out_features, false)) return;
   if (p.verify) return verify_same_sums(p, weight, x, y, &alpha, &beta);
   check_cublas(cublasLtMatmul(handle_, p.desc, &alpha, weight, p.first, x, p.second, &beta, y, p.out, y, p.out, &p.algo,
                               workspace_.data(), workspace_.nbytes(), static_cast<cudaStream_t>(compute_stream())),
@@ -581,6 +692,10 @@ void Blas::product(int kind, DType dtype, DType out_dtype, bool transpose_a, con
   Plan& p = plan({kind, dtype_code, transpose_b, transpose_a, b_cols, b_rows, a_cols, a_rows, n, m, batch, false, b_pitch, a_pitch,
                   c_pitch, b_stride, a_stride, c_stride});
   tuned(p, b, a, c, &alpha, &beta);
+  // y = x w^T of one batch, packed: a row of y from a row of x (the rollout's products kept as fp32 sums)
+  if (kind == kProduct && batch == 1 && !transpose_a && transpose_b && dtype == DType::BF16 && alpha == 1.0f && beta == 0.0f && a_pitch == a_cols &&
+      b_pitch == b_cols && c_pitch == n && few_rows_call(p, b, a, c, m, k, n, out_dtype == DType::F32))
+    return;
   if (p.verify) return verify_same_sums(p, b, a, c, &alpha, &beta);
   check_cublas(cublasLtMatmul(handle_, p.desc, &alpha, b, p.first, a, p.second, &beta, c, p.out, c, p.out, &p.algo,
                               workspace_.data(), workspace_.nbytes(), static_cast<cudaStream_t>(compute_stream())),

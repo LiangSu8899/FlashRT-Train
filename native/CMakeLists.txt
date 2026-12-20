@@ -83,6 +83,7 @@ add_library(flashrt_train_native STATIC
   kernels/paged_attention.cu
   kernels/gated_delta.cu
   kernels/stream_linear.cu
+  kernels/few_rows_linear.cu
   kernels/decoder_rows.cu
   kernels/rows_f32.cu
   kernels/rows_f32_backward.cu

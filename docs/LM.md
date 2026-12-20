@@ -44,7 +44,13 @@ ranked algorithms for its own shape when that algorithm sums along the inner
 dimension as the pinned one does (the same split, reduction and inner tile); the
 plan's first call checks it against the pinned algorithm's bits and keeps the
 pinned one where they differ. A row's bits follow the order of its sums, not the
-tile of outputs a block computes.
+tile of outputs a block computes. A call of few rows (the decode's) may run the
+engine's own product instead (`kernels::few_rows_linear_bf16`), which sums in
+the order of the pinned algorithm when that algorithm is of split-K 1: one
+accumulator along the inner dimension in chunks of 16, or two when the
+algorithm slices it over two warps (each the first or the second half of every
+tile of 64). The plan's first call finds the order that gives the pinned
+algorithm's bytes and keeps the faster of the two by time.
 
 A model can be cut in two or four shares, one per device (heads, the MLP's
 width and the vocabulary divided among them; four need head counts that divide
@@ -259,6 +265,7 @@ share's array, in share order, into the first share's.
 | `tests/native/kernels/test_paged_attention` | the rollout's attention against fp64; a sequence alone against a batch, verify against decode, other physical blocks, every block shape and chunk order, as bits; `bench` times a launch after a second of warm-up launches |
 | `tests/native/kernels/test_causal_attention` | the update's fused attention against fp64, beside the GEMM path's rounding points; the same call twice, every loop form against the default, a query block in two parts, as bits |
 | `tests/native/kernels/test_same_sums` | long calls under same sums against the pinned algorithm's bits; the control without the first call's check, which differs |
+| `tests/native/kernels/test_few_rows_linear` | the few-rows product in each order of sums against the pinned algorithm's bytes at 1 .. 64 rows (operands of a wide range of magnitudes), every launch shape, Blas with it on against off; the control with the inner dimension reversed; `bench` times the launch shapes against the pinned algorithm |
 | `benchmarks/native/probe_lm_reference_bits`, `bench_lm_reference` | which of cuBLASLt's algorithms give a pinned product's bits on this device, and what each reference row count costs at the update's call sizes |
 
 ## On another hardware class

@@ -110,6 +110,15 @@ class Blas {
   enum class SameSums { kChecked, kAnySums, kUnchecked };
   void set_same_sums(int64_t from_rows, SameSums control = SameSums::kChecked);
   int64_t same_sums_from() const { return same_sums_from_; }
+  // Few rows (with invariance): a call of at most `rows` rows that computes its rows from rows (a linear without bias,
+  // or a product y = x w^T of one batch, packed, bf16 operands, alpha 1 and beta 0) whose pinned algorithm sums as
+  // split-K 1 does runs kernels::few_rows_linear_bf16, which sums in that order and reads each weight once. The plan's
+  // first call computes the call both ways and keeps the kernel only if the bytes are the same (else the library's,
+  // with a line on stderr under FRT_TRAIN_GEMM_ALGO_LOG); a first call being captured into a graph runs the library's
+  // and leaves the check to a later call. 0: off. The default is the target's (kGemmFewRows; FRT_TRAIN_GEMM_FEW_ROWS).
+  void set_few_rows(int64_t rows) { few_rows_ = rows; }
+  int64_t few_rows() const { return few_rows_; }
+  static constexpr int64_t kFewRows = target::kGemmFewRows;
   static constexpr int64_t kReferenceRows = target::kGemmReferenceRows, kReferenceBatch = target::kGemmReferenceBatch;
   // The reference rows of the strided-batch products (the matmuls with pitches: the language model's and the action
   // expert's attention). Their operators (Q K^T, P V and their gradients) run at very different row counts
@@ -185,6 +194,9 @@ class Blas {
   // A same-sums plan's first call (see set_same_sums), made here: the call with its algorithm, its first rows with the
   // reference's into scratch, compared; the reference's kept (and the call made again with it) when they differ.
   void verify_same_sums(Plan& p, const void* first, const void* second, void* out, const float* alpha, const float* beta);
+  // A call of few rows by the kernel when its plan takes it (see set_few_rows); false: the caller runs the library's.
+  // weight: the plan's first operand, x the second (cuBLAS's order).
+  bool few_rows_call(Plan& p, const void* weight, const void* x, void* y, int64_t rows, int64_t in, int64_t out, bool f32_out);
 
   // The reference algorithm of a plan's operator family (the plan's key with the width fields cleared, and a linear's
   // rows per sample under a reference width).
@@ -201,6 +213,7 @@ class Blas {
   int64_t min_reference_rows_ = kMinReferenceRows;
   int64_t same_sums_from_ = 0;
   SameSums same_sums_control_ = SameSums::kChecked;
+  int64_t few_rows_ = kFewRows;
   struct Family;
   std::map<PlanKey, std::unique_ptr<Family>> families_;
   // The library's workspace. An algorithm is chosen under the size the engine was made with (so a choice does not

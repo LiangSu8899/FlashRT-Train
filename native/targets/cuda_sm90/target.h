@@ -21,6 +21,10 @@ inline constexpr int64_t kGemmMinReferenceRows = 32;         // under a referenc
 inline constexpr int64_t kGemmProductReferenceRows = 256;    // the strided-batch products' reference rows (FRT_TRAIN_GEMM_PRODUCT_REFERENCE_ROWS)
 inline constexpr int64_t kGemmReferenceRows = 2048;          // the fixed reference, where a call has no unit or the width is 0
 inline constexpr int64_t kGemmReferenceBatch = 8;            // and its batch, for the batched products
+// Speed, the same bits: a pinned linear (or a product computing rows) of at most so many rows, whose pinned algorithm
+// sums as split-K 1 does, runs kernels::few_rows_linear_bf16 instead, once its plan's first call has given the pinned
+// algorithm's bytes (core/blas.h; FRT_TRAIN_GEMM_FEW_ROWS, 0: off; not timed on this class: off).
+inline constexpr int64_t kGemmFewRows = 0;
 
 // ---- kernels whose launch reads the device ----
 // Speed only, the same bits: these kernels pick their block shape from the device's multiprocessor count and the

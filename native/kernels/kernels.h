@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 
 #include "core/tensor.h"
@@ -367,6 +368,24 @@ void gather_rows_index(void* dst, int64_t dst_len, const void* src, int64_t src_
 void attention_probs_by_rank(const uint16_t* w, const float* l, const int32_t* counts, const int32_t* rank, float* p32, uint16_t* probs, int64_t batch,
                              int64_t rows, int64_t w_pitch, int64_t p32_pitch, int64_t k_pitch, int64_t tail, int64_t tail_col, int64_t dst_rows,
                              int64_t dst_row0);
+// ---- A product of few rows in the order of a pinned cuBLASLt algorithm (few_rows_linear.cu) -------------------------
+// y[rows, out] = x[rows, in] w[out, in]^T, bf16 operands (packed rows), y bf16 (nearest, ties to even) or (f32_out) the
+// fp32 sums: every output summed by mma.sync.m16n8k16 over the inner dimension's chunks of 16 in ascending order, into
+// one fp32 accumulator from +0 (order 0: split-K 1, one warp along the inner dimension) or two whose sum is the result
+// (the inner dimension sliced over two warps, each taking half of every tile of 64: order 1 its first and second
+// halves of 32, order 2 its even and odd chunks of 16); each weight read once. rows at most kFewRowsMax, in a multiple
+// of 64, out of 8; operands 16-byte aligned. shape: the launch's (four or eight warps a block, six or ten tiles in
+// flight; 4..7 with two accumulators over a pair of warps, orders 1 and 2): the same sums, another speed.
+inline constexpr int64_t kFewRowsMax = 64;
+inline constexpr int kFewRowsOrders = 3;
+inline constexpr int kFewRowsShapes = 8;
+bool few_rows_linear_fits(int64_t rows, int64_t in, int64_t out);
+// thrown by few_rows_linear_bf16 when the launch shape's tiles do not fit the device's shared memory at those rows
+struct FewRowsShapeDoesNotFit : std::runtime_error {
+  FewRowsShapeDoesNotFit() : std::runtime_error("few_rows_linear_bf16: the launch shape's tiles do not fit the device's shared memory") {}
+};
+void few_rows_linear_bf16(const uint16_t* x, const uint16_t* w, void* y, int64_t rows, int64_t in, int64_t out, bool f32_out, int order = 0, int shape = 0);
+
 // ---- A linear over a few rows that only reads its weights (stream_linear.cu) -------------------------------------
 // y[rows, out] = x[rows, in] w[out, in]^T: bf16 operands, fp32 accumulation, y bf16 or (f32_out) the fp32 sums.
 // A row's result depends on the row, the weights and `segments` (the cut of `in` whose sums are added in order: part
