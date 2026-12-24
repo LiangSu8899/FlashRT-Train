@@ -1163,6 +1163,10 @@ void Optimizer::step_on_devices(const std::vector<SliceJob>& jobs, double lr, Re
   }();
   std::vector<double> done_at(devices.size(), 0.0), queued_at(devices.size(), 0.0);  // (the report's: when a device's last slice was back, queued)
   std::vector<int64_t> moved(devices.size(), 0);                                       // (the report's: elements a device stepped)
+  // (the report's: a device's seconds in its slices' copies in, kernels, weights to the decoders, copies out, summed over
+  // the two streams, which overlap: what a slow device spends its time in)
+  constexpr int kMarks = 5;
+  std::vector<std::array<double, kMarks - 1>> spent(devices.size(), std::array<double, kMarks - 1>{});
   const auto t_start = std::chrono::steady_clock::now();
   std::vector<std::thread> workers;
   for (size_t w = 0; w < devices.size(); ++w) {
@@ -1184,6 +1188,12 @@ void Optimizer::step_on_devices(const std::vector<SliceJob>& jobs, double lr, Re
           set.sums = DeviceBuffer(static_cast<size_t>(pieces_max) * 8);
           set.counts = DeviceBuffer(static_cast<size_t>(pieces_max) * 8);
         }
+        std::vector<void*> marks;  // (the report's: kMarks a slice, on its stream)
+        const auto mark = [&] {
+          if (!report_) return;
+          marks.push_back(event_timed_create());
+          event_record(marks.back());
+        };
         size_t k = 0;
         for (const size_t j : mine[w]) {
           Set& set = sets[k++ % 2];
@@ -1197,10 +1207,12 @@ void Optimizer::step_on_devices(const std::vector<SliceJob>& jobs, double lr, Re
           float* grad = static_cast<float*>(set.grad.data());
           float* values = static_cast<float*>(set.values.data());
           uint16_t* halves = static_cast<uint16_t*>(set.halves.data());
+          mark();
           copy_host_to_device_async(master, s.master.data() + job.first, bytes);
           copy_host_to_device_async(grad, s.grad.data() + job.first, bytes);
           copy_host_to_device_async(set.exp_avg.data(), s.exp_avg.data() + job.first, bytes);
           copy_host_to_device_async(set.exp_avg_sq.data(), s.exp_avg_sq.data() + job.first, bytes);
+          mark();
           copy_device_to_device(before, master, bytes);
           kernels::adamw_step_foreach(DType::F32, master, grad, set.exp_avg.data(), set.exp_avg_sq.data(), job.n, r.coefficient, lr, config_.beta1, config_.beta2,
                                       config_.eps, config_.weight_decay, s.step);
@@ -1209,11 +1221,13 @@ void Optimizer::step_on_devices(const std::vector<SliceJob>& jobs, double lr, Re
           const int64_t pieces = (job.n + kGrain - 1) / kGrain;
           if (!s.tower_name.empty()) {  // fp32, computed with as it is
             kernels::weights_after_step_f32(before, master, grad, nullptr, nullptr, job.n, false, kGrain, d_sums, d_counts);
+            mark();
           } else {  // the weights computed with, as write_back makes them
             const Param& p0 = rollout_.parts_[static_cast<size_t>(s.holders[0])]->param(s.name);
             const bool bf16 = p0.dtype == DType::BF16;
             const bool rounded = bf16 || rollout_.profile() == Profile::fp32_stream;
             kernels::weights_after_step_f32(before, master, grad, bf16 ? halves : nullptr, values, job.n, rounded, kGrain, d_sums, d_counts);
+            mark();
             for (Rollout* replica : replicas_) {
               for (const int64_t share : s.holders) {
                 auto& part = *replica->parts_[static_cast<size_t>(share)];
@@ -1235,11 +1249,13 @@ void Optimizer::step_on_devices(const std::vector<SliceJob>& jobs, double lr, Re
               }
             }
           }
+          mark();
           copy_device_to_host_async(s.master.data() + job.first, master, bytes);
           copy_device_to_host_async(s.exp_avg.data() + job.first, set.exp_avg.data(), bytes);
           copy_device_to_host_async(s.exp_avg_sq.data() + job.first, set.exp_avg_sq.data(), bytes);
           copy_device_to_host_async(all_sums + j * static_cast<size_t>(pieces_max), d_sums, static_cast<size_t>(pieces) * 8);
           copy_device_to_host_async(all_counts + j * static_cast<size_t>(pieces_max), d_counts, static_cast<size_t>(pieces) * 8);
+          mark();
           if (!s.tower_name.empty() && !tower_after) {  // every tower's parameter from the master, once it is back
             stream_synchronize(set.stream);
             for (Vision* tower : towers_) tower->set_parameter(s.tower_name, s.master.data() + job.first, job.first, job.n);
@@ -1251,6 +1267,9 @@ void Optimizer::step_on_devices(const std::vector<SliceJob>& jobs, double lr, Re
           stream_destroy(set.stream);
         }
         done_at[w] = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+        for (size_t i = 0; i + kMarks <= marks.size(); i += kMarks)
+          for (size_t m = 0; m + 1 < kMarks; ++m) spent[w][m] += event_elapsed_ms(marks[i + m], marks[i + m + 1]) / 1e3;
+        for (void* event : marks) event_destroy(event);
         set_compute_stream(outer);
       } catch (...) {
         failed[w] = std::current_exception();
@@ -1283,9 +1302,9 @@ void Optimizer::step_on_devices(const std::vector<SliceJob>& jobs, double lr, Re
     std::fprintf(stderr, "optimizer step on %zu devices: %.2f s (%zu slices; the states page-locked in %.2f s)\n", devices.size(),
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count(), jobs.size(), registering);
     for (size_t w = 0; w < devices.size(); ++w)  // 16 B an element in (master, gradient, moments), 12 out
-      std::fprintf(stderr, "  device %d: %zu slices, %.2f G elements (%.1f GB in, %.1f GB out), queued by %.2f s, done at %.2f s: %.1f GB/s in, %.1f out\n",
+      std::fprintf(stderr, "  device %d: %zu slices, %.2f G elements (%.1f GB in, %.1f GB out), queued by %.2f s, done at %.2f s: %.1f GB/s in, %.1f out; copies in %.2f, kernels %.2f, weights out %.2f, copies out %.2f s\n",
                    devices[w], mine[w].size(), moved[w] / 1e9, moved[w] * 16 / 1e9, moved[w] * 12 / 1e9, queued_at[w], done_at[w],
-                   done_at[w] > 0 ? moved[w] * 16 / 1e9 / done_at[w] : 0.0, done_at[w] > 0 ? moved[w] * 12 / 1e9 / done_at[w] : 0.0);
+                   done_at[w] > 0 ? moved[w] * 16 / 1e9 / done_at[w] : 0.0, done_at[w] > 0 ? moved[w] * 12 / 1e9 / done_at[w] : 0.0, spent[w][0], spent[w][1], spent[w][2], spent[w][3]);
   }
 }
 

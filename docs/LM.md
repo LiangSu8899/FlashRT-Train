@@ -139,8 +139,10 @@ weight, a trajectory at a time.
   forward's sum order, a chunk's history (the part that reads only its rows and
   its state before) on a second stream while the chunk after it runs its rule.
   The history and the rule run in staged kernels that hold a chunk of rows'
-  inputs in shared memory and keep the history every few rows; the column
-  kernels before them give the same bits and stay behind a switch.
+  inputs in shared memory and keep the history every few rows, the history's
+  with a state column over eight threads (`FRT_TRAIN_LM_HISTORY_EIGHT=0`: over
+  four); the column kernels before them give the same bits and stay behind a
+  switch.
   The attention runs in three fused kernels (the forward of every row
   with its log-sum-exp and the row's sum of the output times its adjoint, then
   the keys' and values' adjoints by key block, the queries' by query block),
@@ -197,10 +199,11 @@ gradients on a device), which run on one replica's devices. The towers'
 parameters are written from their masters once every slice is back
 (`FRT_TRAIN_LM_TOWER_AFTER=0`: a tower slice's as soon as it is back, which held
 its device's queue a slice at a time); `FRT_TRAIN_LM_UPDATE_REPORT` prints each
-device's slices, bytes and finishing time. The global norm sums every state's
-pieces of 4M elements on one pool of host threads (`FRT_TRAIN_LM_NORM_THREADS`,
-default 64; 0: a state at a time), each piece in order and the pieces in order:
-the same bits.
+device's slices, bytes, finishing time and seconds by phase (copies in, kernels,
+weights out, copies out). The global norm sums every state's pieces of 4M
+elements on one pool of host threads (`FRT_TRAIN_LM_NORM_THREADS`, default 64;
+0: a state at a time), each piece in order and the pieces in order: the same
+bits.
 
 The replicas: `add_replica` gives the optimizer another decoder (and its
 tower); every step writes its weights too. In the batch's order (`set_ordered`)

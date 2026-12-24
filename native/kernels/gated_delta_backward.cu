@@ -789,10 +789,10 @@ constexpr int kStateStride = kBlockColumns + 8;  // a staged state's row [k][kSt
 
 // A chunk of rows in shared memory: k' and q' [rows][128], beta and decay [rows], and per row the block's columns'
 // values (bf16; the rule's form also m, d and do).
-template <int kRows, bool kRule>
+template <int kRows, bool kRule, int kBC = kBlockColumns>  // kBC: the block's columns
 struct Chunk {
   static constexpr int kK = 0, kQ = kRows * kDim, kBeta = 2 * kRows * kDim, kDecay = kBeta + kRows, kValues = kDecay + kRows;
-  static constexpr int kM = kValues + kRows * kBlockColumns / 2, kD = kM + kRows * kBlockColumns, kO = kD + kRows * kBlockColumns;
+  static constexpr int kM = kValues + kRows * kBC / 2, kD = kM + kRows * kBC, kO = kD + kRows * kBC;
   static constexpr int kFloats = kRule ? kO + kRows * kBlockColumns : kM;
   // rows t0 .. t0 + n - 1 into s (cp.async; the caller commits)
   __device__ __forceinline__ static void load(float* s, int t0, int n, const uint16_t* qkv, const float* qn, const float* kn, const float* beta, const float* decay,
@@ -809,9 +809,9 @@ struct Chunk {
       cp_async_4(s + kBeta + r, beta + static_cast<int64_t>(t0 + r) * value_heads + h);
       cp_async_4(s + kDecay + r, decay + static_cast<int64_t>(t0 + r) * value_heads + h);
     }
-    for (int p = tid; p < n * (kBlockColumns / 8); p += threads) {  // 8 values a piece
-      const int r = p / (kBlockColumns / 8), piece = p % (kBlockColumns / 8);
-      cp_async_16(s + kValues + r * (kBlockColumns / 2) + piece * 4, qkv + static_cast<int64_t>(t0 + r) * channels + 2 * key_dim + h * kDim + col0 + piece * 8);
+    for (int p = tid; p < n * (kBC / 8); p += threads) {  // 8 values a piece
+      const int r = p / (kBC / 8), piece = p % (kBC / 8);
+      cp_async_16(s + kValues + r * (kBC / 2) + piece * 4, qkv + static_cast<int64_t>(t0 + r) * channels + 2 * key_dim + h * kDim + col0 + piece * 8);
     }
     if (kRule) {
       for (int p = tid; p < n * (kBlockColumns / 4); p += threads) {
@@ -824,7 +824,7 @@ struct Chunk {
     }
   }
   __device__ __forceinline__ static float value(const float* s, int r, int column) {
-    return load_bf16(reinterpret_cast<const uint16_t*>(s + kValues + r * (kBlockColumns / 2))[column]);
+    return load_bf16(reinterpret_cast<const uint16_t*>(s + kValues + r * (kBC / 2))[column]);
   }
 };
 constexpr int kHistoryRows = 16;  // the history's chunk
@@ -885,6 +885,79 @@ __global__ void __launch_bounds__(kBlockColumns * kSplit) history_staged_kernel(
         float* out = history + ((static_cast<int64_t>(h) * rows + (t + 1) / every - 1) * kDim) * kDim;
 #pragma unroll
         for (int i = 0; i < kOwn; ++i) out[(kSplit * i + j) * kDim + v] = e[i];
+      }
+      if (j == 0) {
+        m_out[hv * kDim + v] = memory;
+        d_out[hv * kDim + v] = delta;
+        o_out[hv * kDim + v] = o;
+      }
+    }
+  }
+}
+
+// history_staged_kernel with a column over eight threads (thread j: the elements k = 8 i + j and the sum j alone, the
+// forward's scan_columns_kernel<., ., 8>) and kEightColumns columns a block (eight blocks a head): the same eight sums of
+// a column in the same order, so the same bits, with a head's columns over twice the multiprocessors and half a
+// thread's work a row (the kernel is bound by its floating-point issue: a block a multiprocessor, a warp a scheduler)
+constexpr int kEightColumns = 16, kEightThreads = 8, kEightOwn = kDim / kEightThreads;
+__device__ __forceinline__ float combine_column8(float sum, int lane0) {
+  float p[8];
+#pragma unroll
+  for (int m = 0; m < 8; ++m) p[m] = __shfl_sync(0xffffffffu, sum, lane0 + m);
+  return combine8(p);
+}
+static_assert(kEightColumns * kEightThreads == kBlockColumns * kSplit, "the chunk's loads take the threads the four-thread form has");
+
+__global__ void __launch_bounds__(kEightColumns * kEightThreads) history_eight_kernel(const uint16_t* qkv, const float* qn, const float* kn, const float* beta,
+                                                                                       const float* decay, const float* initial, float* history, float* m_out,
+                                                                                       float* d_out, float* o_out, int rows, int key_heads, int value_heads, int every) {
+  using C = Chunk<kHistoryRows, false, kEightColumns>;
+  __shared__ __align__(16) float staged[2 * C::kFloats];
+  const int h = blockIdx.x, tid = threadIdx.x;
+  const int column = tid / kEightThreads, col0 = blockIdx.y * kEightColumns, v = col0 + column, j = tid % kEightThreads;
+  const int lane0 = (tid & 31) & ~(kEightThreads - 1);
+  const int kh = h / (value_heads / key_heads);
+  float e[kEightOwn];
+#pragma unroll
+  for (int i = 0; i < kEightOwn; ++i) e[i] = initial != nullptr ? initial[(static_cast<int64_t>(h) * kDim + kEightThreads * i + j) * kDim + v] : 0.0f;
+  const int chunks = (rows + kHistoryRows - 1) / kHistoryRows;
+  C::load(staged, 0, min(kHistoryRows, rows), qkv, qn, kn, beta, decay, nullptr, nullptr, nullptr, h, kh, col0, key_heads, value_heads);
+  cp_async_commit();
+  for (int c = 0; c < chunks; ++c) {
+    const float* s = staged + (c & 1) * C::kFloats;
+    cp_async_wait_all();
+    __syncthreads();  // chunk c in every thread's view; every thread done with chunk c - 1 (the other buffer)
+    const int t0 = c * kHistoryRows, n = min(kHistoryRows, rows - t0);
+    if (c + 1 < chunks)
+      C::load(staged + ((c + 1) & 1) * C::kFloats, t0 + kHistoryRows, min(kHistoryRows, rows - t0 - kHistoryRows), qkv, qn, kn, beta, decay, nullptr, nullptr, nullptr, h,
+              kh, col0, key_heads, value_heads);
+    cp_async_commit();
+    for (int r = 0; r < n; ++r) {
+      const int t = t0 + r;
+      const float* kr = s + C::kK + r * kDim;
+      const float* qr = s + C::kQ + r * kDim;
+      const int64_t hv = static_cast<int64_t>(t) * value_heads + h;
+      const float bt = s[C::kBeta + r], dc = s[C::kDecay + r];
+      const float value = C::value(s, r, column);
+      float sum = 0.0f;
+#pragma unroll
+      for (int i = 0; i < kEightOwn; ++i) {
+        e[i] = __fmul_rn(e[i], dc);
+        sum = __fmaf_rn(e[i], kr[kEightThreads * i + j], sum);
+      }
+      const float memory = combine_column8(sum, lane0);
+      const float delta = (value - memory) * bt;
+      sum = 0.0f;
+#pragma unroll
+      for (int i = 0; i < kEightOwn; ++i) {
+        e[i] = __fmaf_rn(kr[kEightThreads * i + j], delta, e[i]);
+        sum = __fmaf_rn(e[i], qr[kEightThreads * i + j], sum);
+      }
+      const float o = combine_column8(sum, lane0);
+      if ((t + 1) % every == 0) {
+        float* out = history + ((static_cast<int64_t>(h) * rows + (t + 1) / every - 1) * kDim) * kDim;
+#pragma unroll
+        for (int i = 0; i < kEightOwn; ++i) out[(kEightThreads * i + j) * kDim + v] = e[i];
       }
       if (j == 0) {
         m_out[hv * kDim + v] = memory;
@@ -1281,7 +1354,16 @@ void backward_columns(const GatedDeltaBackward& p) {
     gates_rows_kernel<<<grid_for(p.rows * VH), kThreads, 0, stream()>>>(p.a, p.b, gate_pitch, p.a_log, p.dt_bias, beta, decay, VH, p.rows * VH);
     check_launch("gated_delta_backward_bf16 (gates)");
     if (timed) timing.mark(2);
-    if (p.staged) {
+    // the staged history with a column over eight threads (FRT_TRAIN_LM_HISTORY_EIGHT=0: over four; the same bits; on
+    // the A800 a call of 256 rows of a four-share layer 0.686 -> 0.643 ms)
+    static const bool eight = [] {
+      const char* how = std::getenv("FRT_TRAIN_LM_HISTORY_EIGHT");
+      return how == nullptr || std::string(how) != "0";
+    }();
+    if (p.staged && eight) {
+      history_eight_kernel<<<dim3(static_cast<unsigned>(VH), static_cast<unsigned>(kDim / kEightColumns)), kEightColumns * kEightThreads, 0, stream()>>>(
+          p.qkv, qn, kn, beta, decay, p.initial, history, m, d, o, rows, KH, VH, kept_every);
+    } else if (p.staged) {
       history_staged_kernel<<<columns, kBlockColumns * kSplit, 0, stream()>>>(p.qkv, qn, kn, beta, decay, p.initial, history, m, d, o, rows, KH, VH, kept_every);
     } else {
       history_columns_kernel<<<columns, kBlockColumns * kSplit, 0, stream()>>>(p.qkv, qn, kn, beta, decay, p.initial, history, m, d, o, rows, KH, VH, kept_every);
