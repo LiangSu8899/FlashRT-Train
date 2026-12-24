@@ -273,7 +273,7 @@ class Collector:
         self.outside = {"sim_wait": 0.0, "idle": 0.0}
         self.started = time.time()  # of the first collect()
         self.active: list[Trajectory] = []
-        self.finished: list[Trajectory] = []  # of the last collect()
+        self.finished: list[Trajectory] = []  # of the last collect(), as they ended
         self.waiting: list[Trajectory] = []
 
     def close(self) -> None:
@@ -324,6 +324,7 @@ class Collector:
             "success": t.success, "done": t.done, "end_reason": reason, "num_chunks": t.chunks, "executed_steps": len(t.history),
             "tokens": len(t.ids), "generated": int(sum(t.mask)), "turns": len(t.turns), "restarts": t.restarts,
             "seconds": round(time.time() - t.started, 1), "ended": round(time.time() - self.started, 1), "replica": lane.index,
+            "step": t.seed_key[0] if t.seed_key is not None else None, "place": t.seed_key[1] if t.seed_key is not None else None,
         }
         arrays = {
             "ids": np.asarray(t.ids, dtype=np.int64), "prompt": np.int64(t.prompt), "mask": np.asarray(t.mask, dtype=np.uint8),
@@ -458,7 +459,8 @@ class Collector:
 
     def collect(self, trajectories: list[Trajectory]) -> list[Trajectory]:
         """Runs the trajectories to their ends, at most ``sessions`` at once on each lane, started in their order;
-        returns them as they ended."""
+        returns them in that order, not as they ended: which of two ends first is the simulators' pace, and a step's
+        sums follow the batch's order (two trajectories of the same rows are added in it, update.batch_order)."""
         self.waiting = list(reversed(trajectories))  # popped from the end: the given order
         self.finished = []
         self.failed: list[BaseException] = []
@@ -490,7 +492,8 @@ class Collector:
             self.waiting = []
             raise
         self.outside = {k: sum(lane.outside[k] for lane in self.samplers) for k in ("sim_wait", "idle")}
-        return list(self.finished)
+        place = {id(t): k for k, t in enumerate(trajectories)}
+        return sorted(self.finished, key=lambda t: place[id(t)])
 
     def summary(self, finished: list[Trajectory], seconds: float) -> dict[str, Any]:
         by_task: dict[str, list[int]] = {}

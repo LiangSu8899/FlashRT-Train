@@ -63,7 +63,8 @@ Several replicas (decoders of the same checkpoint and cut, on devices of their
 own) are not part of the arithmetic either. A trajectory's draws are seeded by
 the trajectory, so it gets the same tokens on any replica. The update in the
 batch's order adds a parameter's gradients trajectory by trajectory in one
-order of the batch, its kept trajectories by their rows, shortest first,
+order of the batch, its kept trajectories by their rows, shortest first (of
+equal rows, by their places in the step's list, not by which ended first),
 whatever replica computes each and whenever it hands them over: the step is the
 same bits on one replica and on several. It is an arithmetic of its own beside
 the update without the order (which adds in the batch's given order, and sums the

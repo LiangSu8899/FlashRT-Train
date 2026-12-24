@@ -85,11 +85,13 @@ def sample_of(t: rollout.Trajectory, encode) -> update.Sample:
 
 
 def saved_samples(run: str, encode, tag) -> tuple[list[update.Sample], list[dict]]:
-    """A run's trajectories (saved with --save-frames) as a step's batch, in the order they ended (its episodes.jsonl,
-    the order the loop's batch has): what sample_of makes of them, the frames read from the files (the bits the
-    rollout gave the tower). The groups are the episodes (a step's episodes are distinct). Also the run's records."""
+    """A run's trajectories (saved with --save-frames) as a step's batch, in the order the loop's batch has (each one's
+    place in its step's list; the records of a run made before they had it: as they ended): what sample_of makes of
+    them, the frames read from the files (the bits the rollout gave the tower). The groups are the episodes (a step's
+    episodes are distinct). Also the run's records."""
     with open(os.path.join(run, "episodes.jsonl")) as f:
         records = [json.loads(line) for line in f]
+    records.sort(key=lambda r: (r.get("step") or 0, r.get("place") or 0))
     samples = []
     for r in records:
         if r["end_reason"] == "lost":
@@ -127,7 +129,7 @@ def main() -> None:
     p.add_argument("--longest-stride", type=int, default=1)
     p.add_argument("--boundary-dir", default=None, help="a directory on a local disk for the kept boundaries of every trajectory with a stride")
     p.add_argument("--update-from", default=None, help="a run of the loop's whose rollouts were saved with --save-frames: the first step's batch is its "
-                   "trajectories, in the order they ended, and the step makes no rollouts of its own (a step's update again, without its sampling)")
+                   "trajectories, in its batch's order, and the step makes no rollouts of its own (a step's update again, without its sampling)")
     p.add_argument("--grad-host-gb", default=None,
                    help="the accumulated gradients' budget of host memory (GB; with --state-dir), the others in the state files; 'auto': at every step's "
                         "update, the memory this process may still take less --grad-host-reserve-gb. Default: every gradient in host memory")
