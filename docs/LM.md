@@ -190,12 +190,16 @@ are made; the step takes them by a device copy. Every placement adds the same
 values in the same order: the same bits. A step reports its first-order change of the loss (the gradients times the change of the weights
 the rollout computes with), which a check reads against the batch scored again.
 
-With every state in host memory the step runs on the devices of all the
-replicas at once: the states are page-locked once, each slice goes from them to
-a device and back, the device rounds the new weights and copies them to its own
-share and, over the link, to the other replicas' shares that hold the
-parameter, and sums the slice's first-order change in the host's pieces and
-order. The same bits as the slices through host stages (the states in files, or
+With every state in host memory the step runs on the devices of all the replicas
+at once: the states are page-locked once, each slice goes from them to the
+device with the fewest elements so far, whether it holds the parameter or not,
+and back (`FRT_TRAIN_LM_STEP_SPREAD=0`: to the devices that hold it in turn),
+the device rounds the new weights and copies them, over the link, to the shares
+that hold the parameter, and sums the slice's first-order change in the host's
+pieces and order. That sum is a chain over the elements that changed; where most
+did (a tower's fp32 parameters) it adds every element's product, an unchanged
+one's a zero (`FRT_TRAIN_LM_AFTER_DENSE`, from how many of 32, default 8; 0:
+never). The same bits as the slices through host stages (the states in files, or
 gradients on a device), which run on one replica's devices. The towers'
 parameters are written from their masters once every slice is back
 (`FRT_TRAIN_LM_TOWER_AFTER=0`: a tower slice's as soon as it is back, which held
@@ -300,6 +304,7 @@ share's array, in share order, into the first share's.
 | `tests/native/kernels/test_causal_attention` | the update's fused attention against fp64, beside the GEMM path's rounding points; the same call twice, every loop form against the default, a query block in two parts, as bits |
 | `tests/native/kernels/test_same_sums` | long calls under same sums against the pinned algorithm's bits; the control without the first call's check, which differs |
 | `tests/native/kernels/test_few_rows_linear` | the few-rows product in each order of sums against the pinned algorithm's bytes at 1 .. 64 rows (operands of a wide range of magnitudes), every launch shape, Blas with it on against off; the control with the inner dimension reversed; `bench` times the launch shapes against the pinned algorithm |
+| `tests/native/kernels/test_weights_after_step` | the weights a step leaves and its first-order sums against the host's loop, as bits: from no element changed to every one, pieces of every length, infs, nans and signed zeros; the control sums backward; `bench` times a slice |
 | `benchmarks/native/probe_lm_reference_bits`, `bench_lm_reference` | which of cuBLASLt's algorithms give a pinned product's bits on this device, and what each reference row count costs at the update's call sizes |
 
 ## On another hardware class

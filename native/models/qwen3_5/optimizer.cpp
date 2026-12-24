@@ -1087,7 +1087,8 @@ void Optimizer::write_back(State& s, const float* before, const float* after, co
 }
 
 void Optimizer::step_on_devices(const std::vector<SliceJob>& jobs, double lr, Result& r) {
-  // the devices a state's slices may run on: every replica's device of a share that holds it (a tower's: the towers')
+  // the devices that hold a state: every replica's device of a share that does (a tower's: the towers'); the step runs on
+  // all of them
   std::vector<std::vector<int>> candidates(jobs.size());
   std::vector<int> devices;
   for (size_t j = 0; j < jobs.size(); ++j) {
@@ -1143,11 +1144,20 @@ void Optimizer::step_on_devices(const std::vector<SliceJob>& jobs, double lr, Re
       if (e) std::rethrow_exception(e);
   }
   const double registering = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_register).count();
-  // a slice to a device: the job's turn among its candidates, so that the devices take about as many each
+  // a slice to the device with the fewest elements so far, whether it holds the parameter or not (the weights go over
+  // the link to the shares that do; a tower's from its master): the devices are done together. FRT_TRAIN_LM_STEP_SPREAD=0:
+  // the job's turn among the devices that hold it (a tower's weights and biases alternate: one device took every weight)
+  static const bool spread = [] {
+    const char* how = std::getenv("FRT_TRAIN_LM_STEP_SPREAD");
+    return how == nullptr || std::string(how) != "0";
+  }();
   std::vector<std::vector<size_t>> mine(devices.size());
+  std::vector<int64_t> given(devices.size(), 0);
   for (size_t j = 0; j < jobs.size(); ++j) {
-    const int d = candidates[j][j % candidates[j].size()];
-    mine[static_cast<size_t>(std::find(devices.begin(), devices.end(), d) - devices.begin())].push_back(j);
+    const size_t w = static_cast<size_t>(spread ? std::min_element(given.begin(), given.end()) - given.begin()
+                                                : std::find(devices.begin(), devices.end(), candidates[j][j % candidates[j].size()]) - devices.begin());
+    mine[w].push_back(j);
+    given[w] += jobs[j].n;
   }
   const int64_t pieces_max = kSlice / kGrain;
   PinnedBuffer host_sums(jobs.size() * static_cast<size_t>(pieces_max) * 8), host_counts(jobs.size() * static_cast<size_t>(pieces_max) * 8);

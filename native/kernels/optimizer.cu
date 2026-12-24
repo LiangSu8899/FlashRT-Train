@@ -1,4 +1,6 @@
 // The optimizer: sums of squares for the clip, AdamW in the host's rounding sequences, fp32 masters and bf16 shadows.
+#include <cstdlib>
+
 #include "kernels/common.cuh"
 
 namespace flashrt_train::kernels {
@@ -237,10 +239,13 @@ __device__ __forceinline__ uint32_t host_bf16(float value) {
 // (the codes and values written, each changed element's product kept in shared memory, a warp's changes as a mask),
 // then the first thread adds the tile's products in element order, those of the elements that changed only: the host
 // loop's sum (the other threads go on with the next tile meanwhile, in the other half of the shared arrays).
+// Of 32 elements with at least `dense` changed it adds all 32 products, an unchanged element's being +0: the sum starts
+// at +0 and rounds to nearest, so it is never -0 and adding a zero leaves its bits. An fp32 parameter changes nearly
+// everywhere, and looking for each changed element took most of the kernel's time there.
 constexpr int kAfterBlock = 256;
 constexpr int kAfterTile = kAfterBlock * 4;
 __global__ void __launch_bounds__(kAfterBlock) k_weights_after_step(const float* before, const float* after, const float* grad, uint16_t* halves, float* values,
-                                                                    int64_t n, bool rounded, int64_t grain, double* sums, int64_t* counts) {
+                                                                    int64_t n, bool rounded, int64_t grain, double* sums, int64_t* counts, int dense) {
   __shared__ double products[2][kAfterTile];
   __shared__ unsigned masks[2][kAfterTile / 32];
   const int t = threadIdx.x, lane = t & 31;
@@ -255,6 +260,7 @@ __global__ void __launch_bounds__(kAfterBlock) k_weights_after_step(const float*
       const int at = k * kAfterBlock + t;
       const int64_t i = base + at;
       bool changed = false;
+      double product = 0.0;
       if (i < last) {
         const float a = after[i], b = before[i];
         const uint32_t h = host_bf16(a);
@@ -263,8 +269,9 @@ __global__ void __launch_bounds__(kAfterBlock) k_weights_after_step(const float*
         const float was = rounded ? __uint_as_float(host_bf16(b) << 16) : b;
         if (values != nullptr) values[i] = now;
         changed = now != was;
-        if (changed) products[buffer][at] = __dmul_rn(static_cast<double>(grad[i]), __dsub_rn(static_cast<double>(now), static_cast<double>(was)));
+        if (changed) product = __dmul_rn(static_cast<double>(grad[i]), __dsub_rn(static_cast<double>(now), static_cast<double>(was)));
       }
+      products[buffer][at] = product;
       const unsigned mask = __ballot_sync(0xffffffffu, changed);
       if (lane == 0) masks[buffer][at >> 5] = mask;
     }
@@ -274,7 +281,20 @@ __global__ void __launch_bounds__(kAfterBlock) k_weights_after_step(const float*
     if (t == 0) {
       for (int m = 0; m < kAfterTile / 32; ++m) {
         unsigned mask = masks[buffer][m];
-        count += __popc(mask);
+        const int changes = __popc(mask);
+        count += changes;
+        if (changes >= dense) {
+          const double* const p = products[buffer] + m * 32;
+#pragma unroll
+          for (int g = 0; g < 32; g += 8) {
+            double x[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) x[k] = p[g + k];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) sum = __dadd_rn(sum, x[k]);
+          }
+          continue;
+        }
         while (mask != 0u) {
           const int k = __ffs(static_cast<int>(mask)) - 1;
           sum = __dadd_rn(sum, products[buffer][m * 32 + k]);
@@ -297,9 +317,15 @@ void weights_after_step_f32(const float* before, const float* after, const float
   if (grain <= 0) throw std::runtime_error("weights_after_step_f32: a piece of no elements");
   const int64_t pieces = (n + grain - 1) / grain;
   if (pieces > kMaxGrid) throw std::runtime_error("weights_after_step_f32: too many pieces");
+  // (FRT_TRAIN_LM_AFTER_DENSE, default 8: from how many changed of 32 on all are added; 0: never. The same bits)
+  static const int dense = [] {
+    const char* how = std::getenv("FRT_TRAIN_LM_AFTER_DENSE");
+    const int from = how == nullptr ? 8 : std::atoi(how);
+    return from > 0 ? from : 33;
+  }();
   const ::flashrt_train::profile::Scope scope("op:", "k_weights_after_step", n);
   k_weights_after_step<<<static_cast<unsigned>(pieces), kAfterBlock, 0, static_cast<cudaStream_t>(compute_stream())>>>(before, after, grad, halves, values, n,
-                                                                                                                      rounded, grain, sums, counts);
+                                                                                                                      rounded, grain, sums, counts, dense);
   check_launch("k_weights_after_step");
 }
 
