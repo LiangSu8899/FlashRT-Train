@@ -31,7 +31,7 @@ import time
 import uuid
 import zlib
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 import numpy as np
 
@@ -125,6 +125,8 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--profile", default="fp32_stream")
     p.add_argument("--sessions", type=int, default=6, help="trajectories generating at once, on each replica")
     p.add_argument("--extra-sessions", type=int, default=10, help="sessions kept beyond them")
+    p.add_argument("--start-order", choices=("longest", "given"), default="longest", help="with one sampling replica, which of a step's trajectories "
+                   "start first: longest, those of the tasks that generated most when they last ran; given, the list's order (the same bits)")
     p.add_argument("--n", type=int, default=1, help="trajectories per episode (a group)")
     p.add_argument("--max-prompt", type=int, default=4096)
     p.add_argument("--response-budget", type=int, default=160000, help="tokens of an episode after its first prompt")
@@ -160,6 +162,14 @@ def trajectory_seed(base: int, tag: Any, ordinal: int, restarts: int) -> int:
     return x ^ (x >> 31)
 
 
+def task_lengths(ended: Iterable[tuple[str, int]]) -> dict[str, float]:
+    """The mean of the tokens generated, per task, of ended trajectories' (task, tokens generated)."""
+    tokens: dict[str, list[int]] = {}
+    for task, generated in ended:
+        tokens.setdefault(task, []).append(generated)
+    return {task: sum(each) / len(each) for task, each in tokens.items()}
+
+
 class Lane:
     """One replica's part of the loop: its decoder, the server over it, its tower (or the host's), the trajectories it
     is running. A lane is run by one thread at a time (the decoder's rule)."""
@@ -193,6 +203,8 @@ class Collector:
         self.sims = Sims(a.sims, a.sim_python, self.env_class, a.family_root, libero_variables(a.libero_mesa, a.libero_config), os.path.join(a.run, "sim"))
         self.facts = self.sims.facts
         self.cameras = self.facts["cameras"]
+        self.tasks = self.sims.tasks(self.episodes)
+        self.lengths: dict[str, float] = {}  # per task, what its trajectories generated in the last collect() that ran it
         print(f"{len(self.episodes)} episodes x {a.n}; {a.sims} simulators ready after {time.time() - began:.0f} s", flush=True)
 
         from flashrt_train import lm
@@ -457,11 +469,23 @@ class Collector:
                     with open(self.stats_path, "a") as f:
                         f.write(json.dumps(record) + "\n")
 
+    def start_order(self, trajectories: list[Trajectory]) -> list[Trajectory]:
+        """The trajectories as they start. A batch is over when its last trajectory is, and one that runs to its
+        budget takes most of the batch's time: started when a first one's session is free, it is what the batch waits
+        for. So with --start-order longest those of the tasks that generated most when they last ran start first (a
+        task not run yet counts as the mean of the others; equal ones in the given order). Of several lanes the first
+        fills all its sessions from the list's front, which would give it the long ones: the given order there."""
+        if self.a.start_order == "given" or len(self.samplers) > 1 or not self.lengths:
+            return list(trajectories)
+        unknown = sum(self.lengths.values()) / len(self.lengths)
+        return sorted(trajectories, key=lambda t: -self.lengths.get(self.tasks[t.index], unknown))
+
     def collect(self, trajectories: list[Trajectory]) -> list[Trajectory]:
-        """Runs the trajectories to their ends, at most ``sessions`` at once on each lane, started in their order;
-        returns them in that order, not as they ended: which of two ends first is the simulators' pace, and a step's
-        sums follow the batch's order (two trajectories of the same rows are added in it, update.batch_order)."""
-        self.waiting = list(reversed(trajectories))  # popped from the end: the given order
+        """Runs the trajectories to their ends, at most ``sessions`` at once on each lane, started in start_order's
+        order; returns them in the given order, not as they ended: which of two ends first is the simulators' pace,
+        and a step's sums follow the batch's order (two trajectories of the same rows are added in it,
+        update.batch_order). A trajectory's tokens depend on neither (trajectory_seed)."""
+        self.waiting = list(reversed(self.start_order(trajectories)))  # popped from the end
         self.finished = []
         self.failed: list[BaseException] = []
 
@@ -492,6 +516,7 @@ class Collector:
             self.waiting = []
             raise
         self.outside = {k: sum(lane.outside[k] for lane in self.samplers) for k in ("sim_wait", "idle")}
+        self.lengths.update(task_lengths((t.task, sum(t.mask)) for t in self.finished if t.end_reason != "lost"))
         place = {id(t): k for k, t in enumerate(trajectories)}
         return sorted(self.finished, key=lambda t: place[id(t)])
 

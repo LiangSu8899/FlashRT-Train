@@ -10,7 +10,7 @@ system prompt's template, the turn's reminder) once, as the first message.
 
 A request is {"env_args", "history", "action"}: the env of ``env_args`` (built when its first request comes)
 replays ``history`` and carries out ``action`` (None: the initial observation). A reply is the env's result, or
-{"error": traceback}.
+{"error": traceback}. {"tasks": [env_args, ...]} asks for the episodes' tasks by name (no env is built).
 """
 import argparse
 import ast
@@ -74,6 +74,9 @@ def main():
             except EOFError:  # the loop closed the pipe
                 break
             try:
+                if "tasks" in request:
+                    conn.send({"tasks": [env_class.task_name(env_args) for env_args in request["tasks"]]})
+                    continue
                 key = json.dumps(request["env_args"], sort_keys=True)
                 if key not in envs:
                     envs[key] = env_class(**request["env_args"])

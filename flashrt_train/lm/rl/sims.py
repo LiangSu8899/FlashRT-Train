@@ -123,6 +123,14 @@ class Sims:
     def submit(self, env_args: dict[str, Any], history: list[Any], action: Any) -> "concurrent.futures.Future[dict[str, Any]]":
         return self.pool.submit(self._call, {"env_args": env_args, "history": history, "action": action})
 
+    def tasks(self, episodes: list[dict[str, Any]]) -> list[str]:
+        """The episodes' tasks, by the names the first observations carry."""
+        sim = self.free.get()
+        try:
+            return sim.call({"tasks": episodes})["tasks"]
+        finally:
+            self.free.put(sim)
+
     def _call(self, request: dict[str, Any]) -> dict[str, Any]:
         import time
 

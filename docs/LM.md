@@ -246,6 +246,15 @@ taken at its place, while the replica's decoder runs the next trajectory. A
 trajectory's draws are seeded from its step's tag and its place in the step
 (a CRC-32 of the tag: the same in every process).
 
+A batch is over when its last trajectory is. With one sampling replica the
+trajectories of the tasks that generated most when they last ran start first
+(`--start-order`, default `longest`; `given`: the list's order), so that one that
+runs to its budget does not start when a first one's session is free. The lengths
+are of the process's own earlier batches: a task not run yet counts as the mean of
+the others, and the first batch starts in the list's order. The batch keeps the
+list's order and the draws their seeds: the same bits. Several sampling replicas
+start in the list's order.
+
 `--pipeline on` (the fixed-version pipeline): the first replica of `--devices`
 samples, the others train, at once. Step k's update (batch k, from w_{k-1} to w_k)
 runs while batch k + 1 is sampled with the weights the sampler holds, w_{k-1};
