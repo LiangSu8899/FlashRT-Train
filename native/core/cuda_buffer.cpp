@@ -122,6 +122,10 @@ void zero_device(void* dst, size_t nbytes) {
   if (nbytes) check_cuda(cudaMemset(dst, 0, nbytes), "cudaMemset");
 }
 
+void zero_device_async(void* dst, size_t nbytes) {
+  if (nbytes) check_cuda(cudaMemsetAsync(dst, 0, nbytes, static_cast<cudaStream_t>(compute_stream())), "cudaMemsetAsync");
+}
+
 PinnedBuffer::PinnedBuffer(size_t nbytes) : nbytes_(nbytes) {
   if (nbytes_ > 0) check_cuda(cudaHostAlloc(&ptr_, nbytes_, cudaHostAllocDefault), "cudaHostAlloc");
 }

@@ -96,7 +96,12 @@ blocks take the chunks are not.
 
 `lm.serve.Server` is the loop's view of the sessions: requests, prefix reuse
 across a conversation's turns, the room in the pool. `lm.vision.Tower` is the
-processor in numpy and the native tower (`vision.h`).
+processor in numpy and the native tower (`vision.h`). A tower can have copies on
+other devices (`helpers`), which share an encode's images and a backward's
+groups of images with it, a thread each: an image's rows are the image's alone,
+and a group's gradients, computed from zero, are added to the tower's in the
+groups' order, which is what the tower alone does. The copies take the tower's
+weights whenever those have changed.
 
 ## The update step
 
@@ -244,9 +249,17 @@ the batch's order. `--ordered` runs that update on one replica, the reference of
 several. A replica's tower works on a thread of its own
 (`FRT_TRAIN_LM_TOWER_BEHIND=0`: in the replica's thread): the next trajectory's
 frames encoded, then this one's adjoint back through the tower and its gradients
-taken at its place, while the replica's decoder runs the next trajectory. A
+taken at its place, while the replica's decoder runs the next trajectory. The
+tower has a copy on each of the replica's devices (`--tower-devices first`: on the
+first alone), so its work is spread as the decoder's is; the bits are the same. A
 trajectory's draws are seeded from its step's tag and its place in the step
 (a CRC-32 of the tag: the same in every process).
+
+While trajectories run, the frames a simulator returned go through the tower on a
+thread beside the loop, and the answer to them is asked for once their rows are
+there (`--tower-behind off`: between the decoder's steps, which every answer in
+progress then waits for). The tower queues a block at a time, so a step waits for
+at most one. A trajectory's draws are its own, so its tokens are the same.
 
 A batch is over when its last trajectory is. With one sampling replica the
 trajectories of the tasks that generated most when they last ran start first
@@ -308,7 +321,7 @@ share's array, in share order, into the first share's.
 | `tests/native/lm/test_lm_update` | every piece of the backward and the chain against a host's fp32 gradients on a small model; chunkings; strides and the boundaries in a file, as bits |
 | `tests/native/lm/test_lm_optimizer` | masters against the checkpoint; two steps against torch's AdamW in fp64; the weights handed back; a rollout made from the saved masters; the states in files against host memory, as bits |
 | `tests/native/lm/test_lm_vision` | the tower's stages and gradients against an fp64 reference (`tools/hosts/transformers/dump_reference_lm_vision.py`, with an fp32 host's reading beside it); an image alone against a call of many |
-| `tools/lm/lm_step_check.py` | the update phase on trajectories a small decoder samples: scores against the sampler's bits; the step's change against its prediction; the tower trained; the long path; the attention caches made again; `--replicas N` the batch's order over N decoders of one device, the same bits for every N (`tools/sandbox/gates.py`, tier lm); `--steps K` K steps in the order, each step's bits; `--copy DEVICES` a decoder and tower elsewhere take the stepped weights, its answers and rows the stepped ones' as bits |
+| `tools/lm/lm_step_check.py` | the update phase on trajectories a small decoder samples: scores against the sampler's bits; the step's change against its prediction; the tower trained; the long path; the attention caches made again; `--replicas N` the batch's order over N decoders of one device, the same bits for every N (`tools/sandbox/gates.py`, tier lm); `--steps K` K steps in the order, each step's bits; `--copy DEVICES` a decoder and tower elsewhere take the stepped weights, its answers and rows the stepped ones' as bits; `--tower-helpers DEVICES` the towers with copies, the same bits |
 | `tools/lm/lm_update_check.py` | recorded trajectories of a real run: scores against the records, the backward's time, two runs against each other (a race between the shares), a step of a batch; `--ordered --replica-devices` the step over replicas |
 | `tools/lm/lm_score_check.py`, `tools/lm/lm_rl_replay_check.py` | the rollout's scores against a host's; a run's trajectories scored again |
 | `tests/native/kernels/test_paged_attention` | the rollout's attention against fp64; a sequence alone against a batch, verify against decode, other physical blocks, every block shape and chunk order, as bits; `bench` times a launch after a second of warm-up launches |

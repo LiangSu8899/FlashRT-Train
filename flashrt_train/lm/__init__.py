@@ -529,9 +529,10 @@ class _VisionInfo(ctypes.Structure):
 
 class Vision:
     """The family's image tower (native/models/qwen3_5/vision.h) on one device: images in the family's processor
-    layout to the rows a decoder takes in place of its image tokens' embeddings."""
+    layout to the rows a decoder takes in place of its image tokens' embeddings. ``helpers``: devices whose own copies
+    of the tower share its encodes' images and its backwards' groups of images (the same bits as the tower alone)."""
 
-    def __init__(self, model_dir: str, device: int = 0) -> None:
+    def __init__(self, model_dir: str, device: int = 0, helpers: Sequence[int] = ()) -> None:
         lib = _load()
         lib.frt_lm_vision_destroy.argtypes = [ctypes.c_void_p]
         lib.frt_lm_vision_destroy.restype = None
@@ -542,6 +543,9 @@ class Vision:
         _check(lib.frt_lm_vision_get_info(handle, ctypes.byref(info)))
         self.patch, self.temporal, self.merge, self.channels, self.hidden = info.patch, info.temporal, info.merge, info.channels, info.out_hidden
         self.inputs = self.channels * self.temporal * self.patch * self.patch
+        if helpers:
+            devices = np.ascontiguousarray(list(helpers), dtype=np.int32)
+            _check(lib.frt_lm_vision_set_helpers(handle, devices.ctypes.data_as(ctypes.c_void_p), ctypes.c_int32(len(devices))))
 
     def close(self) -> None:
         if self._handle:

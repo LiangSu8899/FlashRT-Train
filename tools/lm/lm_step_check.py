@@ -26,12 +26,15 @@ files (the step's bits are printed: two runs that differ in the budget alone giv
 its tower, all on the first decoder's device (the devices are not the arithmetic): the step's bits printed are the
 same for every N, one replica being the reference (tools/sandbox/gates.py compares 1 with 3). --steps K (with --replicas):
 K steps in the batch's order on the same samples, each step's bits printed (the order starts again at every step).
+--tower-helpers DEVICES (comma-separated; with --tower): every replica's tower with copies there that share its images
+(lm.Vision, helpers); the step's bits are the same as without them. A trajectory's two images are one group of the
+tower's backward unless FRT_TRAIN_LM_TOWER_GROUP=1 makes them two, which the copies share.
 --copy DEVICES (a device for each share, comma-separated): after the step, a new decoder there (and a tower on the
 first) takes the stepped weights with Decoder.copy_weights_from (and Vision.copy_parameters_from), as the loop's
 sampler takes a trainer's; checked:
   copy    its answers to the pool's prompts (the same seeds) are the stepped decoder's as bits (tokens, log-probabilities,
           heads), and its tower's rows of the same frames the stepped tower's; a new decoder without the copy answers
-          otherwise (the step changed what the check compares)
+          otherwise, and a new tower gives other rows of every frame (the step changed what the check compares)
 """
 import argparse
 import atexit
@@ -65,7 +68,9 @@ def main() -> int:
     ap.add_argument("--share-devices", default="", help="the shares' devices, comma-separated (default: all on device 0); the step's bits are the same either way")
     ap.add_argument("--steps", type=int, default=1, help="with --replicas: so many steps in the batch's order, one after the other, on the same samples")
     ap.add_argument("--copy", default="", help="a device for each share: a new decoder there takes the stepped weights (Decoder.copy_weights_from), checked against the stepped one")
+    ap.add_argument("--tower-helpers", default="", help="devices of the copies that share a tower's images (lm.Vision, helpers); the step's bits are the same")
     a = ap.parse_args()
+    helpers = [int(d) for d in a.tower_helpers.split(",") if d]
     if a.share_devices:
         layout = [int(d) for d in a.share_devices.split(",")]
         if len(layout) != a.shares:
@@ -83,7 +88,7 @@ def main() -> int:
         image_token = int(json.load(f).get("image_token_id") or -1) if a.tower else -1
     dec = lm.Decoder(a.model, 4, 1024, "fp32_stream", layout)
     dec.set_heads(8)
-    tower = vision.Tower(a.model, 0) if a.tower else None
+    tower = vision.Tower(a.model, 0, helpers) if a.tower else None
     server = serve.Server(dec, image_token, drafts=0, seed=3)
     rng = np.random.default_rng(5)
     text_vocab = dec.vocab - 16 if a.tower else dec.vocab  # the prompts' text below the special tokens
@@ -179,7 +184,7 @@ def main() -> int:
         for _ in range(a.replicas - 1):
             other = lm.Decoder(a.model, 4, 1024, "fp32_stream", layout)
             other.set_heads(8)
-            replicas.append(update_mod.Replica(other, vision.Tower(a.model, 0) if a.tower else None))
+            replicas.append(update_mod.Replica(other, vision.Tower(a.model, 0, helpers) if a.tower else None))
             opt.add_replica(other, replicas[-1].tower.vision if a.tower else None)
         opt.set_ordered(True)
         out = update_mod.update_step_ordered(replicas, opt, samples, a.lr, image_token, chunk=32, stride=2, check=True, pixel_dtype="fp32",
@@ -230,16 +235,18 @@ def main() -> int:
         if tower:
             copied_tower.vision.copy_parameters_from(tower.vision)
         same = replies(copied) == stepped
-        untouched, _ = made()
+        untouched, untouched_tower = made()
         differ = replies(untouched) != stepped
-        rows_same = True
+        rows_same = rows_moved = True
         if tower:
             frames = [np.random.default_rng(9).integers(0, 256, size=(16, 16, 3), dtype=np.uint8) for _ in range(2)]
             mine = tower.encode(frames, dec.embed_dtype, "fp32")
             theirs = copied_tower.encode(frames, dec.embed_dtype, "fp32")
+            before = untouched_tower.encode(frames, dec.embed_dtype, "fp32")
             rows_same = all(np.array_equal(np.asarray(x.embeds).view(np.uint8), np.asarray(y.embeds).view(np.uint8)) for x, y in zip(mine, theirs))
-        expect(same and differ and rows_same, f"copy: a decoder on {target} after copy_weights_from answers as the stepped one ({same}); without the copy it does not "
-                                              f"({differ}); its tower's rows the stepped tower's ({rows_same})")
+            rows_moved = all(not np.array_equal(np.asarray(x.embeds).view(np.uint8), np.asarray(y.embeds).view(np.uint8)) for x, y in zip(mine, before))
+        expect(same and differ and rows_same and rows_moved, f"copy: a decoder on {target} after copy_weights_from answers as the stepped one ({same}); without the copy it does not "
+                                              f"({differ}); its tower's rows the stepped tower's ({rows_same}), of every frame others than before the step ({rows_moved})")
     if a.frozen_decoder:
         print("note  " + text + " (the tower alone)")
     elif a.lr >= 1e-4:

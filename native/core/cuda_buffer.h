@@ -40,6 +40,7 @@ void copy_host_to_device_async(void* dst, const void* src, size_t nbytes);
 // host reads `dst` only after the copy has run (an event recorded after it, waited for with event_synchronize).
 void copy_device_to_host_async(void* dst, const void* src, size_t nbytes);
 void zero_device(void* dst, size_t nbytes);
+void zero_device_async(void* dst, size_t nbytes);  // queued on the compute stream
 size_t cuda_free_bytes();
 // A host array page-locked for every device (cudaHostRegisterPortable): queued copies from and into it run at the
 // link's rate without a stage. host_unregister before the array is freed.

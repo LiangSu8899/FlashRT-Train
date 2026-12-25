@@ -67,11 +67,12 @@ class Processor:
 
 
 class Tower:
-    """Frames to the decoder's image rows: the processor above and the native tower on ``device``."""
+    """Frames to the decoder's image rows: the processor above and the native tower on ``device``, with its copies on
+    the devices of ``helpers`` (lm.Vision)."""
 
-    def __init__(self, model_dir: str, device: int = 0) -> None:
+    def __init__(self, model_dir: str, device: int = 0, helpers: Sequence[int] = ()) -> None:
         self.processor = Processor(model_dir)
-        self.vision = lm.Vision(model_dir, device)
+        self.vision = lm.Vision(model_dir, device, helpers)
         if (self.vision.patch, self.vision.temporal, self.vision.merge) != (self.processor.patch, self.processor.temporal, self.processor.merge):
             raise ValueError("the checkpoint's processor and tower disagree on the patch layout")
 

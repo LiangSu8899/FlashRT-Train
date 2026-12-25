@@ -2,8 +2,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
+#include <cstdlib>
+#include <exception>
 #include <filesystem>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 
 #include "core/safetensors.h"
 #include "kernels/kernels.h"
@@ -38,8 +43,9 @@ DeviceBuffer upload(const std::vector<float>& host) {
 
 }  // namespace
 
-Vision::Vision(const std::string& dir, int device) : config_(VisionConfig::load(dir)), device_(device) {
+Vision::Vision(const std::string& dir, int device) : config_(VisionConfig::load(dir)), device_(device), dir_(dir) {
   DeviceScope scope(device_);
+  if (const char* most = std::getenv("FRT_TRAIN_LM_TOWER_GROUP")) group_images_ = std::max<int64_t>(0, std::atoll(most));
   std::vector<std::string> files;
   for (const auto& entry : std::filesystem::directory_iterator(dir)) {
     const std::string name = entry.path().filename().string();
@@ -105,7 +111,13 @@ Vision::Vision(const std::string& dir, int device) : config_(VisionConfig::load(
 }
 
 Vision::~Vision() {
+  helpers_.clear();
   DeviceScope scope(device_);
+  if (stream_ != nullptr) stream_synchronize(stream_);
+  stage_ = DeviceBuffer();
+  stream_destroy(add_stream_);
+  stream_destroy(stream_);
+  group_grads_ = DeviceBuffer();
   tables_.clear();
   params_.clear();
   grads_.clear();
@@ -115,6 +127,41 @@ Vision::~Vision() {
 }
 
 const float* Vision::param(const std::string& name) const { return static_cast<const float*>(params_.at(name).data()); }
+
+Vision::Work::Work(Vision& tower) : scope_(tower.device_), before_(compute_stream()) {
+  if (tower.stream_ == nullptr) tower.stream_ = stream_create_nonblocking();
+  set_compute_stream(tower.stream_);
+}
+
+Vision::Work::~Work() { set_compute_stream(before_); }
+
+void Vision::settle() { stream_synchronize(compute_stream()); }
+
+// The tower's stream waits for no other: the uploads of parameters made on the caller's (the constructor's,
+// set_parameter's) are over before work that reads them is queued.
+void Vision::parameters_settled() {
+  const int64_t now = changes_.load();
+  if (settled_ == now) return;
+  cuda_synchronize();
+  settled_ = now;
+}
+
+void Vision::set_helpers(const std::vector<int>& devices) {
+  helpers_.clear();
+  turn_ = 0;
+  for (const int device : devices)
+    if (!enable_peer_access(device_, device)) throw std::runtime_error("vision: a helper on a device that is no peer of the tower's");
+  for (const int device : devices) helpers_.push_back(std::make_unique<Vision>(dir_, device));
+}
+
+void Vision::ready_helpers() {
+  const int64_t now = changes_.load();
+  for (auto& helper : helpers_) {
+    if (helper->taken_ == now) continue;
+    helper->copy_parameters_from(*this);
+    helper->taken_ = now;
+  }
+}
 
 void Vision::tap(size_t stage, const float* device, int64_t n) {
   if (taps == nullptr) return;
@@ -169,6 +216,7 @@ const Vision::Tables& Vision::tables(int64_t h, int64_t w) {
           }
         }
   Tables t{upload(position), upload(cos), upload(sin), upload(interpolation)};
+  cuda_synchronize();  // (made on the default stream; the tower's does not wait for it)
   return tables_.emplace(std::make_pair(h, w), std::move(t)).first->second;
 }
 
@@ -220,7 +268,7 @@ void Vision::group(const float* pixels, int64_t images, int64_t h, int64_t w, fl
   {
     const size_t inner = arena_->mark();
     float* px = floats(R * P);
-    copy_host_to_device(px, pixels, static_cast<size_t>(R * P) * sizeof(float));
+    copy_host_to_device_async(px, pixels, static_cast<size_t>(R * P) * sizeof(float));
     // the patch convolution: its window is the patch, so a linear over the patch's values
     blas_->linear(DType::F32, px, param("patch_embed.proj.weight"), param("patch_embed.proj.bias"), x, R, P, D);
     arena_->release(inner);
@@ -229,6 +277,7 @@ void Vision::group(const float* pixels, int64_t images, int64_t h, int64_t w, fl
   kernels::add_broadcast_rows_f32(x, static_cast<const float*>(t.position.data()), x, images, T, D);
   for (int64_t layer = 0; layer < c.depth; ++layer) {
     block(layer, x, images, T, t);
+    settle();
     tap(static_cast<size_t>(1 + layer), x, R * D);
   }
   // the merger: the norm by patch, a merge block's patches (consecutive rows) joined, two linears around the exact GELU
@@ -242,19 +291,65 @@ void Vision::group(const float* pixels, int64_t images, int64_t h, int64_t w, fl
   kernels::gelu_erf_f32(wide, wide, (R / mm) * joined);
   float* rows = floats((R / mm) * O);
   blas_->linear(DType::F32, wide, param("merger.linear_fc2.weight"), param("merger.linear_fc2.bias"), rows, R / mm, joined, O);
-  cuda_synchronize();
-  copy_device_to_host(out, rows, static_cast<size_t>((R / mm) * O) * sizeof(float));
+  copy_device_to_host_async(out, rows, static_cast<size_t>((R / mm) * O) * sizeof(float));
+  settle();
   arena_->release(mark);
+}
+
+void Vision::check_grid(const int64_t* grid, int64_t images) const {
+  const int64_t m = config_.merge;
+  for (int64_t i = 0; i < images; ++i) {
+    const int64_t t = grid[3 * i], h = grid[3 * i + 1], w = grid[3 * i + 2];
+    if (t != 1) throw std::runtime_error("vision: images only (a grid of one frame)");
+    if (h <= 0 || w <= 0 || h % m != 0 || w % m != 0) throw std::runtime_error("vision: a grid's sides must be positive multiples of the merge size");
+  }
 }
 
 void Vision::encode(const float* pixels, const int64_t* grid, int64_t images, float* out) {
   const VisionConfig& c = config_;
-  DeviceScope scope(device_);
-  for (int64_t i = 0; i < images; ++i) {
-    const int64_t t = grid[3 * i], h = grid[3 * i + 1], w = grid[3 * i + 2];
-    if (t != 1) throw std::runtime_error("vision: images only (a grid of one frame)");
-    if (h <= 0 || w <= 0 || h % c.merge != 0 || w % c.merge != 0) throw std::runtime_error("vision: a grid's sides must be positive multiples of the merge size");
+  check_grid(grid, images);
+  if (helpers_.empty() || taps != nullptr || images == 0) {
+    encode_here(pixels, grid, images, out);
+    return;
   }
+  {
+    Work work(*this);
+    parameters_settled();
+  }
+  ready_helpers();
+  // the images in as many runs as there are towers to take one, the first run's tower after the last call's last
+  const size_t towers = 1 + helpers_.size(), runs = std::min(static_cast<size_t>(images), towers);
+  std::vector<std::exception_ptr> failed(runs);
+  std::vector<std::thread> threads;
+  int64_t from = 0;
+  for (size_t r = 0; r < runs; ++r) {
+    const int64_t to = images * static_cast<int64_t>(r + 1) / static_cast<int64_t>(runs);
+    const size_t k = (turn_ + r) % towers;
+    Vision* tower = k == 0 ? this : helpers_[k - 1].get();
+    threads.emplace_back([=, &failed] {
+      try {
+        tower->encode_here(pixels, grid + 3 * from, to - from, out);
+      } catch (...) {
+        failed[r] = std::current_exception();
+      }
+    });
+    for (int64_t i = from; i < to; ++i) {
+      const int64_t h = grid[3 * i + 1], w = grid[3 * i + 2];
+      pixels += h * w * c.patch_inputs();
+      out += tokens(h, w) * c.out_hidden;
+    }
+    from = to;
+  }
+  turn_ = (turn_ + runs) % towers;
+  for (std::thread& t : threads) t.join();
+  for (const std::exception_ptr& e : failed)
+    if (e) std::rethrow_exception(e);
+}
+
+void Vision::encode_here(const float* pixels, const int64_t* grid, int64_t images, float* out) {
+  const VisionConfig& c = config_;
+  Work work(*this);
+  parameters_settled();
   for (int64_t first = 0; first < images;) {
     const int64_t h = grid[3 * first + 1], w = grid[3 * first + 2], T = h * w;
     const int64_t most = std::max<int64_t>(1, kLogitsBytes / (c.heads * T * T * 4));
@@ -275,10 +370,14 @@ int64_t Vision::count_of(const std::string& name) const {
 }
 
 float* Vision::grad_of(const std::string& name) {
+  return alone_ ? static_cast<float*>(group_grads_.data()) + group_at_.at(name) : total_of(name);
+}
+
+float* Vision::total_of(const std::string& name) {
   auto it = grads_.find(name);
   if (it == grads_.end()) {
     DeviceBuffer b(static_cast<size_t>(count_of(name)) * sizeof(float));
-    zero_device(b.data(), b.nbytes());
+    zero_device_async(b.data(), b.nbytes());
     it = grads_.emplace(name, std::move(b)).first;
   }
   return static_cast<float*>(it->second.data());
@@ -290,8 +389,10 @@ const float* Vision::grad(const std::string& name) const {
 }
 
 void Vision::zero_grads() {
+  for (auto& helper : helpers_) helper->zero_grads();
   DeviceScope scope(device_);
   grads_.clear();
+  group_grads_ = DeviceBuffer();  // (as large as the parameters: not kept between the calls of an update)
 }
 
 std::vector<std::pair<std::string, int64_t>> Vision::parameters() const {
@@ -304,6 +405,7 @@ std::vector<std::pair<std::string, int64_t>> Vision::parameters() const {
 
 void Vision::set_parameter(const std::string& name, const float* host, int64_t first, int64_t n) {
   if (first < 0 || n < 0 || first + n > count_of(name)) throw std::runtime_error("vision: set_parameter out of " + name);
+  ++changes_;
   if (name == "pos_embed.weight") {
     std::copy_n(host, n, position_table_.begin() + first);
     DeviceScope scope(device_);
@@ -333,6 +435,7 @@ void Vision::copy_parameters_from(const Vision& from) {
     }
   }
   stream_synchronize(compute_stream());
+  ++changes_;
   position_table_ = from.position_table_;
   tables_.clear();  // made again from the new table when next asked for
 }
@@ -438,7 +541,7 @@ void Vision::group_backward(const float* pixels, int64_t images, int64_t h, int6
   const Blas::SampleScope samples(*blas_, images);
   const size_t mark = arena_->mark();
   float* px = floats(R * P);
-  copy_host_to_device(px, pixels, static_cast<size_t>(R * P) * sizeof(float));
+  copy_host_to_device_async(px, pixels, static_cast<size_t>(R * P) * sizeof(float));
   std::vector<float*> inputs(static_cast<size_t>(L + 1));
   for (auto& x : inputs) x = floats(R * D);
   float* d_x = floats(R * D);
@@ -449,6 +552,7 @@ void Vision::group_backward(const float* pixels, int64_t images, int64_t h, int6
   for (int64_t layer = 0; layer < L; ++layer) {
     copy_device_to_device(inputs[static_cast<size_t>(layer + 1)], inputs[static_cast<size_t>(layer)], static_cast<size_t>(R * D) * sizeof(float));
     block(layer, inputs[static_cast<size_t>(layer + 1)], images, T, t);
+    settle();
   }
   // the merger
   {
@@ -466,7 +570,7 @@ void Vision::group_backward(const float* pixels, int64_t images, int64_t h, int6
     kernels::layer_norm_from_stats_f32(x, mean, inv, param("merger.norm.weight"), param("merger.norm.bias"), normed, R, D);
     blas_->linear(DType::F32, normed, param("merger.linear_fc1.weight"), param("merger.linear_fc1.bias"), pre, M, joined, joined);
     kernels::gelu_erf_f32(pre, act, M * joined);
-    copy_host_to_device(dy, d_out, static_cast<size_t>(M * O) * sizeof(float));
+    copy_host_to_device_async(dy, d_out, static_cast<size_t>(M * O) * sizeof(float));
     linear_grads("merger.linear_fc2.weight", "merger.linear_fc2.bias", dy, act, M, joined, O, scratch);
     backward_blas_->linear_input_grad(DType::F32, dy, param("merger.linear_fc2.weight"), d_act, M, joined, O);
     kernels::gelu_erf_backward_f32(pre, d_act, d_act, M * joined);
@@ -476,7 +580,10 @@ void Vision::group_backward(const float* pixels, int64_t images, int64_t h, int6
                                      scratch);
     arena_->release(inner);
   }
-  for (int64_t layer = L - 1; layer >= 0; --layer) block_backward(layer, inputs[static_cast<size_t>(layer)], d_x, images, T, t);
+  for (int64_t layer = L - 1; layer >= 0; --layer) {
+    block_backward(layer, inputs[static_cast<size_t>(layer)], d_x, images, T, t);
+    settle();
+  }
   // the position table, through the grid's bilinear weights (the images summed in order first), and the patch embedding
   {
     const size_t inner = arena_->mark();
@@ -489,25 +596,119 @@ void Vision::group_backward(const float* pixels, int64_t images, int64_t h, int6
   arena_->release(mark);
 }
 
+void Vision::backward_alone(const Group& g) {
+  Work work(*this);
+  parameters_settled();
+  if (group_at_.empty()) {
+    int64_t at = 0;
+    for (const auto& [name, count] : parameters()) {
+      group_at_[name] = at;
+      at += (count + 63) / 64 * 64;
+    }
+    group_at_[""] = at;  // (all of them)
+  }
+  const size_t nbytes = static_cast<size_t>(group_at_.at("")) * sizeof(float);
+  if (group_grads_.nbytes() < nbytes) group_grads_ = DeviceBuffer(nbytes);
+  zero_device_async(group_grads_.data(), nbytes);
+  alone_ = true;
+  try {
+    group_backward(g.pixels, g.images, g.h, g.w, g.d_out);
+  } catch (...) {
+    alone_ = false;
+    throw;
+  }
+  alone_ = false;
+  settle();
+}
+
+void Vision::add_group_of(Vision& from) {
+  DeviceScope scope(device_);
+  if (from.add_stream_ == nullptr) from.add_stream_ = stream_create_nonblocking();
+  void* const before = compute_stream();
+  set_compute_stream(from.add_stream_);
+  const float* given = static_cast<const float*>(from.group_grads_.data());
+  int64_t most = 0;
+  for (const auto& [name, count] : parameters()) most = std::max(most, count);
+  if (from.device_ != device_ && from.stage_.nbytes() < static_cast<size_t>(most) * sizeof(float)) from.stage_ = DeviceBuffer(static_cast<size_t>(most) * sizeof(float));
+  for (const auto& [name, count] : parameters()) {
+    const float* g = given + from.group_at_.at(name);
+    float* total = total_of(name);
+    if (from.device_ != device_) {
+      copy_peer_async(from.stage_.data(), device_, g, from.device_, static_cast<size_t>(count) * sizeof(float));
+      g = static_cast<const float*>(from.stage_.data());
+    }
+    kernels::add_f32(total, g, total, count);
+  }
+  stream_synchronize(from.add_stream_);
+  set_compute_stream(before);
+}
+
 void Vision::backward(const float* pixels, const int64_t* grid, int64_t images, const float* d_out) {
   const VisionConfig& c = config_;
-  DeviceScope scope(device_);
-  for (int64_t i = 0; i < images; ++i) {
-    const int64_t t = grid[3 * i], h = grid[3 * i + 1], w = grid[3 * i + 2];
-    if (t != 1) throw std::runtime_error("vision: images only (a grid of one frame)");
-    if (h <= 0 || w <= 0 || h % c.merge != 0 || w % c.merge != 0) throw std::runtime_error("vision: a grid's sides must be positive multiples of the merge size");
-  }
+  check_grid(grid, images);
+  std::vector<Group> groups;
   for (int64_t first = 0; first < images;) {
     const int64_t h = grid[3 * first + 1], w = grid[3 * first + 2], T = h * w;
     const int64_t per_image = 4 * (T * (c.patch_inputs() + (c.depth + 22) * c.hidden + 3 * c.intermediate) + 2 * c.heads * T * T);
-    const int64_t most = std::max<int64_t>(1, std::min(kLogitsBytes / (c.heads * T * T * 4), kBackwardBytes / per_image));
+    int64_t most = std::max<int64_t>(1, std::min(kLogitsBytes / (c.heads * T * T * 4), kBackwardBytes / per_image));
+    if (group_images_ > 0) most = std::min(most, group_images_);
     int64_t count = 1;
     while (first + count < images && count < most && grid[3 * (first + count) + 1] == h && grid[3 * (first + count) + 2] == w) ++count;
-    group_backward(pixels, count, h, w, d_out);
+    groups.push_back(Group{count, h, w, pixels, d_out});
     pixels += count * T * c.patch_inputs();
     d_out += count * tokens(h, w) * c.out_hidden;
     first += count;
   }
+  if (helpers_.empty() || groups.size() < 2) {
+    Work work(*this);
+    parameters_settled();
+    for (const Group& g : groups) group_backward(g.pixels, g.images, g.h, g.w, g.d_out);
+    settle();
+    return;
+  }
+  {
+    Work work(*this);
+    parameters_settled();
+  }
+  ready_helpers();
+  // each tower takes the groups in turn. A helper computes its group's gradients alone and adds them when the groups
+  // before it are in; this tower computes its own then, into the total as without helpers (no second set of gradients on
+  // its device: the helpers compute the round's others meanwhile).
+  const size_t towers = std::min(1 + helpers_.size(), groups.size());
+  std::mutex mu;
+  std::condition_variable cv;
+  size_t next = 0;
+  std::exception_ptr failed;
+  auto run = [&](size_t k) {
+    try {
+      for (size_t g = k; g < groups.size(); g += towers) {
+        if (k > 0) helpers_[k - 1]->backward_alone(groups[g]);
+        std::unique_lock<std::mutex> lock(mu);
+        cv.wait(lock, [&] { return next == g || failed; });
+        if (failed) return;
+        lock.unlock();  // (the turn is this group's until next moves)
+        if (k > 0) {
+          add_group_of(*helpers_[k - 1]);
+        } else {
+          Work work(*this);
+          group_backward(groups[g].pixels, groups[g].images, groups[g].h, groups[g].w, groups[g].d_out);
+          settle();
+        }
+        lock.lock();
+        ++next;
+        lock.unlock();
+        cv.notify_all();
+      }
+    } catch (...) {
+      std::lock_guard<std::mutex> lock(mu);
+      if (!failed) failed = std::current_exception();
+      cv.notify_all();
+    }
+  };
+  std::vector<std::thread> threads;
+  for (size_t k = 0; k < towers; ++k) threads.emplace_back(run, k);
+  for (std::thread& t : threads) t.join();
+  if (failed) std::rethrow_exception(failed);
 }
 
 }  // namespace flashrt_train::qwen3_5

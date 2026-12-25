@@ -494,6 +494,13 @@ int frt_lm_vision_copy_parameters(frt_lm_vision* to, frt_lm_vision* from) {
   });
 }
 
+int frt_lm_vision_set_helpers(frt_lm_vision* tower, const int32_t* devices, int32_t count) {
+  return guarded([&] {
+    need(tower != nullptr && count >= 0 && (count == 0 || devices != nullptr), "frt_lm_vision_set_helpers: null argument");
+    tower->tower->set_helpers(std::vector<int>(devices, devices + count));
+  });
+}
+
 int frt_lm_vision_encode(frt_lm_vision* tower, const float* pixels, const int64_t* grid_thw, int32_t images, float* out) {
   return guarded([&] {
     need(tower != nullptr && images >= 0 && (images == 0 || (pixels != nullptr && grid_thw != nullptr && out != nullptr)), "frt_lm_vision_encode: null argument");

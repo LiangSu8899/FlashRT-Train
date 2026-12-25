@@ -1,9 +1,10 @@
 """Episodes of a robot-use policy in simulation, as one loop: the native decoder's sessions on one side, a pool of
 simulator processes on the other, and between them the conversation (chat.py, protocol.py). No trainer framework, no
-actor system, no configuration language: a single thread that
+actor system, no configuration language: a loop that
 
     starts trajectories while sessions are free,
-    takes the simulators' replies and turns each into the next user turn,
+    takes the simulators' replies and turns each into the next user turn (its frames' rows computed on a thread
+    beside the loop, whose steps go on meanwhile),
     makes one call of the decoder (a step of every answer in progress, a piece of the prompts not yet held),
     takes the finished answers, reads their action and hands it to a simulator,
 
@@ -30,6 +31,7 @@ import threading
 import time
 import uuid
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
 
@@ -102,6 +104,7 @@ class Trajectory:
     sim: Any = None  # the future of a simulator call
     action: Any = None  # the action that call carries out (None: the initial observation)
     asked: float = 0.0
+    looking: Any = None  # the future of the new frames' rows
     request: Any = None
 
     def reset(self) -> None:
@@ -136,6 +139,10 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--prefill-rows", type=int, default=256)
     p.add_argument("--pixel-dtype", default="bf16", choices=["bf16", "fp32"])
     p.add_argument("--vision", default="native", choices=["native", "host"])
+    p.add_argument("--tower-devices", default="all", choices=["all", "first"], help="the devices of a replica that its image tower works on: "
+                   "all of them, each with a copy of the tower, or its first (the same bits)")
+    p.add_argument("--tower-behind", default="on", choices=["on", "off"], help="new frames go through the tower on a thread beside the loop, "
+                   "the steps of the answers in progress going on; off: between the steps (the same bits)")
     p.add_argument("--temperature", type=float, default=1.0)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--stats-seconds", type=float, default=10.0)
@@ -172,10 +179,11 @@ def task_lengths(ended: Iterable[tuple[str, int]]) -> dict[str, float]:
 
 class Lane:
     """One replica's part of the loop: its decoder, the server over it, its tower (or the host's), the trajectories it
-    is running. A lane is run by one thread at a time (the decoder's rule)."""
+    is running. A lane is run by one thread at a time (the decoder's rule); ``looker``, when it has one, is the one
+    thread that calls ``encode`` (the tower's rule) while trajectories run."""
 
-    def __init__(self, index: int, decoder, server, encode, tower) -> None:
-        self.index, self.decoder, self.server, self.encode, self.tower = index, decoder, server, encode, tower
+    def __init__(self, index: int, decoder, server, encode, tower, looker: Optional[ThreadPoolExecutor] = None) -> None:
+        self.index, self.decoder, self.server, self.encode, self.tower, self.looker = index, decoder, server, encode, tower, looker
         self.active: list[Trajectory] = []
         self.outside = {"sim_wait": 0.0, "idle": 0.0}
 
@@ -243,7 +251,7 @@ class Collector:
                     return host_tower.encode([Picture.frombytes("RGB", (w, h), data) for h, w, data in frames], decoder.embed_dtype, host_pixels)
                 tower = None
             else:
-                tower = vision.Tower(a.model, devices[0])
+                tower = vision.Tower(a.model, devices[0], devices[1:] if a.tower_devices == "all" else ())
 
                 def encode(frames):
                     return tower.encode([np.frombuffer(data, dtype=np.uint8).reshape(h, w, 3) for h, w, data in frames], decoder.embed_dtype, a.pixel_dtype)
@@ -252,7 +260,8 @@ class Collector:
             if a.heads:
                 decoder.set_heads(a.heads)
             server = serve.Server(decoder, self.chat.image_pad, drafts=a.drafts, prefill_rows=a.prefill_rows, seed=a.seed)
-            return Lane(index, decoder, server, encode, tower)
+            looker = ThreadPoolExecutor(1, thread_name_prefix=f"look{index}") if tower is not None and a.tower_behind == "on" and not trains else None
+            return Lane(index, decoder, server, encode, tower, looker)
 
         if len(layouts) == 1:
             self.lanes = [make(0, layouts[0])]
@@ -318,6 +327,19 @@ class Collector:
     def _ask(self, t: Trajectory, action: Any) -> None:
         t.action, t.asked = action, time.time()
         t.sim = self.sims.submit(t.env_args, list(t.history), action)
+
+    def _look(self, lane: Lane, t: Trajectory) -> None:
+        """The answer to what the trajectory was just shown: asked for once the new frames' rows are there."""
+        if lane.looker is None:  # (the server asks for them when it starts on the prompt: _image_of)
+            self._generate(lane, t)
+        else:
+            t.looking = lane.looker.submit(lane.encode, t.frames[len(t.embeds):])
+
+    def _seen(self, lane: Lane, t: Trajectory) -> None:
+        looked, t.looking = t.looking, None
+        for encoded in looked.result():
+            t.embeds[len(t.embeds)] = encoded
+        self._generate(lane, t)
 
     def _generate(self, lane: Lane, t: Trajectory) -> None:
         budget = self.a.response_budget - len(t.mask)
@@ -402,7 +424,7 @@ class Collector:
             t.mask += [0] * len(turn)
             t.log_probs += [0.0] * len(turn)
         t.frames += [tuple(frame) for frame in result["images"]]
-        self._generate(lane, t)
+        self._look(lane, t)
 
     def _answered(self, lane: Lane, t: Trajectory, request) -> None:
         a, chat = self.a, self.chat
@@ -452,6 +474,8 @@ class Collector:
                     self._lost(lane, t, exc)
                     continue
                 self._observed(lane, t, result)
+            for t in [t for t in lane.active if t.looking is not None and t.looking.done()]:
+                self._seen(lane, t)
             if server.idle():
                 tick = time.time()
                 time.sleep(0.002)
@@ -463,7 +487,8 @@ class Collector:
                 last_stats = time.time()
                 record = {"time": round(last_stats, 1), "replica": lane.index, **server.stats, **decoder.times(), "decoding": len(server.decoding),
                           "filling": len(server.filling), "waiting": len(server.waiting), "sessions": sum(1 for s in server.sessions if s.length),
-                          "active": len(lane.active), "at_simulator": sum(1 for t in lane.active if t.sim is not None), "sim_calls": sims.calls,
+                          "active": len(lane.active), "at_simulator": sum(1 for t in lane.active if t.sim is not None),
+                          "at_tower": sum(1 for t in lane.active if t.looking is not None), "sim_calls": sims.calls,
                           "sim_seconds": round(sims.seconds, 1), "no_request_seconds": round(lane.outside["sim_wait"], 1)}
                 with self.lock:
                     with open(self.stats_path, "a") as f:
@@ -512,6 +537,8 @@ class Collector:
                 for t in lane.active:  # what a later collect() must not find running
                     if t.request is not None:
                         lane.server.abort(t.request)
+                    if t.looking is not None and not t.looking.cancel():
+                        t.looking.exception()  # (over: the tower is free)
                 lane.active = []
             self.waiting = []
             raise

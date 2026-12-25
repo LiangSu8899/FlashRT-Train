@@ -150,8 +150,8 @@ class Gates:
             else:
                 self.skip("lm", "test_lm_update", "no reference_grads_stream_bfloat16.safetensors (the host could not write it on the machine that made the models)")
 
-            def bits(lib, config):
-                env = dict(self.env, FRT_TRAIN_LIB=str(lib))
+            def bits(lib, config, **switches):
+                env = dict(self.env, FRT_TRAIN_LIB=str(lib), **switches)
                 done = subprocess.run([sys.executable, "tools/lm/lm_step_check.py", *config.format(m=m, s=os.path.join(scratch, "states")).split()],
                                       capture_output=True, text=True, env=env, cwd=ROOT, timeout=900)
                 found = [re.sub(r"; the gradients.*", "", line) for line in (done.stdout + done.stderr).splitlines() if "step's bits" in line]
@@ -164,6 +164,13 @@ class Gates:
                     differ.append(config.format(m="", s=""))
             self.record("lm", "the step in the batch's order: one replica and three", "FAIL" if differ else "PASS",
                         f"{len(differ)} differ: {differ[0]}" if differ else f"the same bits under {len(LM_REPLICAS)} configurations")
+            # a trajectory's two images, a group of the tower's backward each: on the tower alone and shared with its copies
+            config = "--model {m}/tiny4v --shares 1 --tower"
+            alone, shared = (bits(self.lib, config + helpers, FRT_TRAIN_LM_TOWER_GROUP="1") for helpers in ("", " --tower-helpers 0,0"))
+            self.record("lm", "the step with the tower's images shared by its copies", "PASS" if alone is not None and alone == shared else "FAIL",
+                        "the same bits" if alone is not None and alone == shared else f"{alone} against {shared}")
+            self.run("lm", "the tower's copies after a step", [sys.executable, "tools/lm/lm_step_check.py", *config.format(m=m).split(), "--tower-helpers", "0,0", "--copy", "0"],
+                     env=dict(self.env, FRT_TRAIN_LM_TOWER_GROUP="1"), expect=lambda o: "all ok" in o)
             devices, wide = visible_devices(), m / "tiny4wv"
             if devices < 2:
                 self.skip("lm", "the shares on their devices", "one device")

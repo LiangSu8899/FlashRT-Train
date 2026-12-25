@@ -216,6 +216,9 @@ void frt_lm_vision_destroy(frt_lm_vision* tower);
 int frt_lm_vision_get_info(frt_lm_vision* tower, frt_lm_vision_info* info);
 /* Every parameter of `to` from `from`, a tower of the same checkpoint (on another device or the same). */
 int frt_lm_vision_copy_parameters(frt_lm_vision* to, frt_lm_vision* from);
+/* Devices whose own copies of the tower share its encodes' images and its backwards' groups of images, the same bits
+ * as the tower alone (models/qwen3_5/vision.h, set_helpers); the tower's gradients stay on its device. count 0: none. */
+int frt_lm_vision_set_helpers(frt_lm_vision* tower, const int32_t* devices, int32_t count);
 /* `images` single-frame images in the family's processor layout: grid_thw [images][3] = (1, h, w) in patches, pixels
  * fp32 [sum of h * w, channels * temporal * patch * patch] with the patches of a merge block together; out fp32
  * [sum of h * w / merge^2, out_hidden]. An image's rows do not depend on the other images of the call. */
