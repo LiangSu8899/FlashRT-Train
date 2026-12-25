@@ -18,7 +18,10 @@ inline constexpr int64_t kReferenceRows = 64;            // the row count whose 
 inline constexpr int64_t kAttentionChunk = 1024;         // keys per partial result of the attention
 
 // ---- the same sums, held by a check at a plan's first call (Blas::set_same_sums) ----
-inline constexpr int64_t kSameSumsFrom = 128;            // calls of so many rows and more by an algorithm with the reference's sums, 0: off (FRT_TRAIN_LM_SAME_SUMS_FROM)
+// The reference's algorithm of the products with a bf16 output makes blocks of 64 rows: a decode step of 17 streams (68
+// rows) read those weights twice. In a product of 5120:8704, us at 64 / 68 / 128 rows: 62.5 / 93.1 / 97.7 by the
+// reference's algorithm, 62.5 / 74.9 / 79.0 by the ranked one with its sums.
+inline constexpr int64_t kSameSumsFrom = 65;             // calls of so many rows and more by an algorithm with the reference's sums, 0: off (FRT_TRAIN_LM_SAME_SUMS_FROM)
 
 // ---- the rollout's forms (rollout.h) ----
 inline constexpr bool kStreamLinear = false;             // the rows' linears by the stream kernel instead of the pinned GEMM (FRT_TRAIN_LM_LINEAR=stream)

@@ -413,6 +413,9 @@ class Rollout {
   bool direct_ = false;
   bool push_marks_ = false;
   int* mark_cell(Part& writer, Part& reader);
+  // The pinned products' calls of so many rows and more run an algorithm with the reference's sums, checked against the
+  // reference's at a plan's first call (Blas::set_same_sums): FRT_TRAIN_LM_SAME_SUMS_FROM, else the bundle's; 0 off.
+  static int64_t same_sums_from();
   // Sequences are passed to the kernels counted from a base each device holds in a cell of its own ([3] of marks),
   // so a call's launches take the same arguments every time; rebase() makes the next sequence the base.
   int base_ = 0;

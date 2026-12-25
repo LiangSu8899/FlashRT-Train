@@ -1,6 +1,6 @@
 // Blas::set_same_sums: a pinned product's long calls by an algorithm that sums as the reference's does, the same bits.
 // For linears and fp32-output products of a language model's shapes, pinned at 64 rows (batch 8) as the rollout pins
-// them, calls of 1 .. 1024 rows: the outputs with same sums from 128 rows are the bits of the reference's algorithm,
+// them, calls of 1 .. 1024 rows: the outputs with same sums from 65 rows are the bits of the reference's algorithm,
 // call by call. Controls: taking the first ranked algorithm whatever its sums (Blas::SameSums::kAnySums) gives the same
 // bits too (its first call's check keeps the reference's where they differ); the same product with the operands' inner
 // dimension reversed (the same sums in another order) gives other bits, so this test sees a change of summation order
@@ -23,6 +23,7 @@ using namespace flashrt_train;
 
 namespace {
 
+constexpr int64_t kFrom = 65;  // the rows a call has to have: the smallest a target's bundle states
 int failures = 0;
 void expect(bool ok, const std::string& what) {
   std::printf("%s  %s\n", ok ? "ok  " : "FAIL", what.c_str());
@@ -67,7 +68,7 @@ int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   try {
     const std::vector<Shape> shapes = {{1024, 3072, false}, {3072, 1024, true}, {5120, 7168, false}, {5120, 8704, false}, {8704, 5120, true}, {3072, 5120, true}};
-    const std::vector<int64_t> counts = {1, 7, 64, 128, 300, 1024};
+    const std::vector<int64_t> counts = {1, 7, 64, 65, 68, 100, 128, 300, 1024};
     const int64_t most = counts.back();
     size_t unchecked_differ = 0;
     {  // control on any library: the first shape's product at 64 rows with the inner dimension of both operands reversed
@@ -117,9 +118,9 @@ int main() {
       };
       Blas reference, same, any, unchecked;
       for (Blas* b : {&reference, &same, &any, &unchecked}) pinned(*b);
-      same.set_same_sums(128);
-      any.set_same_sums(128, Blas::SameSums::kAnySums);
-      unchecked.set_same_sums(128, Blas::SameSums::kUnchecked);
+      same.set_same_sums(kFrom);
+      any.set_same_sums(kFrom, Blas::SameSums::kAnySums);
+      unchecked.set_same_sums(kFrom, Blas::SameSums::kUnchecked);
       const std::string shape = std::to_string(s.in) + ":" + std::to_string(s.out) + (s.f32_out ? " fp32 out" : "");
       size_t same_differ = 0, any_differ = 0, compared = 0, missing = 0;
       for (const int64_t n : counts) {
@@ -133,7 +134,7 @@ int main() {
         any_differ += b != want;
         unchecked_differ += !c.empty() && c != want;
       }
-      expect(same_differ == 0 && missing == 0, shape + ": same sums from 128 rows, " + std::to_string(compared) + " row counts the reference's bits");
+      expect(same_differ == 0 && missing == 0, shape + ": same sums from " + std::to_string(kFrom) + " rows, " + std::to_string(compared) + " row counts the reference's bits");
       expect(any_differ == 0, shape + ": the first ranked algorithm whatever its sums, checked at its first call: the reference's bits");
       std::string description = same.describe_plans(), changed;
       const std::string want_algo = reference.describe_references();

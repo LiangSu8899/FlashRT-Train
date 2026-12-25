@@ -109,6 +109,7 @@ Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, 
     part->blas = std::make_unique<Blas>();
     part->blas->set_invariant(true, reference_rows, Blas::kReferenceBatch);
     part->blas->set_reference_width(0);
+    part->blas->set_same_sums(same_sums_from());
     part->arena = std::make_unique<Arena>(1 << 20);
     part->done = event_create();
     part->copied = event_create();
@@ -738,6 +739,11 @@ void Rollout::output_projection(Part& part, const uint16_t* x, const std::string
   } else {
     product(part, x, p.data.data(), part.own, rows_, in, out, true);
   }
+}
+
+int64_t Rollout::same_sums_from() {
+  const char* rows = std::getenv("FRT_TRAIN_LM_SAME_SUMS_FROM");
+  return rows != nullptr ? std::max<int64_t>(0, std::atoll(rows)) : bundle::kSameSumsFrom;
 }
 
 // The cell a share's mark for a reader lies in: in the reader's memory ([4 + the writer's index] of its marks), so the
