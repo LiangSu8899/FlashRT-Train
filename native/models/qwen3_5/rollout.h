@@ -292,7 +292,7 @@ class Rollout {
     void* span_inputs_done[2] = {nullptr, nullptr};
     DeviceBuffer exchange[2];           // a span's calls: own and spare, across the calls
     DeviceBuffer columns;               // calls of many rows: this share's columns of a sublayer's sum (bf16 [rows, hidden]), read by the others
-    DeviceBuffer columns_small;         // the same for the calls of a step's graphs (kGraphRows rows; made once: the graphs keep it)
+    DeviceBuffer columns_small;         // the same for the calls of a step's graphs (graph_rows_ rows; made once: the graphs keep it)
     CallBuffers draft_inputs;  // the small arrays of the draft head's drafts: their places depend on the queries alone
     Placed apply;  // per session, how many staged rows precede its rows
     Placed slot, row_session, row_begin, commit, block_table, cache_at, q_begin, seq_len, cos, sin;
@@ -480,7 +480,8 @@ class Rollout {
   int64_t columns_from_ = bundle::kShareColumnsFrom;  // FRT_TRAIN_LM_COLUMNS_FROM (two shares; more: columns_from_more_)
   int64_t columns_from_more_ = bundle::kShareColumnsFromMore;
   bool batch_uploads_ = bundle::kBatchUploads;  // FRT_TRAIN_LM_BATCH_UPLOADS
-  static constexpr int64_t kGraphRows = 64;           // the most rows of a call a step's graph takes
+  int64_t graph_rows_ = bundle::kGraphRows;           // the most rows of a call a step's graph takes (FRT_TRAIN_LM_GRAPH_ROWS)
+  size_t graphs_kept_ = bundle::kGraphsKept;          // the shapes whose graphs are kept, the step's and the drafts' each (FRT_TRAIN_LM_GRAPHS_KEPT)
   uint16_t* columns_of(Part& part) const;             // the buffer of the call in progress' columns
   bool by_columns_ = false;                          // the call in progress sums across the shares in columns
   void check_marks();

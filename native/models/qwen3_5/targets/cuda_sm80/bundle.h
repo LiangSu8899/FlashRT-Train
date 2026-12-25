@@ -26,6 +26,10 @@ inline constexpr bool kStreamSums = false;               // only the products ke
 inline constexpr bool kDraftStream = true;               // the draft head's products by the stream kernel: guesses, their bits are free (FRT_TRAIN_LM_DRAFT_LINEAR=stream|blas)
 inline constexpr int64_t kDraftWindow = 0;               // the draft head's context window in rows, 0: the whole context (FRT_TRAIN_LM_DRAFT_WINDOW)
 inline constexpr bool kStepGraphs = true;                // a step's calls replayed from device graphs (FRT_TRAIN_LM_GRAPH=0: eager)
+// speed: the most rows of a call replayed as a graph (FRT_TRAIN_LM_GRAPH_ROWS), and the shapes whose graphs are kept, the one
+// replayed longest ago making room (FRT_TRAIN_LM_GRAPHS_KEPT)
+inline constexpr int64_t kGraphRows = 128;
+inline constexpr int64_t kGraphsKept = 64;
 inline constexpr bool kBatchUploads = true;              // speed: a call's small arrays to a device in one copy (FRT_TRAIN_LM_BATCH_UPLOADS=0: one each)
 inline constexpr bool kDirectExchange = true;            // two shares exchange through each other's memory where the devices are peers (FRT_TRAIN_LM_EXCHANGE=events: events and copies)
 inline constexpr bool kPushMarks = true;                 // the sequence marks written into the peer's memory (FRT_TRAIN_LM_MARKS=own: each device's own)

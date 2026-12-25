@@ -122,6 +122,8 @@ Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, 
     if (const char* phases = std::getenv("FRT_TRAIN_LM_TIME_PHASES")) time_phases = std::string(phases) != "0";
     if (const char* from = std::getenv("FRT_TRAIN_LM_COLUMNS_FROM")) columns_from_ = columns_from_more_ = std::max<int64_t>(0, std::atoll(from));
     if (const char* how = std::getenv("FRT_TRAIN_LM_BATCH_UPLOADS")) batch_uploads_ = std::string(how) != "0";
+    if (const char* rows = std::getenv("FRT_TRAIN_LM_GRAPH_ROWS")) graph_rows_ = std::max<int64_t>(1, std::atoll(rows));
+    if (const char* kept = std::getenv("FRT_TRAIN_LM_GRAPHS_KEPT")) graphs_kept_ = static_cast<size_t>(std::max<int64_t>(1, std::atoll(kept)));
   }
   if (P >= 2 && where[0] != where[1]) {  // shares on devices of their own (more than two: all of them, checked above)
     bool peers = true;  // without it the driver stages the copies
@@ -143,7 +145,7 @@ Rollout::Rollout(const std::string& dir, int64_t max_sessions, int64_t max_len, 
   if (P >= 2)  // the columns of a graph's calls: made once (a graph names its memory)
     for (auto& part : parts_) {
       DeviceScope scope(part->device);
-      part->columns_small = DeviceBuffer(static_cast<size_t>(kGraphRows * config_.hidden) * 2);
+      part->columns_small = DeviceBuffer(static_cast<size_t>(graph_rows_ * config_.hidden) * 2);
     }
   lengths_.assign(static_cast<size_t>(max_sessions_), 0);
   pending_.assign(static_cast<size_t>(max_sessions_), 0);
@@ -870,7 +872,7 @@ void Rollout::launch_graphs(StepGraphs& graphs) {
 }
 
 void Rollout::store_graphs(std::map<StepKey, StepGraphs>& cache, const StepKey& key, const StepGraphs& graphs) {
-  if (cache.size() >= 24) {  // the one replayed longest ago makes room
+  if (cache.size() >= graphs_kept_) {  // the one replayed longest ago makes room
     auto oldest = cache.begin();
     for (auto it = cache.begin(); it != cache.end(); ++it)
       if (it->second.used < oldest->second.used) oldest = it;
@@ -1047,7 +1049,7 @@ std::vector<kernels::ShareTerms> Rollout::exchange(bool reader_marks) {
 }
 
 uint16_t* Rollout::columns_of(Part& part) const {
-  return static_cast<uint16_t*>((rows_ <= kGraphRows ? part.columns_small : part.columns).data());
+  return static_cast<uint16_t*>((rows_ <= graph_rows_ ? part.columns_small : part.columns).data());
 }
 
 std::array<std::vector<kernels::ShareTerms>, 2> Rollout::exchange_columns() {
@@ -1467,7 +1469,7 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
   const int64_t from = parts_.size() > 2 ? columns_from_more_ : columns_from_;
   by_columns_ = cut && from > 0 && R >= from && (direct_ || parts_.front()->device == parts_.back()->device) &&
                 kernels::share_columns_fit(c.hidden, static_cast<int>(parts_.size()));
-  if (by_columns_ && R > kGraphRows) {  // (up to kGraphRows rows the buffers made once)
+  if (by_columns_ && R > graph_rows_) {  // (up to graph_rows_ rows the buffers made once)
     const size_t need = static_cast<size_t>(R * c.hidden) * 2;
     bool small = false;
     each([&](Part& part) { small = small || part.columns.nbytes() < need; });
@@ -1702,7 +1704,7 @@ void Rollout::append(const std::vector<SessionRows>& rows, const Draws* draws) {
   lap("call: final norm and head");
   };
   const bool graphable = step_graphs_on_ && stream && !tap && !spanned && !time_phases && kernels::add_norm_fits(c.hidden) && (!cut || direct_) &&
-                         given_rows.empty() && R <= kGraphRows && parts_.size() <= static_cast<size_t>(kMaxShares);
+                         given_rows.empty() && R <= graph_rows_ && parts_.size() <= static_cast<size_t>(kMaxShares);
   if (!graphable) {
     device_work();
   } else {

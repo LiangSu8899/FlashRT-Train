@@ -83,7 +83,9 @@ token's position), and keeps per token the k most probable tokens of its
 distribution and their log-probabilities (the head the update's score centering
 reads). The draft head proposes tokens that the next call verifies with sampled
 drafts; what is emitted is distributed as the model's own tokens. Calls of a
-recurring shape are captured as graphs and replayed.
+recurring shape are captured as graphs and replayed, up to a number of rows that
+is the target's choice (`FRT_TRAIN_LM_GRAPH_ROWS`; `FRT_TRAIN_LM_GRAPHS_KEPT`: the
+shapes whose graphs are kept).
 
 The attention layers read the pool through a paged kernel: the query heads of a
 key/value head and a session's query tokens share one pass over its keys, and a
